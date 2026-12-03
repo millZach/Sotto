@@ -96,11 +96,15 @@ struct TabItemAccessibility: UIViewControllerRepresentable {
     let value: String
     func makeUIViewController(context: Context) -> Probe { Probe() }
     func updateUIViewController(_ probe: Probe, context: Context) {
+        if probe.wanted?.title == title && probe.wanted?.value == value && probe.applied?.title == title && probe.applied?.value == value {
+            return
+        }
         probe.wanted = (title, value)
         probe.apply()
     }
     final class Probe: UIViewController {
         var wanted: (title: String, value: String)?
+        var applied: (title: String, value: String)?
         override func loadView() {
             let view = UIView()
             view.isUserInteractionEnabled = false
@@ -114,9 +118,15 @@ struct TabItemAccessibility: UIViewControllerRepresentable {
         func apply() {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let wanted = self.wanted, let items = self.tabBarController?.tabBar.items else { return }
+                let target = wanted.value.isEmpty ? nil : wanted.value
+                var matched = false
                 for item in items where item.title == wanted.title {
-                    item.accessibilityValue = wanted.value.isEmpty ? nil : wanted.value
+                    matched = true
+                    if item.accessibilityValue != target {
+                        item.accessibilityValue = target
+                    }
                 }
+                if matched { self.applied = wanted }
             }
         }
     }
@@ -134,12 +144,47 @@ enum Words {
     static func provider(_ id: String?) -> String {
         AgentNames.name(id)
     }
-    private static let stamp: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
-    private static let plainStamp = ISO8601DateFormatter()
     private static let relative: RelativeDateTimeFormatter = { let f = RelativeDateTimeFormatter(); f.unitsStyle = .abbreviated; return f }()
-    static func date(_ iso: String?) -> Date? { iso.flatMap { stamp.date(from: $0) ?? plainStamp.date(from: $0) } }
-    /// "4 min. ago", or nothing when the host did not say.
-    static func ago(_ iso: String?) -> String? { date(iso).map { relative.localizedString(for: $0, relativeTo: Date()) } }
+    private static let dateCache: NSCache<NSString, NSDate> = {
+        let c = NSCache<NSString, NSDate>(); c.countLimit = 2048; return c
+    }()
+    private static let clockCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>(); c.countLimit = 512; return c
+    }()
+    private static let agoCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>(); c.countLimit = 1024; return c
+    }()
+    static func date(_ iso: String?) -> Date? {
+        guard let iso, !iso.isEmpty else { return nil }
+        let key = iso as NSString
+        if let hit = dateCache.object(forKey: key) { return hit as Date }
+        guard let parsed = Stamp.date(iso) else { return nil }
+        dateCache.setObject(parsed as NSDate, forKey: key)
+        return parsed
+    }
+    /// Short time of day ("3:40 PM"), cached per minute and locale/time zone.
+    static func clock(_ date: Date) -> String {
+        let minute = Int(floor(date.timeIntervalSinceReferenceDate / 60))
+        let tz = TimeZone.current.secondsFromGMT(for: date)
+        let key = "\(minute)|\(tz)|\(Locale.current.identifier)" as NSString
+        if let hit = clockCache.object(forKey: key) { return hit as String }
+        let formatted = date.formatted(date: .omitted, time: .shortened)
+        clockCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
+    /// "4 min. ago", or nothing when the host did not say. Cached per second under a minute, per 30s beyond.
+    static func ago(_ iso: String?) -> String? {
+        guard let parsed = date(iso) else { return nil }
+        let now = Date()
+        let delta = now.timeIntervalSince(parsed)
+        let step: Double = abs(delta) < 60 ? 1 : 30
+        let bucket = Int(floor(delta / step))
+        let key = "\(Int(step))|\(bucket)|\(Locale.current.identifier)" as NSString
+        if let hit = agoCache.object(forKey: key) { return hit as String }
+        let formatted = relative.localizedString(for: parsed, relativeTo: now)
+        agoCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
     /// A card's or row's second line: the agent, the project and the computer.
     static func place(_ row: HostedThread) -> String {
         [provider(row.thread.providerId), row.project, row.computer].compactMap { $0 }.joined(separator: " · ")
@@ -184,12 +229,12 @@ struct FeedbackBanner: View {
 /// else what just went wrong.
 struct ComputerBanner: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so the reconnecting line follows the thread's held copy.
-    @EnvironmentObject var detailStore: DetailStore
+    /// Watched so the reconnecting line follows whether a held copy is shown, without redrawing on every streaming chunk.
+    @EnvironmentObject var detailMetaStore: DetailMetaStore
     let ref: ThreadRef
     private var hostID: String { ref.hostID }
     var body: some View {
-        if model.status(hostID) == .connecting && model.shown(for: ref) != nil {
+        if model.status(hostID) == .connecting && (detailMetaStore.shownRef == ref || model.shown(for: ref) != nil) {
             HStack(spacing: Space.s3) {
                 ProgressView().controlSize(.small)
                 Text("Reconnecting to \(model.name(hostID))…").font(.sotto(.small)).foregroundStyle(Palette.muted)

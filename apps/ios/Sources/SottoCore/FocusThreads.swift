@@ -28,7 +28,9 @@ public struct FocusThreads {
     public init(_ computers: [ComputerThreads], show: ComputerFilter = .all, query: String = "", opened: ThreadRef? = nil,
                 holding: Set<String> = []) {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        searching = !query.isEmpty
+        let hasQuery = !query.isEmpty
+        let multiWordQuery = hasQuery && query.contains(where: \.isWhitespace)
+        searching = hasQuery
         self.opened = opened
         let rows = ThreadGroups.merged(computers, show: show)
         let tops = ThreadGroups.delegationTops(rows)
@@ -45,7 +47,7 @@ public struct FocusThreads {
         for row in rows where tops[row.id] == nil {
             if !row.settled && ThreadGroups.isUnsent(row.thread) && row.ref != opened && !holding.contains(row.id) { continue }
             let delegated = below[row.id]
-            guard query.isEmpty || Self.searchable(row, delegated).localizedStandardContains(query) else { continue }
+            if hasQuery && !Self.matches(row, delegated, query: query, multiWord: multiWordQuery) { continue }
             let state = ThreadState(row.thread)
             if row.reachable && state.waitsOnYou { questions.append(row) }
             else if let delegated, row.reachable { waitingIn[row.id] = delegated; questions.append(row) }
@@ -66,6 +68,21 @@ public struct FocusThreads {
 
     /// Whether a row shows the finished-unread mark: its computer says so and it is not the thread open here (ADR-0046).
     public func isUnreadFinish(_ row: HostedThread) -> Bool { row.finishedUnread && row.ref != opened }
+
+    /// Matches without building joined strings on the common single-field path, falling back to the joined text only
+    /// when a multi-word query might span two fields.
+    private static func matches(_ row: HostedThread, _ delegated: HostedThread?, query: String, multiWord: Bool) -> Bool {
+        if row.thread.title.localizedStandardContains(query) { return true }
+        if let project = row.project, project.localizedStandardContains(query) { return true }
+        if row.computer.localizedStandardContains(query) { return true }
+        if let provider = row.thread.providerId, provider.localizedStandardContains(query) { return true }
+        for request in row.thread.requests where request.text.localizedStandardContains(query) { return true }
+        if let delegated {
+            for request in delegated.thread.requests where request.text.localizedStandardContains(query) { return true }
+        }
+        guard multiWord else { return false }
+        return Self.searchable(row, delegated).localizedStandardContains(query)
+    }
 
     /// The words a search finds a row by, put together only while there is a search: the list is grouped again on
     /// every change, and nearly always with nothing typed.

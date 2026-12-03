@@ -59,8 +59,9 @@ extension WatcherPhoneState {
         followups?.first { $0.draftId.lowercased() == draftID.lowercased() }
     }
     /// Older than `other`, by when the computer read it. A page read before another one already shown is left unshown.
-    func isOlder(than other: WatcherPhoneState) -> Bool {
-        guard let mine = Stamp.date(observedAt), let theirs = Stamp.date(other.observedAt) else { return false }
+    func isOlder(than other: WatcherPhoneState, otherDate: Date? = nil) -> Bool {
+        if observedAt == other.observedAt { return false }
+        guard let mine = Stamp.date(observedAt), let theirs = otherDate ?? Stamp.date(other.observedAt) else { return false }
         return mine < theirs
     }
 }
@@ -164,9 +165,21 @@ struct WatcherSummary: Equatable, Sendable {
     init(_ page: WatcherPage) {
         working = page.working
         waiting = page.needsYou.map(\.target.ref)
-        watched = Set(page.watched.map(\.target.ref.id))
-        paused = Set(page.watched.filter { $0.paused == true }.map(\.target.ref.id))
-        standing = Set(page.watched.filter { page.standingWatch($0.target.ref) != nil }.map(\.target.ref.id))
+        let standingRefs = Set((page.standingWatches ?? []).map(\.target.ref))
+        var watchedIDs: Set<String> = []
+        var pausedIDs: Set<String> = []
+        var standingIDs: Set<String> = []
+        watchedIDs.reserveCapacity(page.watchedThreads.count)
+        for thread in page.watchedThreads where thread.watched {
+            let ref = thread.target.ref
+            let id = ref.id
+            watchedIDs.insert(id)
+            if thread.paused == true { pausedIDs.insert(id) }
+            if standingRefs.contains(ref) { standingIDs.insert(id) }
+        }
+        watched = watchedIDs
+        paused = pausedIDs
+        standing = standingIDs
     }
 }
 
@@ -244,28 +257,44 @@ enum WatcherConversation {
         var after: [Int: [WatcherPage.ReceiptGroup]] = [:]
         var leading: [WatcherPage.ReceiptGroup] = []
         var trailing: [WatcherPage.ReceiptGroup] = []
-        let dated: [(index: Int, date: Date)] = messages.enumerated().compactMap { index, message in
-            guard let stamp = message.createdAt, let date = Stamp.date(stamp) else { return nil }
-            return (index, date)
-        }
-        for group in loose {
-            guard !dated.isEmpty, let when = group.rows.compactMap({ Stamp.date($0.createdAt) }).min() else {
-                trailing.append(group)
-                continue
+        if !loose.isEmpty {
+            let dated: [(index: Int, date: Date)] = messages.enumerated().compactMap { index, message in
+                guard let stamp = message.createdAt, let date = Stamp.date(stamp) else { return nil }
+                return (index, date)
             }
-            if let index = dated.last(where: { $0.date <= when })?.index { after[index, default: []].append(group) }
-            else { leading.append(group) }
+            for group in loose {
+                guard !dated.isEmpty, let when = group.rows.compactMap({ Stamp.date($0.createdAt) }).min() else {
+                    trailing.append(group)
+                    continue
+                }
+                if let index = dated.last(where: { $0.date <= when })?.index { after[index, default: []].append(group) }
+                else { leading.append(group) }
+            }
         }
-        var items: [WatcherItem] = leading.map { .receipts($0, attached: false) }
+        var ownByReply: [String: WatcherPage.OwnChange] = [:]
+        if let changes = page.ownChanges, !changes.isEmpty {
+            ownByReply.reserveCapacity(changes.count)
+            for change in changes where ownByReply[change.replyMessageId] == nil {
+                ownByReply[change.replyMessageId] = change
+            }
+        }
+        var items: [WatcherItem] = []
+        items.reserveCapacity(leading.count + messages.count + page.receiptGroups.count + ownByReply.count)
+        for group in leading { items.append(.receipts(group, attached: false)) }
         for (index, message) in messages.enumerated() {
             items.append(.message(message))
-            items += (attached[message.id] ?? []).map { .receipts($0, attached: true) }
-            if message.role == "assistant", let change = page.ownChange(for: message.id), max(change.fileCount, change.files.count) > 0 {
+            if let groups = attached[message.id] {
+                for group in groups { items.append(.receipts(group, attached: true)) }
+            }
+            if message.role == "assistant", let change = ownByReply[message.id], max(change.fileCount, change.files.count) > 0 {
                 items.append(.ownChange(change))
             }
-            items += (after[index] ?? []).map { .receipts($0, attached: false) }
+            if let groups = after[index] {
+                for group in groups { items.append(.receipts(group, attached: false)) }
+            }
         }
-        return items + trailing.map { .receipts($0, attached: false) }
+        for group in trailing { items.append(.receipts(group, attached: false)) }
+        return items
     }
 }
 
@@ -462,12 +491,37 @@ enum WatcherWords {
         }
         return keeps + " " + String(localized: "A thread you watch stays watched until you stop it. One watched for a request stops when you send to it yourself.")
     }
-    /// What Watcher last did with a watched thread, from its computer's own records and never from anyone's words: waiting
-    /// while the user's own turn runs, its latest action and how that went, or how long it has watched with nothing sent.
-    static func doing(_ thread: WatcherPage.WatchedThread, in page: WatcherPage) -> String? {
+    /// The latest receipt per target across all receipt groups, parsing each row's timestamp once.
+    static func latestReceipts(in page: WatcherPage) -> [ThreadRef: WatcherPage.Receipt] {
+        var latest: [ThreadRef: (date: Date, receipt: WatcherPage.Receipt)] = [:]
+        for group in page.receiptGroups {
+            for row in group.rows {
+                let ref = row.target.ref
+                let date = Stamp.date(row.updatedAt) ?? .distantPast
+                if let existing = latest[ref] {
+                    if existing.date < date { latest[ref] = (date, row) }
+                } else {
+                    latest[ref] = (date, row)
+                }
+            }
+        }
+        return latest.mapValues(\.receipt)
+    }
+    /// First standing watch per target, matching `WatcherPage.standingWatch(_:)`.
+    static func standingWatchesByTarget(in page: WatcherPage) -> [ThreadRef: WatcherPage.StandingWatch] {
+        guard let watches = page.standingWatches, !watches.isEmpty else { return [:] }
+        var map: [ThreadRef: WatcherPage.StandingWatch] = [:]
+        map.reserveCapacity(watches.count)
+        for watch in watches {
+            let ref = watch.target.ref
+            if map[ref] == nil { map[ref] = watch }
+        }
+        return map
+    }
+    /// What Watcher last did with a watched thread, from pre-indexed receipt and standing watch records.
+    static func doing(_ thread: WatcherPage.WatchedThread, latestReceipt: WatcherPage.Receipt?, standingWatch: WatcherPage.StandingWatch?) -> String? {
         if thread.paused == true { return String(localized: "You sent here yourself. Until that turn ends, Watcher can only steer it.") }
-        let rows = page.receiptGroups.flatMap(\.rows).filter { $0.target == thread.target }
-        if let last = rows.max(by: { (Stamp.date($0.updatedAt) ?? .distantPast) < (Stamp.date($1.updatedAt) ?? .distantPast) }) {
+        if let last = latestReceipt {
             let at = clock(last.updatedAt)
             switch last.deliveryState {
             case "accepted": return did(last.action, at: at)
@@ -480,11 +534,24 @@ enum WatcherWords {
             default: return String(localized: "Watcher is sending to it now.")
             }
         }
-        guard let watch = page.standingWatch(thread.target.ref) else { return nil }
+        guard let watch = standingWatch else { return nil }
         let since: String
         if let at = clock(watch.createdAt) { since = String(localized: "Watching since \(at).", comment: "%@ is a time of day") }
         else { since = String(localized: "Watching.", comment: "Watcher has a standing watch on this thread") }
         return since + " " + String(localized: "Nothing sent yet.", comment: "Watcher hasn't sent anything to this thread")
+    }
+    /// What Watcher last did with a watched thread, from its computer's own records and never from anyone's words: waiting
+    /// while the user's own turn runs, its latest action and how that went, or how long it has watched with nothing sent.
+    static func doing(_ thread: WatcherPage.WatchedThread, in page: WatcherPage) -> String? {
+        if thread.paused == true { return String(localized: "You sent here yourself. Until that turn ends, Watcher can only steer it.") }
+        var best: (date: Date, receipt: WatcherPage.Receipt)?
+        for group in page.receiptGroups {
+            for row in group.rows where row.target == thread.target {
+                let date = Stamp.date(row.updatedAt) ?? .distantPast
+                if best == nil || best!.date < date { best = (date, row) }
+            }
+        }
+        return doing(thread, latestReceipt: best?.receipt, standingWatch: best == nil ? page.standingWatch(thread.target.ref) : nil)
     }
     /// What Watcher last did with a thread, as one sentence, with the time when its computer gave one.
     private static func did(_ action: String, at time: String?) -> String {

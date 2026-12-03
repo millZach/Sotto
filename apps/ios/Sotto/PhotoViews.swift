@@ -210,18 +210,24 @@ struct DraftPhotoStrip: View {
                 ForEach(Array(photos.enumerated()), id: \.element.id) { index, photo in
                     DraftPhotoView(photo: photo, number: index + 1, count: photos.count,
                                    locked: model.preparingSends.contains(box.id)) { model.removePhoto(photo.id, from: box) }
+                        .equatable()
                 }
             }.padding(.top, 2)
         }.frame(height: 92)
     }
 }
 
-private struct DraftPhotoView: View {
+private struct DraftPhotoView: View, Equatable {
     let photo: DraftPhoto
     let number: Int
     let count: Int
     let locked: Bool
     let remove: () -> Void
+    static func == (a: Self, b: Self) -> Bool {
+        a.photo.id == b.photo.id && a.photo.preparing == b.photo.preparing && a.photo.staging == b.photo.staging
+            && a.photo.prepared?.byteCount == b.photo.prepared?.byteCount
+            && a.number == b.number && a.count == b.count && a.locked == b.locked
+    }
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Group {

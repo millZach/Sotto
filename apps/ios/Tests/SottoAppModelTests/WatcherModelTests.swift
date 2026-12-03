@@ -1612,4 +1612,54 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertFalse(WatcherPermissions.grants("approval-required"))
         XCTAssertTrue(WatcherPermissions.grants("auto-accept-edits"))
     }
+
+    @MainActor func testObservedAtOnlyWatcherPushPublishesZeroOnWatcherStoreAndMetaStore() async throws {
+        let model = try await fixture(spec: Spec(workerCard: false))
+        var onModel = 0, onStore = 0, onMeta = 0
+        let c1 = model.objectWillChange.sink { onModel += 1 }
+        let c2 = model.watcherStore.objectWillChange.sink { onStore += 1 }
+        let c3 = model.watcherMetaStore.objectWillChange.sink { onMeta += 1 }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
+
+        for second in 1...20 {
+            try push(Spec(workerCard: false, observedAt: String(format: "2026-10-11T09:00:%02d.000Z", second)))
+        }
+        XCTAssertEqual(onModel, 0)
+        XCTAssertEqual(onStore, 0, "Ticking observedAt with identical Watcher content must not redraw WatcherStore")
+        XCTAssertEqual(onMeta, 0, "Ticking observedAt with identical Watcher content must not redraw WatcherMetaStore")
+        XCTAssertEqual(model.watcherPage(laptop)?.observedAt, "2026-10-11T09:00:20.000Z")
+    }
+
+    @MainActor func testWatcherConversationStreamingKeepsWatcherMetaStoreAtZero() async throws {
+        let model = try await fixture(spec: Spec(workerCard: false))
+        var onModel = 0, onStore = 0, onMeta = 0
+        let c1 = model.objectWillChange.sink { onModel += 1 }
+        let c2 = model.watcherStore.objectWillChange.sink { onStore += 1 }
+        let c3 = model.watcherMetaStore.objectWillChange.sink { onMeta += 1 }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
+
+        try push(Spec(workerCard: false, observedAt: "2026-10-11T09:01:00.000Z", answer: "Checking"))
+        try push(Spec(workerCard: false, observedAt: "2026-10-11T09:01:01.000Z", answer: "Checking the logs"))
+        XCTAssertEqual(onModel, 0)
+        XCTAssertEqual(onStore, 2)
+        XCTAssertEqual(onMeta, 0, "Conversation-only Watcher streaming must not redraw WatcherMetaStore")
+
+        // Changing Watcher working state updates WatcherMetaStore once.
+        try push(Spec(working: false, status: "idle", workerCard: false, observedAt: "2026-10-11T09:01:02.000Z", answer: "Checking the logs"))
+        XCTAssertEqual(onMeta, 1)
+        XCTAssertEqual(model.watcherMetaStore.meta(for: laptop)?.working, false)
+    }
+
+    @MainActor func testWatcherStoreCachedConversationAndDoingMatchDirectHelpers() async throws {
+        let model = try await fixture(spec: Spec(standing: true))
+        let page = try XCTUnwrap(model.watcherPage(laptop))
+        XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(page))
+        for thread in page.watched {
+            XCTAssertEqual(model.watcherStore.doing(thread, on: laptop), WatcherWords.doing(thread, in: page))
+        }
+        try push(Spec(observedAt: "2026-10-11T09:02:00.000Z", answer: "Updated reply", standing: true))
+        let next = try XCTUnwrap(model.watcherPage(laptop))
+        XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(next))
+        model.phase(.background)
+    }
 }

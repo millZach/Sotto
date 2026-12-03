@@ -104,14 +104,45 @@ public enum ThreadGroups {
     /// Every open thread on the computers the strip admits, as one list: most recent first, and the
     /// threads of a computer that can't be reached after the rest, as it last shared them.
     public static func merged(_ computers: [ComputerThreads], show: ComputerFilter = .all, filter: ThreadFilter = .all) -> [HostedThread] {
-        let rows = computers.filter { show.admits($0.hostID) }.flatMap(hosted).filter { filter.admits($0.thread) }
-        // Parse each timestamp once, not twice on every comparison. Lists refresh while agents work.
-        let dated = rows.enumerated().map { (row: $0.element, offset: $0.offset, date: latest($0.element.thread) ?? .distantPast) }
-        return dated.sorted { a, b in
-            if a.row.reachable != b.row.reachable { return a.row.reachable }
+        var total = 0
+        for computer in computers where show.admits(computer.hostID) { total += computer.threads.count }
+        guard total > 0 else { return [] }
+        // Sort lightweight value keys (no ARC fields) so sorting never retains/releases large ThreadSummary structs.
+        var keys: [(computerIndex: Int, threadIndex: Int, offset: Int, reachable: Bool, date: TimeInterval)] = []
+        keys.reserveCapacity(total)
+        var projectMaps: [[String: Project]] = Array(repeating: [:], count: computers.count)
+        var offset = 0
+        for (cIdx, computer) in computers.enumerated() where show.admits(computer.hostID) {
+            if !computer.projects.isEmpty {
+                var map: [String: Project] = [:]
+                map.reserveCapacity(computer.projects.count)
+                for project in computer.projects where map[project.id] == nil { map[project.id] = project }
+                projectMaps[cIdx] = map
+            }
+            let reachable = computer.status == .online
+            for (tIdx, thread) in computer.threads.enumerated() {
+                guard filter.admits(thread) else { continue }
+                let timestamp = latest(thread)?.timeIntervalSinceReferenceDate ?? -.greatestFiniteMagnitude
+                keys.append((computerIndex: cIdx, threadIndex: tIdx, offset: offset, reachable: reachable, date: timestamp))
+                offset += 1
+            }
+        }
+        keys.sort { a, b in
+            if a.reachable != b.reachable { return a.reachable }
             if a.date != b.date { return a.date > b.date }
             return a.offset < b.offset
-        }.map(\.row)
+        }
+        var result: [HostedThread] = []
+        result.reserveCapacity(keys.count)
+        for key in keys {
+            let computer = computers[key.computerIndex]
+            let thread = computer.threads[key.threadIndex]
+            let project = projectMaps[key.computerIndex][thread.projectId]
+            result.append(HostedThread(ref: ThreadRef(hostID: computer.hostID, threadID: thread.id), computer: computer.name,
+                                       status: computer.status, project: project?.title, thread: thread,
+                                       settled: isSettled(thread, project: project)))
+        }
+        return result
     }
     /// Each open request with its thread, on computers that can be reached: a request on a computer
     /// that can't be reached can't be answered, so it waits there until the computer is back.
@@ -140,23 +171,27 @@ public enum ThreadGroups {
     /// top of its own, so it keeps its row and is never out of reach; so is every thread in a loop of links, and an open
     /// thread whose delegating thread is settled. Threads no thread started are not in the map.
     public static func delegationTops(_ rows: [HostedThread]) -> [String: String] {
-        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        guard rows.contains(where: { $0.thread.delegatedBy != nil }) else { return [:] }
+        var byRef: [ThreadRef: HostedThread] = [:]
+        byRef.reserveCapacity(rows.count)
+        for row in rows where byRef[row.ref] == nil { byRef[row.ref] = row }
         func parent(_ row: HostedThread) -> HostedThread? {
-            row.thread.delegatedBy.flatMap { byID[ThreadRef(hostID: row.ref.hostID, threadID: $0).id] }
+            guard let by = row.thread.delegatedBy else { return nil }
+            return byRef[ThreadRef(hostID: row.ref.hostID, threadID: by)]
         }
         // A link holds unless it would put an open thread under a settled one.
         func linked(_ child: HostedThread, _ parent: HostedThread) -> Bool { !parent.settled || child.settled }
         var tops: [String: String] = [:]
         for row in rows {
             guard var top = parent(row), linked(row, top) else { continue }
-            var seen: Set<String> = [row.id]
+            var seen: Set<ThreadRef> = [row.ref]
             var loop = false
             while let up = parent(top), linked(top, up) {
-                if seen.contains(top.id) { loop = true; break }
-                seen.insert(top.id)
+                if seen.contains(top.ref) { loop = true; break }
+                seen.insert(top.ref)
                 top = up
             }
-            if !loop && !seen.contains(top.id) { tops[row.id] = top.id }
+            if !loop && !seen.contains(top.ref) { tops[row.id] = top.id }
         }
         return tops
     }
@@ -176,17 +211,111 @@ public enum ThreadGroups {
     }
     /// When the thread last moved: its last message or the start of its running turn, whichever is later.
     static func latest(_ thread: ThreadSummary) -> Date? {
-        [thread.summary?.lastMessageAt, thread.summary?.runningTurnStartedAt].compactMap { $0.flatMap(Stamp.date) }.max()
+        guard let summary = thread.summary else { return nil }
+        let last = summary.lastMessageAt.flatMap(Stamp.date)
+        let running = summary.runningTurnStartedAt.flatMap(Stamp.date)
+        if let last, let running { return last >= running ? last : running }
+        return last ?? running
     }
 }
 
 /// ISO 8601 times as the host writes them, with or without fractional seconds.
 public enum Stamp {
+    private static let lock = NSLock()
     private static let fractional: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
     }()
     private static let plain = ISO8601DateFormatter()
-    public static func date(_ iso: String) -> Date? { fractional.date(from: iso) ?? plain.date(from: iso) }
+
+    public static func date(_ iso: String) -> Date? {
+        if iso.isEmpty { return nil }
+        if let fast = parseInternetDateTime(iso) { return fast }
+        lock.lock(); defer { lock.unlock() }
+        return fractional.date(from: iso) ?? plain.date(from: iso)
+    }
+
+    /// Fast pure-UTF8 parser for RFC 3339 / ISO 8601 internet timestamps:
+    /// `YYYY-MM-DDTHH:MM:SS[.f+][Z|±HH:MM]`. Returns nil for any non-standard shape so
+    /// `ISO8601DateFormatter` handles exotic cases identically.
+    private static func parseInternetDateTime(_ iso: String) -> Date? {
+        // Fast path reads directly from contiguous UTF-8 storage without bridging or allocating.
+        var copy = iso
+        return copy.withUTF8 { bytes -> Date? in
+            let count = bytes.count
+            guard count >= 20 else { return nil }
+            guard bytes[4] == 0x2D, bytes[7] == 0x2D, bytes[10] == 0x54,
+                  bytes[13] == 0x3A, bytes[16] == 0x3A else { return nil }
+
+            @inline(__always) func digit(_ i: Int) -> Int? {
+                let b = bytes[i]
+                guard b >= 0x30 && b <= 0x39 else { return nil }
+                return Int(b &- 0x30)
+            }
+            @inline(__always) func twoDigits(_ i: Int) -> Int? {
+                guard let a = digit(i), let b = digit(i + 1) else { return nil }
+                return a * 10 + b
+            }
+            guard let y0 = digit(0), let y1 = digit(1), let y2 = digit(2), let y3 = digit(3),
+                  let month = twoDigits(5), let day = twoDigits(8),
+                  let hour = twoDigits(11), let minute = twoDigits(14), let second = twoDigits(17) else { return nil }
+
+            let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+            guard month >= 1 && month <= 12, hour <= 23, minute <= 59, second <= 59 else { return nil }
+            let maxDay: Int
+            switch month {
+            case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+            case 4, 6, 9, 11: maxDay = 30
+            case 2: maxDay = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+            default: return nil
+            }
+            guard day >= 1 && day <= maxDay else { return nil }
+
+            var idx = 19
+            var fraction = 0.0
+            if idx < count && bytes[idx] == 0x2E { // '.'
+                idx += 1
+                var fracDigits = 0
+                var fracValue = 0
+                var fracScale = 1.0
+                while idx < count, let d = digit(idx) {
+                    if fracDigits < 9 {
+                        fracValue = fracValue * 10 + d
+                        fracScale *= 10.0
+                    }
+                    fracDigits += 1
+                    idx += 1
+                }
+                guard fracDigits > 0 else { return nil }
+                fraction = Double(fracValue) / fracScale
+            }
+
+            guard idx < count else { return nil }
+            let tzOffsetSeconds: Int
+            let tz = bytes[idx]
+            if tz == 0x5A { // 'Z'
+                guard idx + 1 == count else { return nil }
+                tzOffsetSeconds = 0
+            } else if tz == 0x2B || tz == 0x2D { // '+' or '-'
+                guard idx + 6 == count, bytes[idx + 3] == 0x3A,
+                      let offH = twoDigits(idx + 1), let offM = twoDigits(idx + 4),
+                      offH <= 23, offM <= 59 else { return nil }
+                let mag = offH * 3600 + offM * 60
+                tzOffsetSeconds = tz == 0x2B ? mag : -mag
+            } else {
+                return nil
+            }
+
+            // Howard Hinnant's civil-from-days algorithm: days since 1970-01-01.
+            let y = year - (month <= 2 ? 1 : 0)
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146097 + doe - 719468
+            let wholeSeconds = days * 86400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds
+            return Date(timeIntervalSince1970: Double(wholeSeconds) + fraction)
+        }
+    }
 }
 
 public extension AgentRequest {

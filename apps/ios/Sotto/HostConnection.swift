@@ -48,6 +48,24 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     private var session = ""
     private var generation = UUID()
 
+    private static let httpDecoder = JSONDecoder()
+    private static let httpEncoder = JSONEncoder()
+    private struct ErrorEnvelope: Decodable { let v: Int; let error: WireFailure? }
+    private struct RevokeResponse: Decodable { let v: Int; let revoked: Bool? }
+
+    /// Prefers the Serve port this connection last reached on the same host, avoiding a 5-second fallback timeout on reconnect.
+    private func preferredEndpoint(for saved: HostEndpoint) -> HostEndpoint {
+        guard let prior = reached, prior.host == saved.host,
+              HostFinder.phoneAccessPorts.contains(saved.port),
+              HostFinder.phoneAccessPorts.contains(prior.port) else { return saved }
+        return prior
+    }
+
+    private static func decodeHTTP<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        guard data.count <= Wire.maximumFrameBytes else { throw ClientError.invalidProtocol }
+        return try httpDecoder.decode(type, from: data)
+    }
+
     /// Confirms Sotto is listening before pairing, reconnecting or removing a computer.
     func health(endpoint: HostEndpoint, reconnecting: Bool = false) async throws -> Health {
         let name = endpoint.machine
@@ -60,32 +78,34 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         if response.statusCode == 429 { throw ClientError.rateLimited }
         if reconnecting && [502, 503].contains(response.statusCode) { throw ClientError.sottoNotRunning(name) }
         guard (200..<300).contains(response.statusCode),
-              let health = try? Wire.decode(data).decode(Health.self) else { throw ClientError.notASottoHost(name) }
+              let health = try? Self.decodeHTTP(Health.self, from: data) else { throw ClientError.notASottoHost(name) }
         try health.validate()
         return health
     }
     /// Pairs only with the host `health` found: a different host answering at the same address is refused.
     func pair(endpoint: HostEndpoint, expectedHostID: String, code: String) async throws -> Pairing {
-        let result = try await post(endpoint: endpoint, route: "/v1/pair", body: .object(["v": .number(1), "code": .string(code), "name": .string("iPhone")]))
-        let pairing = try result.decode(Pairing.self); try pairing.validate()
+        let pairing = try await post(endpoint: endpoint, route: "/v1/pair",
+                                     body: .object(["v": .number(1), "code": .string(code), "name": .string("iPhone")]),
+                                     as: Pairing.self)
+        try pairing.validate()
         guard pairing.hostId == expectedHostID else { throw ClientError.invalidIdentity }
         return pairing
     }
     func revoke(endpoint saved: HostEndpoint, pairing: Pairing) async throws {
         // Phone access can come back on its other Serve port; only the paired host is used there.
-        let endpoint = try await HostFinder.reconnect(saved) { candidate -> Health in
+        let endpoint = try await HostFinder.reconnect(preferredEndpoint(for: saved)) { candidate -> Health in
             let health = try await self.health(endpoint: candidate, reconnecting: true)
             guard health.hostId == pairing.hostId else { throw ClientError.invalidIdentity }
             return health
         }.endpoint
-        let result = try await post(endpoint: endpoint, route: "/v1/revoke", token: pairing.token)
-        guard result["revoked"].bool == true else { throw ClientError.invalidProtocol }
+        let result = try await post(endpoint: endpoint, route: "/v1/revoke", token: pairing.token, as: RevokeResponse.self)
+        guard result.v == 1, result.revoked == true else { throw ClientError.invalidProtocol }
     }
     func connect(endpoint saved: HostEndpoint, pairing: Pairing) async throws -> Received<Hello> {
         disconnect()
         let current = generation
         // Phone access can come back on its other Serve port; only the paired host is used there.
-        let endpoint = try await HostFinder.reconnect(saved) { candidate -> Health in
+        let endpoint = try await HostFinder.reconnect(preferredEndpoint(for: saved)) { candidate -> Health in
             let health = try await self.health(endpoint: candidate, reconnecting: true)
             guard current == self.generation else { throw CancellationError() }
             guard health.hostId == pairing.hostId else { throw ClientError.invalidIdentity }
@@ -93,26 +113,33 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         }.endpoint
         guard current == generation else { throw CancellationError() }
         reached = endpoint
-        let result = try await post(endpoint: endpoint, route: "/v1/session", token: pairing.token)
+        let access = try await post(endpoint: endpoint, route: "/v1/session", token: pairing.token, as: HostSession.self)
         guard current == generation else { throw CancellationError() }
-        let access = try result.decode(HostSession.self); try access.validate(pairing: pairing)
+        try access.validate(pairing: pairing)
         session = access.session
         var request = URLRequest(url: endpoint.route("/v1/socket", socket: true))
         request.setValue("Bearer " + session, forHTTPHeaderField: "Authorization")
         let task = network.webSocketTask(with: request); task.maximumMessageSize = Wire.maximumFrameBytes
         socket = task; task.resume()
-        reader = Task { [weak self] in
+        reader = Task.detached { [weak self] in
             while !Task.isCancelled {
                 do {
                     let message = try await task.receive()
                     let data: Data
                     switch message { case .string(let text): data = Data(text.utf8); case .data(let bytes): data = bytes; @unknown default: throw ClientError.invalidProtocol }
                     let frame = try await Wire.readFrame(data)
-                    guard let self, self.generation == current else { return }
-                    self.receive(frame)
+                    let active = await MainActor.run { [weak self] () -> Bool in
+                        guard let self, self.generation == current else { return false }
+                        self.receive(frame)
+                        return true
+                    }
+                    if !active { return }
                 } catch {
-                    guard let self, self.generation == current else { return }
-                    self.disconnect(); self.onDisconnect?(); return
+                    await MainActor.run { [weak self] in
+                        guard let self, self.generation == current else { return }
+                        self.disconnect(); self.onDisconnect?()
+                    }
+                    return
                 }
             }
         }
@@ -173,7 +200,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func callReceived<T: Decodable & Sendable>(_ operation: [String: JSONValue], as type: T.Type, id: String = UUID().uuidString) async throws -> Received<T> {
         let current = generation
         let reply = try await request(operation, id: id)
-        let value = try await Wire.readReply(reply.value.data, as: type)
+        let value = try await Wire.readReply(reply.value.data, as: type, reusing: reply.value.catalog)
         return Received(try whole(value, catalog: reply.value.catalog, generation: current), sequence: reply.sequence)
     }
     /// A shell or hello with its model catalog put back from what this connection held when the reply arrived.
@@ -192,8 +219,8 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         guard let socket, !session.isEmpty else { throw ClientError.disconnected }
         let operationName = operation["op"]?.string ?? ""
         let text: String
-        if operationName == "stage-attachment" {
-            // An image makes a frame of up to 14 MB: made off the main actor, then sent only on the
+        if operationName == "stage-attachment" || operationName == "stage-file-part" {
+            // An image or file part makes a multi-MB frame: made off the main actor, then sent only on the
             // connection it was made for.
             let current = generation
             text = try await Wire.requestTextInBackground(id: id, session: session, operation: operation)
@@ -233,21 +260,22 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         liveness.finishRequest(id: id)
         deadlines.removeValue(forKey: id)?.cancel(); pending.removeValue(forKey: id)?.resume(with: result)
     }
-    private func post(endpoint: HostEndpoint, route: String, token: String? = nil, body: JSONValue? = nil) async throws -> JSONValue {
+    private func post<T: Decodable>(endpoint: HostEndpoint, route: String, token: String? = nil, body: JSONValue? = nil, as type: T.Type) async throws -> T {
         var request = URLRequest(url: endpoint.route(route)); request.httpMethod = "POST"
         request.timeoutInterval = Self.httpTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
-        if let body { request.httpBody = try JSONEncoder().encode(body) }
+        if let body { request.httpBody = try Self.httpEncoder.encode(body) }
         let (data, response) = try await network.data(for: request)
         guard let response = response as? HTTPURLResponse, response.url == endpoint.route(route) else { throw ClientError.disconnected }
         // Retrying Forget after revocation succeeded but local deletion failed is safe.
-        if route == "/v1/revoke" && response.statusCode == 401 { return .object(["v": .number(1), "revoked": .bool(true)]) }
+        if route == "/v1/revoke" && response.statusCode == 401, let fallback = RevokeResponse(v: 1, revoked: true) as? T { return fallback }
         guard (200..<300).contains(response.statusCode) else {
-            let failure = try? Wire.decode(data)["error"].decode(WireFailure.self)
+            let envelope = try? Self.decodeHTTP(ErrorEnvelope.self, from: data)
+            let failure = envelope?.v == 1 ? envelope?.error : nil
             throw Self.refusal(route: route, status: response.statusCode, name: endpoint.machine, failure: failure)
         }
-        return try Wire.decode(data)
+        return try Self.decodeHTTP(type, from: data)
     }
 }
 extension HostConnection {

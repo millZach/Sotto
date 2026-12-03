@@ -65,7 +65,7 @@ struct ThreadsView: View {
                     ComputerMenu()
                     searchPill.frame(maxWidth: 420)
                     Spacer(minLength: Space.s2)
-                    ThreadCounts(working: unsearched.working.count, needs: unsearched.questions.count)
+                    ThreadCounts(working: unsearched.working.count, needs: unsearched.questions.count).equatable()
                 }
                 .padding(.top, Space.s3)
             } else {
@@ -106,11 +106,11 @@ struct ThreadsView: View {
             HStack(spacing: Space.s3) {
                 ComputerMenu()
                 Spacer(minLength: Space.s2)
-                ThreadCounts(working: all.working.count, needs: all.questions.count)
+                ThreadCounts(working: all.working.count, needs: all.questions.count).equatable()
             }
             VStack(alignment: .leading, spacing: Space.s2) {
                 ComputerMenu()
-                ThreadCounts(working: all.working.count, needs: all.questions.count)
+                ThreadCounts(working: all.working.count, needs: all.questions.count).equatable()
             }
         }
         .padding(.top, Space.s3)
@@ -212,11 +212,28 @@ struct ThreadsView: View {
 
     @ViewBuilder private func sections(_ groups: FocusThreads) -> some View {
         let needs = needsItems(groups)
-        let departing = Set(needs.map { $0.row.id }).subtracting(groups.questions.map { $0.id })
-        let working = groups.working.filter { !departing.contains($0.id) }
-        let recent = groups.recent.filter { !departing.contains($0.id) }
-        let settled = groups.settled.filter { !departing.contains($0.id) }
-        let unread = Set((recent + settled).filter { groups.isUnreadFinish($0) }.map { $0.id })
+        let working: [HostedThread]
+        let recent: [HostedThread]
+        let settled: [HostedThread]
+        if sent.isEmpty {
+            working = groups.working
+            recent = groups.recent
+            settled = groups.settled
+        } else {
+            let departing = Set(needs.map(\.row.id)).subtracting(groups.questions.map(\.id))
+            if departing.isEmpty {
+                working = groups.working
+                recent = groups.recent
+                settled = groups.settled
+            } else {
+                working = groups.working.filter { !departing.contains($0.id) }
+                recent = groups.recent.filter { !departing.contains($0.id) }
+                settled = groups.settled.filter { !departing.contains($0.id) }
+            }
+        }
+        var unread: Set<String> = []
+        for row in recent where groups.isUnreadFinish(row) { unread.insert(row.id) }
+        for row in settled where groups.isUnreadFinish(row) { unread.insert(row.id) }
         let watched = model.watchedThreadIDs
         if needs.isEmpty && working.isEmpty && recent.isEmpty && settled.isEmpty {
             (groups.searching ? Text("No matching threads.") : model.anyConnecting ? Text("Reading threads…") : Text("No threads here yet. Tap New thread to start one."))
@@ -225,8 +242,23 @@ struct ThreadsView: View {
                 .padding(.vertical, Space.s7)
                 .paragraphDirection()
         }
-        let needsColumn = VStack(alignment: .leading, spacing: 0) {
-            SectionHeading(String(localized: "Needs you", comment: "The heading over threads waiting on the user's answer."), count: needs.count, light: .warning)
+        if inColumns {
+            // Only the sections that hold threads become columns, as the phone shows only those, and share the width.
+            HStack(alignment: .top, spacing: Space.s4) {
+                if !needs.isEmpty { needsColumn(needs).frame(maxWidth: .infinity, alignment: .leading) }
+                if !working.isEmpty { workingColumn(working, watched: watched).frame(maxWidth: .infinity, alignment: .leading) }
+                if !recent.isEmpty || !settled.isEmpty { recentColumn(recent: recent, settled: settled, searching: groups.searching, unread: unread, watched: watched).frame(maxWidth: .infinity, alignment: .leading) }
+            }
+        } else {
+            if !needs.isEmpty { needsColumn(needs) }
+            if !working.isEmpty { workingColumn(working, watched: watched) }
+            if !recent.isEmpty || !settled.isEmpty { recentColumn(recent: recent, settled: settled, searching: groups.searching, unread: unread, watched: watched) }
+        }
+    }
+
+    private func needsColumn(_ needs: [NeedsItem]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeading(String(localized: "Needs you", comment: "The heading over threads waiting on the user's answer."), count: needs.count, light: .warning).equatable()
             VStack(spacing: Space.s3) {
                 ForEach(Array(needs.enumerated()), id: \.element.row.id) { index, item in
                     RequestCard(row: item.row, asking: item.asking, request: item.request, answer: sent[item.row.id]) { choice, busy, done in
@@ -236,39 +268,33 @@ struct ThreadsView: View {
                 }
             }
         }
-        let workingColumn = VStack(alignment: .leading, spacing: 0) {
-            SectionHeading(String(localized: "Working now"), count: working.count, light: .accent)
+    }
+
+    private func workingColumn(_ working: [HostedThread], watched: Set<String>) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeading(String(localized: "Working now"), count: working.count, light: .accent).equatable()
             VStack(spacing: Space.s3) {
-                ForEach(working) { row in WorkingCard(row: row) }
+                ForEach(working) { row in WorkingCard(row: row, watched: watched.contains(row.id)).equatable() }
             }
         }
-        let recentColumn = VStack(alignment: .leading, spacing: 0) {
+    }
+
+    private func recentColumn(recent: [HostedThread], settled: [HostedThread], searching: Bool, unread: Set<String>, watched: Set<String>) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             if !recent.isEmpty {
-                SectionHeading(String(localized: "Recent", comment: "The heading over threads that finished lately."), count: recent.count)
+                SectionHeading(String(localized: "Recent", comment: "The heading over threads that finished lately."), count: recent.count).equatable()
                 ThreadRowList(rows: recent, unread: unread, watched: watched)
             }
             if !settled.isEmpty {
-                if groups.searching {
-                    SectionHeading(String(localized: "Settled", comment: "The heading over threads the user has put aside."), count: settled.count)
+                if searching {
+                    SectionHeading(String(localized: "Settled", comment: "The heading over threads the user has put aside."), count: settled.count).equatable()
                 } else {
                     settledToggle(settled.count)
                 }
-                if settledExpanded || groups.searching {
-                    ThreadRowList(rows: settled, unread: unread, watched: watched)
+                if settledExpanded || searching {
+                    ThreadRowList(rows: settled, unread: unread, watched: watched, lazy: true)
                 }
             }
-        }
-        if inColumns {
-            // Only the sections that hold threads become columns, as the phone shows only those, and share the width.
-            HStack(alignment: .top, spacing: Space.s4) {
-                if !needs.isEmpty { needsColumn.frame(maxWidth: .infinity, alignment: .leading) }
-                if !working.isEmpty { workingColumn.frame(maxWidth: .infinity, alignment: .leading) }
-                if !recent.isEmpty || !settled.isEmpty { recentColumn.frame(maxWidth: .infinity, alignment: .leading) }
-            }
-        } else {
-            if !needs.isEmpty { needsColumn }
-            if !working.isEmpty { workingColumn }
-            recentColumn
         }
     }
 
@@ -303,6 +329,7 @@ struct ThreadsView: View {
             guard let request = asking.thread.requests.first else { return nil }
             return NeedsItem(row: row, asking: asking, request: request)
         }
+        guard !sent.isEmpty else { return items }
         let live = Set(items.map { $0.row.id })
         let leaving = sent.values.filter { !live.contains($0.row.id) && model.show.admits($0.row.ref.hostID) }.sorted { $0.index < $1.index }
         for answer in leaving {
@@ -390,7 +417,7 @@ private struct ComputerMenu: View {
 }
 
 /// How many threads are working and how many requests need the user, beside the computer menu.
-private struct ThreadCounts: View {
+private struct ThreadCounts: View, Equatable {
     let working: Int
     let needs: Int
     var body: some View {
@@ -727,22 +754,30 @@ struct CardPermissionButtons: View {
 
 // MARK: - Working now
 
+private func sameHostedThread(_ a: HostedThread, _ b: HostedThread) -> Bool {
+    a.ref == b.ref && a.computer == b.computer && a.status == b.status && a.project == b.project
+        && a.settled == b.settled && a.thread == b.thread
+}
+
 /// A thread at work: a breathing accent halo, how long it has been at it, and what it is doing.
-private struct WorkingCard: View {
-    @EnvironmentObject var model: AppModel
-    /// Watched for the step the open thread is running, which the thread's history carries.
-    @EnvironmentObject var detailStore: DetailStore
+/// Does not subscribe to `DetailStore` or `AppModel` directly so background working cards stay idle while an open
+/// thread streams; only `WorkingCardLiveLine` subscribes to `DetailMetaStore` for running-step changes.
+private struct WorkingCard: View, Equatable {
     let row: HostedThread
+    let watched: Bool
+    static func == (a: Self, b: Self) -> Bool {
+        a.watched == b.watched && sameHostedThread(a.row, b.row)
+    }
     private var state: ThreadState { ThreadState(row.thread) }
     var body: some View {
         NavigationLink(value: ThreadRoute(ref: row.ref)) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: Space.s2) {
-                    Light(tone: .accent, breathing: true)
+                    Light(tone: .accent, breathing: true).equatable()
                     Text(state.words).font(.sotto(.caption, .semibold)).foregroundStyle(Palette.accentText)
                     Spacer(minLength: Space.s2)
                     if let since = Words.date(row.thread.summary?.runningTurnStartedAt) {
-                        ElapsedText(since: since).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted)
+                        ElapsedText(since: since).equatable().font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted)
                     } else if let ago = Words.ago(row.thread.summary?.lastMessageAt) {
                         Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
                     }
@@ -751,15 +786,14 @@ private struct WorkingCard: View {
                 Text(verbatim: row.thread.title).font(.sotto(.lead, .semibold)).foregroundStyle(Palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, Space.s2)
-                PlaceLine(providerID: row.thread.providerId, watched: model.watchedByWatcher(row.ref), text: place)
+                PlaceLine(providerID: row.thread.providerId, watched: watched, text: place)
                     .padding(.top, Space.s1)
-                Text(liveLine).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                WorkingCardLiveLine(ref: row.ref, fallback: fallbackLine)
                     .padding(.top, Space.s3)
             }
             .padding(Space.s4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .bottom) { Runner() }
+            .overlay(alignment: .bottom) { Runner().equatable() }
             .sottoCard(.working)
             .contentShape(Rectangle())
         }
@@ -779,16 +813,12 @@ private struct WorkingCard: View {
     /// The card as VoiceOver reads it.
     private var spokenLabel: String {
         let label = "\(row.thread.title), \(state.words), \(place)"
-        return model.watchedByWatcher(row.ref)
+        return watched
             ? String(localized: "\(label), watched by Watcher", comment: "%@ is what VoiceOver reads of the thread before this: its title and where it runs.")
             : label
     }
-    /// The step running now when this iPhone holds the thread's detail; otherwise what the state says. The list
-    /// a computer shares carries no steps.
-    private var liveLine: String {
-        if let detail = model.detail(for: row.ref), let step = detail.activities?.last(where: { $0.status == "running" }) {
-            return [step.title, step.subject].compactMap { $0 }.joined(separator: " ")
-        }
+    /// What the card says when no running step is loaded for this thread.
+    private var fallbackLine: String {
         if state == .compacting { return String(localized: "Making room in the thread’s context.") }
         if state == .waiting { return String(localized: "A background command is still running.") }
         if row.thread.status != "running", !(row.thread.backgroundWork ?? []).isEmpty { return String(localized: "Background agents are still working.") }
@@ -797,35 +827,60 @@ private struct WorkingCard: View {
     }
 }
 
+/// The step running now when this iPhone holds the thread's detail; watches `DetailMetaStore` so it updates only when
+/// the running step changes and never on streaming message text.
+private struct WorkingCardLiveLine: View {
+    @EnvironmentObject var detailMetaStore: DetailMetaStore
+    let ref: ThreadRef
+    let fallback: String
+    var body: some View {
+        let line = detailMetaStore.runningStep.flatMap { $0.ref == ref ? $0.line : nil } ?? fallback
+        Text(line).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 // MARK: - Recent and settled
 
-/// Quiet rows on one surface, for Recent and the settled shelf.
+/// Quiet rows on one surface, for Recent and the settled shelf. Settled is top-anchored and may hold hundreds of rows,
+/// so it lays out lazily when `lazy` is true.
 private struct ThreadRowList: View {
     let rows: [HostedThread]
     let unread: Set<String>
     var watched: Set<String> = []
+    var lazy = false
     var body: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                if index > 0 {
-                    Rectangle().fill(Palette.hairline).frame(height: 1).padding(.leading, Space.s4 + 20)
-                }
-                ThreadRow(row: row, unread: unread.contains(row.id), watched: watched.contains(row.id))
+        Group {
+            if lazy {
+                LazyVStack(spacing: 0) { content }
+            } else {
+                VStack(spacing: 0) { content }
             }
         }
         .sottoCard(.plain)
+    }
+    @ViewBuilder private var content: some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            if index > 0 {
+                Rectangle().fill(Palette.hairline).frame(height: 1).padding(.leading, Space.s4 + 20)
+            }
+            ThreadRow(row: row, unread: unread.contains(row.id), watched: watched.contains(row.id)).equatable()
+        }
     }
 }
 
 /// A finished, failed or settled thread. One that finished while nothing showed it (ADR-0046) has an accent
 /// light, a bold title and Just finished until it is opened here or on the desktop. A settled thread says neither
 /// that nor Turn failed.
-private struct ThreadRow: View {
+private struct ThreadRow: View, Equatable {
     let row: HostedThread
     let unread: Bool
     /// Watcher works with it: the owl follows its provider's logo.
     var watched = false
     @Environment(\.sottoDensity) private var density
+    static func == (a: Self, b: Self) -> Bool {
+        a.unread == b.unread && a.watched == b.watched && sameHostedThread(a.row, b.row)
+    }
     private var state: ThreadState { ThreadState(row.thread) }
     /// Settled is quiet: a settled thread whose last turn failed doesn't say so here.
     private var failed: Bool { row.failed }

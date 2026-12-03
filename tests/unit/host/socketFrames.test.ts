@@ -485,4 +485,39 @@ describe('permessage-deflate', () => {
     expect(deflateAccepted('x-other')).toBe('invalid')
     expect(deflateAccepted(DEFLATE_RESPONSE + ', ' + DEFLATE_RESPONSE)).toBe('invalid')
   })
+
+  it('masks and unmasks aligned, unaligned, and multi-byte UTF-8 payloads across length boundaries', () => {
+    const client = harness(true), server = harness(false)
+    const lengths = [0, 1, 2, 3, 4, 5, 7, 15, 16, 17, 18, 19, 20, 125, 126, 127, 4097, 65537]
+    const samples = lengths.map((length, index) => {
+      if (length === 0) return ''
+      const base = 'abc€é'.repeat(Math.ceil(length / 5))
+      return base.slice(0, length) + (index % 2 === 0 ? '' : '😀')
+    })
+    for (const text of samples) {
+      const byteLength = Buffer.byteLength(text)
+      // Client -> server (masked, including unaligned header sizes 6, 8, 14)
+      const prevClientWrites = client.writes.length
+      expect(client.frames.sendText(text, byteLength)).toBe(true)
+      const raw = client.writes[prevClientWrites]!
+      // Feed from an unaligned subarray offset (+1) to verify Uint32Array lead-byte alignment handling.
+      const padded = Buffer.alloc(raw.length + 3)
+      raw.copy(padded, 1)
+      server.frames.feed(padded.subarray(1, 1 + raw.length))
+      expect(server.messages.at(-1)).toBe(text)
+      // Also exercise the multi-chunk owned-buffer in-place unmask path.
+      if (raw.length > 5) {
+        const split = Math.floor(raw.length / 2)
+        server.frames.feed(raw.subarray(0, split))
+        server.frames.feed(raw.subarray(split))
+        expect(server.messages.at(-1)).toBe(text)
+      }
+      // Server -> client (unmasked direct-encoded text frame)
+      const prevServerWrites = server.writes.length
+      expect(server.frames.sendText(text, byteLength)).toBe(true)
+      client.frames.feed(server.writes[prevServerWrites]!)
+      expect(client.messages.at(-1)).toBe(text)
+    }
+    client.frames.close(); server.frames.close()
+  })
 })

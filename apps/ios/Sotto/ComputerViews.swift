@@ -125,7 +125,7 @@ private struct ComputerCard: View {
         case .unreachable: return String(localized: "Shown once it’s back")
         }
     }
-    private var shared: ComputerThreads? { model.lists.first { $0.hostID == hostID } }
+    private var shared: ComputerThreads? { model.list(for: hostID) }
     private var projectWords: String {
         let count = shared?.projects.count ?? 0
         return count == 1 ? String(localized: "1 project") : String(localized: "\(count) projects")

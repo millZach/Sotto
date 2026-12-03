@@ -16,8 +16,9 @@ import SottoCore
     }
     var body: some Scene {
         WindowGroup {
-            RootView().environmentObject(model).environmentObject(model.draftStore).environmentObject(model.detailStore)
-                .environmentObject(model.watcherStore)
+            RootView().environmentObject(model).environmentObject(model.draftStore).environmentObject(model.draftPresenceStore)
+                .environmentObject(model.detailStore).environmentObject(model.detailMetaStore)
+                .environmentObject(model.watcherStore).environmentObject(model.watcherMetaStore)
                 .environmentObject(previews)
                 .environmentObject(files)
                 // A sent file opens in Quick Look over whatever is showing; its copy goes when the preview closes.

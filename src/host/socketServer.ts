@@ -8,13 +8,14 @@ import { z } from 'zod'
 import { RequestAnswerCheckRefusal, type HostService, type ClientIdentity } from '../main/agents/hostService'
 import { PairedClients, originAllowed, SESSION_LIFETIME_MS } from '../main/agents/pairing'
 import { coalesceAgentStatePublishes, coalesceAgentThreadDetailPublishes } from '../main/agents/control'
-import { ModelCatalogRevisions } from '../main/agents/agentStateBroadcast'
+import { ModelCatalogRevisions, samePlainData } from '../main/agents/agentStateBroadcast'
 import { RefusedImage } from '../main/agents/attachmentStore'
 import { FileUploadRefusal, FileUploads } from './fileUploads'
 import { pullRequestReadFailureOf } from '../main/agents/gitPullRequests'
 import type { GitPullRequestReadFailure } from '../shared/gitPullRequests'
 import { shellForProtocolV1, clientUpdateForOlderClient, clientUpdateWithoutNotListed, deltaWithActivitySummaries, deltaWithoutVisuals, detailWithActivitySummaries, detailWithoutVisuals, HOST_BUSY, HOST_DESKTOP_FEATURES, HOST_EVENT_PAGE_SIZE, HOST_FEATURES, HOST_MAX_FRAME_BYTES, HOST_SESSION_REJECTED, hostRequestEnvelopeSchema, hostRequestSchema, providersUnknownTo, type HostAnswerTarget, type HostAbout, type HostDescriptor, type HostErrorCode, type HostPhoneAccessSummary, type HostPush, type HostReceipt, type HostRequest, type HostResponse, type HostClientShell, type HostWireShell } from '../shared/hostProtocol'
-import { hostCatalogKey, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentThreadSummary } from '../shared/agents'
+import { hostCatalogKey, type AgentCommand, type AgentHostSnapshot, type AgentProviderStatus, type AgentState, type AgentThread, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentThreadSummary, type AgentWorktree } from '../shared/agents'
+import type { AgentActivity } from '../shared/agentActivity'
 import { foldAgentThreadDetailUpdates, isAgentThreadDetailDelta } from '../shared/agentThreadDetail'
 import { resolveModel } from '../shared/modelCatalog'
 import { version as packageVersion } from '../../package.json'
@@ -105,7 +106,7 @@ class Refusal extends Error { constructor(readonly code: HostErrorCode, message 
  * `unknownProviders` are the providers whose host feature its hello did not accept (`PROVIDER_HOST_FEATURES`, #1107): it is
  * sent nothing of theirs, and their threads are hidden from it. Until its hello, that is every such provider.
  */
-interface Peer { unknownProviders: HeldProviders; hostUpdate: boolean; delegationViews: boolean; delegationRelay?: RelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, number>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; shellSent: string | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget> }
+interface Peer { unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; delegationRelay?: RelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, number>; clientHeld: Map<string, number>; heldActivitySummaries: Map<string, Map<string, string>>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; shellSent: string | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget> }
 /**
  * A desktop from before history import, or from before Muse and OpenCode were counted, is sent only the Usage read its
  * strict schemas know (ADR-0083).
@@ -113,6 +114,60 @@ interface Peer { unknownProviders: HeldProviders; hostUpdate: boolean; delegatio
 const usageForPeer = (peer: Peer, read: UsageLocalHostRead): UsageLocalHostRead => {
   const providers = peer.usageMuseOpenCode ? read : usageReadBeforeMuse(read)
   return peer.usageHistory ? providers : usageReadBeforeHistory(providers)
+}
+const DESKTOP_ONLY_FEATURES = new Set<string>(HOST_DESKTOP_FEATURES)
+const PHONE_OMITTED_STATE_KEYS = ['skillCatalogs', 'threadDrafts', 'threadDraftPersistence', 'obsoleteDrafts', 'unconfirmedSettings', 'clientUpdates', 'clientUpdateRun', 'clientUpdatesDismissedAt', 'installedProviders', 'connections', 'providerUpgrade', 'historyEnabled', 'stale', 'worktreeReclaimPreview', 'threadDeletePreview', 'threadClearPreview', 'threadClearResult', 'reasoningAccounts'] as const
+const PHONE_OMITTED_HOST_KEYS = ['clientHosts', 'verifiedVersion', 'sandboxDisabled', 'problem', 'requiredVersion', 'account'] as const
+const PHONE_OMITTED_PROVIDER_KEYS = ['verifiedVersion', 'sandboxDisabled', 'problem', 'requiredVersion', 'account', 'error'] as const
+const PHONE_OMITTED_THREAD_KEYS = ['workingDirectory', 'pullRequests', 'wakeUpMessageIds', 'hiddenWakeUpMessageIds', 'continuedFrom', 'continuedIn', 'startedFrom', 'gitAction', 'bringBack', 'broughtBack', 'scheduledRestart', 'providerSessionOpen', 'sottoToolsWithheld', 'sottoToolsGiven', 'titledFromFirstMessage', 'prototypeReady', 'failureId', 'failureReason', 'failureSince', 'lastUserMessageId', 'usage', 'resumeCompactionDismissed', 'lastTurn', 'historyStatus', 'historyError', 'historySaveNotice', 'requestNotice', 'historyEpoch', 'reasoningEffort', 'runtimeMode', 'providerMode', 'fastMode', 'updatedAt', 'hostLabel', 'remoteHost', 'clientConnected', 'clientReconnecting'] as const
+const PHONE_OMITTED_WORKTREE_KEYS = ['path', 'repositoryRoot', 'baseCommit', 'error', 'dirty', 'projectRelativePath', 'baseBranch', 'startFromOrigin', 'originBase', 'existingWorktreePath', 'reused', 'temporaryBranch', 'sentBranch', 'reclaimedAt', 'checkoutBranch', 'incomingRef', 'fromThread'] as const
+
+function hasAnyKey(value: object, keys: readonly string[]): boolean {
+  for (let index = 0; index < keys.length; index++) if (keys[index]! in value) return true
+  return false
+}
+function omitKeys<T extends object>(value: T, keys: readonly string[]): T {
+  const copy = { ...value } as Record<string, unknown>
+  for (let index = 0; index < keys.length; index++) delete copy[keys[index]!]
+  return copy as T
+}
+function activitySummaryMap(activities: readonly AgentActivity[] | undefined): Map<string, string> {
+  const map = new Map<string, string>()
+  if (!activities) return map
+  for (let index = 0; index < activities.length; index++) {
+    const record = activities[index]!
+    map.set(record.id, JSON.stringify(record))
+  }
+  return map
+}
+/** Compares two wire shells for push deduplication without JSON.stringify, ignoring Watcher's `observedAt`. */
+function sameShellForPush(previous: HostWireShell, next: HostWireShell): boolean {
+  if (previous === next) return true
+  const left = previous as unknown as Record<string, unknown>, right = next as unknown as Record<string, unknown>
+  let keys = 0
+  for (const key in right) {
+    keys++
+    if (key === 'watcher') {
+      const prevPage = left.watcher as Record<string, unknown> | undefined, nextPage = right.watcher as Record<string, unknown> | undefined
+      if (prevPage === nextPage) continue
+      if (!prevPage || !nextPage) return false
+      let pKeys = 0
+      for (const pk in nextPage) {
+        if (pk === 'observedAt') continue
+        pKeys++
+        const pb = prevPage[pk], pa = nextPage[pk]
+        if (pb === pa ? pb === undefined && !Object.hasOwn(prevPage, pk) : !samePlainData(pb, pa)) return false
+      }
+      for (const pk in prevPage) if (pk !== 'observedAt') pKeys--
+      if (pKeys !== 0) return false
+      continue
+    }
+    const before = left[key], after = right[key]
+    if (before === after ? before === undefined && !Object.hasOwn(left, key) : !samePlainData(before, after)) return false
+  }
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- only counted
+  for (const key in left) keys--
+  return keys === 0
 }
 /** A shell ready to write to one peer, and the catalog revision it carries whole, if any, to record once it is written. */
 interface WireShell { state: HostWireShell; carries: number | null }
@@ -326,22 +381,46 @@ export async function startSocketServer(options: SocketServerOptions) {
     for (const peer of peers) if (peer.client.clientId === clientId) return true
     return false
   }
+  const featureSet = new Set<string>(features)
   /**
    * Whether a client may have its host update itself: one the launch script recorded as a desktop, on either listener, whose
    * `remote-answer` policy lets it answer (ADR-0088). Read afresh each time, so `--deny-answers` takes it away at once.
    */
-  const mayUpdate = (peer: Peer): boolean => remoteHostUpdateRefusal({ desktop: options.watcherDesktops?.has(peer.client.clientId) ?? false,
-    mayAnswer: options.mayAnswer?.(peer.client) ?? false }) === null
+  const mayUpdate = (peer: Peer, canAnswer?: boolean): boolean => {
+    const desktop = options.watcherDesktops?.has(peer.client.clientId) ?? false
+    if (!desktop) return false
+    return remoteHostUpdateRefusal({ desktop, mayAnswer: canAnswer ?? (options.mayAnswer?.(peer.client) ?? false) }) === null
+  }
+  const offers = (peer: Peer, feature: (typeof HOST_FEATURES)[number], canAnswer?: boolean): boolean => {
+    if (!featureSet.has(feature)) return false
+    if (!peer.desktop && DESKTOP_ONLY_FEATURES.has(feature)) return false
+    if (feature.startsWith('watcher-') && !feature.startsWith('watcher-phone') && !options.watcherDesktops?.has(peer.client.clientId)) return false
+    if (feature === 'host-update' && !mayUpdate(peer, canAnswer)) return false
+    if (feature === 'branch-moves' && !(options.watcherDesktops?.has(peer.client.clientId) ?? false)) return false
+    if ((feature === 'host-delegation' || feature === 'delegation-views' || feature === 'delegation-relay') && options.watcherDesktops?.has(peer.client.clientId) !== true) return false
+    return true
+  }
   /** What this listener offers a client: every feature to a desktop, and to a phone all but the desktop-only ones (ADR-0053). */
-  const featuresFor = (peer: Peer): string[] => (peer.desktop ? [...features] : features.filter(feature => !HOST_DESKTOP_FEATURES.includes(feature)))
-    .filter(feature => !feature.startsWith('watcher-') || feature.startsWith('watcher-phone') || options.watcherDesktops?.has(peer.client.clientId))
-    .filter(feature => feature !== 'host-update' || mayUpdate(peer))
-    .filter(feature => feature !== 'branch-moves' || (options.watcherDesktops?.has(peer.client.clientId) ?? false))
-    // Desktop defaults come only from a client the launch script recorded as a desktop (#1310).
-    .filter(feature => feature !== 'host-delegation' && feature !== 'delegation-views' && feature !== 'delegation-relay' || options.watcherDesktops?.has(peer.client.clientId) === true)
+  const featuresFor = (peer: Peer, canAnswer?: boolean): string[] => {
+    const watcherDesktop = options.watcherDesktops?.has(peer.client.clientId) === true
+    let updateAllowed: boolean | undefined
+    const out: string[] = []
+    for (let index = 0; index < features.length; index++) {
+      const feature = features[index]!
+      if (!peer.desktop && DESKTOP_ONLY_FEATURES.has(feature)) continue
+      if (feature.startsWith('watcher-') && !feature.startsWith('watcher-phone') && !watcherDesktop) continue
+      if (feature === 'host-update') {
+        updateAllowed ??= mayUpdate(peer, canAnswer)
+        if (!updateAllowed) continue
+      }
+      if (feature === 'branch-moves' && !watcherDesktop) continue
+      if ((feature === 'host-delegation' || feature === 'delegation-views' || feature === 'delegation-relay') && !watcherDesktop) continue
+      out.push(feature)
+    }
+    return out
+  }
   const watcherScopes = new WeakMap<Peer, WatcherHostRead>()
   const watcherRevisions = new WeakMap<Peer, string>()
-  const offers = (peer: Peer, feature: (typeof HOST_FEATURES)[number]): boolean => featuresFor(peer).includes(feature)
   const { tailnet } = options
   const isDesktop = (clientId: string): boolean => !tailnet || tailnet.desktops.has(clientId)
   /** A client the listener serves now: any desktop, and a phone only while phones are admitted. */
@@ -454,60 +533,145 @@ export async function startSocketServer(options: SocketServerOptions) {
     return made
   }
   /**
-   * A shell's thread rows as a phone reads them (October 26, 2026). A row's summary carries the newest messages' opening
-   * words and a count of the thread's activity records, which the desktop's sidebar reads and no phone does. Both change
-   * with every word and step a working thread streams, so with them no shell to a phone ever repeated the last one: a
-   * phone with threads working was pushed its whole shell with every publish, about twenty a second, and the iPhone
-   * lagged while typing and scrolling. A phone's rows leave them out, so only what a phone reads makes its shell new.
-   * Made once per read however many phones are sent it, and the read itself when no row carries any of them.
+   * A shell as a phone reads it (ADR-0025 October 26 amendment + desktop-only optional field omission).
+   * Strips streaming thread summary excerpts/counts (`lastUser`, `lastAssistant`, `activityCount`) and desktop-only
+   * optional fields on `AgentState`, `host`, `providers`, `threads` and `worktree` that neither iOS nor Android decodes.
+   * Per-thread and per-shell WeakMaps preserve object identity for unchanged threads across 20 Hz streaming publishes,
+   * while leaving `host.models` by reference so `ModelCatalogRevisions` keeps its O(1) identity fast path.
    */
+  const phoneThreads = new WeakMap<AgentThread, AgentThread>()
+  const forPhoneThread = (thread: AgentThread): AgentThread => {
+    const cached = phoneThreads.get(thread)
+    if (cached) return cached
+    let summary = thread.summary
+    let changed = false
+    if (summary && ('lastUser' in summary || 'lastAssistant' in summary || 'activityCount' in summary)) {
+      const kept: Partial<AgentThreadSummary> = { ...summary }
+      delete kept.lastUser; delete kept.lastAssistant; delete kept.activityCount
+      summary = kept as AgentThreadSummary
+      changed = true
+    }
+    let worktree: AgentWorktree | undefined = thread.worktree
+    if (worktree && hasAnyKey(worktree, PHONE_OMITTED_WORKTREE_KEYS)) {
+      worktree = omitKeys(worktree, PHONE_OMITTED_WORKTREE_KEYS)
+      changed = true
+    }
+    const stripThread = hasAnyKey(thread, PHONE_OMITTED_THREAD_KEYS)
+    let made: AgentThread
+    if (stripThread || changed) {
+      made = stripThread ? omitKeys(thread, PHONE_OMITTED_THREAD_KEYS) : { ...thread }
+      if (summary !== thread.summary) made = { ...made, summary }
+      if (worktree !== thread.worktree) made = { ...made, worktree }
+    } else {
+      made = thread
+    }
+    phoneThreads.set(thread, made)
+    return made
+  }
+  const watchedThreadMarks = new WeakMap<AgentThread, { watched: AgentThread; unwatched: AgentThread }>()
+  const markWatched = (thread: AgentThread, watched: boolean): AgentThread => {
+    let pair = watchedThreadMarks.get(thread)
+    if (!pair) {
+      pair = { watched: { ...thread, watchedByWatcher: true }, unwatched: { ...thread, watchedByWatcher: false } }
+      watchedThreadMarks.set(thread, pair)
+    }
+    return watched ? pair.watched : pair.unwatched
+  }
   const phoneShells = new WeakMap<AgentState, AgentState>()
   const forPhone = (state: AgentState): AgentState => {
     let made = phoneShells.get(state)
     if (made) return made
-    let changed = false
+    let threadsChanged = false
     const threads = state.host.threads.map(thread => {
-      const summary = thread.summary
-      if (!summary || !('lastUser' in summary || 'lastAssistant' in summary || 'activityCount' in summary)) return thread
-      // Without `activityCount` too, which the schema reads as 0: no phone reads it.
-      const kept: Partial<AgentThreadSummary> = { ...summary }
-      delete kept.lastUser; delete kept.lastAssistant; delete kept.activityCount
-      changed = true
-      return { ...thread, summary: kept as AgentThreadSummary }
+      const stripped = forPhoneThread(thread)
+      if (stripped !== thread) threadsChanged = true
+      return stripped
     })
-    phoneShells.set(state, made = changed ? { ...state, host: { ...state.host, threads } } : state)
+    let providersChanged = false
+    const providers: AgentProviderStatus[] | undefined = state.host.providers?.map(provider => {
+      if (!hasAnyKey(provider, PHONE_OMITTED_PROVIDER_KEYS)) return provider
+      providersChanged = true
+      return omitKeys(provider, PHONE_OMITTED_PROVIDER_KEYS)
+    })
+    const stripHost = hasAnyKey(state.host, PHONE_OMITTED_HOST_KEYS)
+    const hostChanged = threadsChanged || providersChanged || stripHost
+    let host: AgentHostSnapshot = state.host
+    if (hostChanged) {
+      host = stripHost ? omitKeys(state.host, PHONE_OMITTED_HOST_KEYS) : { ...state.host }
+      if (threadsChanged) host = { ...host, threads }
+      if (providersChanged && providers) host = { ...host, providers }
+    }
+    const stripState = hasAnyKey(state, PHONE_OMITTED_STATE_KEYS)
+    if (stripState || hostChanged) {
+      made = stripState ? omitKeys(state, PHONE_OMITTED_STATE_KEYS) : { ...state }
+      if (hostChanged) made = { ...made, host }
+    } else {
+      made = state
+    }
+    phoneShells.set(state, made)
     return made
   }
+  const phoneVisibleCache = new WeakMap<AgentState, { readonly key: string; readonly state: AgentState }>()
+  const phoneVisible = (original: AgentState): AgentState => {
+    const exclusions = service.watcherPhoneExclusions?.()
+    const key = exclusions ? exclusions.threadIds.join('\0') + '\x01' + exclusions.projectIds.join('\0') : ''
+    const cached = phoneVisibleCache.get(original)
+    if (cached && cached.key === key) return cached.state
+    const visible = visibleWatcherState(forPhone(original), false)
+    const excludedThreads = exclusions && exclusions.threadIds.length > 0 ? new Set(exclusions.threadIds) : undefined
+    const hiddenProjects = new Set<string>(exclusions?.projectIds ?? [])
+    for (let index = 0; index < original.host.threads.length; index++) {
+      const thread = original.host.threads[index]!
+      const kind = thread.kind ?? service.threadKind?.(thread.id)
+      if (kind === 'watcher' || kind === 'watcher-history' || excludedThreads?.has(thread.id)) hiddenProjects.add(thread.projectId)
+    }
+    let result = visible
+    if (hiddenProjects.size > 0) {
+      const visibleProjects = new Set<string>()
+      for (let index = 0; index < visible.host.threads.length; index++) visibleProjects.add(visible.host.threads[index]!.projectId)
+      const filteredProjects = visible.host.projects.filter(project => !hiddenProjects.has(project.id) || visibleProjects.has(project.id))
+      if (filteredProjects.length !== visible.host.projects.length) {
+        result = { ...visible, host: { ...visible.host, projects: filteredProjects } }
+      }
+    }
+    phoneVisibleCache.set(original, { key, state: result })
+    return result
+  }
   /** One phone's view of `original`, which is never edited here, so one read can serve every phone in a publish. */
-  const shell = (peer: Peer, read: AgentState = service.shell()) => {
+  const shell = (peer: Peer, read: AgentState = service.shell(), mayAnswerOverride?: boolean) => {
     const original = withoutUnknown(withoutDelegation(read), peer.unknownProviders)
-    const visible = isPhonePeer(peer) ? visibleWatcherState(forPhone(original), false) : original
-    // `original` names no thread of a provider this peer does not know, so only a phone's own rule is asked here.
-    const hiddenProjects = isPhonePeer(peer) ? new Set([...original.host.threads.filter(thread => hiddenFromPhone(peer, thread.id)).map(thread => thread.projectId),
-      ...service.watcherPhoneExclusions?.().projectIds ?? []]) : new Set<string>()
-    const state = hiddenProjects.size ? { ...visible, host: { ...visible.host, projects: visible.host.projects.filter(project =>
-      !hiddenProjects.has(project.id) || visible.host.threads.some(thread => thread.projectId === project.id)) } } : visible
-    const draft = peer.editingThreadId === peer.selectedThreadId
-      ? state.threadDrafts?.find(item => item.threadId === peer.selectedThreadId) : undefined
+    const phonePeer = isPhonePeer(peer)
+    const state = phonePeer ? phoneVisible(original) : original
+    // Read `draft` from `original.threadDrafts` before phone stripping drops desktop drafts.
+    const draft = peer.editingThreadId !== null && peer.editingThreadId === peer.selectedThreadId
+      ? original.threadDrafts?.find(item => item.threadId === peer.selectedThreadId) : undefined
     const composer = draft ? { composing: true, draft: draft.text, draftAttachments: draft.attachments,
       draftThreadId: draft.threadId, draftRequestId: draft.requestId }
       : state.draftThreadId === peer.selectedThreadId ? {}
         : { composing: false, draft: '', draftAttachments: [], draftThreadId: null, draftRequestId: null }
+    const canAnswer = mayAnswerOverride ?? (options.mayAnswer?.(peer.client) ?? false)
     const own = shellForProtocolV1({ ...state, activeThreadId: peer.selectedThreadId, activeProjectId: peer.selectedProjectId,
       ...composer,
-      clientCapabilities: { mayAnswer: options.mayAnswer?.(peer.client) ?? false } })
+      clientCapabilities: { mayAnswer: canAnswer } })
     // A client from before #480 reads the client updates' channel and state against the values it knows, and one it
     // does not know would make it refuse the whole shell: it is sent them as it knew them.
     // Watcher's phone state is the host's own, so it is filtered for this peer as the shell was (#1107).
-    const phoneState = peer.watcherPhone && service.watcherPhone ? watcherFor(peer, withMachines(peer, service.watcherPhone.state(options.mayAnswer?.(peer.client) ?? false, peer.watcherPhoneManage === true, peer.watcherPhoneSteer === true))) : undefined
-    const projected = phoneState ? { ...own, watcher: phoneState, host: { ...own.host, threads: own.host.threads.map(thread => ({ ...thread,
-      watchedByWatcher: phoneState.watchedThreads.some(row => row.target.hostId === hostId && row.target.threadId === thread.id && row.watched) })) } } : own
+    const phoneState = peer.watcherPhone && service.watcherPhone ? watcherFor(peer, withMachines(peer, service.watcherPhone.state(canAnswer, peer.watcherPhoneManage === true, peer.watcherPhoneSteer === true))) : undefined
+    let projected: HostClientShell = own
+    if (phoneState) {
+      const watchedIds = new Set<string>()
+      for (let index = 0; index < phoneState.watchedThreads.length; index++) {
+        const row = phoneState.watchedThreads[index]!
+        if (row.target.hostId === hostId && row.watched) watchedIds.add(row.target.threadId)
+      }
+      projected = { ...own, watcher: phoneState, host: { ...own.host, threads: own.host.threads.map(thread => markWatched(thread, watchedIds.has(thread.id))) } }
+    }
     // One from before mise's `not-listed` failure reads it as the installer's, for the same reason.
-    const shell = !state.clientUpdates || (peer.clientUpdates && peer.clientUpdateNotListed) ? projected
+    const result = !state.clientUpdates || (peer.clientUpdates && peer.clientUpdateNotListed) ? projected
       : { ...projected, clientUpdates: state.clientUpdates.map(peer.clientUpdates ? clientUpdateWithoutNotListed : clientUpdateForOlderClient) }
     // An iPhone from before ADR-0111 settles a terminal answer it was waiting on only once a complete list leaves its
     // terminal out, so a client that still accepts `terminals` reads an empty one. Nothing offers the feature.
-    return peer.retiredTerminals ? { ...shell, terminals: [] as [] } : shell
+    return peer.retiredTerminals ? { ...result, terminals: [] as [] } : result
   }
   /**
    * The catalog revisions this listener names to peers that accept `model-catalog-revision`. A peer that does not know a
@@ -517,9 +681,8 @@ export async function startSocketServer(options: SocketServerOptions) {
    */
   const catalogRevisions = new Map<string, ModelCatalogRevisions>()
   const revisionsFor = (peer: Peer): ModelCatalogRevisions => {
-    const key = [...peer.unknownProviders].sort().join(',')
-    let revisions = catalogRevisions.get(key)
-    if (!revisions) catalogRevisions.set(key, revisions = new ModelCatalogRevisions())
+    let revisions = catalogRevisions.get(peer.unknownKey)
+    if (!revisions) catalogRevisions.set(peer.unknownKey, revisions = new ModelCatalogRevisions())
     return revisions
   }
   /**
@@ -551,7 +714,6 @@ export async function startSocketServer(options: SocketServerOptions) {
     return { text, compared: rest + untimed }
   }
   const authenticated = (peer: Peer): boolean => pairing.verifySession(peer.session) === peer.client.clientId
-  const fits = (text: string): boolean => Buffer.byteLength(text) <= HOST_MAX_FRAME_BYTES
   /**
    * Sends one message, or an explicit too_large error in its place when it would not fit in a frame, and
    * says whether the message itself went. Closing the socket instead would only have the client reconnect
@@ -559,7 +721,8 @@ export async function startSocketServer(options: SocketServerOptions) {
    */
   const deliver = (peer: Peer, value: HostPush | HostResponse, carried: Oversize): boolean => {
     const text = JSON.stringify(value)
-    if (fits(text)) { peer.frames.sendText(text); return true }
+    const byteLength = Buffer.byteLength(text)
+    if (byteLength <= HOST_MAX_FRAME_BYTES) { peer.frames.sendText(text, byteLength); return true }
     const error = { code: 'too_large' as const, message: TOO_LARGE[carried] }
     const thread = 'event' in value && (value.event === 'detail' || value.event === 'detail-delta')
     peer.frames.send('event' in value ? { v: 1, event: 'error', ...(thread ? { threadId: value.threadId } : {}), error } : { v: 1, id: value.id, ok: false, error })
@@ -584,7 +747,7 @@ export async function startSocketServer(options: SocketServerOptions) {
   /** A thread let go is no longer kept current for this client, so it starts over when it is observed again. */
   const setObserved = (peer: Peer, threadIds: readonly string[]): void => {
     peer.observed = new Set(threadIds.filter(id => !hiddenThread(peer, id)))
-    for (const id of peer.held.keys()) if (!peer.observed.has(id)) peer.held.delete(id)
+    for (const id of peer.held.keys()) if (!peer.observed.has(id)) { peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id) }
     for (const id of peer.opening) if (!peer.observed.has(id)) peer.opening.delete(id)
     for (const id of backlogs.get(peer)?.keys() ?? []) if (!peer.observed.has(id)) backlogs.get(peer)!.delete(id)
   }
@@ -613,8 +776,14 @@ export async function startSocketServer(options: SocketServerOptions) {
   }
   const sendWhole = (peer: Peer, threadId: string, detail: AgentThreadDetail | null): void => {
     peer.opening.delete(threadId)
-    if (push(peer, { v: 1, event: 'detail', threadId, detail: forPeer(peer, detail) }) && detail) peer.held.set(threadId, detail.revision)
-    else peer.held.delete(threadId)
+    const sent = forPeer(peer, detail)
+    if (push(peer, { v: 1, event: 'detail', threadId, detail: sent }) && detail) {
+      peer.held.set(threadId, detail.revision)
+      peer.clientHeld.set(threadId, detail.revision)
+      if (peer.activitySummaries) peer.heldActivitySummaries.set(threadId, activitySummaryMap(sent?.activities))
+    } else {
+      peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
+    }
   }
   const detail = (peer: Peer, threadId: string): void => { sendWhole(peer, threadId, service.threadDetail(threadId)) }
   // A streaming thread changes the shell many times a second. Pushes go out at most once a window, the
@@ -646,20 +815,29 @@ export async function startSocketServer(options: SocketServerOptions) {
       if (watcherRevisions.get(peer) !== projection.revision && push(peer, { v: 1, event: 'watcher-state', projection })) watcherRevisions.set(peer, projection.revision)
     }
     const wire = wireShell(peer, shell(peer, read?.())), state = wire.state, eventPage = events(peer, peer.afterSeq)
-    // The frame is written out by hand so its state, serialized once, can also be compared with the last one pushed.
-    const { text: stateText, compared } = shellText(state)
-    const full = '{"v":1,"event":"shell","state":' + stateText + ',"eventPage":' + JSON.stringify(eventPage) + '}'
-    if (fits(full)) {
-      // A shell whose state is byte for byte the last one this client was pushed, with no events to bring, would only
-      // cost the link its bytes again. It is not written; the cursor still moves past what the page left out for this
-      // client, so those events are not read again on every publish. The catalog it would have carried is the one that
-      // shell carried.
-      const digest = createHash('sha1').update(compared).digest('base64')
-      if (digest === peer.shellSent && eventPage.events.length === 0 && !eventPage.hasMore) { peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire) }
-      else { peer.frames.sendText(full); peer.shellSent = digest; peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire) }
+    // Fast structural skip before JSON.stringify + SHA-1 when nothing in the peer's wire shell changed (20 Hz streaming).
+    if (peer.shellSent !== null && peer.lastPushedShell !== null && eventPage.events.length === 0 && !eventPage.hasMore && sameShellForPush(peer.lastPushedShell, state)) {
+      peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire)
     } else {
-      peer.shellSent = null
-      if (push(peer, { v: 1, event: 'shell', state, eventPage: { events: [], latestSeq: peer.afterSeq, hasMore: true } })) { peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire) }
+      // The frame is written out by hand so its state, serialized once, can also be compared with the last one pushed.
+      const { text: stateText, compared } = shellText(state)
+      const full = '{"v":1,"event":"shell","state":' + stateText + ',"eventPage":' + JSON.stringify(eventPage) + '}'
+      const fullBytes = Buffer.byteLength(full)
+      if (fullBytes <= HOST_MAX_FRAME_BYTES) {
+        // A shell whose state is byte for byte the last one this client was pushed, with no events to bring, would only
+        // cost the link its bytes again. It is not written; the cursor still moves past what the page left out for this
+        // client, so those events are not read again on every publish. The catalog it would have carried is the one that
+        // shell carried.
+        const digest = createHash('sha1').update(compared).digest('base64')
+        if (digest === peer.shellSent && eventPage.events.length === 0 && !eventPage.hasMore) {
+          peer.lastPushedShell = state; peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire)
+        } else {
+          peer.frames.sendText(full, fullBytes); peer.shellSent = digest; peer.lastPushedShell = state; peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire)
+        }
+      } else {
+        peer.shellSent = null; peer.lastPushedShell = null
+        if (push(peer, { v: 1, event: 'shell', state, eventPage: { events: [], latestSeq: peer.afterSeq, hasMore: true } })) { peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire) }
+      }
     }
     if (detailsFollowShell) for (const threadId of peer.observed) detail(peer, threadId)
   }
@@ -704,9 +882,50 @@ export async function startSocketServer(options: SocketServerOptions) {
     const held = peer.held.get(threadId)
     if (peer.opening.has(threadId) || held !== undefined && update.revision <= held) return
     if (!peer.deltas) { sendWhole(peer, threadId, made.whole()); return }
-    const delta = made.delta(peer)
-    if (push(peer, { v: 1, event: 'detail-delta', threadId, delta: peer.unknownProviders.size ? deltaWithoutProviders(delta, peer.unknownProviders) : delta }) && held === update.baseRevision) peer.held.set(threadId, update.revision)
-    else peer.held.delete(threadId)
+    let delta = made.delta(peer)
+    if (peer.unknownProviders.size) delta = deltaWithoutProviders(delta, peer.unknownProviders)
+    // For peers reading activity summaries (phones), command output growth changes no field of `activitySummary`.
+    // Elide no-op summary deltas and keep `clientHeld` so the next meaningful delta remaps `baseRevision` contiguously.
+    if (peer.activitySummaries && held !== undefined && held === update.baseRevision) {
+      const summaries = peer.heldActivitySummaries.get(threadId)
+      if (summaries) {
+        let activityChanged = false
+        const nextSignatures: Array<[string, string | null]> = []
+        for (let index = 0; index < delta.activityDeltas.length; index++) {
+          const item = delta.activityDeltas[index]!
+          if ('removed' in item) {
+            if (summaries.has(item.id)) { activityChanged = true; nextSignatures.push([item.id, null]) }
+          } else {
+            const sig = JSON.stringify(item.record)
+            if (summaries.get(item.record.id) !== sig) { activityChanged = true; nextSignatures.push([item.record.id, sig]) }
+          }
+        }
+        if (delta.messageDeltas.length === 0 && !activityChanged) {
+          peer.held.set(threadId, update.revision)
+          return
+        }
+        const clientBase = peer.clientHeld.get(threadId) ?? delta.baseRevision
+        const outgoing = clientBase !== delta.baseRevision ? { ...delta, baseRevision: clientBase } : delta
+        if (push(peer, { v: 1, event: 'detail-delta', threadId, delta: outgoing })) {
+          for (let index = 0; index < nextSignatures.length; index++) {
+            const [id, sig] = nextSignatures[index]!
+            if (sig === null) summaries.delete(id)
+            else summaries.set(id, sig)
+          }
+          peer.held.set(threadId, update.revision)
+          peer.clientHeld.set(threadId, update.revision)
+        } else {
+          peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
+        }
+        return
+      }
+    }
+    if (push(peer, { v: 1, event: 'detail-delta', threadId, delta }) && held === update.baseRevision) {
+      peer.held.set(threadId, update.revision)
+      peer.clientHeld.set(threadId, update.revision)
+    } else {
+      peer.held.delete(threadId); peer.clientHeld.delete(threadId); peer.heldActivitySummaries.delete(threadId)
+    }
   }
   // A thread's pushes wait for a client whose socket is still backed up, as its shell does (#1089). Each thread holds one
   // update for it, every later one folded in, removals too, so a client that reads slowly is sent one delta for what
@@ -796,9 +1015,8 @@ export async function startSocketServer(options: SocketServerOptions) {
     }
   })
   /** The permission settings of a new or changed thread's model that let the provider do nothing unasked. */
-  const askingProviderModes = (input: AgentCommand): string[] => {
+  const askingProviderModes = (input: AgentCommand, host: AgentState['host']): string[] => {
     if (input.type !== 'create-thread' && input.type !== 'configure-thread') return []
-    const host = service.shell().host
     const modelId = input.modelId ?? (input.type === 'configure-thread' ? host.threads.find(thread => thread.id === input.threadId)?.modelId : undefined)
     return resolveModel(host.models, modelId)?.providerModes?.filter(mode => mode.allows === 'nothing').map(mode => mode.id) ?? []
   }
@@ -814,18 +1032,19 @@ export async function startSocketServer(options: SocketServerOptions) {
     }
     if (managementCommandRefusal(request.command)) throw new Refusal('forbidden')
     const input = commandFromProtocolV1(request.command)
+    const canAnswer = options.mayAnswer?.(peer.client) ?? false
     if (ownCard) {
       if (ownCard.hostId !== hostId || input.type !== 'answer' || input.threadId !== ownCard.threadId) throw new Refusal('forbidden')
-      const state = service.watcherPhone!.state(options.mayAnswer?.(peer.client) ?? false)
+      const state = service.watcherPhone!.state(canAnswer)
       if (!state.needsYou.some(card => card.target.hostId === ownCard.hostId && card.target.threadId === ownCard.threadId && card.request.id === input.requestId)) throw new Refusal('stale_request')
-      if (!options.mayAnswer?.(peer.client)) throw new Refusal('forbidden')
+      if (!canAnswer) throw new Refusal('forbidden')
     }
     const explicitOwner = 'threadId' in input ? input.threadId : input.type === 'send' ? input.draft?.threadId : peer.selectedThreadId
     if (!ownCard && explicitOwner && hiddenThread(peer, explicitOwner)) throw new Refusal('forbidden')
     if ((input.type === 'send' && input.draft || input.type === 'compose' && input.threadId !== undefined)
-      && !offers(peer, 'atomic-send')) throw new Refusal('invalid_request')
+      && !offers(peer, 'atomic-send', canAnswer)) throw new Refusal('invalid_request')
     if ((input.type === 'compose' && input.draftId !== undefined || input.type === 'send' && input.draft?.draftId !== undefined
-      || input.type === 'save-thread-draft' && input.expectedDraftId !== undefined) && !offers(peer, 'draft-revisions')) throw new Refusal('invalid_request')
+      || input.type === 'save-thread-draft' && input.expectedDraftId !== undefined) && !offers(peer, 'draft-revisions', canAnswer)) throw new Refusal('invalid_request')
     const state = service.shell()
     const targetThreadId = peer.selectedThreadId
     const savedDraft = state.draftThreadId !== targetThreadId || !state.composing && !state.draft.trim() && !state.draftAttachments?.length
@@ -839,10 +1058,10 @@ export async function startSocketServer(options: SocketServerOptions) {
     // Targeted Compose resolves its binding after earlier admitted saves in the coordinator's lane.
     // The coordinator checks current answer authority before staging that actual binding. Pairing,
     // shape and this peer's exact selected owner are still checked here; Send stays conservative.
-    const refusal = remoteCommandRefusal(input, { mayAnswer: options.mayAnswer?.(peer.client) ?? false, askingProviderModes: askingProviderModes(input),
+    const refusal = remoteCommandRefusal(input, { mayAnswer: canAnswer, askingProviderModes: askingProviderModes(input, state.host),
       draftRequestId: input.type === 'send' || input.type === 'compose' && input.threadId === undefined ? draftRequestId : undefined,
-      selectedThreadId: targetThreadId, clientUpdates: options.clientUpdates === true && offers(peer, 'client-updates'), threadStarts: offers(peer, 'thread-starts'),
-      threadDelete: offers(peer, 'thread-delete'), bringBack: offers(peer, 'bring-changes-back'), desktop: options.watcherDesktops?.has(peer.client.clientId) ?? false })
+      selectedThreadId: targetThreadId, clientUpdates: options.clientUpdates === true && offers(peer, 'client-updates', canAnswer), threadStarts: offers(peer, 'thread-starts', canAnswer),
+      threadDelete: offers(peer, 'thread-delete', canAnswer), bringBack: offers(peer, 'bring-changes-back', canAnswer), desktop: options.watcherDesktops?.has(peer.client.clientId) ?? false })
     if (refusal) throw new Refusal(refusal)
     if (input.type === 'preview-reclaim-thread-worktree') {
       const result = await service.command(input, peer.client)
@@ -855,15 +1074,16 @@ export async function startSocketServer(options: SocketServerOptions) {
     const recorded = !UNRECEIPTED.has(input.type)
     if (recorded && !receipts.makeRoom()) throw new Refusal('busy')
     if (input.type === 'answer') {
-      const thread = service.shell().host.threads.find(thread => thread.id === input.threadId)
+      const thread = state.host.threads.find(thread => thread.id === input.threadId)
       if (!thread?.requests.some(item => item.id === input.requestId && !item.delivery)) throw new Refusal('stale_request')
     }
     const receipt: HostReceipt = { status: 'pending' }
     let privateError: string | null | undefined
+    const peerLocalOnly = input.type === 'select-thread' || input.type === 'select-project'
     const task = (async () => {
       try {
         if (input.type === 'select-thread') {
-          const thread = service.shell().host.threads.find(thread => thread.id === input.threadId)
+          const thread = state.host.threads.find(thread => thread.id === input.threadId)
           if (!thread) throw new Refusal('invalid_request')
           peer.selectedThreadId = thread.id; peer.selectedProjectId = thread.projectId
         } else if (input.type === 'select-project') {
@@ -894,7 +1114,8 @@ export async function startSocketServer(options: SocketServerOptions) {
     })()
     if (recorded) receipts.record(peer.client.clientId, request.id, { digest, receipt, task } satisfies CommandReceipt)
     await task
-    return privateError === undefined ? shell(peer) : { ...shell(peer), error: privateError }
+    const next = peerLocalOnly ? shell(peer, state, canAnswer) : shell(peer)
+    return privateError === undefined ? next : { ...next, error: privateError }
   }
   /** A tool read that failed outright is the host's failure to read; what it answered, a refusal included, goes as it is. */
   const toolRead = async <T>(read: () => Promise<T>): Promise<T> => {
@@ -1095,28 +1316,32 @@ export async function startSocketServer(options: SocketServerOptions) {
           peer.desktop = isDesktop(peer.client.clientId)
           if (!admits(peer.client.clientId)) throw new Refusal('forbidden', phonesOffMessage())
         }
-        peer.frames.setClientLiveness(request.accepts?.includes('client-liveness') ?? false)
-        peer.messageAliases = request.accepts?.includes('message-aliases') ?? false
-        peer.afterSeq = request.afterSeq ?? Number.MAX_SAFE_INTEGER; peer.deltas = request.accepts?.includes('detail-delta') ?? false
-        peer.clientUpdates = (request.accepts?.includes('client-updates') ?? false) && offers(peer, 'client-updates')
-        peer.clientUpdateNotListed = peer.clientUpdates && (request.accepts?.includes('client-update-not-listed') ?? false) && offers(peer, 'client-update-not-listed')
-        peer.catalogRevisions = request.accepts?.includes('model-catalog-revision') ?? false
-        peer.activitySummaries = request.accepts?.includes('activity-summaries') ?? false
+        const canAnswer = options.mayAnswer?.(peer.client) ?? false
+        const peerFeatures = featuresFor(peer, canAnswer)
+        const offered = new Set(peerFeatures)
+        const accepted = new Set(request.accepts ?? [])
+        peer.frames.setClientLiveness(accepted.has('client-liveness'))
+        peer.messageAliases = accepted.has('message-aliases')
+        peer.afterSeq = request.afterSeq ?? Number.MAX_SAFE_INTEGER; peer.deltas = accepted.has('detail-delta')
+        peer.clientUpdates = accepted.has('client-updates') && offered.has('client-updates')
+        peer.clientUpdateNotListed = peer.clientUpdates && accepted.has('client-update-not-listed') && offered.has('client-update-not-listed')
+        peer.catalogRevisions = accepted.has('model-catalog-revision')
+        peer.activitySummaries = accepted.has('activity-summaries')
         // Summaries win over cut bodies: a client that asks for both reads summaries, as it did before cut bodies.
-        peer.activityBodies = !peer.activitySummaries && (request.accepts?.includes('activity-bodies') ?? false) && offers(peer, 'activity-bodies')
-        peer.watcherPhone = (request.accepts?.includes('watcher-phone') ?? false) && offers(peer, 'watcher-phone')
-        peer.watcherPhoneStop = peer.watcherPhone && (request.accepts?.includes('watcher-phone-stop-all') ?? false) && offers(peer, 'watcher-phone-stop-all')
-        peer.watcherPhoneManage = peer.watcherPhone && (request.accepts?.includes('watcher-phone-manage') ?? false) && offers(peer, 'watcher-phone-manage')
-        peer.watcherPhoneSteer = peer.watcherPhone && (request.accepts?.includes('watcher-phone-steer') ?? false) && offers(peer, 'watcher-phone-steer')
-        peer.watcherPhoneMachines = peer.watcherPhone && (request.accepts?.includes('watcher-phone-machines') ?? false) && offers(peer, 'watcher-phone-machines')
-        peer.watcherReads = (request.accepts?.includes('watcher-reads') ?? false) && offers(peer, 'watcher-reads'); peer.answerReceipts = (request.accepts?.includes('answer-receipts') ?? false) && offers(peer, 'answer-receipts')
-        peer.usageHistory = (request.accepts?.includes('usage-history') ?? false) && offers(peer, 'usage-history')
-        peer.retiredTerminals = request.accepts?.includes('terminals') ?? false
-        peer.usageMuseOpenCode = (request.accepts?.includes('usage-muse-opencode') ?? false) && offers(peer, 'usage-muse-opencode')
-        peer.hostUpdate = (request.accepts?.includes('host-update') ?? false) && offers(peer, 'host-update')
-        peer.delegationViews = (request.accepts?.includes('delegation-views') ?? false) && offers(peer, 'delegation-views')
+        peer.activityBodies = !peer.activitySummaries && accepted.has('activity-bodies') && offered.has('activity-bodies')
+        peer.watcherPhone = accepted.has('watcher-phone') && offered.has('watcher-phone')
+        peer.watcherPhoneStop = peer.watcherPhone && accepted.has('watcher-phone-stop-all') && offered.has('watcher-phone-stop-all')
+        peer.watcherPhoneManage = peer.watcherPhone && accepted.has('watcher-phone-manage') && offered.has('watcher-phone-manage')
+        peer.watcherPhoneSteer = peer.watcherPhone && accepted.has('watcher-phone-steer') && offered.has('watcher-phone-steer')
+        peer.watcherPhoneMachines = peer.watcherPhone && accepted.has('watcher-phone-machines') && offered.has('watcher-phone-machines')
+        peer.watcherReads = accepted.has('watcher-reads') && offered.has('watcher-reads'); peer.answerReceipts = accepted.has('answer-receipts') && offered.has('answer-receipts')
+        peer.usageHistory = accepted.has('usage-history') && offered.has('usage-history')
+        peer.retiredTerminals = accepted.has('terminals')
+        peer.usageMuseOpenCode = accepted.has('usage-muse-opencode') && offered.has('usage-muse-opencode')
+        peer.hostUpdate = accepted.has('host-update') && offered.has('host-update')
+        peer.delegationViews = accepted.has('delegation-views') && offered.has('delegation-views')
         // A desktop that relays this host's delegations to other machines (#1316): asks go to it from now on.
-        if ((request.accepts?.includes('delegation-relay') ?? false) && offers(peer, 'delegation-relay') && options.delegationRelay) {
+        if (accepted.has('delegation-relay') && offered.has('delegation-relay') && options.delegationRelay) {
           const relayPeer = peer
           peer.delegationRelay ??= { clientId: peer.client.clientId,
             push: (askId, ask) => !relayPeer.frames.isClosed && authenticated(relayPeer) && push(relayPeer, { v: 1, event: 'delegation-relay-ask', askId, ask }) }
@@ -1126,11 +1351,12 @@ export async function startSocketServer(options: SocketServerOptions) {
         }
         // A provider is sent to this client only once its hello says it knows the provider (#1107).
         peer.unknownProviders = providersUnknownTo(request.accepts)
-        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.opening.delete(id) }
+        peer.unknownKey = [...peer.unknownProviders].sort().join(',')
+        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id); peer.opening.delete(id) }
         if (peer.selectedThreadId && hiddenThread(peer, peer.selectedThreadId)) { peer.selectedThreadId = null; peer.editingThreadId = null }
         if (peer.watcherPhone) await observe()
         const phoneAccess = peer.desktop ? options.phoneAccess?.() : undefined
-        return { hostId, clientId: peer.client.clientId, shell: shell(peer), capabilities: { mayAnswer: options.mayAnswer?.(peer.client) ?? false }, sottoVersion, features: featuresFor(peer),
+        return { hostId, clientId: peer.client.clientId, shell: shell(peer, undefined, canAnswer), capabilities: { mayAnswer: canAnswer }, sottoVersion, features: peerFeatures,
           ...about(), ...(phoneAccess ? { phoneAccess } : {}), ...events(peer, peer.afterSeq) }
       }
       case 'shell': return shell(peer)
@@ -1439,7 +1665,7 @@ export async function startSocketServer(options: SocketServerOptions) {
       catch (error) { const code = error instanceof Refusal ? error.code : 'unavailable'; response = { v: 1, id: request.id, ok: false, error: { code, message: error instanceof Refusal ? error.message : errors[code], ...error instanceof Refusal && error.reason ? { reason: error.reason } : {} } } }
       // An answer that carries a shell gives the client a picture of its own, so the next shell push goes whatever it repeats.
       // So does one that carries Watcher's page: a phone shows the page it was answered with until a shell replaces it.
-      if (carried || request.op.startsWith('watcher-phone-')) peer.shellSent = null
+      if (carried || request.op.startsWith('watcher-phone-')) { peer.shellSent = null; peer.lastPushedShell = null }
       // A revocation while an operation was pending also denies its response.
       if (!authenticated(peer)) { peer.frames.send({ v: 1, id: request.id, ok: false, error: { code: 'unauthenticated', message: errors.unauthenticated } }); peer.frames.close() }
       else if (deliver(peer, response, request.op === 'detail' ? 'thread' : request.op === 'activity-body' ? 'body' : request.op === 'preview' || request.op === 'attachment-content' || request.op === 'attachment-file' ? 'preview' : TOOL_READS.has(request.op) ? 'tool' : 'list')) {
@@ -1448,7 +1674,11 @@ export async function startSocketServer(options: SocketServerOptions) {
         if (request.op === 'detail') {
           // A thread read whole is held at that revision, and the deltas that follow it apply.
           const read = response.result as AgentThreadDetail | null
-          if (read && peer.observed.has(request.threadId) && !peer.opening.has(request.threadId)) peer.held.set(request.threadId, read.revision)
+          if (read && peer.observed.has(request.threadId) && !peer.opening.has(request.threadId)) {
+            peer.held.set(request.threadId, read.revision)
+            peer.clientHeld.set(request.threadId, read.revision)
+            if (peer.activitySummaries) peer.heldActivitySummaries.set(request.threadId, activitySummaryMap(read.activities))
+          }
         } else if (request.op === 'hello' || (request.op === 'events' && !request.threadId)) {
           if (request.op === 'hello') peer.ready = true
           const latestSeq = (response.result as { latestSeq: number }).latestSeq
@@ -1571,7 +1801,8 @@ export async function startSocketServer(options: SocketServerOptions) {
     const deflate = offered && compresses(clientId)
     stream.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n' + (deflate ? 'Sec-WebSocket-Extensions: ' + DEFLATE_RESPONSE + '\r\n' : '') + '\r\n')
     const frames = new SocketFrames(stream, false, text => onMessage(peer, text), { deflate })
-    const peer: Peer = { unknownProviders: providersUnknownTo(undefined), hostUpdate: false, delegationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, answerReceipts: false, answerWatches: new Map() }
+    const initialUnknown = providersUnknownTo(undefined)
+    const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), clientHeld: new Map(), heldActivitySummaries: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map() }
     peers.add(peer)
     frames.startHeartbeat()
     frames.onClose(() => { peer.gone.abort(); peer.answerWatches.clear(); peers.delete(peer); if (peer.delegationRelay) options.delegationRelay?.desktopGone(peer.delegationRelay); if (!connected(peer.client.clientId)) uploads.drop(peer.client.clientId); if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() } })

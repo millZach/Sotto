@@ -44,35 +44,51 @@ public struct ThreadWatch: Sendable {
         let first = marks == nil
         let before = marks ?? [:]
         var next: [String: Mark] = [:]
-        var present = Set<String>()
+        next.reserveCapacity(threads.count)
+        let onScreenThreadID = onScreen?.hostID == hostID ? onScreen?.threadID : nil
         var alerts: [ThreadAlert] = []
         for thread in threads {
             let mark = Mark(finishedUnread: thread.finishedUnread == true && ThreadState(thread) == .done,
                             failed: thread.status == "error")
             next[thread.id] = mark
-            var fresh: [AgentRequest] = []
-            for request in thread.requests {
-                let key = thread.id + "/" + request.id
-                present.insert(key)
-                if seenRequests.insert(key).inserted { fresh.append(request) }
+            var firstFresh: AgentRequest? = nil
+            if !thread.requests.isEmpty {
+                for request in thread.requests {
+                    let key = thread.id + "/" + request.id
+                    if seenRequests.insert(key).inserted && firstFresh == nil { firstFresh = request }
+                }
             }
-            let ref = ThreadRef(hostID: hostID, threadID: thread.id)
-            if first || ref == onScreen { continue }
+            if first || thread.id == onScreenThreadID { continue }
             // One alert for a thread at a time: a new request first, then an error, then a finish.
-            if let request = fresh.first {
-                if switches.needsYou { alerts.append(Self.alert(.request(request), thread: thread, ref: ref, computer: computer)) }
+            if let request = firstFresh {
+                if switches.needsYou {
+                    let ref = ThreadRef(hostID: hostID, threadID: thread.id)
+                    alerts.append(Self.alert(.request(request), thread: thread, ref: ref, computer: computer))
+                }
                 continue
             }
             guard let previous = before[thread.id] else { continue }
             if mark.failed && !previous.failed {
-                if switches.failed { alerts.append(Self.alert(.failed, thread: thread, ref: ref, computer: computer)) }
+                if switches.failed {
+                    let ref = ThreadRef(hostID: hostID, threadID: thread.id)
+                    alerts.append(Self.alert(.failed, thread: thread, ref: ref, computer: computer))
+                }
             } else if mark.finishedUnread && !previous.finishedUnread {
-                if switches.finished { alerts.append(Self.alert(.finished, thread: thread, ref: ref, computer: computer)) }
+                if switches.finished {
+                    let ref = ThreadRef(hostID: hostID, threadID: thread.id)
+                    alerts.append(Self.alert(.finished, thread: thread, ref: ref, computer: computer))
+                }
             }
         }
         marks = next
         // Requests that have left are forgotten once there are many, so the set stays small over a long session.
-        if seenRequests.count > 1000 { seenRequests = seenRequests.intersection(present) }
+        if seenRequests.count > 1000 {
+            var present = Set<String>()
+            for thread in threads where !thread.requests.isEmpty {
+                for request in thread.requests { present.insert(thread.id + "/" + request.id) }
+            }
+            seenRequests = seenRequests.intersection(present)
+        }
         return alerts
     }
 
@@ -101,8 +117,15 @@ public struct ThreadWatch: Sendable {
 /// An agent's name as Sotto shows it, from its provider ID.
 public enum AgentNames {
     public static func name(_ providerID: String?) -> String {
-        ["claude": "Claude Code", "codex": "Codex", "grok": "Grok Build", "devin": "Devin", "muse": "Muse", "opencode": "OpenCode",
-         "cursor": "Cursor"][providerID ?? ""]
-            ?? String(localized: "The agent", bundle: .module, comment: "Stands in for an agent's name when Sotto doesn't know its provider")
+        switch providerID {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "grok": return "Grok Build"
+        case "devin": return "Devin"
+        case "muse": return "Muse"
+        case "opencode": return "OpenCode"
+        case "cursor": return "Cursor"
+        default: return String(localized: "The agent", bundle: .module, comment: "Stands in for an agent's name when Sotto doesn't know its provider")
+        }
     }
 }

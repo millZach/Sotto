@@ -51,15 +51,32 @@ public enum CatalogEntry {
     /// The base of a 1M-context variant: `opus` for `opus[1m]`, and the same inside a public Claude model ID.
     /// Nil for anything else, and for another provider's public ID.
     static func baseID(_ id: String) -> String? {
+        guard id.utf8.contains(0x5B) || id.utf8.contains(0x25) else { return nil }
         let prefix = "native:claude:model:"
         var value = id
+        let isNativeClaude: Bool
         if id.hasPrefix("native:") {
-            guard id.hasPrefix(prefix), let decoded = String(id.dropFirst(prefix.count)).removingPercentEncoding else { return nil }
-            value = decoded
+            guard id.hasPrefix(prefix) else { return nil }
+            let raw = id.dropFirst(prefix.count)
+            if raw.utf8.contains(0x25) {
+                guard let decoded = String(raw).removingPercentEncoding else { return nil }
+                value = decoded
+            } else {
+                value = String(raw)
+            }
+            isNativeClaude = true
+        } else {
+            isNativeClaude = false
         }
-        guard value.count > 4, value.lowercased().hasSuffix("[1m]") else { return nil }
-        let base = String(value.dropLast(4))
-        guard id.hasPrefix(prefix) else { return base }
+        let utf8 = value.utf8
+        guard utf8.count > 4 else { return nil }
+        let i3 = utf8.index(before: utf8.endIndex)
+        let i2 = utf8.index(before: i3)
+        let i1 = utf8.index(before: i2)
+        let i0 = utf8.index(before: i1)
+        guard utf8[i0] == 0x5B, utf8[i1] == 0x31, (utf8[i2] == 0x6D || utf8[i2] == 0x4D), utf8[i3] == 0x5D else { return nil }
+        let base = String(value[..<i0])
+        guard isNativeClaude else { return base }
         return prefix + (base.addingPercentEncoding(withAllowedCharacters: uriComponent) ?? base)
     }
     /// What `encodeURIComponent` leaves as it is.

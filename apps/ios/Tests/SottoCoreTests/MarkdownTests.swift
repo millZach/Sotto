@@ -294,4 +294,68 @@ final class MarkdownTests: XCTestCase {
         XCTAssertLessThanOrEqual(Markdown.blocksKept.held.cost, 2 * (budget + text.utf8.count))
         XCTAssertLessThanOrEqual(MarkdownInline.attributedKept.held.cost, 2 * (budget + text.utf8.count))
     }
+
+    /// Incremental streaming prefix reuse must match fresh `Markdown.blocks` at every chunk boundary across every block type.
+    func testStreamingCachedBlocksMatchesFreshBlocksAtEveryBoundary() {
+        let doc = """
+        # Top heading ##
+
+        **Bold heading**
+
+        Plain paragraph with no syntax at all.
+        Second line of paragraph.
+
+        - bullet one with `code` and Ctrl+`
+        - bullet two
+          nested continuation
+
+          - nested bullet
+        1. numbered one
+        2) numbered two
+
+        | Col A | Col B | Col C |
+        |:---|:---:|---:|
+        | `a \\| b` | **bold** | plain |
+        | short |
+
+        > Quoted line one
+        > Quoted line two
+
+        ---
+
+        ```swift
+        let x = 1
+        // ``` not a closer because of comment
+        ```
+
+          ~~~
+          indented tilde fence
+          ~~~
+
+        Paragraph straight before table:
+        | Key | Value |
+        |---|---|
+        | one | two |
+        - list straight after table
+        | X | Y |
+        |-|-|
+        | 1 | 2 |
+
+        Trailing plain paragraph with emoji 🚀 and café.
+        """
+        var idx = doc.startIndex
+        var step = 0
+        while idx < doc.endIndex {
+            let advance = (step % 5) + 1
+            idx = doc.index(idx, offsetBy: advance, limitedBy: doc.endIndex) ?? doc.endIndex
+            let prefix = String(doc[..<idx])
+            XCTAssertEqual(Markdown.cachedBlocks(prefix), Markdown.blocks(prefix), "Mismatch at step \(step), len \(prefix.count)")
+            step += 1
+        }
+        // Also verify plain-text inline fast path matches Foundation's parser.
+        for plain in ["Plain text.", "Line one\nLine two", "Café 🚀 123 (a/b) :;.,", ""] {
+            let inline = MarkdownInline(plain)
+            XCTAssertEqual(String(inline.attributed().characters), plain)
+        }
+    }
 }

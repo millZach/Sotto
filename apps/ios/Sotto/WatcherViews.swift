@@ -115,16 +115,16 @@ struct WatcherView: View {
 /// the conversation has the room, as a thread's title does on its page.
 private struct WatcherBar: View {
     @EnvironmentObject var model: AppModel
-    /// Watched for Watcher's page, which publishes on its own store, not on the model.
-    @EnvironmentObject var watcherStore: WatcherStore
+    /// Watched for Watcher's header metadata only, so conversation streaming never redraws the bar.
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     let hostID: String
     @Binding var section: WatcherView.Pane
     let toTop: () -> Void
     var body: some View {
-        let page = model.watcherPage(hostID)
+        let meta = watcherMetaStore.meta(for: hostID)
         HStack(spacing: Space.s2) {
-            owl
-            SectionSwitch(section: $section, watched: page?.watched.count ?? 0)
+            owl(meta: meta)
+            SectionSwitch(section: $section, watched: meta?.watchedCount ?? 0)
         }
         .padding(.horizontal, Space.s4)
         .padding(.top, Space.s1)
@@ -141,8 +141,8 @@ private struct WatcherBar: View {
         .accessibilityIdentifier("watcher-bar")
     }
     /// Once the hero has scrolled off, Watcher's state is the light on the owl, and VoiceOver reads it as the owl's value.
-    private var owl: some View {
-        let state = WatcherStatePill.state(model, hostID)
+    private func owl(meta: WatcherMetaStore.Meta?) -> some View {
+        let state = WatcherStatePill.state(online: model.online(hostID), meta: meta)
         return Button(action: toTop) {
             WatcherOwlMark(size: 22)
                 .foregroundStyle(Palette.ink)
@@ -150,7 +150,7 @@ private struct WatcherBar: View {
                 .background(Palette.fillSoft, in: Circle())
                 .overlay(Circle().strokeBorder(Palette.hairline, lineWidth: 1))
                 .overlay(alignment: .topTrailing) {
-                    Light(tone: state.tone, size: 7, breathing: state.tone == .accent)
+                    Light(tone: state.tone, size: 7, breathing: state.tone == .accent).equatable()
                         .padding(2)
                         .background(Palette.raised, in: Circle())
                         .offset(x: -1, y: 2)
@@ -169,13 +169,14 @@ private struct WatcherBar: View {
 /// them back.
 private struct WatcherHero: View {
     @EnvironmentObject var model: AppModel
-    /// Watched for Watcher's page, which publishes on its own store, not on the model.
-    @EnvironmentObject var watcherStore: WatcherStore
+    /// Watched for Watcher's header metadata only, so conversation streaming never redraws the hero.
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     @Environment(\.dynamicTypeSize) private var typeSize
     let hostID: String
     /// Where the bar's owl scrolls each pane to.
     static let id = "watcher-hero"
     var body: some View {
+        let meta = watcherMetaStore.meta(for: hostID)
         VStack(alignment: .leading, spacing: Space.s2) {
             // The state sits beside the name, as the design draws it. At accessibility sizes it goes under the name.
             if typeSize.isAccessibilitySize {
@@ -192,7 +193,7 @@ private struct WatcherHero: View {
             }
             if model.watcherHostIDs.count > 1 { computerMenu } else { subtitleText }
             WatcherMachinesLine(hostID: hostID)
-            if model.offersWatcherManage(hostID), model.watcherPage(hostID) != nil {
+            if model.offersWatcherManage(hostID), meta != nil {
                 WatcherPermissionChip(hostID: hostID).padding(.top, Space.s1)
             }
             Rectangle().fill(Palette.hairline).frame(height: 1).padding(.top, Space.s2)
@@ -429,13 +430,13 @@ private struct MachineSheet: View {
 /// Watcher's state in a word, as a thread's bar says its own.
 private struct WatcherStatePill: View {
     @EnvironmentObject var model: AppModel
-    /// Watched for Watcher's page, which publishes on its own store, not on the model.
-    @EnvironmentObject var watcherStore: WatcherStore
+    /// Watched for Watcher's header metadata only, so conversation streaming never redraws the pill.
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     let hostID: String
     var body: some View {
-        let state = Self.state(model, hostID)
+        let state = Self.state(online: model.online(hostID), meta: watcherMetaStore.meta(for: hostID))
         HStack(spacing: 6) {
-            Light(tone: state.tone, size: 7, breathing: state.tone == .accent)
+            Light(tone: state.tone, size: 7, breathing: state.tone == .accent).equatable()
             Text(state.word)
         }
         .font(.sotto(.caption, .semibold))
@@ -450,20 +451,20 @@ private struct WatcherStatePill: View {
         .accessibilityLabel(String(localized: "Watcher, \(state.word)", comment: "For VoiceOver. %@ is Watcher's state, such as Working"))
         .accessibilityIdentifier("watcher-state")
     }
-    static func state(_ model: AppModel, _ hostID: String) -> (word: String, tone: Light.Tone, ink: ThemeRole, fill: ThemeRole) {
-        guard model.online(hostID) else {
+    static func state(online: Bool, meta: WatcherMetaStore.Meta?) -> (word: String, tone: Light.Tone, ink: ThemeRole, fill: ThemeRole) {
+        guard online else {
             return (String(localized: "Can’t reach it", comment: "Watcher's state: its computer can't be reached"), .off, Palette.muted, Palette.fillSoft)
         }
-        guard let page = model.watcherPage(hostID), let current = page.current else {
+        guard let meta, let current = meta.current else {
             return (String(localized: "Not started", comment: "Watcher's state: it isn't running"), .off, Palette.muted, Palette.fillSoft)
         }
-        if page.needsYou.contains(where: { page.isOwn($0) }) {
+        if meta.hasOwnRequest {
             return (String(localized: "Needs you", comment: "Watcher's state: it is waiting on the user"), .warning, Palette.warningText, Palette.warning.opacity(Tint.accentPill))
         }
         if current.status == "error" {
             return (String(localized: "Failed", comment: "Watcher's state: it stopped with an error"), .danger, Palette.dangerText, Palette.danger.opacity(0.12))
         }
-        if page.working {
+        if meta.working {
             return (String(localized: "Working", comment: "Watcher's state: it is taking a turn"), .accent, Palette.accentText, Palette.accent.opacity(Tint.accentPill))
         }
         return (String(localized: "Idle", comment: "Watcher's state: nothing is running"), .off, Palette.muted, Palette.fillSoft)
@@ -548,6 +549,9 @@ private final class WatcherFollow {
     var missedFollow = false
     /// Counts requests to follow, so requests made in the same moment scroll once.
     var followRequests = 0
+    /// Monotonic time of the last coalesced streaming scroll, to avoid restarting 300ms animations at 20 Hz.
+    var lastStreamScroll: CFTimeInterval = 0
+    var streamScrollPending = false
     /// Which way the user moves the page, for the bar (#1278).
     var slide = WatcherBarSlide()
     /// Until when the page moves for the app rather than the user: following new words, or going to the top. iOS 17
@@ -581,10 +585,35 @@ private extension View {
     }
 }
 
-/// What the conversation follows: the page's revision, and words of the user's own on their way.
+/// What the conversation follows: the page's revision, the item count, the tail item id, and words of the user's own on their way.
 private struct WatcherTail: Equatable {
     let revision: Int
+    let count: Int
+    let lastID: String?
     let sending: Bool
+}
+
+/// Settled Watcher conversation items before the tail item, skipped in O(1) while the tail message streams.
+private struct WatcherConversationPrefix: View, Equatable {
+    let hostID: String
+    let ref: ThreadRef?
+    let items: [WatcherItem]
+    let openPhotos: (OpenPhotos) -> Void
+    static func == (a: Self, b: Self) -> Bool {
+        a.hostID == b.hostID && a.ref == b.ref && a.items == b.items
+    }
+    var body: some View {
+        ForEach(items) { item in
+            Group {
+                switch item {
+                case .message(let message): WatcherMessage(message: message, ref: ref, open: openPhotos).equatable()
+                case .receipts(let group, _): ReceiptCard(hostID: hostID, group: group).equatable()
+                case .ownChange(let change): WatcherOwnChangeLine(change: change).equatable()
+                }
+            }
+            .id(item.id)
+        }
+    }
 }
 
 private struct WatcherConversationPane: View {
@@ -618,8 +647,11 @@ private struct WatcherConversationPane: View {
         let sendingPhotos = model.watcherSendingPhotos[hostID] ?? []
         // The photos of Watcher's messages are its thread's, read through Watcher's page.
         let ref = page?.current.map { ThreadRef(hostID: hostID, threadID: $0.target.threadId) }
-        let items = page.map { WatcherConversation.items($0) } ?? []
-        let newest = sending != nil ? Self.sendingID : items.last?.id ?? Self.end
+        let items = page != nil ? watcherStore.conversationItems(for: hostID) : []
+        let prefixItems = items.count > 1 ? Array(items.dropLast()) : []
+        let tailItem = items.last
+        let newest = sending != nil ? Self.sendingID : tailItem?.id ?? Self.end
+        let tailHasPhotos = Self.hasPhotos(tailItem, sendingPhotos: sendingPhotos)
         // While a card waits on the user, the bar stays where it is (#1288).
         let pinned = page?.needsYou.isEmpty == false
         ScrollViewReader { proxy in
@@ -632,15 +664,19 @@ private struct WatcherConversationPane: View {
                     if !items.isEmpty || sending != nil {
                         // The conversation and the words on their way, whose bottom is the newest words.
                         VStack(alignment: .leading, spacing: Space.dense(Space.s5, density)) {
-                            ForEach(items) { item in
+                            if !prefixItems.isEmpty {
+                                WatcherConversationPrefix(hostID: hostID, ref: ref, items: prefixItems) { viewing = $0 }
+                                    .equatable()
+                            }
+                            if let tailItem {
                                 Group {
-                                    switch item {
+                                    switch tailItem {
                                     case .message(let message): WatcherMessage(message: message, ref: ref) { viewing = $0 }.equatable()
-                                    case .receipts(let group, _): ReceiptCard(hostID: hostID, group: group)
-                                    case .ownChange(let change): WatcherOwnChangeLine(change: change)
+                                    case .receipts(let group, _): ReceiptCard(hostID: hostID, group: group).equatable()
+                                    case .ownChange(let change): WatcherOwnChangeLine(change: change).equatable()
                                     }
                                 }
-                                .id(item.id)
+                                .id(tailItem.id)
                             }
                             if let sending { SendingBubble(text: sending, photos: sendingPhotos).id(Self.sendingID) }
                         }
@@ -713,9 +749,12 @@ private struct WatcherConversationPane: View {
             // so scrolling to the end would leave the new words under the header on a small phone. A reader of earlier
             // messages is left there, a reader on a card is left on it, where the page's change of height puts it back,
             // and the user's own words are always shown as they send them (ADR-0051).
-            .onChange(of: WatcherTail(revision: page?.conversation.revision ?? 0, sending: sending != nil)) { before, after in
+            .onChange(of: WatcherTail(revision: page?.conversation.revision ?? 0, count: items.count, lastID: tailItem?.id, sending: sending != nil)) { before, after in
                 if after.sending && !before.sending { resumeFollowing() }
-                if follow.following { toNewest(proxy, to: newest) }
+                guard follow.following else { return }
+                let streamingAppend = before.sending == after.sending && !after.sending
+                    && before.count == after.count && before.lastID == after.lastID && after.lastID != nil
+                toNewest(proxy, to: newest, settleAfterPhotos: tailHasPhotos, coalesce: streamingAppend)
             }
             // The card the reader was on left the page, answered here or anywhere else: the page follows the newest words
             // again.
@@ -829,12 +868,59 @@ private struct WatcherConversationPane: View {
               let y = WatcherReaderPlace.anchor(card: frame, offset: box.heldOffset, top: box.top, dockTop: box.dockTop) else { return }
         withAnimation(still ? nil : .easeOut(duration: 0.25)) { scroll.scrollTo(cardID(key), anchor: UnitPoint(x: 0.5, y: y)) }
     }
+    private static func hasPhotos(_ tailItem: WatcherItem?, sendingPhotos: [DraftPhoto]) -> Bool {
+        if !sendingPhotos.isEmpty { return true }
+        guard let tailItem, case .message(let message) = tailItem else { return false }
+        return !(message.attachments ?? []).isEmpty
+    }
+
     /// Scrolls the newest words, `target`, to just above the box once the new layout is in, and once more after that
-    /// scroll has run, for words whose height settled after it. Requests made in the same moment scroll once, and only the
-    /// latest looks again. None scrolls while the user moves the page; the page owes it to them for when they let go.
-    private func toNewest(_ scroll: ScrollViewProxy, to target: String) {
+    /// scroll has run when photos may settle their height. Rapid streaming text appends coalesce within ~65 ms without
+    /// restarting scroll animations on every chunk. None scrolls while the user moves the page; the page owes it to them
+    /// for when they let go.
+    private func toNewest(_ scroll: ScrollViewProxy, to target: String, settleAfterPhotos: Bool = true, coalesce: Bool = false) {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
+        if coalesce {
+            let now = CACurrentMediaTime()
+            let elapsed = now - box.lastStreamScroll
+            if elapsed < 0.065 {
+                guard !box.streamScrollPending else { return }
+                box.streamScrollPending = true
+                let delayNs = UInt64(max(10_000_000, (0.065 - elapsed) * 1_000_000_000))
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: delayNs)
+                    box.streamScrollPending = false
+                    guard box.following, !box.userScrolling else {
+                        if box.userScrolling { box.missedFollow = true }
+                        return
+                    }
+                    box.lastStreamScroll = CACurrentMediaTime()
+                    box.quiet()
+                    scroll.scrollTo(target, anchor: .bottom)
+                }
+                return
+            }
+            box.lastStreamScroll = now
+            box.streamScrollPending = false
+            box.followRequests += 1
+            let request = box.followRequests
+            Task { @MainActor in
+                await Task.yield()
+                guard box.followRequests == request else { return }
+                guard !box.userScrolling else { box.missedFollow = true; return }
+                box.quiet()
+                scroll.scrollTo(target, anchor: .bottom)
+                guard settleAfterPhotos else { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if box.followRequests == request, box.following, !box.userScrolling {
+                    box.quiet()
+                    scroll.scrollTo(target, anchor: .bottom)
+                }
+            }
+            return
+        }
+        box.streamScrollPending = false
         box.followRequests += 1
         let request = box.followRequests
         let still = reduceMotion
@@ -844,6 +930,7 @@ private struct WatcherConversationPane: View {
             guard !box.userScrolling else { box.missedFollow = true; return }
             box.quiet()
             withAnimation(still ? nil : .easeOut(duration: 0.3)) { scroll.scrollTo(target, anchor: .bottom) }
+            guard settleAfterPhotos else { return }
             try? await Task.sleep(nanoseconds: still ? 120_000_000 : 360_000_000)
             if box.followRequests == request, box.following, !box.userScrolling {
                 box.quiet()
@@ -957,7 +1044,7 @@ private struct WatcherMessage: View, Equatable {
     private var bubble: UnevenRoundedRectangle {
         UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20, bottomTrailingRadius: 6, topTrailingRadius: 20, style: .continuous)
     }
-    private var time: String? { Words.date(message.createdAt)?.formatted(date: .omitted, time: .shortened) }
+    private var time: String? { Words.date(message.createdAt).map(Words.clock) }
 }
 
 /// Words on their way to Watcher.
@@ -1047,7 +1134,7 @@ private struct WatcherFollowupLine: View {
 /// keeps a reply that wasn't sent. Put back, they go with the draft ID they went with before.
 private struct SetAsideCard: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so Put it back follows what the box holds; typing publishes here, not on the model.
+    /// Watched so Put it back follows what the box holds (including whitespace); only mounted when a message is set aside.
     @EnvironmentObject var draftStore: DraftStore
     let hostID: String
     let words: WatcherSetAside
@@ -1074,10 +1161,11 @@ private struct SetAsideCard: View {
 // MARK: - What Watcher did (2B)
 
 /// One card for what Watcher did for a reply, a row per thread. Each row opens its thread where this iPhone has it.
-private struct ReceiptCard: View {
+private struct ReceiptCard: View, Equatable {
     @EnvironmentObject var model: AppModel
     let hostID: String
     let group: WatcherPage.ReceiptGroup
+    static func == (a: Self, b: Self) -> Bool { a.hostID == b.hostID && a.group == b.group }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Space.s2) {
@@ -1100,7 +1188,7 @@ private struct ReceiptCard: View {
         .sottoCard(.plain)
     }
     private var time: String? {
-        group.rows.compactMap { Words.date($0.createdAt) }.max()?.formatted(date: .omitted, time: .shortened)
+        group.rows.compactMap { Words.date($0.createdAt) }.max().map(Words.clock)
     }
 }
 
@@ -1185,12 +1273,13 @@ private struct ReceiptRow: View {
 /// from the provider's own record of file changes in that turn, so it is there whatever the reply says; then Watcher's
 /// reason in its own words, or that it gave none, in the needs-you ink, since Watcher is meant to hand changes to a
 /// thread. The file names show on request.
-private struct WatcherOwnChangeLine: View {
+private struct WatcherOwnChangeLine: View, Equatable {
     let change: WatcherPage.OwnChange
     @State private var open = false
     @Environment(\.sottoTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .footnote) private var indent: CGFloat = 21
+    static func == (a: Self, b: Self) -> Bool { a.change == b.change }
     private var count: Int { max(change.fileCount, change.files.count) }
 
     var body: some View {
@@ -1480,12 +1569,11 @@ private struct WatcherRequestCard: View {
 // MARK: - Reply box
 
 /// Asking Watcher: the box in glass over the conversation's end. The keyboard's own microphone key dictates into it.
+/// Draft text is watched only by `WatcherTextField` and presence/limit only by `WatcherSendHeldBanner` and
+/// `WatcherSendButton`, while metadata comes from `WatcherMetaStore`, so neither typing nor streaming redraws the dock.
 private struct WatcherDock: View {
     @EnvironmentObject var model: AppModel
-    /// Watched for Watcher's page, which publishes on its own store, not on the model.
-    @EnvironmentObject var watcherStore: WatcherStore
-    /// The box's words, watched here alone, so a keystroke redraws the box and nothing else.
-    @EnvironmentObject var draftStore: DraftStore
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     let hostID: String
     let willSend: () -> Void
     @FocusState private var focused: Bool
@@ -1495,14 +1583,7 @@ private struct WatcherDock: View {
     var body: some View {
         VStack(spacing: Space.s2) {
             banner
-            if let held = model.watcherSendHeld(hostID) {
-                Text(held).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .paragraphDirection()
-                    .padding(.horizontal, Space.s4).padding(.vertical, Space.s2)
-                    .glass(in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
-                    .accessibilityIdentifier("watcher-send-held")
-            }
+            WatcherSendHeldBanner(hostID: hostID)
             field
         }
         .padding(.horizontal, Space.s3)
@@ -1540,26 +1621,14 @@ private struct WatcherDock: View {
         }
     }
 
-    private var draft: Binding<String> {
-        let key = model.watcherDraftKey(hostID)
-        return Binding(get: { model.drafts[key] ?? "" }, set: { model.drafts[key] = $0 })
-    }
-
     private var field: some View {
         let box = PhotoBox.watcher(hostID: hostID)
         let photos = model.photos(box)
         // Locked from the press of a message with photos until Watcher answers, so nothing typed meanwhile joins it.
         let preparing = model.preparingSends.contains(box.id)
         let shape = RoundedRectangle(cornerRadius: photos.isEmpty ? 26 : 22, style: .continuous)
-        let working = model.watcherPage(hostID)?.working == true
-        let canSend = model.canSendToWatcher(hostID)
-        // While Watcher's turn runs on a computer that takes it, Send steers into that turn, or queues when its provider
-        // takes no steer (#1229, pick B); otherwise it sends as before.
-        let current = model.watcherPage(hostID)?.current
-        let steering = model.offersWatcherSteer(hostID) && current?.status == "running"
-        let queueing = steering && current?.steers == false
-        let symbol = queueing ? "text.badge.plus" : steering ? "arrow.turn.up.right" : "arrow.up"
-        let label = queueing ? String(localized: "Queue for after this turn") : steering ? String(localized: "Steer into Watcher’s turn") : String(localized: "Send to Watcher")
+        let working = watcherMetaStore.meta(for: hostID)?.working == true
+        let draftKey = model.watcherDraftKey(hostID)
         return HStack(alignment: .bottom, spacing: Space.s2) {
             AttachPhotosButton(box: box)
             // Photos wait inside the box, above the words, as in a thread's reply box.
@@ -1570,43 +1639,107 @@ private struct WatcherDock: View {
                         .paragraphDirection()
                         .accessibilityAddTraits(.updatesFrequently)
                 }
-                TextField("Ask Watcher", text: draft, prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder), axis: .vertical)
-                    .font(.sotto(.body))
-                    .foregroundStyle(Palette.ink)
-                    .lineLimit(1...6)
-                    .focused($focused)
-                    .padding(.vertical, 11)
-                    .accessibilityLabel("Ask Watcher")
-                    .accessibilityIdentifier("watcher-reply")
-                    .disabled(preparing)
+                WatcherTextField(draftKey: draftKey, working: working, disabled: preparing, focused: $focused) {
+                    model.drafts[draftKey] = $0
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             // Sending puts the keyboard away, as the design does, so Watcher's answer has room on a small phone.
-            Button { willSend(); focused = false; Task { await model.sendToWatcher(hostID) } } label: {
-                Group {
-                    if preparing { ProgressView().tint(Palette.onAccent) }
-                    else { Image(systemName: symbol).font(.system(size: 17, weight: .semibold)) }
-                }
-                .frame(width: 44, height: 44)
-                .foregroundStyle(canSend || preparing ? Palette.onAccent : Palette.muted)
-                .background(canSend || preparing ? Palette.accent : Palette.fillSoft, in: Circle())
-                .contentShape(Circle())
+            WatcherSendButton(hostID: hostID, preparing: preparing) {
+                willSend()
+                focused = false
+                Task { await model.sendToWatcher(hostID) }
             }
-            .buttonStyle(PressStyle())
-            .disabled(!canSend)
-            .accessibilityLabel(preparing ? String(localized: "watcher-send.sending", defaultValue: "Sending to Watcher", comment: "The send button's name while a message is on its way to Watcher") : label)
-            .accessibilityIdentifier("watcher-send")
         }
         .padding(6)
         .glass(in: shape)
         .overlay(shape.strokeBorder(theme.color(.accent).opacity(focused ? 0.55 : 0), lineWidth: 1))
         .background {
             ZStack {
-                SoftShadow(shape: shape, color: Color.black.opacity(0.22), radius: 16, y: 8).opacity(focused ? 0 : 1)
-                SoftShadow(shape: shape, color: theme.color(.accent).opacity(0.35), radius: 18).opacity(focused ? 1 : 0)
+                SoftShadow(shape: shape, color: Color.black.opacity(0.22), radius: 16, y: 8).equatable().opacity(focused ? 0 : 1)
+                SoftShadow(shape: shape, color: theme.color(.accent).opacity(0.35), radius: 18).equatable().opacity(focused ? 1 : 0)
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: focused)
+    }
+}
+
+private struct WatcherSendHeldBanner: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
+    let hostID: String
+    var body: some View {
+        let _ = watcherMetaStore.meta(for: hostID)
+        let _ = draftPresenceStore.withinWatcherLimit(forKey: model.watcherDraftKey(hostID))
+        if let held = model.watcherSendHeld(hostID) {
+            Text(held).font(.sotto(.small)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .paragraphDirection()
+                .padding(.horizontal, Space.s4).padding(.vertical, Space.s2)
+                .glass(in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+                .accessibilityIdentifier("watcher-send-held")
+        }
+    }
+}
+
+private struct WatcherTextField: View {
+    @EnvironmentObject var draftStore: DraftStore
+    let draftKey: String
+    let working: Bool
+    let disabled: Bool
+    var focused: FocusState<Bool>.Binding
+    let setDraft: (String) -> Void
+    private var draft: Binding<String> {
+        Binding(get: { draftStore.text[draftKey] ?? "" }, set: setDraft)
+    }
+    var body: some View {
+        TextField("Ask Watcher", text: draft, prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder), axis: .vertical)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(1...6)
+            .focused(focused)
+            .padding(.vertical, 11)
+            .accessibilityLabel("Ask Watcher")
+            .accessibilityIdentifier("watcher-reply")
+            .disabled(disabled)
+    }
+}
+
+private struct WatcherSendButton: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
+    let hostID: String
+    let preparing: Bool
+    let send: () -> Void
+    var body: some View {
+        let meta = watcherMetaStore.meta(for: hostID)
+        let draftKey = model.watcherDraftKey(hostID)
+        let _ = draftPresenceStore.hasText(forKey: draftKey)
+        let _ = draftPresenceStore.withinWatcherLimit(forKey: draftKey)
+        let canSend = model.canSendToWatcher(hostID)
+        // While Watcher's turn runs on a computer that takes it, Send steers into that turn, or queues when its provider
+        // takes no steer (#1229, pick B); otherwise it sends as before.
+        let current = meta?.current
+        let steering = model.offersWatcherSteer(hostID) && current?.status == "running"
+        let queueing = steering && current?.steers == false
+        let symbol = queueing ? "text.badge.plus" : steering ? "arrow.turn.up.right" : "arrow.up"
+        let label = queueing ? String(localized: "Queue for after this turn") : steering ? String(localized: "Steer into Watcher’s turn") : String(localized: "Send to Watcher")
+        Button(action: send) {
+            Group {
+                if preparing { ProgressView().tint(Palette.onAccent) }
+                else { Image(systemName: symbol).font(.system(size: 17, weight: .semibold)) }
+            }
+            .frame(width: 44, height: 44)
+            .foregroundStyle(canSend || preparing ? Palette.onAccent : Palette.muted)
+            .background(canSend || preparing ? Palette.accent : Palette.fillSoft, in: Circle())
+            .contentShape(Circle())
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!canSend)
+        .accessibilityLabel(preparing ? String(localized: "watcher-send.sending", defaultValue: "Sending to Watcher", comment: "The send button's name while a message is on its way to Watcher") : label)
+        .accessibilityIdentifier("watcher-send")
     }
 }
 
@@ -1619,13 +1752,14 @@ private struct WatcherDock: View {
 /// written in.
 private struct WatcherPermissionChip: View {
     @EnvironmentObject var model: AppModel
-    /// Watched for Watcher's page, which publishes on its own store, not on the model.
-    @EnvironmentObject var watcherStore: WatcherStore
+    /// Watched for Watcher's header metadata only, so conversation streaming never redraws the chip.
+    @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     let hostID: String
     @State private var choosing = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        let _ = watcherMetaStore.meta(for: hostID)
         let caption = model.watcherPermissionInForce(hostID)
         let fixed = model.watcherPermissionFixed(hostID)
         Group {
@@ -1853,8 +1987,9 @@ private struct WatchedPane: View {
                                 let ref = thread.target.ref
                                 let stop: (() -> Void)? = manages ? { stopWatching(thread) } : nil
                                 WatchedCard(thread: thread, computer: computer(thread), listed: model.thread(ref),
-                                            doing: manages ? WatcherWords.doing(thread, in: page) : nil, stop: stop,
+                                            doing: manages ? watcherStore.doing(thread, on: hostID) : nil, stop: stop,
                                             stopping: model.changingWatch(ref), canStop: model.canChangeWatch(ref))
+                                    .equatable()
                             }
                         }
                         .padding(.top, Space.s4)
@@ -1870,7 +2005,7 @@ private struct WatchedPane: View {
                         VStack(spacing: 0) {
                             ForEach(Array(page.noLongerWatched.enumerated()), id: \.element.target.ref.id) { index, thread in
                                 if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 1).padding(.leading, Space.s4 + 20) }
-                                LeftRow(thread: thread, computer: computer(thread), listed: model.thread(thread.target.ref) != nil)
+                                LeftRow(thread: thread, computer: computer(thread), listed: model.thread(thread.target.ref) != nil).equatable()
                             }
                         }
                         .sottoCard(.plain)
@@ -1999,7 +2134,7 @@ private struct WatchedPane: View {
 
 /// A thread Watcher works with, as Threads draws a working card, with what Watcher last did with it. It opens the thread
 /// where this iPhone lists it. Where watching lasts until the user stops it, Stop watching sits at its foot.
-private struct WatchedCard: View {
+private struct WatchedCard: View, Equatable {
     let thread: WatcherPage.WatchedThread
     let computer: String
     let listed: ThreadSummary?
@@ -2008,6 +2143,11 @@ private struct WatchedCard: View {
     let stop: (() -> Void)?
     let stopping: Bool
     let canStop: Bool
+    static func == (a: Self, b: Self) -> Bool {
+        a.thread == b.thread && a.computer == b.computer && a.listed == b.listed
+            && a.doing == b.doing && (a.stop != nil) == (b.stop != nil)
+            && a.stopping == b.stopping && a.canStop == b.canStop
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             opener
@@ -2197,7 +2337,7 @@ struct WatchToast: View {
 }
 
 /// A thread Watcher no longer works with, and why.
-private struct LeftRow: View {
+private struct LeftRow: View, Equatable {
     let thread: WatcherPage.WatchedThread
     let computer: String
     let listed: Bool

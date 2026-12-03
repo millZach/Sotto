@@ -1876,6 +1876,42 @@ import XCTest
     func testTypingCPUInAReply() throws { try typingCPU([]) }
     func testTypingCPUInAReplyPublishingEverything() throws { try typingCPU(["--ui-publish-everything"]) }
 
+    /// The app's CPU while scrolling Threads up and back down across the top fade and thread rows.
+    func testScrollingCPUOnThreads() throws {
+        try skipUnlessMeasuring()
+        launch(Self.fixture)
+        XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 5))
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTCPUMetric(application: app)], options: options) {
+            app.swipeUp()
+            app.swipeDown()
+        }
+    }
+
+    /// The app's CPU while typing a sentence into Watcher's reply box, verifying keystroke isolation from the dock and conversation.
+    func testTypingCPUInWatcher() throws {
+        try skipUnlessMeasuring()
+        launch(Self.watcher + ["--ui-open-watcher"])
+        let reply = byID("watcher-reply")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        reply.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "Watcher's reply box opens the keyboard")
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTCPUMetric(application: app)], options: options) {
+            reply.typeText("Check on the build and keep the branch moving. ")
+        }
+    }
+
+    /// The app's CPU over three seconds while Watcher streams replies beside waiting cards.
+    func testStreamingCPUOnWatcher() throws {
+        try skipUnlessMeasuring()
+        launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-open-watcher"])
+        XCTAssertTrue(byID("watcher-bar").waitForExistence(timeout: 5))
+        measureCPUForThreeSeconds()
+    }
+
     /// Threads and Computers at the top in the Glow look, dark then light.
     func testThreadsAndComputersInTheGlowLook() {
         launch(Self.fixture)

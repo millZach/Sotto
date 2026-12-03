@@ -19,6 +19,50 @@ final class ThreadPerformanceTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(start)
         print("500-thread list: \(elapsed) seconds")
         XCTAssertEqual(rows.count, 500)
-        XCTAssertLessThan(elapsed, 0.15, "Sorting one list blocks interaction on the UI actor")
+        XCTAssertLessThan(elapsed, 0.05, "Sorting one list blocks interaction on the UI actor")
+    }
+
+    func testStreamingMarkdownAndDeltaApplyStayWithinBudget() throws {
+        guard ProcessInfo.processInfo.environment["SOTTO_PERF_ASSERT"] == "1" else {
+            throw XCTSkip("Set SOTTO_PERF_ASSERT=1 to measure streaming responsiveness")
+        }
+        let section = """
+        ## Section heading
+
+        A paragraph with `inline code` and plain text.
+
+        - item one
+        - item two
+
+        ```swift
+        let value = 42
+        ```
+        """
+        let full = Array(repeating: section, count: 12).joined(separator: "\n\n")
+        let steps = 150
+        let startMD = Date()
+        var blockCount = 0
+        for step in 1...steps {
+            let end = full.index(full.startIndex, offsetBy: (full.count * step) / steps)
+            blockCount = Markdown.cachedBlocks(String(full[..<end])).count
+        }
+        let mdElapsed = Date().timeIntervalSince(startMD)
+        print("150-chunk streaming markdown: \(mdElapsed) seconds")
+        XCTAssertGreaterThan(blockCount, 10)
+        XCTAssertLessThan(mdElapsed, 0.05, "Streaming markdown re-parse should reuse finalized prefixes")
+
+        let dec = JSONDecoder()
+        let msgsJSON = (0..<100).map { i in
+            #"{"id":"m\#(i)","role":"assistant","text":"Message \#(i)","createdAt":"2026-10-15T12:00:00.000Z"}"#
+        }.joined(separator: ",")
+        var detail = try dec.decode(ThreadDetail.self, from: Data(#"{"threadId":"t","revision":1,"messages":[\#(msgsJSON)],"activities":[]}"#.utf8))
+        let deltas = try (0..<200).map { i in
+            try dec.decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":\#(i + 1),"revision":\#(i + 2),"messageDeltas":[{"id":"m99","appendText":"streaming chunk words "}],"activityDeltas":[]}"#.utf8))
+        }
+        let startDelta = Date()
+        for delta in deltas { XCTAssertTrue(detail.apply(delta)) }
+        let deltaElapsed = Date().timeIntervalSince(startDelta)
+        print("200 streaming deltas: \(deltaElapsed) seconds")
+        XCTAssertLessThan(deltaElapsed, 0.02, "In-place delta apply should stay O(chunk)")
     }
 }

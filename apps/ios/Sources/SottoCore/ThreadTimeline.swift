@@ -31,54 +31,136 @@ public enum TimelineItem: Identifiable, Sendable {
 public enum ThreadTimeline {
     public static func items(messages: [Message], activities: [Activity], earlierAvailable: Bool = false,
                              date: (String) -> Date? = Stamp.date) -> [TimelineItem] {
-        grouped(merge(messages: messages, activities: activities, earlierAvailable: earlierAvailable, date: date))
+        guard !activities.isEmpty else { return messages.map { .message($0) } }
+        let placed = placeSteps(messages: messages, activities: activities, earlierAvailable: earlierAvailable, date: date)
+        guard !placed.isEmpty else { return messages.map { .message($0) } }
+
+        var items: [TimelineItem] = []
+        items.reserveCapacity(messages.count + min(placed.count, messages.count + 1))
+        var next = 0
+        for (index, message) in messages.enumerated() {
+            if next < placed.count && placed[next].slot <= index {
+                var run: [Activity] = []
+                while next < placed.count && placed[next].slot <= index {
+                    run.append(placed[next].step)
+                    next += 1
+                }
+                items.append(.steps(run))
+            }
+            items.append(.message(message))
+        }
+        if next < placed.count {
+            var run: [Activity] = []
+            run.reserveCapacity(placed.count - next)
+            while next < placed.count {
+                run.append(placed[next].step)
+                next += 1
+            }
+            items.append(.steps(run))
+        }
+        return items
     }
 
     /// `earlierAvailable`: the page holds only the latest messages, so a step from before the first of them belongs to
     /// a message it hasn't loaded and is left out until it is.
     public static func merge(messages: [Message], activities: [Activity], earlierAvailable: Bool = false,
                              date: (String) -> Date? = Stamp.date) -> [TimelineEntry] {
-        let steps: [Activity] = activities.enumerated()
-            .filter { $0.element.kind != "turn" }
-            .sorted { a, b in
+        guard !activities.isEmpty else { return messages.map { .message($0) } }
+        let placed = placeSteps(messages: messages, activities: activities, earlierAvailable: earlierAvailable, date: date)
+        guard !placed.isEmpty else { return messages.map { .message($0) } }
+
+        var entries: [TimelineEntry] = []
+        entries.reserveCapacity(messages.count + placed.count)
+        var next = 0
+        for (index, message) in messages.enumerated() {
+            while next < placed.count && placed[next].slot <= index {
+                entries.append(.step(placed[next].step))
+                next += 1
+            }
+            entries.append(.message(message))
+        }
+        while next < placed.count {
+            entries.append(.step(placed[next].step))
+            next += 1
+        }
+        return entries
+    }
+
+    private static func placeSteps(messages: [Message], activities: [Activity], earlierAvailable: Bool,
+                                   date: (String) -> Date?) -> [(step: Activity, slot: Int)] {
+        var steps: [Activity] = []
+        steps.reserveCapacity(activities.count)
+        var sorted = true
+        var lastSequence = Int.min
+        var anyAfterMessageId = false
+        var anyWithoutAfterMessageId = false
+        for activity in activities where activity.kind != "turn" {
+            if activity.sequence < lastSequence { sorted = false }
+            lastSequence = activity.sequence
+            if activity.afterMessageId != nil { anyAfterMessageId = true } else { anyWithoutAfterMessageId = true }
+            steps.append(activity)
+        }
+        guard !steps.isEmpty else { return [] }
+
+        if !sorted {
+            steps = steps.enumerated().sorted { a, b in
                 if a.element.sequence != b.element.sequence { return a.element.sequence < b.element.sequence }
                 return a.offset < b.offset
-            }
-            .map { $0.element }
-        guard !steps.isEmpty else { return messages.map { TimelineEntry.message($0) } }
-
-        // Each message's time, carried forward so a message without one sits where it is. Messages before the first
-        // time sit before everything.
-        var messageTimes: [Date?] = []
-        var latest: Date?
-        for message in messages {
-            if let stamp = message.createdAt, let own = date(stamp) {
-                latest = latest.map { max($0, own) } ?? own
-            }
-            messageTimes.append(latest)
-        }
-        let firstMessageTime: Date? = messageTimes.first(where: { $0 != nil }) ?? nil
-
-        // Each step's time, carried forward the same way; steps before the first timed one take its time.
-        var stepTimes: [Date?] = []
-        var carried: Date?
-        for step in steps {
-            if let stamp = step.startedAt, let own = date(stamp) {
-                carried = carried.map { max($0, own) } ?? own
-            }
-            stepTimes.append(carried)
-        }
-        if let firstStepTime = stepTimes.first(where: { $0 != nil }) ?? nil {
-            for index in stepTimes.indices where stepTimes[index] == nil { stepTimes[index] = firstStepTime }
+            }.map(\.element)
         }
 
         var positions: [String: Int] = [:]
-        for (offset, message) in messages.enumerated() where positions[message.id] == nil { positions[message.id] = offset }
-        let afterLastUser = messages.lastIndex(where: { $0.role == "user" }).map { $0 + 1 } ?? messages.count
-        let byTime = firstMessageTime != nil
+        if anyAfterMessageId {
+            positions.reserveCapacity(messages.count)
+            for (offset, message) in messages.enumerated() where positions[message.id] == nil { positions[message.id] = offset }
+        }
+
+        // Only parse timestamps when at least one step actually falls back to time-based placement.
+        var needsTime = anyWithoutAfterMessageId
+        if !needsTime && !earlierAvailable {
+            for step in steps {
+                if let after = step.afterMessageId, positions[after] == nil { needsTime = true; break }
+            }
+        }
+
+        var messageTimes: [Date?] = []
+        var firstMessageTime: Date? = nil
+        var stepTimes: [Date?] = []
+        var afterLastUser = messages.count
+        var byTime = false
+
+        if needsTime {
+            messageTimes.reserveCapacity(messages.count)
+            var latest: Date?
+            for message in messages {
+                if let stamp = message.createdAt, let own = date(stamp) {
+                    latest = latest.map { max($0, own) } ?? own
+                    if firstMessageTime == nil { firstMessageTime = latest }
+                }
+                messageTimes.append(latest)
+            }
+            byTime = firstMessageTime != nil
+            if byTime {
+                stepTimes.reserveCapacity(steps.count)
+                var carried: Date?
+                var firstStepTime: Date?
+                for step in steps {
+                    if let stamp = step.startedAt, let own = date(stamp) {
+                        carried = carried.map { max($0, own) } ?? own
+                        if firstStepTime == nil { firstStepTime = carried }
+                    }
+                    stepTimes.append(carried)
+                }
+                if let firstStepTime {
+                    for index in stepTimes.indices where stepTimes[index] == nil { stepTimes[index] = firstStepTime }
+                }
+            }
+            afterLastUser = messages.lastIndex(where: { $0.role == "user" }).map { $0 + 1 } ?? messages.count
+        }
 
         // A step's slot is how many messages come before it. Slots never go back, so steps keep their order.
         var placed: [(step: Activity, slot: Int)] = []
+        placed.reserveCapacity(steps.count)
         var floor = 0
         var cursor = 0
         for (index, step) in steps.enumerated() {
@@ -100,22 +182,7 @@ public enum ThreadTimeline {
             floor = slot
             placed.append((step: step, slot: slot))
         }
-
-        var entries: [TimelineEntry] = []
-        entries.reserveCapacity(messages.count + placed.count)
-        var next = 0
-        for (index, message) in messages.enumerated() {
-            while next < placed.count && placed[next].slot <= index {
-                entries.append(.step(placed[next].step))
-                next += 1
-            }
-            entries.append(.message(message))
-        }
-        while next < placed.count {
-            entries.append(.step(placed[next].step))
-            next += 1
-        }
-        return entries
+        return placed
     }
 
     /// Consecutive steps as one run.

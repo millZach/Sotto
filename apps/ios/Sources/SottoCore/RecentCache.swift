@@ -24,17 +24,38 @@ public final class RecentCache<Key: Hashable, Value>: @unchecked Sendable {
 
     /// The value for `key`, from `make` only when no recent ask holds it.
     public func value(for key: Key, make: (Key) -> Value) -> Value {
-        lock.lock(); defer { lock.unlock() }
-        if let kept = current[key] { return kept }
-        let value = previous[key] ?? make(key)
+        lock.lock()
+        if let kept = current[key] {
+            lock.unlock()
+            return kept
+        }
+        if let kept = previous[key] {
+            insertLocked(key: key, value: kept, size: cost(key))
+            lock.unlock()
+            return kept
+        }
+        lock.unlock()
+
+        let value = make(key)
         let size = cost(key)
+
+        lock.lock()
+        if let kept = current[key] {
+            lock.unlock()
+            return kept
+        }
+        insertLocked(key: key, value: value, size: size)
+        lock.unlock()
+        return value
+    }
+
+    private func insertLocked(key: Key, value: Value, size: Int) {
         if !current.isEmpty && (current.count >= limit || currentCost + size > budget) {
             previous = current; previousCost = currentCost
             current = [:]; currentCost = 0
         }
         current[key] = value
         currentCost += size
-        return value
     }
 
     /// How many keys it holds and what they cost between them, for tests.

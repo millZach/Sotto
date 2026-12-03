@@ -225,4 +225,27 @@ private final class HostResponses: URLProtocol {
         }
     }
 
+    func testReconnectPrefersPreviouslyReachedServePort() async throws {
+        let saved = try HostEndpoint("https://forge.example.ts.net:8443")
+        let pairing = try JSONDecoder().decode(Pairing.self, from: Data("{\"v\":1,\"hostId\":\"\(hostID)\",\"clientId\":\"phone\",\"token\":\"fixture\"}".utf8))
+        let routes = RecordedRoutes()
+        let expected = hostID
+        HostResponses.handler = { request in
+            routes.append("\(request.url!.port ?? 443) \(request.url!.path)")
+            if request.url!.port == 8443 { throw URLError(.cannotConnectToHost) }
+            if request.url!.path == "/v1/health" { return (200, "{\"v\":1,\"status\":\"ready\",\"hostId\":\"\(expected)\"}") }
+            return (503, "{}")
+        }
+        let connection = connection(); defer { connection.close(); HostResponses.handler = nil }
+        // First connect discovers port 10000 after 8443 fails and remembers `reached`.
+        do { _ = try await connection.connect(endpoint: saved, pairing: pairing); XCTFail("Expected unavailable session") }
+        catch { XCTAssertEqual(error as? ClientError, .sottoNotRunning("forge")) }
+        XCTAssertEqual(routes.values, ["8443 /v1/health", "10000 /v1/health", "10000 /v1/session"])
+
+        // Subsequent reconnect on the same connection tries 10000 first, skipping the 8443 fallback timeout.
+        do { _ = try await connection.connect(endpoint: saved, pairing: pairing); XCTFail("Expected unavailable session") }
+        catch { XCTAssertEqual(error as? ClientError, .sottoNotRunning("forge")) }
+        XCTAssertEqual(routes.values, ["8443 /v1/health", "10000 /v1/health", "10000 /v1/session", "10000 /v1/health", "10000 /v1/session"])
+    }
+
 }

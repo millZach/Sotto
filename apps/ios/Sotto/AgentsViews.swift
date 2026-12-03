@@ -9,10 +9,11 @@ import SottoCore
 
 /// Agents beside the thread's state: the count of its delegated threads and agents, with the Needs you light while a
 /// delegated thread waits on the user. At the largest text sizes it is the mark and the count alone.
-struct AgentsButton: View {
+struct AgentsButton: View, Equatable {
     let count: AgentsCount
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    static func == (a: Self, b: Self) -> Bool { a.count == b.count }
     var body: some View {
         let needs = count.needs > 0
         let compact = typeSize.isAccessibilitySize
@@ -242,11 +243,11 @@ private extension AgentsRow.Tone {
 }
 
 /// How long a row has worked, counting each second while it does.
-private struct RowElapsed: View {
+private struct RowElapsed: View, Equatable {
     let elapsed: AgentsElapsed
     var body: some View {
         switch elapsed {
-        case .since(let start): ElapsedText(since: start)
+        case .since(let start): ElapsedText(since: start).equatable()
         case .took(let seconds): Text(Elapsed.words(seconds))
         case .unknown: EmptyView()
         }
@@ -255,13 +256,13 @@ private struct RowElapsed: View {
 
 /// What every row shows: its mark, its title with Thread or Agent and its time, who delegated it, its brief or
 /// description, where it runs and its status.
-private struct RowBody: View {
+private struct RowBody<Mark: View>: View {
     let row: AgentsRow
     let tag: String
-    let mark: AnyView
+    @ViewBuilder let mark: () -> Mark
     var body: some View {
         HStack(alignment: .top, spacing: Space.s3) {
-            mark
+            mark()
                 .frame(width: 28, height: 28)
                 .background(Palette.fillSoft, in: Circle())
                 .foregroundStyle(Palette.ink)
@@ -275,7 +276,7 @@ private struct RowBody: View {
                         .overlay(Capsule().strokeBorder(Palette.hairline, lineWidth: 1))
                         .fixedSize()
                     Spacer(minLength: Space.s1)
-                    RowElapsed(elapsed: row.elapsed)
+                    RowElapsed(elapsed: row.elapsed).equatable()
                         .font(.sotto(.caption).monospacedDigit()).foregroundStyle(Palette.muted)
                         .fixedSize()
                 }
@@ -286,11 +287,11 @@ private struct RowBody: View {
                     Text(preview).font(.sotto(.small)).foregroundStyle(Palette.ink.opacity(0.86)).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(row.meta(clock: { $0.formatted(date: .omitted, time: .shortened) }))
+                Text(row.meta(clock: Words.clock))
                     .font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(2)
                 if let status = row.status {
                     HStack(spacing: 6) {
-                        Light(tone: row.tone.light, size: 7, breathing: row.tone == .working)
+                        Light(tone: row.tone.light, size: 7, breathing: row.tone == .working).equatable()
                         Text(status)
                     }
                     .font(.sotto(.small, row.tone == .done || row.tone == .quiet ? .regular : .semibold))
@@ -307,15 +308,21 @@ private struct RowBody: View {
 
 /// A delegated thread: pressed, it opens. One that waits on the user says Open to answer, as the desktop does; it opens
 /// the thread, where the request is answered as any other.
-private struct AgentsThreadRow: View {
+private struct AgentsThreadRow: View, Equatable {
     let row: AgentsRow
     let open: () -> Void
+    static func == (a: Self, b: Self) -> Bool { a.row == b.row }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(alignment: .center, spacing: Space.s2) {
-                    RowBody(row: row, tag: String(localized: "Thread", comment: "The tag on a row of the Agents sheet that is a delegated thread."), mark: ProviderLogo.asset(row.providerID) != nil ? AnyView(ProviderLogo(providerID: row.providerID))
-                        : AnyView(Image(systemName: "bubble.left").font(.system(size: 12, weight: .semibold))))
+                    RowBody(row: row, tag: String(localized: "Thread", comment: "The tag on a row of the Agents sheet that is a delegated thread.")) {
+                        if ProviderLogo.asset(row.providerID) != nil {
+                            ProviderLogo(providerID: row.providerID)
+                        } else {
+                            Image(systemName: "bubble.left").font(.system(size: 12, weight: .semibold))
+                        }
+                    }
                     Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.muted)
                         .accessibilityHidden(true)
                 }
@@ -355,8 +362,9 @@ private struct AgentsAgentRow: View {
             Button { open.toggle() } label: {
                 HStack(alignment: .center, spacing: Space.s2) {
                     RowBody(row: row, tag: row.workflow ? String(localized: "Workflow", comment: "The tag on a row of the Agents sheet that is a workflow's run.")
-                                : String(localized: "Agent", comment: "The tag on a row of the Agents sheet that is one of the provider's own agents."),
-                            mark: AnyView(Image(systemName: row.workflow ? "square.stack.3d.up" : "person.crop.square").font(.system(size: 13, weight: .semibold))))
+                                : String(localized: "Agent", comment: "The tag on a row of the Agents sheet that is one of the provider's own agents.")) {
+                        Image(systemName: row.workflow ? "square.stack.3d.up" : "person.crop.square").font(.system(size: 13, weight: .semibold))
+                    }
                     Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(Palette.muted)
                         .rotationEffect(.degrees(open ? 90 : 0))
                         .accessibilityHidden(true)

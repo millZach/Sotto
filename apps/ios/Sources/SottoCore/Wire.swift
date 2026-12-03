@@ -186,6 +186,22 @@ public struct HostSnapshot: Decodable, Equatable, Sendable {
     /// of a shell when this connection was already sent that revision whole.
     public let modelsRevision: Int?
     public let capabilities: ProviderCapabilities
+    private enum Keys: String, CodingKey { case hostId, name, threads, projects, providers, models, modelsRevision, capabilities }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId)
+        name = try c.decode(String.self, forKey: .name)
+        threads = try c.decode([ThreadSummary].self, forKey: .threads)
+        projects = try c.decode([Project].self, forKey: .projects)
+        providers = try c.decodeIfPresent([Provider].self, forKey: .providers)
+        modelsRevision = try c.decodeIfPresent(Int.self, forKey: .modelsRevision)
+        if let revision = modelsRevision, (decoder.userInfo[Wire.skipCarriedModelsKey] as? Int) == revision {
+            models = nil
+        } else {
+            models = try c.decodeIfPresent([ThreadModel].self, forKey: .models)
+        }
+        capabilities = try c.decode(ProviderCapabilities.self, forKey: .capabilities)
+    }
 }
 public struct Project: Decodable, Identifiable, Equatable, Sendable {
     public let id: String; public let title: String; public let workspaceSettledAt: String?
@@ -335,14 +351,15 @@ public struct Followup: Decodable, Identifiable, Equatable, Sendable {
 private extension KeyedDecodingContainer {
     /// The value at `key`, or nil when it is missing, null or of another type.
     func tolerant<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        guard contains(key) else { return nil }
         guard let value = try? decodeIfPresent(type, forKey: key) else { return nil }
         return value
     }
 }
 
 public struct ThreadDetail: Decodable, Sendable {
-    public let threadId: String; public let revision: Int; public let messages: [Message]; public let earlierAvailable: Bool?
-    public let activities: [Activity]?
+    public let threadId: String; public internal(set) var revision: Int; public internal(set) var messages: [Message]; public let earlierAvailable: Bool?
+    public internal(set) var activities: [Activity]?
 }
 /// Provider-reported work beside a thread's messages. Observational only: nothing here is an answer or a grant.
 /// `kind` and `status` stay strings so a kind this build does not know still shows, by its title.
@@ -361,7 +378,7 @@ public struct Activity: Decodable, Identifiable, Equatable, Sendable {
     }
 }
 public struct Message: Decodable, Identifiable, Equatable, Sendable {
-    public let id: String; public let role: String; public let text: String; public let commandId: String?
+    public let id: String; public let role: String; public internal(set) var text: String; public let commandId: String?
     public let attachments: [Attachment]?
     /// When the message was written, as the host sends it (ISO 8601). The thread page places steps by it.
     public var createdAt: String? = nil
@@ -426,11 +443,20 @@ public struct RequestPage: Decodable, Equatable, Identifiable, Sendable {
     public var id: String { token }
     /// Where the page opens on the computer's own tailnet address, or nil when its token or start could not make one.
     public func url(on endpoint: HostEndpoint) -> URL? {
-        guard token.range(of: #"^[A-Za-z0-9_-]{32}$"#, options: .regularExpression) != nil,
+        guard Self.isValidToken(token),
               // The endpoint is an origin with no path, so the page's path follows it directly.
               let url = URL(string: "\(endpoint.url.absoluteString)/page/\(token)/\(start)"),
               url.host == endpoint.host, url.path.hasPrefix("/page/\(token)/") else { return nil }
         return url
+    }
+    private static func isValidToken(_ token: String) -> Bool {
+        guard token.utf8.count == 32 else { return false }
+        for b in token.utf8 {
+            let valid = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D
+            if !valid { return false }
+        }
+        return true
     }
 }
 public struct RequestOption: Decodable, Equatable, Identifiable, Sendable { public let id: String; public let label: String; public let description: String? }
@@ -442,6 +468,7 @@ public struct PermissionChoice: Decodable, Equatable, Identifiable, Sendable { p
 public struct RequestContext: Decodable, Equatable, Sendable { public let toolName: String?; public let command: String?; public let cwd: String?; public let details: String? }
 
 public enum Wire {
+    static let skipCarriedModelsKey = CodingUserInfoKey(rawValue: "SottoCore.skipCarriedModels")!
     public static let maximumFrameBytes = 16 * 1024 * 1024
     public static func decode(_ data: Data) throws -> JSONValue {
         guard data.count <= maximumFrameBytes else { throw ClientError.invalidProtocol }

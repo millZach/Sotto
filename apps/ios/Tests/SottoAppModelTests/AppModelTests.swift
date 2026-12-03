@@ -18,7 +18,7 @@ final class AppModelTests: XCTestCase {
         TestKeychain.locked = false; TestKeychain.unreadableAccount = nil
         HostConnection.mayAnswer = false; HostConnection.receipt = .object(["status": .string("unknown")])
         HostConnection.loseAcknowledgement = false
-        HostConnection.shells = [:]; HostConnection.commandHandler = nil; HostConnection.folderHandler = nil
+        HostConnection.shells = [:]; HostConnection.commandHandler = nil; HostConnection.observeHandler = nil; HostConnection.folderHandler = nil
         HostConnection.stageHandler = nil; HostConnection.previewHandler = nil
         HostConnection.receipts = [:]; HostConnection.features = ["host-folders"]
         let host = "00000000-0000-4000-8000-000000000001"
@@ -928,6 +928,169 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(ThreadState(try XCTUnwrap(model.thread(ref))), .done)
         XCTAssertTrue(ThreadGroups.working(model.lists).isEmpty)
         XCTAssertEqual(connection.disconnects, 0)
+    }
+
+    @MainActor func testStreamingDeltasKeepModelAndDetailMetaAtZeroAndMarkTailAppend() async throws {
+        let (model, ref) = try fixture()
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"t","revision":1,"messages":[{"id":"m0","role":"user","text":"Hi"},{"id":"m1","role":"assistant","text":"Ready"}],"activities":[{"id":"a1","sequence":1,"kind":"command","status":"running","title":"Running","command":"swift test"}]}"#.utf8))
+        model.phase(.active); await model.waitForActivation(); await model.select(ref)
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        XCTAssertEqual(model.detailMetaStore.shownRef, ref)
+        XCTAssertTrue(model.detailMetaStore.hasCompactionHistory)
+        XCTAssertEqual(model.detailMetaStore.runningStep?.line, "Running swift test")
+
+        var onModel = 0, onMeta = 0, onDetail = 0
+        let c1 = model.objectWillChange.sink { onModel += 1 }
+        let c2 = model.detailMetaStore.objectWillChange.sink { onMeta += 1 }
+        let c3 = model.detailStore.objectWillChange.sink { onDetail += 1 }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
+
+        for rev in 2...101 {
+            let delta = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":\#(rev - 1),"revision":\#(rev),"messageDeltas":[{"id":"m1","appendText":" word"}],"activityDeltas":[]}"#.utf8))
+            connection.push(.delta(threadID: "t", value: delta))
+        }
+        XCTAssertEqual(onModel, 0)
+        XCTAssertEqual(onMeta, 0, "Text-only streaming deltas must not publish on DetailMetaStore")
+        XCTAssertEqual(onDetail, 100)
+        XCTAssertEqual(model.detailStore.lastChangeKind, .appendedLastMessage(threadID: "t", messageID: "m1"))
+        XCTAssertEqual(model.detail(for: ref)?.revision, 101)
+
+        // Completing the running step updates DetailMetaStore once.
+        let done = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":101,"revision":102,"messageDeltas":[],"activityDeltas":[{"record":{"id":"a1","sequence":1,"kind":"command","status":"completed","title":"Ran","command":"swift test"}}]}"#.utf8))
+        connection.push(.delta(threadID: "t", value: done))
+        XCTAssertEqual(onMeta, 1)
+        XCTAssertNil(model.detailMetaStore.runningStep)
+        XCTAssertEqual(model.detailStore.lastChangeKind, .full)
+    }
+
+    @MainActor func testDraftPresenceStorePublishesOnlyOnEmptyAndLimitTransitions() throws {
+        let (model, ref) = try fixture()
+        var onPresence = 0, onModel = 0
+        let c1 = model.draftPresenceStore.objectWillChange.sink { onPresence += 1 }
+        let c2 = model.objectWillChange.sink { onModel += 1 }
+        defer { c1.cancel(); c2.cancel() }
+
+        var text = ""
+        for ch in "Hello from Sotto iPhone!" {
+            text.append(ch)
+            model.drafts[ref.id] = text
+        }
+        XCTAssertEqual(onPresence, 1, "Intermediate keystrokes must not republish DraftPresenceStore")
+        XCTAssertEqual(onModel, 0)
+        XCTAssertTrue(model.draftPresenceStore.hasText(forKey: ref.id))
+        model.drafts[ref.id] = "   \n  "
+        XCTAssertEqual(onPresence, 2)
+        XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id))
+    }
+
+    @MainActor func testRecentlyVisitedThreadsRestoreFromLRUAndClearOnBackground() async throws {
+        let (_, refA) = try fixture()
+        let host = refA.hostID
+        let refB = ThreadRef(hostID: host, threadID: "b")
+        let refC = ThreadRef(hostID: host, threadID: "c")
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(host)","host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"A","status":"idle","requests":[]},{"id":"b","projectId":"p","title":"B","status":"idle","requests":[]},{"id":"c","projectId":"p","title":"C","status":"idle","requests":[]}],"projects":[{"id":"p","title":"Sotto"}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
+        let model = AppModel(keychain: TestKeychain.store)
+        model.phase(.active); await model.waitForActivation()
+
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"t","revision":1,"messages":[{"id":"a1","role":"assistant","text":"Detail A"}]}"#.utf8))
+        await model.select(refA)
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"b","revision":1,"messages":[{"id":"b1","role":"assistant","text":"Detail B"}]}"#.utf8))
+        await model.select(refB)
+
+        // Visiting A -> B -> A immediately restores A from the in-memory LRU even if the fresh read fails; unopened C starts empty.
+        HostConnection.failDetail = true
+        await model.select(refA)
+        XCTAssertEqual(model.shown(for: refA)?.messages.first?.text, "Detail A")
+        await model.select(refC)
+        XCTAssertNil(model.shown(for: refC))
+
+        // Backgrounding clears the in-memory LRU.
+        model.phase(.background)
+        model.phase(.active); await model.waitForActivation()
+        await model.select(refB)
+        XCTAssertNil(model.shown(for: refB))
+        model.phase(.background)
+    }
+
+    @MainActor func testCommandDispatchDoesNotFetchRedundantShell() async throws {
+        let (model, ref) = try fixture()
+        model.phase(.active); await model.waitForActivation()
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        let before = connection.operations.filter { $0 == "shell" }.count
+        model.drafts[ref.id] = "Continue"
+        await model.send(ref)
+        let after = connection.operations.filter { $0 == "shell" }.count
+        XCTAssertEqual(after - before, 0, "command already returns a fresh Shell; dispatch must not fetch shell again")
+        model.phase(.background)
+    }
+
+    @MainActor func testCrossHostThreadSelectDoesNotBlockOnPreviousHostUnsubscribe() async throws {
+        let (_, ref1) = try fixture()
+        let host2 = "00000000-0000-4000-8000-000000000002"
+        let pairing2 = try JSONDecoder().decode(Pairing.self, from: Data(#"{"v":1,"hostId":"\#(host2)","clientId":"phone","token":"fixture2"}"#.utf8))
+        let saved2 = SavedComputer(address: "https://forge.example.ts.net:8443", pairing: pairing2, reportedName: "Forge")
+        try TestKeychain.store.write([ref1.hostID, host2], account: ComputerStore.indexAccount)
+        try TestKeychain.store.write(saved2, account: ComputerStore.account(host2))
+        HostConnection.shells[ref1.hostID] = HostConnection.shell
+        HostConnection.shells[host2] = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(host2)","host":{"hostId":"\#(host2)","name":"Forge","threads":[{"id":"f","projectId":"fp","title":"Forge thread","status":"idle","requests":[]}],"projects":[{"id":"fp","title":"Forge Project"}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
+        let model = AppModel(keychain: TestKeychain.store)
+        model.phase(.active); await model.waitForActivation()
+        await model.select(ref1)
+
+        var releaseUnsubscribe: CheckedContinuation<Void, Never>?
+        HostConnection.observeHandler = { host, ids in
+            if host == ref1.hostID && ids.isEmpty {
+                await withCheckedContinuation { releaseUnsubscribe = $0 }
+            }
+        }
+        defer { releaseUnsubscribe?.resume(); HostConnection.observeHandler = nil; model.phase(.background) }
+
+        let ref2 = ThreadRef(hostID: host2, threadID: "f")
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"f","revision":1,"messages":[{"id":"fm","role":"assistant","text":"Forge ready"}]}"#.utf8))
+        await model.select(ref2)
+        XCTAssertEqual(model.detail(for: ref2)?.messages.first?.text, "Forge ready",
+                       "Switching to a thread on another computer must not wait for the previous computer's unsubscribe")
+        XCTAssertEqual(model.projectTitle(hostID: host2, projectID: "fp"), "Forge Project")
+        XCTAssertEqual(model.list(for: host2)?.threads.map(\.id), ["f"])
+    }
+
+    @MainActor func testBulkKeychainLoadUsesSingleReadAllCall() throws {
+        let (_, ref) = try fixture()
+        var bulkReads = 0
+        var perAccountReads = 0
+        let items = TestKeychain.items
+        let store = KeychainStore(
+            readData: { account in perAccountReads += 1; return items[account] },
+            writeData: { _, _ in },
+            removeItem: { _ in },
+            listAccounts: { Array(items.keys) },
+            readAllData: { bulkReads += 1; return items }
+        )
+        let model = AppModel(keychain: store)
+        XCTAssertTrue(model.storageReady)
+        XCTAssertEqual(model.computers.map(\.hostID), [ref.hostID])
+        XCTAssertEqual(bulkReads, 1)
+        XCTAssertEqual(perAccountReads, 0, "Cold launch should read all Keychain items in one call when supported")
+    }
+
+    @MainActor func testUnchangedShellWithLargeModelCatalogPublishesZero() async throws {
+        let (_, ref) = try fixture()
+        let host = ref.hostID
+        let models = (0..<753).map { i in
+            #"{"id":"m-\#(i)","name":"Model \#(i)","provider":"Codex","providerId":"codex","ready":true}"#
+        }.joined(separator: ",")
+        let raw = #"{"hostId":"\#(host)","host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"Thread","status":"idle","requests":[]}],"projects":[{"id":"p","title":"Sotto"}],"models":[\#(models)],"modelsRevision":1,"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        let model = AppModel(keychain: TestKeychain.store)
+        model.phase(.active); await model.waitForActivation()
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        let repeatShell = try JSONDecoder().decode(Shell.self, from: Data(raw.utf8))
+
+        var published = 0
+        let c = model.objectWillChange.sink { published += 1 }
+        defer { c.cancel(); model.phase(.background) }
+        for _ in 0..<50 { connection.push(.shell(repeatShell)) }
+        XCTAssertEqual(published, 0)
     }
 
 }

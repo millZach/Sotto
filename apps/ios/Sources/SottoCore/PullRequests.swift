@@ -161,6 +161,7 @@ struct PullRequestItem<Value: Decodable>: Decodable {
 private extension KeyedDecodingContainer {
     /// The value at `key`, or nil when it is missing, null or of another type.
     func readIfPresent<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        guard contains(key) else { return nil }
         guard let value = try? decodeIfPresent(type, forKey: key) else { return nil }
         return value
     }
@@ -230,10 +231,16 @@ public enum PullRequests {
     }
     /// "1 failing, 1 running, 9 passed", worst first, or "No checks".
     public static func rollup(_ checks: [PullRequestDetail.Check]) -> String {
-        let tones = checks.map { tone(ofCheck: $0.status) }
-        let count = { (wanted: Tone) in tones.filter { $0 == wanted }.count }
+        var failing = 0, running = 0, passed = 0, skipped = 0
+        for check in checks {
+            switch tone(ofCheck: check.status) {
+            case .failing: failing += 1
+            case .running: running += 1
+            case .passed: passed += 1
+            case .quiet: skipped += 1
+            }
+        }
         var parts: [String] = []
-        let failing = count(.failing), running = count(.running), passed = count(.passed), skipped = count(.quiet)
         if failing > 0 {
             parts.append(failing == 1 ? String(localized: "1 failing", bundle: .module, comment: "How many of a pull request's checks are failing")
                 : String(localized: "\(failing) failing", bundle: .module, comment: "How many of a pull request's checks are failing"))
@@ -254,10 +261,18 @@ public enum PullRequests {
     }
     /// The chip's dot: failing, running or passed, or nil when there are no checks to say anything about.
     public static func dot(_ detail: PullRequestDetail) -> Tone? {
-        let tones = detail.checks.map { tone(ofCheck: $0.status) }
-        if tones.contains(.failing) { return .failing }
-        if tones.contains(.running) { return .running }
-        if tones.contains(.passed) { return .passed }
+        var hasRunning = false
+        var hasPassed = false
+        for check in detail.checks {
+            switch tone(ofCheck: check.status) {
+            case .failing: return .failing
+            case .running: hasRunning = true
+            case .passed: hasPassed = true
+            case .quiet: break
+            }
+        }
+        if hasRunning { return .running }
+        if hasPassed { return .passed }
         return nil
     }
     /// The checks, those that are not passed first (failing, then running, then skipped), each group in GitHub's order.

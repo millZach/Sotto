@@ -27,7 +27,12 @@ import SottoCore
         let computer = model.name(key.ref.hostID), copies = self.copies
         task = Task { [weak self] in
             let outcome = await model.sentFile(key.ref, messageID: key.messageID, attachmentID: key.attachmentID,
-                                               progress: { [weak self] value in if self?.fetching?.key == key { self?.fetching?.progress = value } },
+                                               progress: { [weak self] value in
+                                                   guard let self, let current = self.fetching, current.key == key else { return }
+                                                   let nextPercent = Int((min(1, max(0, value)) * 100).rounded())
+                                                   let prevPercent = Int((min(1, max(0, current.progress)) * 100).rounded())
+                                                   if nextPercent != prevPercent { self.fetching?.progress = value }
+                                               },
                                                wanted: { [weak self] in self?.fetching?.key == key })
             guard let self, self.fetching?.key == key else { return }
             switch outcome {
@@ -74,7 +79,7 @@ struct SentFilePills: View {
             let key = SentFiles.Key(ref: ref, messageID: messageID, attachmentID: attachment.id)
             let progress = files.fetching?.key == key ? files.fetching?.progress : nil
             Button { files.open(key, model: model) } label: {
-                FilePill(name: attachment.name, sizeBytes: attachment.sizeBytes, progress: progress)
+                FilePill(name: attachment.name, sizeBytes: attachment.sizeBytes, progress: progress).equatable()
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open \(attachment.name)")
@@ -107,13 +112,17 @@ struct DraftFilePills: View {
 
 /// One file on one line: its type, its name cut in the middle so the extension stays, and its size, or while it goes to or
 /// comes from its computer how much has gone. In the reply box it ends in its own Remove button.
-struct FilePill: View {
+struct FilePill: View, Equatable {
     let name: String
     let sizeBytes: Int?
     var progress: Double? = nil
     var reading = false
     var remove: (() -> Void)? = nil
     var locked = false
+    static func == (a: Self, b: Self) -> Bool {
+        a.name == b.name && a.sizeBytes == b.sizeBytes && a.progress == b.progress
+            && a.reading == b.reading && (a.remove != nil) == (b.remove != nil) && a.locked == b.locked
+    }
     var body: some View {
         HStack(spacing: 0) {
             HStack(spacing: 5) {

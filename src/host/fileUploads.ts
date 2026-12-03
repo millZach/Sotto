@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import { FILE_UPLOAD_INCOMPLETE, FILE_UPLOAD_MISMATCH } from '../shared/agents'
 import { HOST_FILE_PART_BYTES, type HostFilePart } from '../shared/hostProtocol'
 
@@ -16,6 +16,7 @@ export interface ReceivedFile { readonly name: string; readonly mimeType: string
 interface Upload {
   readonly part: Omit<HostFilePart, 'index' | 'data'>
   readonly chunks: Buffer[]
+  readonly hash: Hash
   next: number
   received: number
   lastPartAt: number
@@ -48,7 +49,7 @@ export class FileUploads<Client> {
     if (part.index === 0) {
       if (upload) this.drop(client)
       const whole = { uploadId: part.uploadId, count: part.count, name: part.name, mimeType: part.mimeType, sizeBytes: part.sizeBytes, digest: part.digest }
-      upload = { part: whole, chunks: [], next: 0, received: 0, lastPartAt: now, cancel: () => undefined }
+      upload = { part: whole, chunks: [], hash: createHash('sha256'), next: 0, received: 0, lastPartAt: now, cancel: () => undefined }
       this.uploads.set(client, upload)
     } else if (!upload || upload.part.uploadId !== part.uploadId) {
       // A stray part of an upload this host no longer holds leaves the one under way alone.
@@ -60,7 +61,7 @@ export class FileUploads<Client> {
     if (data.byteLength > HOST_FILE_PART_BYTES || upload.received + data.byteLength > upload.part.sizeBytes) {
       this.drop(client); throw new FileUploadRefusal(FILE_UPLOAD_INCOMPLETE)
     }
-    upload.chunks.push(data); upload.received += data.byteLength; upload.next += 1; upload.lastPartAt = now
+    upload.chunks.push(data); upload.hash.update(data); upload.received += data.byteLength; upload.next += 1; upload.lastPartAt = now
     upload.cancel()
     if (upload.next < upload.part.count) {
       const waiting = upload
@@ -68,10 +69,10 @@ export class FileUploads<Client> {
       return null
     }
     this.drop(client)
-    const bytes = Buffer.concat(upload.chunks, upload.received)
-    if (bytes.byteLength !== upload.part.sizeBytes || createHash('sha256').update(bytes).digest('hex') !== upload.part.digest) {
+    if (upload.received !== upload.part.sizeBytes || upload.hash.digest('hex') !== upload.part.digest) {
       throw new FileUploadRefusal(FILE_UPLOAD_MISMATCH)
     }
+    const bytes = upload.chunks.length === 1 ? upload.chunks[0]! : Buffer.concat(upload.chunks, upload.received)
     return { name: upload.part.name, mimeType: upload.part.mimeType, bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) }
   }
 

@@ -7,7 +7,11 @@
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { startSocketServer } from '../../src/host/socketServer'
-import type { AgentState } from '../../src/shared/agents'
+import type { HostService } from '../../src/main/agents/hostService'
+import type { AgentActivity } from '../../src/shared/agentActivity'
+import type { AgentState, AgentThreadDetail, AgentThreadDetailDelta, AgentThreadDetailUpdate } from '../../src/shared/agents'
+import { applyAgentThreadDetailDelta } from '../../src/shared/agentThreadDetail'
+import { hostPushSchema, protocolAgentStateSchema } from '../../src/shared/hostProtocol'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { useSocketHostFixture } from '../fixtures/socketHostFixture'
 
@@ -81,5 +85,146 @@ describe('a phone while threads stream', () => {
     const desktop = await peerOn(fixture.host.descriptor!.port, 'Synthetic desktop')
     fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-reply', text: 'Synthetic reply for the sidebar', status: 'running' })
     await expect.poll(() => desktop.shells().map(push => row(push.state, 'workshop')?.summary?.lastAssistant?.text).at(-1)).toBe('Synthetic reply for the sidebar')
+  })
+
+  it('omits desktop-only shell and thread fields for phones and ignores desktop draft or usage churn while keeping desktop shells whole', async () => {
+    fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-seed', text: 'Seed', status: 'idle' })
+    await expect.poll(() => fixture.host.service.shell().host.threads.length).toBeGreaterThan(0)
+    const base = fixture.host.service.shell()
+    const listeners = new Set<(state: AgentState) => void>()
+    const publish = (state: AgentState) => { for (const listener of listeners) listener(state) }
+    let current: AgentState = {
+      ...base,
+      skillCatalogs: [{ threadId: base.host.threads[0]!.id, providerId: 'codex', cwd: '/tmp/worktree-0', status: 'ready',
+        skills: [{ name: 'skill-1', description: 'Desktop skill', scope: 'repo', path: '/tmp/SKILL.md', enabled: true }], errors: [] }],
+      threadDrafts: [{ threadId: base.host.threads[0]!.id, draftId: '11111111-1111-4111-8111-111111111111', text: 'Draft on desktop', attachments: [], requestId: null, updatedAt: '2026-10-28T00:00:00.000Z' }],
+      obsoleteDrafts: [{ threadId: base.host.threads[0]!.id, draftId: '22222222-2222-4222-8222-222222222222' }],
+      host: {
+        ...base.host,
+        threads: base.host.threads.map((thread, index) => index === 0 ? {
+          ...thread,
+          workingDirectory: '/tmp/worktree-0',
+          updatedAt: '2026-10-28T00:00:00.000Z',
+          worktree: { mode: 'independent', status: 'ready', branch: 'feat/test', path: '/tmp/worktree-0', repositoryRoot: '/tmp/repo', baseCommit: 'abc123' },
+          usage: { latest: { input: 100, output: 50 }, rateVersions: [], partial: false, updatedAt: '2026-10-28T00:00:00.000Z' },
+          lastTurn: { id: 'turn-1', status: 'running' },
+        } : thread),
+      },
+    }
+    const service: HostService = {
+      shell: () => current, state: () => current, threadDetail: id => fixture.host.service.threadDetail(id),
+      command: (command, identity) => fixture.host.service.command(command, identity),
+      events: () => [], subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    }
+    const phoneListener = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false })
+    const desktopListener = await startSocketServer({ service, pairing: fixture.host.pairing })
+    cleanups.push(() => phoneListener.close(), () => desktopListener.close())
+
+    const handset = await peerOn(phoneListener.descriptor.port, 'Synthetic phone')
+    const desktop = await peerOn(desktopListener.descriptor.port, 'Synthetic desktop')
+
+    // Initial push after hello
+    publish(current)
+    await expect.poll(() => handset.shells().length).toBe(1)
+    await expect.poll(() => desktop.shells().length).toBe(1)
+
+    const phoneState = handset.shells()[0]!.state
+    const desktopState = desktop.shells()[0]!.state
+    // Phone shell remains valid under the strict protocol v1 schema (with held models restored) while omitting desktop-only optional fields.
+    expect(() => protocolAgentStateSchema.parse({ ...phoneState, host: { ...phoneState.host, models: base.host.models } })).not.toThrow()
+    expect(phoneState).not.toHaveProperty('skillCatalogs')
+    expect(phoneState).not.toHaveProperty('threadDrafts')
+    expect(phoneState).not.toHaveProperty('obsoleteDrafts')
+    expect(phoneState.host.threads[0]).not.toHaveProperty('workingDirectory')
+    expect(phoneState.host.threads[0]).not.toHaveProperty('updatedAt')
+    expect(phoneState.host.threads[0]).not.toHaveProperty('usage')
+    expect(phoneState.host.threads[0]).not.toHaveProperty('lastTurn')
+    expect(phoneState.host.threads[0]!.worktree).toEqual({ mode: 'independent', status: 'ready', branch: 'feat/test' })
+    // Desktop shell keeps every field intact.
+    expect(desktopState.skillCatalogs).toHaveLength(1)
+    expect(desktopState.threadDrafts).toHaveLength(1)
+    expect(desktopState.host.threads[0]!.workingDirectory).toBe('/tmp/worktree-0')
+    expect(desktopState.host.threads[0]!.worktree?.path).toBe('/tmp/worktree-0')
+
+    // Mutating desktop draft text and thread usage/updatedAt pushes to desktop, never to phone.
+    current = {
+      ...current,
+      threadDrafts: [{ threadId: base.host.threads[0]!.id, draftId: '11111111-1111-4111-8111-111111111111', text: 'Draft on desktop edited', attachments: [], requestId: null, updatedAt: '2026-10-28T00:00:05.000Z' }],
+      host: {
+        ...current.host,
+        threads: current.host.threads.map((thread, index) => index === 0 ? {
+          ...thread, updatedAt: '2026-10-28T00:00:05.000Z',
+          usage: { latest: { input: 900, output: 450 }, rateVersions: [], partial: false, updatedAt: '2026-10-28T00:00:05.000Z' },
+        } : thread),
+      },
+    }
+    publish(current)
+    await expect.poll(() => desktop.shells().length).toBe(2)
+    await new Promise(resolve => setTimeout(resolve, 120))
+    expect(handset.shells().length).toBe(1)
+  })
+
+  it('elides no-op command-output detail-deltas for phones and remaps baseRevision contiguously on the next real delta', async () => {
+    fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-seed-2', text: 'Seed', status: 'idle' })
+    await expect.poll(() => fixture.host.service.shell().host.threads.length).toBeGreaterThan(0)
+    const base = fixture.host.service.shell()
+    const threadId = base.host.threads[0]!.id
+    let detailListener: ((update: AgentThreadDetailUpdate) => void) | undefined
+    const activity = (output: string, status: 'running' | 'completed' = 'running'): AgentActivity => ({
+      id: 'cmd-1', turnId: 'turn-1', sequence: 1, kind: 'command', status, title: 'Run tests',
+      command: 'npx vitest run', startedAt: '2026-10-28T00:00:00.000Z', output,
+    })
+    let currentDetail: AgentThreadDetail = {
+      threadId, revision: 1,
+      messages: [{ id: 'm1', role: 'assistant', text: 'Starting', createdAt: '2026-10-28T00:00:00.000Z' }],
+      activities: [activity('line 1\n')],
+    }
+    const service: HostService = {
+      shell: () => base, state: () => base, threadDetail: id => id === threadId ? currentDetail : null,
+      command: (command, identity) => fixture.host.service.command(command, identity),
+      events: () => [], subscribe: () => () => undefined,
+      subscribeThreadDetail: listener => { detailListener = listener; return () => { detailListener = undefined } },
+    }
+    const listener = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false })
+    cleanups.push(() => listener.close())
+
+    const handset = await peerOn(listener.descriptor.port, 'Synthetic phone')
+    await handset.call('observe', { op: 'observe', threadIds: [threadId] })
+    const initialPush = handset.messages.find(message => message.event === 'detail') as { detail: AgentThreadDetail } | undefined
+    expect(initialPush?.detail.revision).toBe(1)
+
+    // Emit 4 consecutive command-output-only deltas (revisions 2..5): summary fields do not change.
+    for (let rev = 2; rev <= 5; rev++) {
+      const nextAct = activity(`line 1\nchunk ${rev}\n`)
+      currentDetail = { ...currentDetail, revision: rev, activities: [nextAct] }
+      detailListener!({ threadId, baseRevision: rev - 1, revision: rev, messageDeltas: [], activityDeltas: [{ record: nextAct }] })
+      await new Promise(resolve => setTimeout(resolve, 70))
+    }
+    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
+    expect(deltas()).toHaveLength(0)
+
+    // Now emit a meaningful delta (revision 6): message appended + activity completed.
+    // Its baseRevision must be remapped to 1 (what the phone actually holds) so the phone applies it atomically.
+    const doneAct = activity('line 1\nall done\n', 'completed')
+    currentDetail = {
+      ...currentDetail, revision: 6,
+      messages: [{ id: 'm1', role: 'assistant', text: 'Starting... done!', createdAt: '2026-10-28T00:00:00.000Z' }],
+      activities: [doneAct],
+    }
+    detailListener!({
+      threadId, baseRevision: 5, revision: 6,
+      messageDeltas: [{ id: 'm1', appendText: '... done!' }],
+      activityDeltas: [{ record: doneAct }],
+    })
+    await expect.poll(() => deltas().length).toBe(1)
+    const pushed = handset.messages.find(message => message.event === 'detail-delta')!
+    expect(hostPushSchema.parse(pushed)).toEqual(pushed)
+    expect(deltas()[0]!.delta.baseRevision).toBe(1)
+    expect(deltas()[0]!.delta.revision).toBe(6)
+    const applied = applyAgentThreadDetailDelta(initialPush!.detail, deltas()[0]!.delta)
+    expect(applied).not.toBeNull()
+    expect(applied!.revision).toBe(6)
+    expect(applied!.messages[0]!.text).toBe('Starting... done!')
+    expect(applied!.activities![0]!.status).toBe('completed')
   })
 })
