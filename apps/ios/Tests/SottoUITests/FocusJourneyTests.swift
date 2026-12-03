@@ -1876,14 +1876,26 @@ import XCTest
     func testTypingCPUInAReply() throws { try typingCPU([]) }
     func testTypingCPUInAReplyPublishingEverything() throws { try typingCPU(["--ui-publish-everything"]) }
 
-    /// The app's CPU while scrolling Threads up and back down across the top fade and thread rows.
+    /// Cold launch time into the fixture's Threads view, for before/after startup comparisons.
+    func testLaunchPerformance() throws {
+        try skipUnlessMeasuring()
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        app.launchArguments = Self.fixture + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        measure(metrics: [XCTApplicationLaunchMetric()], options: options) {
+            app.launch()
+            XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 20))
+        }
+    }
+
+    /// The app's CPU and scroll-frame hitches while scrolling Threads up and back down across the top fade and thread rows.
     func testScrollingCPUOnThreads() throws {
         try skipUnlessMeasuring()
         launch(Self.fixture)
         XCTAssertTrue(byID("thread-counts").waitForExistence(timeout: 5))
         let options = XCTMeasureOptions()
         options.iterationCount = 3
-        measure(metrics: [XCTCPUMetric(application: app)], options: options) {
+        measure(metrics: [XCTCPUMetric(application: app), XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
             app.swipeUp()
             app.swipeDown()
         }

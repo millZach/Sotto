@@ -1,5 +1,6 @@
 import XCTest
 import Combine
+import Security
 import SottoCore
 
 final class AppModelTests: XCTestCase {
@@ -945,6 +946,7 @@ final class AppModelTests: XCTestCase {
         let c3 = model.detailStore.objectWillChange.sink { onDetail += 1 }
         defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
 
+        let initialStructural = model.detailStore.structuralRevision
         for rev in 2...101 {
             let delta = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":\#(rev - 1),"revision":\#(rev),"messageDeltas":[{"id":"m1","appendText":" word"}],"activityDeltas":[]}"#.utf8))
             connection.push(.delta(threadID: "t", value: delta))
@@ -953,14 +955,24 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(onMeta, 0, "Text-only streaming deltas must not publish on DetailMetaStore")
         XCTAssertEqual(onDetail, 100)
         XCTAssertEqual(model.detailStore.lastChangeKind, .appendedLastMessage(threadID: "t", messageID: "m1"))
+        XCTAssertEqual(model.detailStore.structuralRevision, initialStructural,
+                       "Pure tail-append deltas must not bump structuralRevision")
         XCTAssertEqual(model.detail(for: ref)?.revision, 101)
 
-        // Completing the running step updates DetailMetaStore once.
+        // Completing the running step bumps structuralRevision; a subsequent text-append delta before SwiftUI renders
+        // overwrites lastChangeKind to .appendedLastMessage, while structuralRevision remains bumped so TimelineCache rebuilds.
         let done = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":101,"revision":102,"messageDeltas":[],"activityDeltas":[{"record":{"id":"a1","sequence":1,"kind":"command","status":"completed","title":"Ran","command":"swift test"}}]}"#.utf8))
         connection.push(.delta(threadID: "t", value: done))
         XCTAssertEqual(onMeta, 1)
         XCTAssertNil(model.detailMetaStore.runningStep)
         XCTAssertEqual(model.detailStore.lastChangeKind, .full)
+        XCTAssertEqual(model.detailStore.structuralRevision, initialStructural + 1)
+
+        let afterDoneAppend = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":102,"revision":103,"messageDeltas":[{"id":"m1","appendText":" done"}],"activityDeltas":[]}"#.utf8))
+        connection.push(.delta(threadID: "t", value: afterDoneAppend))
+        XCTAssertEqual(model.detailStore.lastChangeKind, .appendedLastMessage(threadID: "t", messageID: "m1"))
+        XCTAssertEqual(model.detailStore.structuralRevision, initialStructural + 1,
+                       "structuralRevision must stay bumped after an activity delta followed immediately by a text append")
     }
 
     @MainActor func testDraftPresenceStorePublishesOnlyOnEmptyAndLimitTransitions() throws {
@@ -983,12 +995,11 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id))
     }
 
-    @MainActor func testRecentlyVisitedThreadsRestoreFromLRUAndClearOnBackground() async throws {
+    @MainActor func testLeavingAThreadForAnotherDoesNotRetainEarlierThreadDetail() async throws {
         let (_, refA) = try fixture()
         let host = refA.hostID
         let refB = ThreadRef(hostID: host, threadID: "b")
-        let refC = ThreadRef(hostID: host, threadID: "c")
-        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(host)","host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"A","status":"idle","requests":[]},{"id":"b","projectId":"p","title":"B","status":"idle","requests":[]},{"id":"c","projectId":"p","title":"C","status":"idle","requests":[]}],"projects":[{"id":"p","title":"Sotto"}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"hostId":"\#(host)","host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"A","status":"idle","requests":[]},{"id":"b","projectId":"p","title":"B","status":"idle","requests":[]}],"projects":[{"id":"p","title":"Sotto"}],"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#.utf8))
         let model = AppModel(keychain: TestKeychain.store)
         model.phase(.active); await model.waitForActivation()
 
@@ -997,18 +1008,10 @@ final class AppModelTests: XCTestCase {
         HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"b","revision":1,"messages":[{"id":"b1","role":"assistant","text":"Detail B"}]}"#.utf8))
         await model.select(refB)
 
-        // Visiting A -> B -> A immediately restores A from the in-memory LRU even if the fresh read fails; unopened C starts empty.
+        // ADR-0033: only the single open/just-left thread may be held during refresh; opening B drops A.
         HostConnection.failDetail = true
         await model.select(refA)
-        XCTAssertEqual(model.shown(for: refA)?.messages.first?.text, "Detail A")
-        await model.select(refC)
-        XCTAssertNil(model.shown(for: refC))
-
-        // Backgrounding clears the in-memory LRU.
-        model.phase(.background)
-        model.phase(.active); await model.waitForActivation()
-        await model.select(refB)
-        XCTAssertNil(model.shown(for: refB))
+        XCTAssertNil(model.shown(for: refA), "Switching A -> B -> A must not retain A after leaving for B")
         model.phase(.background)
     }
 
@@ -1054,23 +1057,48 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.list(for: host2)?.threads.map(\.id), ["f"])
     }
 
-    @MainActor func testBulkKeychainLoadUsesSingleReadAllCall() throws {
+    @MainActor func testKeychainDiscoverySkipsAbsentAccountsAndNeverCombinesReturnDataWithLimitAll() throws {
         let (_, ref) = try fixture()
-        var bulkReads = 0
-        var perAccountReads = 0
+        func assertLegalKeychainQuery(_ query: [String: Any], file: StaticString = #filePath, line: UInt = #line) {
+            let returnsData = (query[kSecReturnData as String] as? Bool) == true
+            let limitAll = (query[kSecMatchLimit as String] as? String) == (kSecMatchLimitAll as String)
+            XCTAssertFalse(returnsData && limitAll,
+                           "Keychain generic-password queries must never combine kSecReturnData with kSecMatchLimitAll",
+                           file: file, line: line)
+        }
+        let listQuery = KeychainStore.listQuery()
+        assertLegalKeychainQuery(listQuery)
+        XCTAssertEqual(listQuery[kSecReturnAttributes as String] as? Bool, true)
+        XCTAssertNil(listQuery[kSecReturnData as String])
+        let readQuery = KeychainStore.readQuery(ComputerStore.indexAccount)
+        assertLegalKeychainQuery(readQuery)
+        XCTAssertEqual(readQuery[kSecReturnData as String] as? Bool, true)
+        XCTAssertEqual(readQuery[kSecMatchLimit as String] as? String, kSecMatchLimitOne as String)
+
+        var listCalls = 0
+        var readAccounts: [String] = []
         let items = TestKeychain.items
         let store = KeychainStore(
-            readData: { account in perAccountReads += 1; return items[account] },
+            readData: { account in
+                assertLegalKeychainQuery(KeychainStore.readQuery(account))
+                readAccounts.append(account)
+                return items[account]
+            },
             writeData: { _, _ in },
             removeItem: { _ in },
-            listAccounts: { Array(items.keys) },
-            readAllData: { bulkReads += 1; return items }
+            listAccounts: {
+                assertLegalKeychainQuery(KeychainStore.listQuery())
+                listCalls += 1
+                return Array(items.keys)
+            },
+            discoversExistingAccounts: true
         )
         let model = AppModel(keychain: store)
         XCTAssertTrue(model.storageReady)
         XCTAssertEqual(model.computers.map(\.hostID), [ref.hostID])
-        XCTAssertEqual(bulkReads, 1)
-        XCTAssertEqual(perAccountReads, 0, "Cold launch should read all Keychain items in one call when supported")
+        XCTAssertEqual(listCalls, 1)
+        XCTAssertEqual(readAccounts, [ComputerStore.indexAccount, ComputerStore.account(ref.hostID)],
+                       "Absent optional accounts (recovery-notices, legacy, pending) must not incur per-item Keychain reads")
     }
 
     @MainActor func testUnchangedShellWithLargeModelCatalogPublishesZero() async throws {

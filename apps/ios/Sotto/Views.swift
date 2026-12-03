@@ -132,6 +132,40 @@ struct TabItemAccessibility: UIViewControllerRepresentable {
     }
 }
 
+/// Coalesces rapid streaming scroll requests within a short window (~65 ms) without dropping the final scroll.
+/// Shared by a thread's conversation and Watcher's conversation so 20 Hz text chunks never thrash scroll layout.
+final class StreamScrollCoalescer {
+    private let interval: CFTimeInterval
+    private var lastScroll: CFTimeInterval = 0
+    private var pending = false
+
+    init(interval: CFTimeInterval = 0.065) { self.interval = interval }
+
+    func reset() { pending = false }
+
+    /// Returns `true` when the caller may scroll immediately (recording the window start). Otherwise schedules one
+    /// trailing pass at the end of the current window and returns `false`; `trailing` returns `true` if it scrolled.
+    @MainActor func beginOrSchedule(_ trailing: @escaping @MainActor () -> Bool) -> Bool {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastScroll
+        if elapsed < interval {
+            guard !pending else { return false }
+            pending = true
+            let delayNs = UInt64(max(10_000_000, (interval - elapsed) * 1_000_000_000))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, self.pending else { return }
+                self.pending = false
+                if trailing() { self.lastScroll = CACurrentMediaTime() }
+            }
+            return false
+        }
+        lastScroll = now
+        pending = false
+        return true
+    }
+}
+
 /// A thread, named with its computer: two computers can hold the same thread ID.
 struct ThreadRoute: Hashable { let ref: ThreadRef }
 extension View {

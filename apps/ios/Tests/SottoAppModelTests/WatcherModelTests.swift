@@ -1662,4 +1662,32 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertEqual(model.watcherStore.conversationItems(for: laptop), WatcherConversation.items(next))
         model.phase(.background)
     }
+
+    @MainActor func testRestartedHostReusingCatalogRevisionAndCountUpdatesWatcherModelAndPermissionModes() async throws {
+        func shellWithCatalog(modelName: String, modes: [String], observedAt: String) throws -> JSONValue {
+            let modesJSON = modes.map { "\"\($0)\"" }.joined(separator: ",")
+            let raw = """
+            {"hostId":"\(laptop)","host":{"hostId":"\(laptop)","name":"Laptop","threads":[],"projects":[],
+            "models":[{"id":"model","name":"\(modelName)","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":[\(modesJSON)]},
+                      {"id":"other","name":"Other","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":["approval-required"]}],
+            "modelsRevision":1,
+            "capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}},
+            "watcher":\(page(Spec(observedAt: observedAt)))}
+            """
+            return try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        }
+        let model = try await fixture()
+        HostConnection.shells[laptop] = try shellWithCatalog(modelName: "Old Sol", modes: ["approval-required"], observedAt: "2026-10-11T09:01:00.000Z")
+        await model.connect(laptop)
+        XCTAssertEqual(model.watcherModel(laptop), "Codex · Old Sol")
+        XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required"])
+
+        // Host restarts and sends a fresh catalog with the SAME modelsRevision (1) and SAME count (2), but new model name & modes.
+        HostConnection.shells[laptop] = try shellWithCatalog(modelName: "New Sol", modes: ["approval-required", "full-access"], observedAt: "2026-10-11T09:02:00.000Z")
+        try connection.onDisconnect?()
+        await model.connect(laptop)
+        XCTAssertEqual(model.watcherModel(laptop), "Codex · New Sol", "Model index must invalidate across connection generations even when revision and count match")
+        XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required", "full-access"])
+        model.phase(.background)
+    }
 }

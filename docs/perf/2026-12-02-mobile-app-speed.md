@@ -3,9 +3,9 @@
 This note records the measurements from a four-layer speed pass across the iPhone app and its paired-host socket bridge, with no wire-protocol changes, no new dependencies and no visible change to the app:
 
 1. **`SottoCore`** (`apps/ios/Sources/SottoCore/**`): pure-UTF8 ISO-8601 date parsing (`Stamp.date`), zero-allocation and streaming-incremental Markdown parsing (`Markdown.blocks`, `Markdown.cachedBlocks`, `MarkdownInline.attributed()`), non-blocking `RecentCache`, single-pass `ThreadTimeline.items`, in-place `ThreadDetail.apply(_:)`, single-decode model catalog replies (`Wire.readReply(_:as:reusing:)`), fast non-catalog frame routing, cached link scanning (`WebLinks.find`) and O(1) lookup tables across threads, agents, focus search and follow-ups.
-2. **iPhone state and connection** (`apps/ios/Sotto/{AppModel,HostConnection,WatcherState,PhotoPipeline,KeychainStore,SottoApp}.swift`): scoped stores (`DraftPresenceStore`, `DetailMetaStore`, `WatcherMetaStore`) keeping unchanged chrome and background tabs at zero redraws during streaming and typing, `Live.equals` skipping the 753-model array scan when `modelsRevision` matches, `WatcherStore` keeping `observedAt` without publishing on `observedAt`-only pushes, O(1) cached `Listed` indexes, an 8-slot in-memory recent detail LRU, single-XPC bulk Keychain load, single-decode photo thumbnails, off-MainActor WebSocket reading, non-blocking cross-host thread switching, skipping the redundant post-command `shell` read and preferring the last reached Tailscale Serve port on reconnect.
-3. **iPhone views** (`apps/ios/Sotto/*Views.swift`, `Design.swift`): pre-resolved theme swatches and cached font tables, `Equatable` prefix/tail splitting in `Conversation` and `WatcherConversationPane` (keeping the eager `VStack` so long threads never open blank), keystroke-isolated reply and Watcher docks, scroll-fade boxes outside `@State`, `DetailMetaStore`/`WatcherMetaStore` subscriptions in chrome and background cards, coalesced streaming scroll-to-bottom, and `LazyVStack` on the top-anchored Settled shelf and long pull request file/check lists.
-4. **Paired-host phone bridge** (`src/host/socketServer.ts`, `src/host/socketFrames.ts`, `src/host/fileUploads.ts`): omitting desktop-only optional fields from phone shells (following [ADR-0025's October 26 amendment](../adr/0025-headless-host-and-client-identity.md#october-26-amendment-a-phones-thread-rows-leave-out-what-streams)), per-thread `WeakMap` caching and pre-serialization equality checks on 20 Hz streaming publishes, eliding command-output-only `detail-delta` pushes for `activity-summaries` peers with contiguous `baseRevision` remapping, tightening `command()` to one admission `service.shell()` read (`tests/fixtures/copySites.json`: 10 to 7), single-buffer uncompressed WebSocket text framing with `Uint32Array` XOR masking/unmasking and reused `TextDecoder`, and incremental SHA-256 hashing on chunked file uploads.
+2. **iPhone state and connection** (`apps/ios/Sotto/{AppModel,HostConnection,WatcherState,PhotoPipeline,KeychainStore,SottoApp}.swift`): scoped stores (`DraftPresenceStore`, `DetailMetaStore`, `WatcherMetaStore`) keeping unchanged chrome and background tabs at zero redraws during streaming and typing, `Live.equals` skipping the 753-model array scan when `modelsRevision` matches, `WatcherStore` keeping `observedAt` without publishing on `observedAt`-only pushes, O(1) cached `Listed` indexes (with generation-scoped `modelsByHost`), attributes-first Keychain account discovery (`kSecReturnAttributes` + `kSecMatchLimitAll`) followed by `kSecReturnData` + `kSecMatchLimitOne` only for existing needed accounts, single-decode photo thumbnails, off-MainActor WebSocket reading, non-blocking cross-host thread switching, skipping the redundant post-command `shell` read and preferring the last reached Tailscale Serve port on reconnect. Open-thread detail retention stays at the single open thread's copy (`held`) per [ADR-0033](../adr/0033-the-desktop-lets-paired-phones-reach-its-threads.md).
+3. **iPhone views** (`apps/ios/Sotto/*Views.swift`, `Design.swift`): pre-resolved theme swatches and cached font tables, `Equatable` prefix/tail splitting in `Conversation` and `WatcherConversationPane` (keyed by `DetailStore.structuralRevision` and keeping the eager `VStack` so long threads never open blank), keystroke-isolated reply and Watcher docks, scroll-fade boxes outside `@State`, `DetailMetaStore`/`WatcherMetaStore` subscriptions in chrome and background cards, shared `StreamScrollCoalescer` for streaming scroll-to-bottom, and `LazyVStack` on the top-anchored Settled shelf and long pull request file/check lists.
+4. **Paired-host phone bridge** (`src/host/socketServer.ts`, `src/host/socketFrames.ts`, `src/host/fileUploads.ts`): omitting desktop-only optional fields from phone shells (following [ADR-0025's October 26 amendment](../adr/0025-headless-host-and-client-identity.md#october-26-amendment-a-phones-thread-rows-leave-out-what-streams)), per-thread `WeakMap` caching and pre-serialization equality checks on 20 Hz streaming publishes, eliding command-output-only `detail-delta` pushes for `activity-summaries` peers with sequential folded-delta tracking and contiguous `baseRevision` remapping, tightening `command()` to one admission `service.shell()` read (`tests/fixtures/copySites.json`: 10 to 7), single-buffer uncompressed WebSocket text framing with `Uint32Array` XOR masking/unmasking and reused `TextDecoder`, and incremental SHA-256 hashing on chunked file uploads. Two protocol rules stay unchanged per ADR-0025: `permessage-deflate` remains off for phones until verified on a physical device (October 18 amendment), and `shellSent` still resets after a `command` reply (October 18 amendment).
 
 ## What was measured on forge
 
@@ -17,19 +17,17 @@ Owner-scale synthetic host: 300 threads, 12 projects, 753 models, 30 skill catal
 
 | Hot path | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| Repeat phone `shell` push / `command` reply, bytes | 431,263 B (1.17 s) | 220,586 B (0.60 s) | -48.9% (1.96× smaller) |
-| Phone vs desktop repeat `shell` in `phoneBridge.perf.test.ts` | 759,728 B (desktop) | 182,331 B (phone) | -76.0% |
-| Phone `hello` frame, bytes | 1,117,247 B | 906,570 B | -210.7 KB |
+| Repeat phone `shell` push / `command` reply (minimal fixture without worktree paths/usage) | 431,263 B (1.17 s) | 220,586 B (0.60 s) | -48.9% (1.96× smaller) |
+| Phone vs desktop repeat `shell` in `phoneBridge.perf.test.ts` (full worktree/usage/PR metadata) | 759,728 B (desktop) | 182,331 B (phone) | -76.0% (4.17× smaller) |
+| Phone `hello` frame (minimal fixture, includes 685 KB catalog) | 1,117,247 B | 906,570 B | -210.7 KB (-18.9%) |
 | `hello` exclusions / `mayAnswer` lookups | 301 / 3 | 1 / 1 | 301× / 3× fewer |
-| 20 Hz no-op streaming publish CPU (per tick) | 1.823 ms (301 exclusions, 2 `mayAnswer`) | 0.23–0.41 ms (1 exclusion, 1 `mayAnswer`) | 4.5–7.9× faster |
+| 20 Hz no-op streaming publish CPU (leading-edge median) | 1.823 ms (301 exclusions, 2 `mayAnswer`) | 0.23–0.41 ms (1 exclusion, 1 `mayAnswer`) | 4.5–7.9× faster |
 | Desktop draft edit (`threadDrafts`) / thread usage churn | 1 full 431 KB phone shell | 0 phone shells (0 B) | 100% eliminated |
 | Command-output-only `detail-delta`s (`activity-summaries`) | 10 / 10 pushed (3,373 B) | 0 pure output-only deltas pushed | 100% eliminated |
 | `select-thread` command (`shell()` / `mayAnswer` / ms) | 3 / 3 / 5.12 ms | 1 / 1 / 3.41–3.49 ms | 3× fewer reads, 1.5× faster |
 | `SocketFrames` 5.5 MB masked frame receive (median) | 12.14 ms | 3.78–5.62 ms | 2.2–3.2× faster |
-| `SocketFrames` 2 MB preview send framing (median) | 1.27 ms | 0.50–0.59 ms | 2.2–2.5× faster |
+| `SocketFrames` 2 MB preview send framing (median) | 1.27 ms | 0.48–0.59 ms | 2.2–2.6× faster |
 | 2 MB `preview` local RTT | 12.41 ms | 7.43–8.69 ms | 1.4–1.7× faster |
-
-An independent verification run of `tests/perf/phoneBridge.perf.test.ts` measured 182,331 B phone repeat shell vs 759,728 B desktop (-76%), 0.329 ms median no-op publish, 3.9 ms 5.5 MB masked receive and 0.5 ms 2 MB preview send.
 
 ### 2. `SottoCore` (`apps/ios/Sources/SottoCore/**`)
 
@@ -64,20 +62,25 @@ Compiled with `swiftc -swift-version 5 -O` on `forge` (owner scale: 500 threads,
 | 40 watched threads × 20 redraws `WatcherWords.doing` | 16.174 ms | 1.684 ms (cached) | 9.6× |
 | 200× streaming deltas | 200× `DetailMeta` & `WorkingCard` redraws | 0 `AppModel` / `DetailMetaStore` publishes | 100% eliminated |
 | 36-char typing burst | 36× dock/button redraws | 1 `DraftPresenceStore` publish, 0 `AppModel` publishes | 36× fewer redraws |
-| Cold-launch Keychain load (2 computers) | 6 synchronous XPC reads (`4 + K`) | 1 bulk `SecItemCopyMatching` read | 6× fewer IPC calls |
+| Cold-launch Keychain load (absent optional keys) | Unconditional per-account `SecItemCopyMatching` (`4 + K`) | 1 attributes-only discovery (`kSecMatchLimitAll`), then `kSecReturnData` + `kSecMatchLimitOne` only for existing needed keys | Skips all absent accounts |
 | Command dispatch (`send`, `answer`, etc.) | 1 extra full `shell` RPC | 0 redundant `shell` RPCs | -1 full RTT + decode |
 
 ### 4. iPhone SwiftUI views (`apps/ios/Sotto/*Views.swift`, `Design.swift`)
 
-SwiftUI layout, Metal rasterization and `XCTCPUMetric` numbers cannot run on Linux. On `forge`, all modified Swift files passed `swiftc -swift-version 5 -parse` and `node apps/ios/Scripts/check-strings.mjs` (947 keys across 30 languages), and every `Equatable` view and `@EnvironmentObject` injection was verified against `SottoApp.swift`. Three opt-in journeys (`testScrollingCPUOnThreads`, `testTypingCPUInWatcher`, `testStreamingCPUOnWatcher`) were added beside the eleven existing `XCTCPUMetric` journeys in `apps/ios/Tests/SottoUITests/FocusJourneyTests.swift`.
+SwiftUI layout, Metal rasterization, `XCTApplicationLaunchMetric`, `XCTOSSignpostMetric.scrollingAndDecelerationMetric` and `XCTCPUMetric` numbers cannot run on Linux. On `forge`, all modified Swift files passed `swiftc -swift-version 5 -parse` and `node apps/ios/Scripts/check-strings.mjs` (947 keys across 30 languages), and every `Equatable` view and `@EnvironmentObject` injection was verified against `SottoApp.swift`. Four opt-in journeys (`testLaunchPerformance`, `testScrollingCPUOnThreads`, `testTypingCPUInWatcher`, `testStreamingCPUOnWatcher`) were added beside the eleven existing `XCTCPUMetric` journeys in `apps/ios/Tests/SottoUITests/FocusJourneyTests.swift`, bringing the opt-in total to 15.
 
-## What runs in GitHub Actions macOS CI
+## What runs in GitHub Actions macOS CI vs opt-in local macOS runs
 
-Linux cannot build the iOS UIKit/SwiftUI target, `CryptoKit`/`UniformTypeIdentifiers` in `Files.swift`, or the iOS Simulator UI test runner. The `Native iOS client (macOS)` workflow runs:
+Linux cannot build the iOS UIKit/SwiftUI target, `CryptoKit`/`UniformTypeIdentifiers` in `Files.swift`, or the iOS Simulator UI test runner.
+
+**Default GitHub Actions macOS CI (`Native iOS client (macOS)`)** runs on every pull request touching `apps/ios/` or `src/shared/hostProtocol.ts`:
 
 - `sh apps/ios/Scripts/verify.sh` — full `swift test` (`SottoCoreTests`, `SottoAppModelTests`, `SottoConnectionTests`) and unsigned iOS Simulator `xcodebuild`.
-- `sh apps/ios/Scripts/verify-ui.sh` — `FocusJourneyTests` on iPhone SE (3rd generation) and iPhone 16 Pro Max.
-- `TEST_RUNNER_SOTTO_IOS_PERF=1 sh apps/ios/Scripts/verify-ui.sh` — all 14 `XCTCPUMetric` journeys (including the `--ui-publish-everything` A/B baseline comparisons from [the publishing note](2026-10-06-iphone-publishing.md)).
+- `sh apps/ios/Scripts/verify-ui.sh` — functional `FocusJourneyTests` on iPhone SE (3rd generation) and iPhone 16 Pro Max (without `TEST_RUNNER_SOTTO_IOS_PERF=1`, so the 15 perf journeys skip in default CI).
+
+**Opt-in macOS performance runs** (run by hand on a Mac or an explicit perf workflow):
+
+- `TEST_RUNNER_SOTTO_IOS_PERF=1 sh apps/ios/Scripts/verify-ui.sh` — all 15 opt-in journeys in `FocusJourneyTests` (launch, scrolling, typing, idle and streaming, including the `--ui-publish-everything` A/B baseline comparisons from [the publishing note](2026-10-06-iphone-publishing.md)).
 
 ## Re-run
 
@@ -93,7 +96,7 @@ Paired-host regression tests and copy-site gate:
 npx vitest run tests/unit/host/socketFrames.test.ts tests/unit/host/fileUploads.test.ts tests/integration/socketPhoneStreaming.test.ts tests/unit/main/copySites.test.ts --maxWorkers=1
 ```
 
-iPhone Swift package tests, simulator build and `XCTCPUMetric` journeys (on macOS):
+iPhone Swift package tests, simulator build and opt-in perf journeys (on macOS):
 
 ```sh
 SOTTO_PERF_ASSERT=1 sh apps/ios/Scripts/verify.sh

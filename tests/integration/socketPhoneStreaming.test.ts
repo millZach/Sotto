@@ -93,6 +93,7 @@ describe('a phone while threads stream', () => {
     const base = fixture.host.service.shell()
     const listeners = new Set<(state: AgentState) => void>()
     const publish = (state: AgentState) => { for (const listener of listeners) listener(state) }
+    let phoneShellReads = 0
     let current: AgentState = {
       ...base,
       skillCatalogs: [{ threadId: base.host.threads[0]!.id, providerId: 'codex', cwd: '/tmp/worktree-0', status: 'ready',
@@ -111,13 +112,14 @@ describe('a phone while threads stream', () => {
         } : thread),
       },
     }
-    const service: HostService = {
+    const baseService: HostService = {
       shell: () => current, state: () => current, threadDetail: id => fixture.host.service.threadDetail(id),
       command: (command, identity) => fixture.host.service.command(command, identity),
       events: () => [], subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
     }
-    const phoneListener = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false })
-    const desktopListener = await startSocketServer({ service, pairing: fixture.host.pairing })
+    const phoneService: HostService = { ...baseService, shell: () => { phoneShellReads++; return current } }
+    const phoneListener = await startSocketServer({ service: phoneService, pairing: fixture.host.pairing, admin: false })
+    const desktopListener = await startSocketServer({ service: baseService, pairing: fixture.host.pairing })
     cleanups.push(() => phoneListener.close(), () => desktopListener.close())
 
     const handset = await peerOn(phoneListener.descriptor.port, 'Synthetic phone')
@@ -158,9 +160,12 @@ describe('a phone while threads stream', () => {
         } : thread),
       },
     }
+    const readsBefore = phoneShellReads
     publish(current)
     await expect.poll(() => desktop.shells().length).toBe(2)
-    await new Promise(resolve => setTimeout(resolve, 120))
+    // Wait until phoneListener's coalescer has read and evaluated the publish, then flush ordered frames via an RPC barrier.
+    await expect.poll(() => phoneShellReads).toBeGreaterThan(readsBefore)
+    await handset.call('barrier', { op: 'events', afterSeq: Number.MAX_SAFE_INTEGER })
     expect(handset.shells().length).toBe(1)
   })
 
@@ -193,18 +198,14 @@ describe('a phone while threads stream', () => {
     const initialPush = handset.messages.find(message => message.event === 'detail') as { detail: AgentThreadDetail } | undefined
     expect(initialPush?.detail.revision).toBe(1)
 
-    // Emit 4 consecutive command-output-only deltas (revisions 2..5): summary fields do not change.
+    // Emit 4 consecutive command-output-only deltas (revisions 2..5): summary fields do not change,
+    // followed immediately by a meaningful revision 6 delta. FIFO delivery of revision 6 proves revisions 2..5
+    // were processed and elided without any fixed sleep.
     for (let rev = 2; rev <= 5; rev++) {
       const nextAct = activity(`line 1\nchunk ${rev}\n`)
       currentDetail = { ...currentDetail, revision: rev, activities: [nextAct] }
       detailListener!({ threadId, baseRevision: rev - 1, revision: rev, messageDeltas: [], activityDeltas: [{ record: nextAct }] })
-      await new Promise(resolve => setTimeout(resolve, 70))
     }
-    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
-    expect(deltas()).toHaveLength(0)
-
-    // Now emit a meaningful delta (revision 6): message appended + activity completed.
-    // Its baseRevision must be remapped to 1 (what the phone actually holds) so the phone applies it atomically.
     const doneAct = activity('line 1\nall done\n', 'completed')
     currentDetail = {
       ...currentDetail, revision: 6,
@@ -216,7 +217,9 @@ describe('a phone while threads stream', () => {
       messageDeltas: [{ id: 'm1', appendText: '... done!' }],
       activityDeltas: [{ record: doneAct }],
     })
-    await expect.poll(() => deltas().length).toBe(1)
+    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
+    await expect.poll(() => deltas().some(item => item.delta.revision === 6)).toBe(true)
+    expect(deltas()).toHaveLength(1)
     const pushed = handset.messages.find(message => message.event === 'detail-delta')!
     expect(hostPushSchema.parse(pushed)).toEqual(pushed)
     expect(deltas()[0]!.delta.baseRevision).toBe(1)
@@ -226,5 +229,90 @@ describe('a phone while threads stream', () => {
     expect(applied!.revision).toBe(6)
     expect(applied!.messages[0]!.text).toBe('Starting... done!')
     expect(applied!.activities![0]!.status).toBe('completed')
+  })
+
+  it('tracks folded remove plus identical re-add sequentially so a subsequent genuine removal is never suppressed', async () => {
+    fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-seed-3', text: 'Seed', status: 'idle' })
+    await expect.poll(() => fixture.host.service.shell().host.threads.length).toBeGreaterThan(0)
+    const base = fixture.host.service.shell()
+    const threadId = base.host.threads[0]!.id
+    let detailListener: ((update: AgentThreadDetailUpdate) => void) | undefined
+    const act: AgentActivity = {
+      id: 'cmd-fold', turnId: 'turn-1', sequence: 1, kind: 'command', status: 'running', title: 'Run build',
+      command: 'npm run build', startedAt: '2026-10-28T00:00:00.000Z', output: 'building',
+    }
+    let currentDetail: AgentThreadDetail = {
+      threadId, revision: 1,
+      messages: [{ id: 'm1', role: 'assistant', text: 'Working', createdAt: '2026-10-28T00:00:00.000Z' }],
+      activities: [act],
+    }
+    const service: HostService = {
+      shell: () => base, state: () => base, threadDetail: id => id === threadId ? currentDetail : null,
+      command: (command, identity) => fixture.host.service.command(command, identity),
+      events: () => [], subscribe: () => () => undefined,
+      subscribeThreadDetail: listener => { detailListener = listener; return () => { detailListener = undefined } },
+    }
+    const listener = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false })
+    cleanups.push(() => listener.close())
+
+    const handset = await peerOn(listener.descriptor.port, 'Synthetic phone')
+    await handset.call('observe', { op: 'observe', threadIds: [threadId] })
+    const initialPush = handset.messages.find(message => message.event === 'detail') as { detail: AgentThreadDetail }
+    expect(initialPush.detail.revision).toBe(1)
+
+    // Folded delta (ADR-0025:300): removes `cmd-fold` and re-adds an identical summary for `cmd-fold` in the same delta.
+    currentDetail = { ...currentDetail, revision: 2, activities: [act] }
+    detailListener!({
+      threadId, baseRevision: 1, revision: 2, messageDeltas: [],
+      activityDeltas: [{ id: 'cmd-fold', removed: true }, { record: act }],
+    })
+    const deltas = () => handset.messages.filter(message => message.event === 'detail-delta') as Array<{ delta: AgentThreadDetailDelta }>
+    await expect.poll(() => deltas().some(item => item.delta.revision === 2)).toBe(true)
+
+    // Genuine removal afterward must still be pushed (not elided as already absent).
+    currentDetail = { ...currentDetail, revision: 3, activities: [] }
+    detailListener!({
+      threadId, baseRevision: 2, revision: 3, messageDeltas: [],
+      activityDeltas: [{ id: 'cmd-fold', removed: true }],
+    })
+    await expect.poll(() => deltas().some(item => item.delta.revision === 3)).toBe(true)
+
+    let state = initialPush.detail
+    for (const item of deltas()) state = applyAgentThreadDetailDelta(state, item.delta)!
+    expect(state.revision).toBe(3)
+    expect(state.activities).toEqual([])
+  })
+
+  it('re-reads answer policy after hello observe() so revocation during handshake is reflected immediately', async () => {
+    const base = fixture.host.service.shell()
+    let allowed = true
+    const service: HostService = {
+      shell: () => base, state: () => base, threadDetail: () => null,
+      command: async input => {
+        // Policy is revoked while hello awaits observe() for watcher-phone.
+        if (input.type === 'observe-threads') allowed = false
+        return { ok: true, error: null } as unknown as Awaited<ReturnType<HostService['command']>>
+      },
+      events: () => [], subscribe: () => () => undefined,
+      watcherPhone: {
+        offersMachines: false, currentThreadId: () => 'watcher-thread',
+        state: (mayAnswer: boolean) => ({ available: true, enabled: true, running: false, observedAt: '2026-10-28T00:00:00.000Z',
+          mayAnswer, permission: { runtimeMode: 'approval-required', changing: false }, current: null,
+          messages: [], watchedThreads: [], needsYou: [], receipts: [], followups: [] }) as unknown as ReturnType<NonNullable<HostService['watcherPhone']>['state']>,
+        useAdmission: () => () => undefined,
+      } as unknown as HostService['watcherPhone'],
+    }
+    const listener = await startSocketServer({ service, pairing: fixture.host.pairing, admin: false, mayAnswer: () => allowed })
+    cleanups.push(() => listener.close())
+    const paired = await fixture.host.pairing.redeem(fixture.host.pairing.issuePairingCode().code, 'Policy phone')
+    const peer = await rawPeer(listener.descriptor.port, fixture.host.pairing.signSession(paired.clientId))
+    cleanups.push(() => peer.frames.close())
+
+    const response = await peer.call('hello', { op: 'hello', afterSeq: Number.MAX_SAFE_INTEGER, accepts: PHONE_ACCEPTS }) as {
+      ok: boolean; result: { capabilities: { mayAnswer: boolean }; shell: { clientCapabilities?: { mayAnswer: boolean } } }
+    }
+    expect(response.ok).toBe(true)
+    expect(response.result.capabilities.mayAnswer).toBe(false)
+    expect(response.result.shell.clientCapabilities?.mayAnswer).toBe(false)
   })
 })

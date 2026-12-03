@@ -549,9 +549,8 @@ private final class WatcherFollow {
     var missedFollow = false
     /// Counts requests to follow, so requests made in the same moment scroll once.
     var followRequests = 0
-    /// Monotonic time of the last coalesced streaming scroll, to avoid restarting 300ms animations at 20 Hz.
-    var lastStreamScroll: CFTimeInterval = 0
-    var streamScrollPending = false
+    /// Coalesces 20 Hz streaming text-append scrolls within a ~65 ms window without restarting scroll animations.
+    let streamScroll = StreamScrollCoalescer()
     /// Which way the user moves the page, for the bar (#1278).
     var slide = WatcherBarSlide()
     /// Until when the page moves for the app rather than the user: following new words, or going to the top. iOS 17
@@ -882,27 +881,16 @@ private struct WatcherConversationPane: View {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
         if coalesce {
-            let now = CACurrentMediaTime()
-            let elapsed = now - box.lastStreamScroll
-            if elapsed < 0.065 {
-                guard !box.streamScrollPending else { return }
-                box.streamScrollPending = true
-                let delayNs = UInt64(max(10_000_000, (0.065 - elapsed) * 1_000_000_000))
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: delayNs)
-                    box.streamScrollPending = false
-                    guard box.following, !box.userScrolling else {
-                        if box.userScrolling { box.missedFollow = true }
-                        return
-                    }
-                    box.lastStreamScroll = CACurrentMediaTime()
-                    box.quiet()
-                    scroll.scrollTo(target, anchor: .bottom)
+            let immediate = box.streamScroll.beginOrSchedule {
+                guard box.following, !box.userScrolling else {
+                    if box.userScrolling { box.missedFollow = true }
+                    return false
                 }
-                return
+                box.quiet()
+                scroll.scrollTo(target, anchor: .bottom)
+                return true
             }
-            box.lastStreamScroll = now
-            box.streamScrollPending = false
+            guard immediate else { return }
             box.followRequests += 1
             let request = box.followRequests
             Task { @MainActor in
@@ -920,7 +908,7 @@ private struct WatcherConversationPane: View {
             }
             return
         }
-        box.streamScrollPending = false
+        box.streamScroll.reset()
         box.followRequests += 1
         let request = box.followRequests
         let still = reduceMotion

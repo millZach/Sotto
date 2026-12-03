@@ -237,19 +237,19 @@ describe('phone bridge owner-scale byte and work guards', () => {
       expect(shellCalls).toBe(1)
       await desktop.call('h-desktop', { op: 'hello', afterSeq: Number.MAX_SAFE_INTEGER, accepts: ['detail-delta', 'model-catalog-revision'] })
 
-      // 2. Repeat shell byte comparison: phone shell omits desktop-only fields (<50% of desktop repeat shell).
+      // 2. Repeat shell byte comparison: phone shell omits desktop-only fields (<35% of desktop repeat shell and <200 KB absolute).
       for (const listener of shellListeners) listener(currentState)
       await expect.poll(() => phone.pushes.some(push => push.msg.event === 'shell')).toBe(true)
       await expect.poll(() => desktop.pushes.some(push => push.msg.event === 'shell')).toBe(true)
       const phoneRepeatBytes = phone.pushes.find(push => push.msg.event === 'shell')!.bytes
       const desktopRepeatBytes = desktop.pushes.find(push => push.msg.event === 'shell')!.bytes
-      expect(phoneRepeatBytes).toBeLessThan(desktopRepeatBytes * 0.5)
+      expect(phoneRepeatBytes).toBeLessThan(200_000)
+      expect(phoneRepeatBytes).toBeLessThan(desktopRepeatBytes * 0.35)
 
       // 3. Streaming words/steps + desktop draft edit + usage churn: 0 extra phone shells, O(1) calls/publish.
       const phoneShellListener = [...shellListeners][0]!
       const phoneShellsBefore = phone.pushes.filter(push => push.msg.event === 'shell').length
       mayAnswerCalls = 0; exclusionsCalls = 0; shellCalls = 0
-      const leadSamples: number[] = []
       for (let index = 0; index < 10; index++) {
         currentState = {
           ...currentState,
@@ -262,11 +262,12 @@ describe('phone bridge owner-scale byte and work guards', () => {
             } : thread),
           },
         }
-        const started = performance.now()
+        const readsBefore = shellCalls
         phoneShellListener(currentState)
-        leadSamples.push(performance.now() - started)
-        await new Promise(resolve => setTimeout(resolve, 60))
+        await expect.poll(() => shellCalls).toBeGreaterThan(readsBefore)
       }
+      // Ordered RPC barrier guarantees every frame written ahead of it has arrived before checking the negative count.
+      await phone.call('barrier-shell', { op: 'events', afterSeq: Number.MAX_SAFE_INTEGER })
       expect(phone.pushes.filter(push => push.msg.event === 'shell').length).toBe(phoneShellsBefore)
       expect(exclusionsCalls).toBe(10)
       expect(mayAnswerCalls).toBe(10)
@@ -278,12 +279,11 @@ describe('phone bridge owner-scale byte and work guards', () => {
       for (let rev = 2; rev <= 6; rev++) {
         const record: AgentActivity = { ...detail.activities![399]!, output: `output chunk ${rev}` }
         for (const listener of detailListeners) listener({ threadId: 'thread-0', baseRevision: rev - 1, revision: rev, messageDeltas: [], activityDeltas: [{ record }] })
-        await new Promise(resolve => setTimeout(resolve, 60))
       }
-      expect(phone.pushes.filter(push => push.msg.event === 'detail-delta').length).toBe(deltasBefore)
       const doneRecord: AgentActivity = { ...detail.activities![399]!, status: 'completed', exitCode: 0 }
       for (const listener of detailListeners) listener({ threadId: 'thread-0', baseRevision: 6, revision: 7, messageDeltas: [], activityDeltas: [{ record: doneRecord }] })
-      await expect.poll(() => phone.pushes.filter(push => push.msg.event === 'detail-delta').length).toBe(deltasBefore + 1)
+      await expect.poll(() => phone.pushes.filter(push => push.msg.event === 'detail-delta').some(push => (push.msg.delta as AgentThreadDetailDelta).revision === 7)).toBe(true)
+      expect(phone.pushes.filter(push => push.msg.event === 'detail-delta').length).toBe(deltasBefore + 1)
       const realDelta = phone.pushes.filter(push => push.msg.event === 'detail-delta').at(-1)!.msg.delta as AgentThreadDetailDelta
       expect(realDelta.baseRevision).toBe(1)
       expect(realDelta.revision).toBe(7)
@@ -296,9 +296,27 @@ describe('phone bridge owner-scale byte and work guards', () => {
       expect(mayAnswerCalls).toBe(1)
 
       if (PERF_BENCH) {
+        // Measure synchronous leading-edge no-op publish CPU outside the 50 ms coalescing window.
+        const leadSamples: number[] = []
+        for (let index = 0; index < 7; index++) {
+          await new Promise(resolve => setTimeout(resolve, 65))
+          currentState = {
+            ...currentState,
+            host: {
+              ...currentState.host,
+              threads: currentState.host.threads.map((thread, i) => i === 0 ? {
+                ...thread, summary: { ...thread.summary!, lastAssistant: { id: 'a-0', text: `bench ${index}`, createdAt: FIXED_TIME }, activityCount: 200 + index },
+              } : thread),
+            },
+          }
+          const readsBefore = shellCalls
+          const started = performance.now()
+          phoneShellListener(currentState)
+          if (shellCalls > readsBefore) leadSamples.push(performance.now() - started)
+        }
         console.info(`phone bridge bench: ${JSON.stringify({
           phoneRepeatBytes, desktopRepeatBytes, byteReductionPct: round((1 - phoneRepeatBytes / desktopRepeatBytes) * 100, 1),
-          noopPublishMedianMs: round(median(leadSamples), 3),
+          noopPublishMedianMs: leadSamples.length ? round(median(leadSamples), 3) : null,
         })}`)
       }
     } finally {

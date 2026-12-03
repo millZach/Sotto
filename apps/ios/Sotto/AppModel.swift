@@ -96,17 +96,18 @@ extension AppModel {
     }
     /// The name a thread's computer goes by here, or nil for a computer this iPhone isn't paired with.
     func computerName(_ hostID: String) -> String? { computer(hostID)?.name }
-    /// O(1) model lookup in a computer's catalog, indexed once per catalog revision.
+    /// O(1) model lookup in a computer's catalog, scoped to the current connection generation and catalog revision.
     private func catalogModel(_ modelID: String, on hostID: String) -> ThreadModel? {
         guard let host = live[hostID]?.shell?.host, let models = host.models else { return nil }
         if let revision = host.modelsRevision {
-            if let kept = modelsByHost[hostID], kept.revision == revision, kept.count == models.count {
+            let generation = generations[hostID]
+            if let kept = modelsByHost[hostID], kept.generation == generation, kept.revision == revision, kept.count == models.count {
                 return kept.map[modelID]
             }
             var map: [String: ThreadModel] = [:]
             map.reserveCapacity(models.count)
             for model in models where map[model.id] == nil { map[model.id] = model }
-            modelsByHost[hostID] = (revision: revision, count: models.count, map: map)
+            modelsByHost[hostID] = (generation: generation, revision: revision, count: models.count, map: map)
             return map[modelID]
         }
         if let map = listed.modelsByHost[hostID] { return map[modelID] }
@@ -1191,14 +1192,7 @@ enum DetailChangeKind: Equatable {
     private var _detail: ThreadDetail?
     var detail: ThreadDetail? {
         get { _detail }
-        set {
-            if _detail == nil && newValue == nil {
-                lastChangeKind = .full
-                return
-            }
-            objectWillChange.send()
-            _detail = newValue
-        }
+        set { setDetail(newValue, change: .full) }
     }
     /// The open thread as it was last read, kept on screen while it is read again: after its computer reconnects, the
     /// app comes back, or the user returns to the thread. A fresh copy replaces it.
@@ -1208,11 +1202,15 @@ enum DetailChangeKind: Equatable {
         set {
             if _held == nil && newValue == nil { return }
             objectWillChange.send()
+            structuralRevision &+= 1
             _held = newValue
         }
     }
     /// Hint for `TimelineCache` on whether the last update only appended text to the already-last message.
     private(set) var lastChangeKind: DetailChangeKind = .full
+    /// Incremented on every structural detail change (full replace, clear, held change, or non-tail-append delta) so
+    /// `TimelineCache` never reuses a stale prefix if an activity delta precedes a text append before SwiftUI renders.
+    private(set) var structuralRevision: Int = 0
 
     func setDetail(_ next: ThreadDetail?, change: DetailChangeKind = .full) {
         if _detail == nil && next == nil {
@@ -1221,6 +1219,7 @@ enum DetailChangeKind: Equatable {
         }
         objectWillChange.send()
         lastChangeKind = change
+        if case .appendedLastMessage = change {} else { structuralRevision &+= 1 }
         _detail = next
     }
 
@@ -1234,6 +1233,7 @@ enum DetailChangeKind: Equatable {
         }
         objectWillChange.send()
         lastChangeKind = change
+        if case .appendedLastMessage = change {} else { structuralRevision &+= 1 }
         _detail = copy
         return true
     }
@@ -1446,14 +1446,10 @@ struct HeldDetail {
     }
     /// Incremented whenever `draftPresenceStore`, `draftPhotos`, `draftFiles`, `failedReplies` or `pending` change.
     private var holdingVersion = 0
-    /// Model catalogs indexed by model ID, kept across shell updates while `modelsRevision` stays the same.
-    private var modelsByHost: [String: (revision: Int, count: Int, map: [String: ThreadModel])] = [:]
+    /// Model catalogs indexed by model ID, scoped to `(connectionGeneration, modelsRevision, count)`.
+    private var modelsByHost: [String: (generation: UUID?, revision: Int, count: Int, map: [String: ThreadModel])] = [:]
     /// Last applied `(connectionGeneration, modelsRevision)` per computer, for O(1) catalog equality on repeat shells.
     private var catalogRevisions: [String: (generation: UUID?, revision: Int)] = [:]
-    /// In-memory LRU of recently opened thread details (cleared on disconnect/background/remove, never persisted).
-    private var recentDetails: [ThreadRef: ThreadDetail] = [:]
-    private var recentDetailOrder: [ThreadRef] = []
-    private static let recentDetailLimit = 8
     @Published private(set) var pending: [PendingOperation] = [] { didSet { holdingVersion += 1 } }
     /// Finding or pairing a computer.
     @Published private(set) var working = false
@@ -2397,25 +2393,9 @@ struct HeldDetail {
         guard selected == ref, let held = detailStore.held, held.ref == ref else { return nil }
         return held.detail
     }
-    /// Remembers a thread's detail in the in-memory LRU cache (never persisted).
-    private func rememberDetail(_ detail: ThreadDetail, for ref: ThreadRef) {
-        recentDetails[ref] = detail
-        if let index = recentDetailOrder.firstIndex(of: ref) { recentDetailOrder.remove(at: index) }
-        recentDetailOrder.append(ref)
-        if recentDetailOrder.count > Self.recentDetailLimit {
-            let evicted = recentDetailOrder.removeFirst()
-            recentDetails.removeValue(forKey: evicted)
-        }
-    }
-    private func evictRecentDetails(hostID: String) {
-        guard !recentDetails.isEmpty else { return }
-        recentDetailOrder.removeAll { $0.hostID == hostID }
-        recentDetails = recentDetails.filter { $0.key.hostID != hostID }
-    }
-    /// Lets go of the open thread's copy, holding it on screen until a fresh one is read.
+    /// Lets go of the open thread's copy, holding it on screen until a fresh one is read (ADR-0033).
     private func holdDetail() {
         if let selected, let openDetail, openDetail.threadId == selected.threadID {
-            rememberDetail(openDetail, for: selected)
             detailStore.held = HeldDetail(ref: selected, detail: openDetail)
         }
         openDetail = nil
@@ -2555,12 +2535,12 @@ struct HeldDetail {
         guard !storageReady else { return }
         let storageProblem = String(localized: "Secure connection details could not be read. Unlock this iPhone and return to Sotto.")
         do {
-            let snapshot = try keychain.readAll()
+            // Query attributes once (`kSecReturnAttributes` + `kSecMatchLimitAll`, never `kSecReturnData`) so absent
+            // optional accounts (`recovery-notices`, `legacy`, `pending-operations`) cost zero Keychain data XPC calls.
+            let discoveredAccounts: [String]? = keychain.discoversExistingAccounts ? try keychain.accounts() : nil
+            let presentAccounts: Set<String>? = discoveredAccounts.map(Set.init)
             func readItem<T: Decodable>(_ type: T.Type, account: String) throws -> T? {
-                if let snapshot {
-                    guard let data = snapshot[account] else { return nil }
-                    return try keychain.decode(type, from: data, account: account)
-                }
+                if let presentAccounts, !presentAccounts.contains(account) { return nil }
                 return try keychain.read(type, account: account)
             }
             func readComputerItem(_ account: String) throws -> SavedComputer? {
@@ -2569,7 +2549,7 @@ struct HeldDetail {
                 catch { throw KeychainStore.UndecodableItem(account: account) }
             }
             func allAccounts() throws -> [String] {
-                if let snapshot { return Array(snapshot.keys) }
+                if let discoveredAccounts { return discoveredAccounts }
                 return try keychain.accounts()
             }
             var warnings: [String] = []
@@ -2669,7 +2649,7 @@ struct HeldDetail {
             cancelDetailReload()
             retries.values.forEach { $0.cancel() }; retries.removeAll(); retryAttempts.removeAll(); retryingSince.removeAll()
             active = false; pairGeneration = UUID(); if working { working = false }
-            recentDetails.removeAll(); recentDetailOrder.removeAll(); catalogRevisions.removeAll()
+            modelsByHost.removeAll(); catalogRevisions.removeAll()
             holdDetail()
             for (hostID, connection) in connections { generations[hostID] = UUID(); connection.disconnect() }
             connecting.removeAll(); watches.removeAll(); watcherWatches.removeAll()
@@ -2724,7 +2704,8 @@ struct HeldDetail {
         }
         retries.removeValue(forKey: hostID)?.cancel()
         let current = UUID(); generations[hostID] = current; connecting.insert(hostID)
-        shellSequences[hostID] = 0; watches[hostID] = nil; watcherWatches[hostID] = nil; catalogRevisions[hostID] = nil
+        shellSequences[hostID] = 0; watches[hostID] = nil; watcherWatches[hostID] = nil
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
         defer { if generations[hostID] == current { connecting.remove(hostID) } }
         update(hostID, sameCatalog: true) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil }
         if selected?.hostID == hostID { cancelDetailReload(); holdDetail(); if detailProblem != nil { detailProblem = nil } }
@@ -2821,7 +2802,7 @@ struct HeldDetail {
         made.onDisconnect = { [weak self] in
             guard let self else { return }
             generations[hostID] = UUID(); connecting.remove(hostID); watches[hostID] = nil; watcherWatches[hostID] = nil
-            catalogRevisions[hostID] = nil; evictRecentDetails(hostID: hostID)
+            modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
             if selected?.hostID == hostID { cancelDetailReload() }
             connectionEnded(hostID, problem: ClientError.disconnected.localizedDescription, retrying: true)
         }
@@ -2950,7 +2931,7 @@ struct HeldDetail {
         computers = rest; live[hostID] = nil; if pending != markers { pending = markers }
         watches[hostID] = nil; watcherWatches[hostID] = nil; watcherStore.setPage(nil, for: hostID)
         watcherMetaStore.set(nil, for: hostID)
-        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; evictRecentDetails(hostID: hostID)
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil
         if chosenWatcherHost == hostID { chosenWatcherHost = nil }
         watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSetAside[hostID] = nil; watcherStops[hostID] = nil; watcherReadProblems[hostID] = nil
         if selected?.hostID == hostID {
@@ -3002,24 +2983,10 @@ struct HeldDetail {
     func select(_ ref: ThreadRef?) async {
         cancelDetailReload()
         let previous = selected
-        // Remember the thread being left in the in-memory LRU; a recently read thread shows immediately on return while
-        // its live copy refreshes, and an unopened thread starts empty.
-        if let previous, let currentDetail = openDetail, currentDetail.threadId == previous.threadID {
-            rememberDetail(currentDetail, for: previous)
-        }
-        if let ref {
-            if let cached = recentDetails[ref] {
-                detailStore.held = HeldDetail(ref: ref, detail: cached)
-            } else if detailStore.held?.ref != ref {
-                detailStore.held = nil
-            }
-        } else {
-            if let previous, let currentDetail = openDetail, currentDetail.threadId == previous.threadID {
-                detailStore.held = HeldDetail(ref: previous, detail: currentDetail)
-            }
-        }
-        detailStore.setDetail(nil, change: .full)
-        publishOnModelIfComparing()
+        // Only the thread just left is held on screen if opened again, until a fresh copy is read; another thread
+        // starts empty (ADR-0033).
+        holdDetail()
+        if let ref, detailStore.held?.ref != ref { detailStore.held = nil }
         if selected != ref { selected = ref }
         if detailProblem != nil { detailProblem = nil }
         detailVersion += 1
@@ -3108,8 +3075,6 @@ struct HeldDetail {
                                     incomingRevision: next?.revision, currentRevision: openDetail?.revision,
                                     changedSinceRead: versionAtRead.map { $0 != detailVersion } ?? false) else { return }
         if let next, next.revision == openDetail?.revision { return }
-        // Keep `detailStore.detail` uniquely referenced while open so `applyDelta` mutates streaming text in-place.
-        if recentDetails.removeValue(forKey: ref) != nil { recentDetailOrder.removeAll { $0 == ref } }
         if detailStore.held != nil { detailStore.held = nil }
         setOpenDetail(next, change: changeKind, activityChanged: activityChanged)
         detailVersion += 1
@@ -3987,8 +3952,6 @@ struct HeldDetail {
         // Watcher's page comes with each shell from a computer that runs Watcher.
         if let page = next.watcher { applyWatcher(page, from: hostID) }
         if changed, let selected, selected.hostID == hostID, thread(selected) == nil {
-            recentDetails.removeValue(forKey: selected)
-            recentDetailOrder.removeAll { $0 == selected }
             cancelDetailReload(); self.selected = nil; detailStore.held = nil; openDetail = nil
             if detailProblem != nil { detailProblem = nil }
         }

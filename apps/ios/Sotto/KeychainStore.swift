@@ -10,33 +10,31 @@ struct KeychainStore {
     private let writeData: (Data, String) throws -> Void
     private let removeItem: (String) throws -> Void
     private let listAccounts: () throws -> [String]
-    private let readAllData: (() throws -> [String: Data])?
+    /// When true, `loadComputers` discovers existing accounts once via `kSecReturnAttributes` + `kSecMatchLimitAll`
+    /// and skips per-account `readData` calls for absent keys. Disabled by default for injected per-account test mocks
+    /// unless explicitly enabled.
+    let discoversExistingAccounts: Bool
     private let decoder = JSONDecoder()
     private let encoder = JSONEncoder()
     init() {
         self.readData = KeychainStore.readData; self.writeData = KeychainStore.writeData
         self.removeItem = KeychainStore.removeItem; self.listAccounts = KeychainStore.listAccounts
-        self.readAllData = KeychainStore.readAllData
+        self.discoversExistingAccounts = true
     }
     init(readData: @escaping (String) throws -> Data?,
          writeData: @escaping (Data, String) throws -> Void = KeychainStore.writeData,
          removeItem: @escaping (String) throws -> Void = KeychainStore.removeItem,
          listAccounts: @escaping () throws -> [String] = KeychainStore.listAccounts,
-         readAllData: (() throws -> [String: Data])? = nil) {
+         discoversExistingAccounts: Bool = false) {
         self.readData = readData; self.writeData = writeData
         self.removeItem = removeItem; self.listAccounts = listAccounts
-        self.readAllData = readAllData
+        self.discoversExistingAccounts = discoversExistingAccounts
     }
     func read<T: Decodable>(_ type: T.Type, account: String) throws -> T? {
         guard let data = try readData(account) else { return nil }
-        return try decode(type, from: data, account: account)
-    }
-    func decode<T: Decodable>(_ type: T.Type, from data: Data, account: String) throws -> T {
         do { return try decoder.decode(type, from: data) }
         catch { throw UndecodableItem(account: account) }
     }
-    /// Reads every item in this service in one Keychain call when backed by Keychain directly; nil when using injected per-account test closures.
-    func readAll() throws -> [String: Data]? { try readAllData?() }
     func write<T: Encodable>(_ value: T, account: String) throws {
         try writeData(encoder.encode(value), account)
     }
@@ -48,28 +46,27 @@ struct KeychainStore {
         try write(true, account: account)
         try remove(account: account)
     }
+    /// Single-item data query: `kSecReturnData: true` is paired only with `kSecMatchLimitOne` (never `kSecMatchLimitAll`,
+    /// which iOS Keychain rejects with `errSecParam` on `kSecClassGenericPassword`).
+    static func readQuery(_ account: String) -> [String: Any] {
+        var query = base(account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return query
+    }
+    /// Service-wide account discovery query: attributes only, never `kSecReturnData`.
+    static func listQuery() -> [String: Any] {
+        var query = base(nil)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        return query
+    }
     private static func readData(_ account: String) throws -> Data? {
-        var query = base(account); query[kSecReturnData as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let query = readQuery(account)
         var result: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw failure }
         return data
-    }
-    private static func readAllData() throws -> [String: Data] {
-        var query = base(nil); query[kSecReturnAttributes as String] = true; query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitAll
-        var result: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return [:] }
-        guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw failure }
-        var map: [String: Data] = [:]
-        map.reserveCapacity(items.count)
-        for item in items {
-            if let account = item[kSecAttrAccount as String] as? String,
-               let data = item[kSecValueData as String] as? Data {
-                map[account] = data
-            }
-        }
-        return map
     }
     private static func writeData(_ data: Data, _ account: String) throws {
         let attributes: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
@@ -84,7 +81,7 @@ struct KeychainStore {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw failure }
     }
     private static func listAccounts() throws -> [String] {
-        var query = base(nil); query[kSecReturnAttributes as String] = true; query[kSecMatchLimit as String] = kSecMatchLimitAll
+        let query = listQuery()
         var result: CFTypeRef?; let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
         guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw failure }

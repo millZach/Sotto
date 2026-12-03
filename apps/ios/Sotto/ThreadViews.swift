@@ -218,10 +218,8 @@ private final class FollowBox {
     var missedFollow = false
     /// Counts requests to follow, so requests made in the same moment scroll once.
     var followRequests = 0
-    /// Monotonic time of the last streaming scroll, to coalesce 20 Hz text chunks without dropping the final scroll.
-    var lastStreamScroll: CFTimeInterval = 0
-    /// A coalesced streaming scroll is already queued to run at the end of the current window.
-    var streamScrollPending = false
+    /// Coalesces 20 Hz streaming text-append scrolls within a ~65 ms window without dropping the final scroll.
+    let streamScroll = StreamScrollCoalescer()
     func settle() { atBottom = sentinel <= dockTop + Self.slack }
 }
 
@@ -266,24 +264,29 @@ private final class TimelineCache {
     private var cachedMessageCount = 0
     private var cachedActivityCount = 0
     private var cachedEarlierAvailable = false
+    private var cachedStructuralRevision: Int?
     private var dates: [String: Date] = [:]
     /// `held` marks the copy kept on screen while the thread is read again. A fresh copy can carry the same revision, from
     /// a computer whose Sotto restarted, so it is always drawn anew.
-    func rows(for detail: ThreadDetail?, held: Bool = false, changeKind: DetailChangeKind = .full) -> Snapshot {
+    func rows(for detail: ThreadDetail?, held: Bool = false, changeKind: DetailChangeKind = .full,
+              structuralRevision: Int = 0) -> Snapshot {
         guard let detail else {
             key = nil
             cachedThreadID = nil
+            cachedStructuralRevision = nil
             snapshot = Snapshot(rows: [], prefixRows: [], prefixKey: "", tailRow: nil)
             return snapshot
         }
-        let next = detail.threadId + "#" + String(detail.revision) + (held ? "#held" : "")
+        let next = detail.threadId + "#" + String(detail.revision) + "#" + String(structuralRevision) + (held ? "#held" : "")
         if next == key { return snapshot }
         key = next
-        // Fast path: a streaming delta appended text to the already-last message with no structural/activity changes.
+        // Fast path: a streaming delta appended text to the already-last message with no intervening structural or
+        // activity changes (verified via `structuralRevision`).
         if !held,
            case .appendedLastMessage(let threadID, let messageID) = changeKind,
            threadID == detail.threadId,
            cachedThreadID == detail.threadId,
+           cachedStructuralRevision == structuralRevision,
            detail.messages.count == cachedMessageCount,
            (detail.activities?.count ?? 0) == cachedActivityCount,
            (detail.earlierAvailable == true) == cachedEarlierAvailable,
@@ -310,6 +313,7 @@ private final class TimelineCache {
         cachedMessageCount = detail.messages.count
         cachedActivityCount = detail.activities?.count ?? 0
         cachedEarlierAvailable = detail.earlierAvailable == true
+        cachedStructuralRevision = structuralRevision
         snapshot = Snapshot(rows: built, prefixRows: prefix, prefixKey: prefixKey, tailRow: built.last)
         return snapshot
     }
@@ -387,7 +391,8 @@ private struct Conversation: View {
     var body: some View {
         let detail = model.shown(for: ref)
         let held = detail != nil && model.detail(for: ref) == nil
-        let snapshot = timeline.rows(for: detail, held: held, changeKind: detailStore.lastChangeKind)
+        let snapshot = timeline.rows(for: detail, held: held, changeKind: detailStore.lastChangeKind,
+                                     structuralRevision: detailStore.structuralRevision)
         let pending = model.pending(for: ref)
         let tail = Tail(revision: detail?.revision, rows: snapshot.rows.count, last: snapshot.tailRow?.id, pending: pending.map(\.id),
                         failed: model.failedReplies[ref.id] != nil)
@@ -623,28 +628,17 @@ private struct Conversation: View {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
         if coalesce {
-            let now = CACurrentMediaTime()
-            let elapsed = now - box.lastStreamScroll
-            if elapsed < 0.065 {
-                guard !box.streamScrollPending else { return }
-                box.streamScrollPending = true
-                let delayNs = UInt64(max(10_000_000, (0.065 - elapsed) * 1_000_000_000))
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: delayNs)
-                    box.streamScrollPending = false
-                    guard box.atBottom, !box.userScrolling else {
-                        if box.userScrolling { box.missedFollow = true }
-                        return
-                    }
-                    box.lastStreamScroll = CACurrentMediaTime()
-                    scroll.scrollTo(Self.end, anchor: .bottom)
+            let immediate = box.streamScroll.beginOrSchedule {
+                guard box.atBottom, !box.userScrolling else {
+                    if box.userScrolling { box.missedFollow = true }
+                    return false
                 }
-                return
+                scroll.scrollTo(Self.end, anchor: .bottom)
+                return true
             }
-            box.lastStreamScroll = now
-            box.streamScrollPending = false
+            guard immediate else { return }
         } else {
-            box.streamScrollPending = false
+            box.streamScroll.reset()
         }
         box.followRequests += 1
         let request = box.followRequests

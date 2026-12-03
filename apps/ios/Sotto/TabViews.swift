@@ -210,7 +210,17 @@ struct ThreadsView: View {
 
     // MARK: Sections
 
-    @ViewBuilder private func sections(_ groups: FocusThreads) -> some View {
+    private struct SectionData {
+        let needs: [NeedsItem]
+        let working: [HostedThread]
+        let recent: [HostedThread]
+        let settled: [HostedThread]
+        let unread: Set<String>
+        let watched: Set<String>
+        var isEmpty: Bool { needs.isEmpty && working.isEmpty && recent.isEmpty && settled.isEmpty }
+    }
+
+    private func sectionData(_ groups: FocusThreads) -> SectionData {
         let needs = needsItems(groups)
         let working: [HostedThread]
         let recent: [HostedThread]
@@ -234,8 +244,13 @@ struct ThreadsView: View {
         var unread: Set<String> = []
         for row in recent where groups.isUnreadFinish(row) { unread.insert(row.id) }
         for row in settled where groups.isUnreadFinish(row) { unread.insert(row.id) }
-        let watched = model.watchedThreadIDs
-        if needs.isEmpty && working.isEmpty && recent.isEmpty && settled.isEmpty {
+        return SectionData(needs: needs, working: working, recent: recent, settled: settled,
+                           unread: unread, watched: model.watchedThreadIDs)
+    }
+
+    @ViewBuilder private func sections(_ groups: FocusThreads) -> some View {
+        let data = sectionData(groups)
+        if data.isEmpty {
             (groups.searching ? Text("No matching threads.") : model.anyConnecting ? Text("Reading threads…") : Text("No threads here yet. Tap New thread to start one."))
                 .font(.sotto(.body)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -245,14 +260,14 @@ struct ThreadsView: View {
         if inColumns {
             // Only the sections that hold threads become columns, as the phone shows only those, and share the width.
             HStack(alignment: .top, spacing: Space.s4) {
-                if !needs.isEmpty { needsColumn(needs).frame(maxWidth: .infinity, alignment: .leading) }
-                if !working.isEmpty { workingColumn(working, watched: watched).frame(maxWidth: .infinity, alignment: .leading) }
-                if !recent.isEmpty || !settled.isEmpty { recentColumn(recent: recent, settled: settled, searching: groups.searching, unread: unread, watched: watched).frame(maxWidth: .infinity, alignment: .leading) }
+                if !data.needs.isEmpty { needsColumn(data.needs).frame(maxWidth: .infinity, alignment: .leading) }
+                if !data.working.isEmpty { workingColumn(data.working, watched: data.watched).frame(maxWidth: .infinity, alignment: .leading) }
+                if !data.recent.isEmpty || !data.settled.isEmpty { recentColumn(recent: data.recent, settled: data.settled, searching: groups.searching, unread: data.unread, watched: data.watched).frame(maxWidth: .infinity, alignment: .leading) }
             }
         } else {
-            if !needs.isEmpty { needsColumn(needs) }
-            if !working.isEmpty { workingColumn(working, watched: watched) }
-            if !recent.isEmpty || !settled.isEmpty { recentColumn(recent: recent, settled: settled, searching: groups.searching, unread: unread, watched: watched) }
+            if !data.needs.isEmpty { needsColumn(data.needs) }
+            if !data.working.isEmpty { workingColumn(data.working, watched: data.watched) }
+            if !data.recent.isEmpty || !data.settled.isEmpty { recentColumn(recent: data.recent, settled: data.settled, searching: groups.searching, unread: data.unread, watched: data.watched) }
         }
     }
 

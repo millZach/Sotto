@@ -391,31 +391,29 @@ export async function startSocketServer(options: SocketServerOptions) {
     if (!desktop) return false
     return remoteHostUpdateRefusal({ desktop, mayAnswer: canAnswer ?? (options.mayAnswer?.(peer.client) ?? false) }) === null
   }
+  /** Single feature-eligibility predicate shared by `offers` and `featuresFor`. */
+  const allowsFeature = (peer: Peer, feature: (typeof HOST_FEATURES)[number], watcherDesktop: boolean, mayUpdateAllowed: () => boolean): boolean => {
+    if (!peer.desktop && DESKTOP_ONLY_FEATURES.has(feature)) return false
+    if (feature.startsWith('watcher-') && !feature.startsWith('watcher-phone') && !watcherDesktop) return false
+    if (feature === 'host-update' && !mayUpdateAllowed()) return false
+    if (feature === 'branch-moves' && !watcherDesktop) return false
+    if ((feature === 'host-delegation' || feature === 'delegation-views' || feature === 'delegation-relay') && !watcherDesktop) return false
+    return true
+  }
   const offers = (peer: Peer, feature: (typeof HOST_FEATURES)[number], canAnswer?: boolean): boolean => {
     if (!featureSet.has(feature)) return false
-    if (!peer.desktop && DESKTOP_ONLY_FEATURES.has(feature)) return false
-    if (feature.startsWith('watcher-') && !feature.startsWith('watcher-phone') && !options.watcherDesktops?.has(peer.client.clientId)) return false
-    if (feature === 'host-update' && !mayUpdate(peer, canAnswer)) return false
-    if (feature === 'branch-moves' && !(options.watcherDesktops?.has(peer.client.clientId) ?? false)) return false
-    if ((feature === 'host-delegation' || feature === 'delegation-views' || feature === 'delegation-relay') && options.watcherDesktops?.has(peer.client.clientId) !== true) return false
-    return true
+    const watcherDesktop = options.watcherDesktops?.has(peer.client.clientId) === true
+    return allowsFeature(peer, feature, watcherDesktop, () => mayUpdate(peer, canAnswer))
   }
   /** What this listener offers a client: every feature to a desktop, and to a phone all but the desktop-only ones (ADR-0053). */
   const featuresFor = (peer: Peer, canAnswer?: boolean): string[] => {
     const watcherDesktop = options.watcherDesktops?.has(peer.client.clientId) === true
     let updateAllowed: boolean | undefined
+    const mayUpdateOnce = (): boolean => updateAllowed ??= mayUpdate(peer, canAnswer)
     const out: string[] = []
     for (let index = 0; index < features.length; index++) {
       const feature = features[index]!
-      if (!peer.desktop && DESKTOP_ONLY_FEATURES.has(feature)) continue
-      if (feature.startsWith('watcher-') && !feature.startsWith('watcher-phone') && !watcherDesktop) continue
-      if (feature === 'host-update') {
-        updateAllowed ??= mayUpdate(peer, canAnswer)
-        if (!updateAllowed) continue
-      }
-      if (feature === 'branch-moves' && !watcherDesktop) continue
-      if ((feature === 'host-delegation' || feature === 'delegation-views' || feature === 'delegation-relay') && !watcherDesktop) continue
-      out.push(feature)
+      if (allowsFeature(peer, feature, watcherDesktop, mayUpdateOnce)) out.push(feature)
     }
     return out
   }
@@ -889,15 +887,18 @@ export async function startSocketServer(options: SocketServerOptions) {
     if (peer.activitySummaries && held !== undefined && held === update.baseRevision) {
       const summaries = peer.heldActivitySummaries.get(threadId)
       if (summaries) {
+        // Apply activityDeltas sequentially against a per-delta overlay so folded remove+re-add pairs (ADR-0025:300)
+        // leave `summaries` in the exact final state the phone applies.
+        const overlay = new Map<string, string | null>()
+        const currentSig = (id: string): string | undefined => overlay.has(id) ? (overlay.get(id) ?? undefined) : summaries.get(id)
         let activityChanged = false
-        const nextSignatures: Array<[string, string | null]> = []
         for (let index = 0; index < delta.activityDeltas.length; index++) {
           const item = delta.activityDeltas[index]!
           if ('removed' in item) {
-            if (summaries.has(item.id)) { activityChanged = true; nextSignatures.push([item.id, null]) }
+            if (currentSig(item.id) !== undefined) { activityChanged = true; overlay.set(item.id, null) }
           } else {
             const sig = JSON.stringify(item.record)
-            if (summaries.get(item.record.id) !== sig) { activityChanged = true; nextSignatures.push([item.record.id, sig]) }
+            if (currentSig(item.record.id) !== sig) { activityChanged = true; overlay.set(item.record.id, sig) }
           }
         }
         if (delta.messageDeltas.length === 0 && !activityChanged) {
@@ -907,8 +908,7 @@ export async function startSocketServer(options: SocketServerOptions) {
         const clientBase = peer.clientHeld.get(threadId) ?? delta.baseRevision
         const outgoing = clientBase !== delta.baseRevision ? { ...delta, baseRevision: clientBase } : delta
         if (push(peer, { v: 1, event: 'detail-delta', threadId, delta: outgoing })) {
-          for (let index = 0; index < nextSignatures.length; index++) {
-            const [id, sig] = nextSignatures[index]!
+          for (const [id, sig] of overlay) {
             if (sig === null) summaries.delete(id)
             else summaries.set(id, sig)
           }
@@ -1316,27 +1316,34 @@ export async function startSocketServer(options: SocketServerOptions) {
           peer.desktop = isDesktop(peer.client.clientId)
           if (!admits(peer.client.clientId)) throw new Refusal('forbidden', phonesOffMessage())
         }
-        const canAnswer = options.mayAnswer?.(peer.client) ?? false
-        const peerFeatures = featuresFor(peer, canAnswer)
-        const offered = new Set(peerFeatures)
         const accepted = new Set(request.accepts ?? [])
         peer.frames.setClientLiveness(accepted.has('client-liveness'))
         peer.messageAliases = accepted.has('message-aliases')
         peer.afterSeq = request.afterSeq ?? Number.MAX_SAFE_INTEGER; peer.deltas = accepted.has('detail-delta')
-        peer.clientUpdates = accepted.has('client-updates') && offered.has('client-updates')
-        peer.clientUpdateNotListed = peer.clientUpdates && accepted.has('client-update-not-listed') && offered.has('client-update-not-listed')
         peer.catalogRevisions = accepted.has('model-catalog-revision')
         peer.activitySummaries = accepted.has('activity-summaries')
+        peer.retiredTerminals = accepted.has('terminals')
+        peer.watcherPhone = accepted.has('watcher-phone') && offers(peer, 'watcher-phone')
+        // A provider is sent to this client only once its hello says it knows the provider (#1107).
+        peer.unknownProviders = providersUnknownTo(request.accepts)
+        peer.unknownKey = [...peer.unknownProviders].sort().join(',')
+        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id); peer.opening.delete(id) }
+        if (peer.selectedThreadId && hiddenThread(peer, peer.selectedThreadId)) { peer.selectedThreadId = null; peer.editingThreadId = null }
+        if (peer.watcherPhone) await observe()
+        // Read answer policy after any async `observe()` so a policy change during handshake is reflected immediately (ADR-0025:158).
+        const canAnswer = options.mayAnswer?.(peer.client) ?? false
+        const peerFeatures = featuresFor(peer, canAnswer)
+        const offered = new Set(peerFeatures)
+        peer.clientUpdates = accepted.has('client-updates') && offered.has('client-updates')
+        peer.clientUpdateNotListed = peer.clientUpdates && accepted.has('client-update-not-listed') && offered.has('client-update-not-listed')
         // Summaries win over cut bodies: a client that asks for both reads summaries, as it did before cut bodies.
         peer.activityBodies = !peer.activitySummaries && accepted.has('activity-bodies') && offered.has('activity-bodies')
-        peer.watcherPhone = accepted.has('watcher-phone') && offered.has('watcher-phone')
         peer.watcherPhoneStop = peer.watcherPhone && accepted.has('watcher-phone-stop-all') && offered.has('watcher-phone-stop-all')
         peer.watcherPhoneManage = peer.watcherPhone && accepted.has('watcher-phone-manage') && offered.has('watcher-phone-manage')
         peer.watcherPhoneSteer = peer.watcherPhone && accepted.has('watcher-phone-steer') && offered.has('watcher-phone-steer')
         peer.watcherPhoneMachines = peer.watcherPhone && accepted.has('watcher-phone-machines') && offered.has('watcher-phone-machines')
         peer.watcherReads = accepted.has('watcher-reads') && offered.has('watcher-reads'); peer.answerReceipts = accepted.has('answer-receipts') && offered.has('answer-receipts')
         peer.usageHistory = accepted.has('usage-history') && offered.has('usage-history')
-        peer.retiredTerminals = accepted.has('terminals')
         peer.usageMuseOpenCode = accepted.has('usage-muse-opencode') && offered.has('usage-muse-opencode')
         peer.hostUpdate = accepted.has('host-update') && offered.has('host-update')
         peer.delegationViews = accepted.has('delegation-views') && offered.has('delegation-views')
@@ -1349,12 +1356,6 @@ export async function startSocketServer(options: SocketServerOptions) {
           const relay = options.delegationRelay, handle = peer.delegationRelay
           setImmediate(() => { if (!relayPeer.frames.isClosed) relay.desktopConnected(handle) })
         }
-        // A provider is sent to this client only once its hello says it knows the provider (#1107).
-        peer.unknownProviders = providersUnknownTo(request.accepts)
-        peer.unknownKey = [...peer.unknownProviders].sort().join(',')
-        for (const id of [...peer.observed]) if (hiddenThread(peer, id)) { peer.observed.delete(id); peer.held.delete(id); peer.clientHeld.delete(id); peer.heldActivitySummaries.delete(id); peer.opening.delete(id) }
-        if (peer.selectedThreadId && hiddenThread(peer, peer.selectedThreadId)) { peer.selectedThreadId = null; peer.editingThreadId = null }
-        if (peer.watcherPhone) await observe()
         const phoneAccess = peer.desktop ? options.phoneAccess?.() : undefined
         return { hostId, clientId: peer.client.clientId, shell: shell(peer, undefined, canAnswer), capabilities: { mayAnswer: canAnswer }, sottoVersion, features: peerFeatures,
           ...about(), ...(phoneAccess ? { phoneAccess } : {}), ...events(peer, peer.afterSeq) }
