@@ -15,6 +15,10 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot, Notify};
 use uuid::Uuid;
 
+/// What a model or effort change on a thread with no running process says when its record can't be saved. It is put back,
+/// so the thread keeps the settings it had.
+const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s settings, so they are unchanged. Check access to Sotto\u{2019}s data folder, then try again.";
+
 use super::devin;
 
 use crate::provider::{
@@ -1865,7 +1869,9 @@ impl AcpAdapter {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let mut changed = false;
-                if let Some(rec) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
+                let mut records = self.shared.records.lock().unwrap();
+                let before = records.get(&thread_id).cloned();
+                if let Some(rec) = records.get_mut(&thread_id) {
                     if let Some(ref model) = raw_model {
                         if self.config.flavor == AcpFlavor::Grok
                             && rec.extra.get("nativeModelId").and_then(Value::as_str) != Some(model.as_str())
@@ -1885,8 +1891,12 @@ impl AcpAdapter {
                         }
                     }
                 }
-                if changed {
-                    self.shared.save_records();
+                // Reported saved only once it is: a change the file didn't take is put back, here as on disk.
+                if changed && self.shared.write_held(&records, None).is_err() {
+                    if let Some(before) = before {
+                        records.insert(thread_id.clone(), before);
+                    }
+                    return Err(SETTINGS_NOT_SAVED.into());
                 }
             }
         }

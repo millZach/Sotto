@@ -192,7 +192,8 @@ pub(crate) fn write_thread_records_putting_back<T>(
     parse: impl Fn(&serde_json::Value) -> Option<T>,
     encode: impl Fn(&T) -> serde_json::Value,
 ) -> std::io::Result<()> {
-    let keys = StoreKeys::of(path);
+    // Bindings that can't be read would put a Node thread's record under the wrong key and drop the one under Node's.
+    let keys = StoreKeys::read(path)?;
     let owed = |sotto_id: &str| !records.contains_key(sotto_id) && put_backs.contains_key(sotto_id);
     let mut out = serde_json::Map::new();
     // Never written over with only what this host holds: what the file has would be lost.
@@ -253,7 +254,7 @@ pub(crate) fn put_back_thread_record(path: &std::path::Path, sotto_id: &str, ent
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
         Err(error) => return Err(error),
     };
-    let key = StoreKeys::of(path).disk(sotto_id).to_string();
+    let key = StoreKeys::read(path)?.disk(sotto_id).to_string();
     let changed = match entry {
         Some(entry) => map.insert(key, entry.clone()).as_ref() != Some(entry),
         None => map.remove(&key).is_some(),
@@ -270,7 +271,7 @@ pub(crate) fn put_back_thread_record(path: &std::path::Path, sotto_id: &str, ent
 pub(crate) fn forget_thread_record(path: &std::path::Path, sotto_id: &str) {
     let Ok(raw) = std::fs::read_to_string(path) else { return };
     let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
-    let keys = StoreKeys::of(path);
+    let Ok(keys) = StoreKeys::read(path) else { return };
     if map.remove(keys.disk(sotto_id)).is_some() {
         let _ = crate::workspace::write_atomic_json(path, &serde_json::Value::Object(map));
     }
@@ -673,6 +674,21 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "t": records["t"] }));
+    }
+
+    #[test]
+    fn a_save_leaves_the_store_alone_while_its_bindings_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-threads.json");
+        // A Node record under Node's own key, bound to Sotto thread "t" in threads.json.
+        let store = json!({ "native-1": { "codexThreadId": "native-1", "cwd": "/w" } }).to_string();
+        std::fs::write(&path, &store).unwrap();
+        std::fs::write(dir.path().join("threads.json"), "{ not json").unwrap();
+        let records = std::collections::HashMap::from([("u".to_string(), json!({ "codexThreadId": "native-2", "cwd": "/w" }))]);
+        assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err());
+        assert!(put_back_thread_record(&path, "t", None).is_err());
+        forget_thread_record(&path, "native-1");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), store, "a save changed a store whose bindings it could not read");
     }
 
     #[test]

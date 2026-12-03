@@ -233,6 +233,27 @@ async fn a_start_whose_profile_or_mode_devin_does_not_confirm_sends_nothing_and_
     }
 }
 
+/// An effort change on a thread with no running process is reported only once its record is saved; one the file can't
+/// take is put back, so the thread keeps the effort it had.
+#[tokio::test]
+async fn an_effort_change_the_host_cannot_save_is_not_reported_saved() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
+    adapter.configure_thread("t".into(), None, None, Some("bypass".into()), None).await.unwrap();
+    assert!(!adapter.thread_procs.lock().await.contains_key("t"), "the thread still has a process");
+    let effort = adapter.shared.records.lock().unwrap()["t"].reasoning_effort.clone();
+
+    let path = fixture.data().join("devin-threads.json");
+    fs::write(&path, "{ not a store").unwrap();
+    let refused = adapter.configure_thread("t".into(), None, None, None, Some("high".into())).await.unwrap_err();
+    assert_eq!(refused, SETTINGS_NOT_SAVED);
+    assert_eq!(adapter.shared.records.lock().unwrap()["t"].reasoning_effort, effort, "the unsaved effort was kept");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{ not a store");
+    let _ = adapter.disconnect().await;
+}
+
 #[tokio::test]
 async fn narrowing_an_idle_thread_takes_effect_before_its_next_turn() {
     let fixture = Fixture::new();
