@@ -21,11 +21,14 @@ afterEach(async () => {
   for (const fixture of fixtures.splice(0).reverse()) await fixture.cleanup()
 })
 
-/** Every file under `root` but the fake's record of what Codex received and Codex's own home, which keep it natively. */
+/**
+ * Every file under `root` but the fake's record of what Codex received and Codex's own home, which keep it natively, and
+ * the fake's lock files, which name only a process and go as it exits.
+ */
 async function sottoFiles(root: string): Promise<string[]> {
   const entries = await readdir(root, { recursive: true, withFileTypes: true })
   return entries.filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name))
-    .filter(path => { const name = relative(root, path).replaceAll('\\', '/'); return name !== 'requests.jsonl' && !name.startsWith('home/') })
+    .filter(path => { const name = relative(root, path).replaceAll('\\', '/'); return name !== 'requests.jsonl' && !name.startsWith('home/') && !name.startsWith('state.lock') })
 }
 
 describe('a Codex secret answer', () => {
