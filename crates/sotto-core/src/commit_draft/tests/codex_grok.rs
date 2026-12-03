@@ -133,6 +133,7 @@ fn codex_drafts_on_the_model_this_host_moved_the_thread_to() {
     fs::write(
         fixture.data().join("script.json"),
         json!({
+            "reply": "Done",
             "models": [
                 {
                     "id": "model-1",
@@ -157,7 +158,7 @@ fn codex_drafts_on_the_model_this_host_moved_the_thread_to() {
     .unwrap();
     fs::write(fixture.data().join("oneshot.json"), json!({ "text": "Fix the parser" }).to_string()).unwrap();
     let adapter = Arc::new(CodexAdapter::new(CodexAdapterConfig::fake(fixture.data(), FAKE_CODEX.into())));
-    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
     runtime.block_on(adapter.connect(events)).unwrap();
     assert_eq!(adapter.status().connection, "connected");
 
@@ -176,6 +177,8 @@ fn codex_drafts_on_the_model_this_host_moved_the_thread_to() {
         owlet_instructions: None,
     };
     runtime.block_on(adapter.send_message(send("m-1", "fixture-model", "low"))).unwrap();
+    // A turn under way keeps its model, so the move comes with the message after it.
+    runtime.block_on(async { while !matches!(heard.recv().await.unwrap(), crate::provider::ProviderEvent::TurnCompleted { .. }) {} });
     runtime.block_on(adapter.send_message(send("m-2", "newer-model", "high"))).unwrap();
 
     commit(&fixture, &drafting(&fixture, &runtime, adapter, false), None);

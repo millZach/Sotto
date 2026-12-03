@@ -15850,19 +15850,26 @@ mod tests {
         coord.shutdown().await;
     }
 
-    /// The mode a Codex session goes on in is the one that may be chosen, and choosing it puts right a thread that shows
-    /// another. That is the narrower of its record's and its thread's, whichever of them it is.
+    /// A started Codex thread takes another mode once Codex confirms it, whatever its record and its thread show, and its next
+    /// turn runs in it. One Codex does not confirm is refused, and the thread goes on showing the mode it had.
     #[tokio::test]
-    async fn a_thread_that_shows_another_mode_than_its_session_runs_in_takes_that_one_alone() {
+    async fn a_started_codex_thread_takes_another_mode_once_codex_confirms_it() {
         let dir = tempdir().unwrap();
         let mut coord = full_access_codex_thread(dir.path()).await;
-        let refusal = json!("Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.");
-        for (mode, effort, error) in [("full-access", "high", Value::Null), ("approval-required", "low", refusal)] {
-            let shell = codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": effort })).await;
-            let thread = &shell["host"]["threads"][0];
-            assert_eq!((&shell["error"], &thread["runtimeMode"], &thread["reasoningEffort"]), (&error, &json!("full-access"), &json!("high")), "{mode}");
-        }
-        for (record, shown) in [("approval-required", "full-access"), ("full-access", "approval-required")] {
+        let choose = async |coord: &CoordinatorHandle, mode: &str| {
+            let shell = codex_command(coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode, "reasoningEffort": "high" })).await;
+            (shell["error"].clone(), shell["host"]["threads"][0]["runtimeMode"].clone())
+        };
+        assert_eq!(choose(&coord, "approval-required").await, (Value::Null, json!("approval-required")));
+        assert_eq!(codex_told(dir.path(), "thread/resume"), json!(["untrusted", "read-only"]));
+        codex_turn(&coord).await;
+        assert_eq!(codex_told(dir.path(), "turn/start"), json!(["untrusted", null]));
+
+        std::fs::write(dir.path().join("script.json"), json!({ "reply": "Done", "threadResumeSettings": { "sandbox": { "type": "dangerFullAccess" } } }).to_string()).unwrap();
+        let unconfirmed = json!("Codex did not confirm this change, so this thread keeps the settings it shows. Its conversation is kept, but a command it left running may have stopped. Choose the settings again to retry.");
+        assert_eq!(choose(&coord, "auto-accept-edits").await, (unconfirmed, json!("approval-required")));
+
+        for record in ["approval-required", "full-access"] {
             coord.shutdown().await;
             let path = dir.path().join("codex-threads.json");
             let mut records: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -15870,16 +15877,11 @@ mod tests {
             std::fs::write(&path, records.to_string()).unwrap();
             coord = codex_host(dir.path());
             codex_command(&coord, true, json!({ "type": "connect", "provider": "codex" })).await;
-            let choose = |mode: &str| codex_command(&coord, true, json!({ "type": "configure-thread", "threadId": CODEX_THREAD, "runtimeMode": mode }));
-            for mode in ["full-access", "auto"] {
-                let refused = choose(mode).await;
-                assert_eq!(refused["error"], "Codex’s permission mode can’t change on this host once a thread has started. Nothing was changed. Start a new thread in the mode you want.", "{mode}");
-                assert_eq!(refused["host"]["threads"][0]["runtimeMode"], shown, "{mode}");
-            }
-            let chosen = choose("approval-required").await;
-            assert_eq!((&chosen["error"], &chosen["host"]["threads"][0]["runtimeMode"]), (&Value::Null, &json!("approval-required")));
+            assert_eq!(choose(&coord, "full-access").await, (Value::Null, json!("full-access")), "{record}");
             codex_turn(&coord).await;
-            assert_eq!(codex_told(dir.path(), "thread/resume"), json!(["untrusted", "read-only"]), "{record}");
+            assert_eq!(codex_told(dir.path(), "thread/resume"), json!(["never", "danger-full-access"]), "{record}");
+            assert_eq!(codex_told(dir.path(), "turn/start"), json!(["never", null]), "{record}");
+            assert_eq!(choose(&coord, "approval-required").await, (Value::Null, json!("approval-required")), "{record}");
         }
         coord.shutdown().await;
     }

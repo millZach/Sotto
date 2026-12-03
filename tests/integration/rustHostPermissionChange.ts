@@ -8,6 +8,7 @@ import { expect } from 'vitest'
 /** What the fake was asked that shows its session took Ask for approval, for each provider whose Rust adapter applies a change. */
 const APPLIED: Readonly<Record<string, RegExp>> = {
   claude: /"method":"resume".*"--permission-mode","default"/u,
+  codex: /"method":"thread\/resume".*"approvalPolicy":"untrusted".*"sandbox":"read-only"/u,
   muse: /"method":"session\/setApprovalMode".*"mode":"promptUnmatched"/u,
   opencode: /"method":"session\.update".*"action":"shell","effect":"ask"/u,
 }
@@ -38,7 +39,7 @@ export async function expectStartedNarrows(thread: PermissionThread): Promise<vo
   }
   expect(error).toMatch(/’s permission mode can’t change on this host once a thread has started\. Nothing was changed\. /u)
   // A new thread is offered only where its first start uses the mode.
-  expect(error).toContain(['codex', 'grok'].includes(thread.provider) ? 'Start a new thread in the mode you want.' : 'A host set to Node follows the modes it offers.')
+  expect(error).toContain(thread.provider === 'grok' ? 'Start a new thread in the mode you want.' : 'A host set to Node follows the modes it offers.')
   expect(await thread.ask('desktop', 'approval-required')).toBe(error)
   await thread.shown('full-access')
   expect(await asked(thread)).toBe(before)

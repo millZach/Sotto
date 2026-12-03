@@ -16,9 +16,10 @@ use uuid::Uuid;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult, MODE_IN_A_NEW_THREAD,
+    SendMessageRequest, SessionMode, ThreadForkRequest, ThreadForkResult,
 };
 use crate::stores::StoredMessage;
+use crate::thread_starts::FORKED_THREAD_SOURCE_MISSING;
 use crate::thread_tools::{ScopedServer, ThreadTools};
 use crate::watcher_host::runtime_mode_rank;
 use crate::workspace::{
@@ -27,6 +28,22 @@ use crate::workspace::{
 };
 
 pub const CODEX_THREADS_FILE: &str = "codex-threads.json";
+
+/// What a send says when Codex did not confirm the settings its turn would run in: Node's `SettingsUnconfirmed`, with what
+/// became of the message.
+const SETTINGS_UNCONFIRMED: &str = "Codex did not confirm this thread’s settings. Nothing was sent. Choose the thread settings again before sending.";
+/// What a send says when its session could not be started or resumed, as Node's `SessionUnavailable` does.
+const SESSION_UNAVAILABLE: &str = "Codex could not start this thread’s session. Nothing was sent. Try again, or reconnect Codex.";
+/// What a send and a settings change say when Codex no longer has the session, in Node's words.
+const SESSION_MISSING: &str = "Codex could not find this thread’s saved session. Create a new thread to continue.";
+/// What a message to a running turn says when the turn runs in another permission mode than it would be sent in.
+const TURN_IN_ANOTHER_MODE: &str = "This turn does not run in the thread’s permission mode, so your message was not sent. Send it again when the turn ends.";
+/// What a settings change says when Codex did not confirm it.
+const CHANGE_UNCONFIRMED: &str = "Codex did not confirm this change, so this thread keeps the settings it shows. Its conversation is kept, but a command it left running may have stopped. Choose the settings again to retry.";
+/// What a change that names no permission mode says where Node left one of the mode unconfirmed.
+const MODE_FIRST: &str = "Codex did not confirm this thread’s permission mode, so nothing was changed. Choose the permission mode first.";
+/// What a settings change says under a turn or an open request, in Node's words.
+const CHANGE_WHILE_BUSY: &str = "Wait for the thread and resolve pending requests before changing settings.";
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapterConfig {
@@ -157,18 +174,60 @@ struct InboundCodexRequest {
 
 type PendingRpcMap = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// What a thread's session is loaded in. Codex takes none of it from a `thread/resume` of a session it has loaded, so one
+/// that differs is loaded again on a new app-server.
+#[derive(Debug, Clone, PartialEq)]
+struct SessionSettings {
+    model: String,
+    effort: String,
+    mode: String,
+    instructions: Option<String>,
+}
+
+const EXITED: &str = "Codex exited before answering.";
+const NOT_RUNNING: &str = "Codex process is not running.";
+
+/// Whether a call's error is that Codex never answered it, rather than Codex's own refusal.
+fn unanswered(err: &str) -> bool {
+    err.starts_with("timeout:") || [EXITED, NOT_RUNNING].contains(&err)
+}
+
+/// Whether an app-server runs, and for a thread's own, the thread it runs.
+struct Life {
+    owner: Option<(Arc<CodexSharedState>, String)>,
+    /// Held while what the app-server says is taken and while its end is handled, so nothing of it is taken after its end,
+    /// and nobody sees it ended, and starts another, while its requests and turn are still the thread's.
+    alive: Mutex<bool>,
+}
+
+impl Life {
+    /// Handles the app-server's end, once.
+    fn end(&self) {
+        let mut alive = self.alive.lock().unwrap();
+        if std::mem::take(&mut *alive) {
+            if let Some((shared, thread_id)) = &self.owner {
+                shared.handle_thread_process_exit(thread_id);
+            }
+        }
+    }
+}
+
 struct RpcProcess {
+    /// What the thread's session was loaded in here, once Codex confirmed its permission mode.
+    session: Mutex<Option<SessionSettings>>,
+    life: Arc<Life>,
+    /// Holds its stdin.
+    writer: tokio::task::AbortHandle,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_outbound: PendingRpcMap,
     next_id: AtomicI64,
-    alive: Arc<std::sync::atomic::AtomicBool>,
     client_revision: std::sync::atomic::AtomicU64,
     child: Mutex<Option<Child>>,
 }
 
 impl RpcProcess {
     fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        *self.life.alive.lock().unwrap()
     }
 
     fn spawn(
@@ -208,7 +267,7 @@ impl RpcProcess {
             .ok_or_else(|| "Codex stdout unavailable.".to_string())?;
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(line) = stdin_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err() {
                     break;
@@ -218,18 +277,18 @@ impl RpcProcess {
                 }
                 let _ = stdin.flush().await;
             }
-        });
+        })
+        .abort_handle();
 
         let server_id = Uuid::new_v4().to_string();
         let pending_outbound: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let life = Arc::new(Life { owner: owner_thread_id.map(|thread_id| (Arc::clone(&shared), thread_id)), alive: Mutex::new(true) });
 
         let reader_pending = Arc::clone(&pending_outbound);
         let reader_server_id = server_id.clone();
         let reader_stdin_tx = stdin_tx.clone();
-        let reader_shared = Arc::clone(&shared);
-        let reader_alive = Arc::clone(&alive);
-        let reader_owner_tid = owner_thread_id;
+        let reader_shared = shared;
+        let reader_life = Arc::clone(&life);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -241,6 +300,11 @@ impl RpcProcess {
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                let alive = reader_life.alive.lock().unwrap();
+                if !*alive {
+                    // It was let go, and another may run its thread by now.
+                    continue;
+                }
                 let has_method = val.get("method").and_then(Value::as_str).is_some();
                 let has_id = val.get("id").is_some();
 
@@ -281,22 +345,21 @@ impl RpcProcess {
                 }
             }
 
-            // Mark process dead, fail pending RPC callers, clear pending requests, and fail any active turn.
-            reader_alive.store(false, Ordering::SeqCst);
+            // Clear its requests and fail its turn before its callers wake, since one may try again on another app-server.
+            reader_life.end();
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
-                let _ = tx.send(Err("Codex exited before answering.".into()));
-            }
-            if let Some(ref tid) = reader_owner_tid {
-                reader_shared.handle_thread_process_exit(tid);
+                let _ = tx.send(Err(EXITED.into()));
             }
         });
 
         Ok(Arc::new(Self {
+            session: Mutex::new(None),
+            life,
+            writer,
             stdin_tx,
             pending_outbound,
             next_id: AtomicI64::new(1),
-            alive,
             client_revision: std::sync::atomic::AtomicU64::new(0),
             child: Mutex::new(Some(child)),
         }))
@@ -315,12 +378,12 @@ impl RpcProcess {
         let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         if self.stdin_tx.send(encoded).is_err() {
             self.pending_outbound.lock().unwrap().remove(&id);
-            return Err("Codex process is not running.".into());
+            return Err(NOT_RUNNING.into());
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("Codex closed before answering.".into()),
+            Ok(Err(_)) => Err(EXITED.into()),
             Err(_) => {
                 // Keep entry absent so late response is silently ignored, or handle timeout.
                 self.pending_outbound.lock().unwrap().remove(&id);
@@ -337,7 +400,7 @@ impl RpcProcess {
         let encoded = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
         self.stdin_tx
             .send(encoded)
-            .map_err(|_| "Codex process is not running.".to_string())
+            .map_err(|_| NOT_RUNNING.to_string())
     }
 
     async fn initialize(&self, timeout_ms: u64) -> Result<Value, String> {
@@ -359,6 +422,9 @@ impl RpcProcess {
     }
 
     async fn shutdown(&self) {
+        self.life.end();
+        // A launcher, as npm's `codex` is, is all the kill below ends. Codex itself goes once its input closes.
+        self.writer.abort();
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
             let _ = c.kill().await;
@@ -579,6 +645,22 @@ impl CodexSharedState {
         let snapshot = self.records.lock().unwrap();
         let path = self.data_directory.join(CODEX_THREADS_FILE);
         crate::providers::save_thread_records(&path, &*snapshot, crate::providers::parse_serde_record::<CodexThreadRecord>, crate::providers::encode_serde_record);
+    }
+
+    /// Saves a change of settings Codex confirmed here, which replaces the whole of one Node left unconfirmed, as Node's
+    /// `configure-thread` has it.
+    fn settle(&self, thread_id: &str, settings: &SessionSettings) {
+        let mut records = self.records.lock().unwrap();
+        let Some(record) = records.get_mut(thread_id) else { return };
+        let before = (record.model_id.clone(), record.reasoning_effort.clone(), record.runtime_mode.clone(), record.extra.contains_key(PENDING_SETTINGS));
+        record.model_id = Some(settings.model.clone());
+        record.reasoning_effort = Some(settings.effort.clone());
+        record.runtime_mode = Some(settings.mode.clone());
+        record.extra.remove(PENDING_SETTINGS);
+        if before != (record.model_id.clone(), record.reasoning_effort.clone(), record.runtime_mode.clone(), false) {
+            drop(records);
+            self.save_records();
+        }
     }
 
     fn resolve_sotto_thread(&self, native_thread_id: &str) -> Option<String> {
@@ -1032,7 +1114,8 @@ impl CodexAdapter {
     /// Lets this thread's own app-server go, as Node's `stopSession` does when a new thread's setup fails (#1133), rather
     /// than leave it for the reaper.
     async fn stop_thread_process(&self, sotto_thread_id: &str) {
-        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id);
+        // Ended before another can take its place.
+        let stopped = self.thread_procs.lock().await.remove(sotto_thread_id).inspect(|proc| proc.life.end());
         if let Some(proc) = stopped {
             proc.shutdown().await;
         }
@@ -1069,6 +1152,7 @@ impl CodexAdapter {
                 .collect();
             for tid in outdated_ids {
                 if let Some(proc) = procs.remove(&tid) {
+                    proc.life.end();
                     to_stop.push(proc);
                 }
             }
@@ -1099,8 +1183,67 @@ impl CodexAdapter {
             Some(sotto_thread_id.to_string()),
         )?;
         proc.client_revision.store(current_rev, Ordering::SeqCst);
-        proc.initialize(self.config.request_timeout_ms).await?;
+        if proc.initialize(self.config.request_timeout_ms).await.is_err() {
+            proc.shutdown().await;
+            return Err(SESSION_UNAVAILABLE.into());
+        }
         procs.insert(sotto_thread_id.to_string(), Arc::clone(&proc));
+        Ok(proc)
+    }
+
+    /// The model of a thread that names none.
+    /// The default effort of a model in the catalog.
+    fn default_effort(&self, model: &str) -> Option<String> {
+        let model = raw_codex_model(model);
+        self.shared.models.lock().unwrap().iter().find(|known| raw_codex_model(&known.id) == model).and_then(|known| known.default_reasoning_effort.clone())
+    }
+
+    fn first_model(&self) -> String {
+        self.shared.models.lock().unwrap().first().map_or_else(|| "fixture-model".to_string(), |model| raw_codex_model(&model.id))
+    }
+
+    /// Loads an idle thread's session in these settings on an app-server that does not have it loaded, and answers that
+    /// app-server once Codex's reply confirms the permission mode. Otherwise the app-server goes, so nothing runs in what it
+    /// has, and the thread's record stays as it was.
+    async fn resume_session(&self, thread_id: &str, record: &CodexThreadRecord, cwd: &str, settings: SessionSettings, confirms: &(dyn Fn(&Value) -> bool + Sync)) -> Result<Arc<RpcProcess>, String> {
+        let mut proc = self.ensure_thread_process(thread_id).await?;
+        if proc.session.lock().unwrap().is_some() {
+            self.stop_thread_process(thread_id).await;
+            proc = self.ensure_thread_process(thread_id).await?;
+        }
+        // One server that cannot answer keeps the app-server, as Node's `resume` keeps it for anything but Codex's own refusal.
+        let scoped = self.scoped_servers(thread_id, Some(record)).await?;
+        let params = build_codex_thread_resume_params(
+            &self.shared.data_directory,
+            cwd,
+            &record.codex_thread_id,
+            &settings.model,
+            &settings.mode,
+            &settings.effort,
+            settings.instructions.as_deref(),
+            &scoped,
+        );
+        let refusal = match proc.call("thread/resume", params, self.config.request_timeout_ms).await {
+            Ok(reply) if confirms_mode(&reply, &settings.mode) && confirms(&reply) => None,
+            Ok(_) => Some(SETTINGS_UNCONFIRMED),
+            Err(err) if err.starts_with("no rollout found for thread id ") => Some(SESSION_MISSING),
+            Err(err) if err.starts_with("invalid paginated history lineage for ") => Some(FORKED_THREAD_SOURCE_MISSING),
+            Err(_) => Some(SESSION_UNAVAILABLE),
+        };
+        if let Some(words) = refusal {
+            self.stop_thread_process(thread_id).await;
+            return Err(words.into());
+        }
+        if let Some(stored) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+            stored.model_id = Some(settings.model.clone());
+            stored.reasoning_effort = Some(settings.effort.clone());
+            // A send may run narrower than the record. Written beside a change Node left, that would read as a hold nobody made.
+            if !stored.extra.contains_key(PENDING_SETTINGS) {
+                stored.runtime_mode = Some(settings.mode.clone());
+            }
+        }
+        self.shared.save_records();
+        *proc.session.lock().unwrap() = Some(settings);
         Ok(proc)
     }
 }
@@ -1439,8 +1582,8 @@ impl ProviderAdapter for CodexAdapter {
             if let Some(proc) = self.control_proc.lock().await.take() {
                 proc.shutdown().await;
             }
-            let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
-            for (_, proc) in procs {
+            let procs: Vec<_> = self.thread_procs.lock().await.drain().map(|(_, proc)| proc).inspect(|proc| proc.life.end()).collect();
+            for proc in procs {
                 proc.shutdown().await;
             }
             let mut status = self.shared.status.lock().unwrap().clone();
@@ -1458,14 +1601,72 @@ impl ProviderAdapter for CodexAdapter {
         })
     }
 
-    fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
-        let records = self.shared.records.lock().unwrap();
-        match records.get(thread_id) {
-            Some(record) => SessionMode::Keeps { runs_in: Some(resumed_mode(record, saved)), instead: MODE_IN_A_NEW_THREAD },
-            // A thread that started and whose record is gone gets a new session at its next send, in the thread's mode.
-            None if started => SessionMode::Follows,
-            None => SessionMode::NoSession,
-        }
+    /// `configure_thread` loads the session in the chosen mode. A thread that started and whose record is gone gets a new
+    /// session at its next send, in the thread's mode.
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+        if started || self.shared.records.lock().unwrap().contains_key(thread_id) { SessionMode::Follows } else { SessionMode::NoSession }
+    }
+
+    /// Node asks `thread/settings/update` and waits for the notification that confirms it. Here the idle thread's session is
+    /// loaded again in the whole chosen policy, and its reply confirms it, so no change is ever left unconfirmed: one that
+    /// fails leaves no session loaded, and the next send loads it in the mode the thread still shows.
+    fn configure_thread(
+        &self,
+        thread_id: String,
+        model_id: Option<String>,
+        runtime_mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            // A thread with no session yet starts its first one as the coordinator then has it.
+            let Some(record) = self.shared.records.lock().unwrap().get(&thread_id).cloned() else {
+                return Ok(());
+            };
+            if record.extra.get("councilJudge") == Some(&Value::Bool(true)) {
+                return Err("Climb judge settings cannot be changed.".into());
+            }
+            let pending = record.extra.contains_key(PENDING_SETTINGS);
+            if runtime_mode.is_none() {
+                // A model or an effort alone goes with the next send. A change Node left that holds nothing stays as it is, for
+                // Node to compare with what Codex reports: loading it here at once could race a send that took the old one.
+                if !settings_held(&record) {
+                    return Ok(());
+                }
+                // It ends a hold only from Ask for approval, where that drops a widening: a client that may not approve can send
+                // it, and choosing the mode the thread shows sends nothing. A held thread sends nothing meanwhile.
+                if record.runtime_mode.as_deref() != Some("approval-required") {
+                    return Err(MODE_FIRST.into());
+                }
+            }
+            if self.thread_is_busy(&thread_id) {
+                return Err(CHANGE_WHILE_BUSY.into());
+            }
+            let loaded = self.thread_procs.lock().await.get(&thread_id).and_then(|proc| proc.session.lock().unwrap().clone());
+            // A new model with no effort named takes that model's default, as the coordinator then shows it (Node's
+            // `effortAfterChange`).
+            let chosen_effort = reasoning_effort.or_else(|| model_id.as_deref().and_then(|chosen| self.default_effort(chosen)));
+            let settings = SessionSettings {
+                model: model_id.as_deref().map(raw_codex_model).or_else(|| record.model_id.clone()).unwrap_or_else(|| self.first_model()),
+                effort: chosen_effort.clone().or_else(|| record.reasoning_effort.clone()).unwrap_or_else(|| DEFAULT_EFFORT.into()),
+                // One that names no mode loads the session as a send does, never wider than what a send loaded, or Ask for
+                // approval where none did: a client that may not approve can send it, and the record's mode may be wider than
+                // the thread shows while a change Node left is pending.
+                mode: runtime_mode.unwrap_or_else(|| resumed_mode(&record, loaded.as_ref().map(|loaded| loaded.mode.as_str()))),
+                // An owlet's, where this host has loaded it; a send that brings others loads the session again in those.
+                instructions: loaded.as_ref().and_then(|loaded| loaded.instructions.clone()),
+            };
+            // Codex's reply confirms the model too, and an effort the change chose, as Node's settings check has it. A send's
+            // reply confirms only the mode, so one Node left is not replaced on what a send loaded.
+            let (model, effort) = (settings.model.clone(), chosen_effort);
+            let confirms = move |reply: &Value| reply["model"] == model && effort.as_ref().is_none_or(|effort| reply["reasoningEffort"] == *effort);
+            if pending || loaded.as_ref() != Some(&settings) {
+                self.resume_session(&thread_id, &record, &record.cwd, settings.clone(), &confirms).await.map_err(|words| {
+                    if [SESSION_MISSING, FORKED_THREAD_SOURCE_MISSING].contains(&words.as_str()) { words } else { CHANGE_UNCONFIRMED.into() }
+                })?;
+            }
+            self.shared.settle(&thread_id, &settings);
+            Ok(())
+        })
     }
 
     fn create_thread(
@@ -1483,23 +1684,9 @@ impl ProviderAdapter for CodexAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             let started = Instant::now();
-            let proc = self.ensure_thread_process(&req.thread_id).await?;
-            let raw_model = req
-                .model_id
-                .as_deref()
-                .map(raw_codex_model)
-                .or_else(|| {
-                    self.shared
-                        .models
-                        .lock()
-                        .unwrap()
-                        .first()
-                        .map(|m| raw_codex_model(&m.id))
-                })
-                .unwrap_or_else(|| "fixture-model".to_string());
-            let effort = req.reasoning_effort.clone().unwrap_or_else(|| "low".into());
+            let raw_model = req.model_id.as_deref().map(raw_codex_model).unwrap_or_else(|| self.first_model());
+            let effort = req.reasoning_effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.into());
 
-            // Start or resume the native Codex thread on this thread's app-server.
             let existing_record = self
                 .shared
                 .records
@@ -1514,21 +1701,24 @@ impl ProviderAdapter for CodexAdapter {
                     self.stop_thread_process(&req.thread_id).await;
                     return Err("A stopped Climb judge cannot resume. Start a fresh assessment.".into());
                 }
+                Some(record) if settings_held(record) => return Err(SETTINGS_UNCONFIRMED.into()),
                 Some(record) => resumed_mode(record, req.runtime_mode.as_deref()),
             };
-            let scoped = match self.scoped_servers(&req.thread_id, existing_record.as_ref()).await {
-                Ok(scoped) => scoped,
-                Err(err) => {
-                    // A start whose setup fails lets the app-server it started go at once, as Node's `newThreadSetup`
-                    // does; a resume keeps it, as Node's `resume` keeps it for anything but Codex's own refusal.
-                    if existing_record.is_none() {
-                        self.stop_thread_process(&req.thread_id).await;
-                    }
-                    return Err(err);
-                }
-            };
+            let settings = SessionSettings { model: raw_model.clone(), effort: effort.clone(), mode: mode.clone(), instructions: req.owlet_instructions.clone() };
+
+            // Start the native Codex thread on this thread's app-server, or resume it there if it is not loaded in these settings.
+            let mut proc = self.ensure_thread_process(&req.thread_id).await?;
+            let begins = existing_record.is_none();
             let codex_thread_id = match existing_record {
                 None => {
+                    let scoped = match self.scoped_servers(&req.thread_id, None).await {
+                        Ok(scoped) => scoped,
+                        Err(err) => {
+                            // A start whose setup fails lets the app-server it started go at once, as Node's `newThreadSetup` does.
+                            self.stop_thread_process(&req.thread_id).await;
+                            return Err(err);
+                        }
+                    };
                     let params = build_codex_thread_start_params(
                         &self.shared.data_directory,
                         &req.cwd,
@@ -1538,15 +1728,19 @@ impl ProviderAdapter for CodexAdapter {
                         req.owlet_instructions.as_deref(),
                         &scoped,
                     );
-                    let result = proc
-                        .call("thread/start", params, self.config.request_timeout_ms)
-                        .await?;
-                    let native_id = result
-                        .get("thread")
-                        .and_then(|t| t.get("id"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "Codex thread/start returned no thread ID.".to_string())?
-                        .to_string();
+                    let answer = proc.call("thread/start", params, self.config.request_timeout_ms).await;
+                    let native_id = match &answer {
+                        Ok(reply) => confirmed_thread(reply, &settings.mode, &settings.model, req.reasoning_effort.as_deref()).ok_or(SETTINGS_UNCONFIRMED),
+                        Err(_) => Err(SESSION_UNAVAILABLE),
+                    };
+                    let native_id = match native_id {
+                        Ok(native_id) => native_id,
+                        Err(words) => {
+                            // Codex may have made a thread in other settings. Nothing names it, and it goes with its app-server.
+                            self.stop_thread_process(&req.thread_id).await;
+                            return Err(words.into());
+                        }
+                    };
                     // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
                     let fields = crate::providers::node_record_fields(
                         &self.shared.data_directory.join(CODEX_THREADS_FILE),
@@ -1572,43 +1766,19 @@ impl ProviderAdapter for CodexAdapter {
                         .unwrap()
                         .insert(native_id.clone(), req.thread_id.clone());
                     self.shared.save_records();
+                    *proc.session.lock().unwrap() = Some(settings);
                     native_id
                 }
                 Some(rec) => {
-                    // Ensure loaded in this thread process (idempotent in Codex when already loaded).
-                    let effective_cwd = if req.cwd.is_empty() { rec.cwd.as_str() } else { req.cwd.as_str() };
-                    let params = build_codex_thread_resume_params(
-                        &self.shared.data_directory,
-                        effective_cwd,
-                        &rec.codex_thread_id,
-                        &raw_model,
-                        &mode,
-                        &effort,
-                        req.owlet_instructions.as_deref(),
-                        &scoped,
-                    );
-                    if proc
-                        .call("thread/resume", params, self.config.request_timeout_ms)
-                        .await
-                        .is_ok()
-                    {
-                        let mut changed = false;
-                        if let Some(stored) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
-                            if stored.model_id.as_deref() != Some(raw_model.as_str()) {
-                                stored.model_id = Some(raw_model);
-                                changed = true;
-                            }
-                            if stored.reasoning_effort.as_deref() != Some(effort.as_str()) {
-                                stored.reasoning_effort = Some(effort);
-                                changed = true;
-                            }
-                            if stored.runtime_mode.as_ref() != Some(&mode) {
-                                stored.runtime_mode = Some(mode.clone());
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            self.shared.save_records();
+                    let loaded = proc.session.lock().unwrap().clone();
+                    let busy = self.thread_is_busy(&req.thread_id);
+                    match loaded {
+                        // A running turn keeps the model and effort it has; its mode is the one a message may not go past.
+                        Some(loaded) if loaded == settings || (busy && loaded.mode == settings.mode) => {}
+                        Some(_) if busy => return Err(TURN_IN_ANOTHER_MODE.into()),
+                        _ => {
+                            let effective_cwd = if req.cwd.is_empty() { rec.cwd.as_str() } else { req.cwd.as_str() };
+                            proc = self.resume_session(&req.thread_id, &rec, effective_cwd, settings, &|_| true).await?;
                         }
                     }
                     rec.codex_thread_id
@@ -1698,7 +1868,14 @@ impl ProviderAdapter for CodexAdapter {
                     status: "uncertain".into(),
                     provider_latency_ms: latency,
                 }),
-                Err(err) => Err(err),
+                Err(err) => {
+                    // Codex saves a session at its first message, so one it made and then refused a message in cannot be
+                    // loaded again. It is forgotten, and the next send starts another. An app-server that is gone refused nothing.
+                    if begins && proc.is_alive() {
+                        self.forget_thread(&req.thread_id);
+                    }
+                    Err(err)
+                }
             }
         })
     }
@@ -2055,7 +2232,7 @@ impl ProviderAdapter for CodexAdapter {
             let proc = self.ensure_thread_process(&req.thread_id).await?;
             // The fork's own choice, never its source's, which is what the client was allowed and what the fork shows.
             let mode = req.runtime_mode.unwrap_or_else(|| DEFAULT_RUNTIME_MODE.into());
-            let effort = req.reasoning_effort.clone().unwrap_or_else(|| "low".into());
+            let effort = req.reasoning_effort.clone().unwrap_or_else(|| DEFAULT_EFFORT.into());
 
             let mut params = Map::new();
             params.insert("threadId".into(), json!(native_source));
@@ -2081,55 +2258,40 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("ephemeral".into(), json!(false));
             params.insert("excludeTurns".into(), json!(true));
 
-            let response = match proc.call("thread/fork", Value::Object(params), self.config.request_timeout_ms).await {
-                Ok(v) => v,
-                Err(err) if err.starts_with("timeout:") => {
-                    if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                        old.shutdown().await;
-                    }
+            let answer = proc.call("thread/fork", Value::Object(params), self.config.request_timeout_ms).await;
+            let confirmed = answer.as_ref().ok().and_then(|reply| confirmed_thread(reply, &mode, &raw_model, req.reasoning_effort.as_deref()));
+            let Some(native_id) = confirmed else {
+                // Only Codex's own refusal says it made no copy. The coordinator says it may have kept any other.
+                let refusal = answer.err().filter(|err| !unanswered(err));
+                self.stop_thread_process(&req.thread_id).await;
+                let Some(refusal) = refusal else {
                     return Ok(ThreadForkResult {
                         accepted: false,
                         history_messages: Vec::new(),
                         history_error: None,
                     });
+                };
+                let lower = refusal.to_lowercase();
+                if lower.contains("archived") {
+                    return Err(crate::thread_starts::AGENT_FORK_ARCHIVED.into());
                 }
-                Err(err) => {
-                    if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                        old.shutdown().await;
-                    }
-                    let lower = err.to_lowercase();
-                    if lower.contains("archived") {
-                        return Err(crate::thread_starts::AGENT_FORK_ARCHIVED.into());
-                    }
-                    if lower.contains("lineage") || lower.contains("forked from") {
-                        return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
-                    }
-                    if req.agent_id.is_some()
-                        && (lower.contains("no rollout found for thread id")
-                            || lower.contains("not found")
-                            || lower.contains("missing"))
-                    {
-                        return Err(crate::thread_starts::AGENT_FORK_GONE.into());
-                    }
-                    if lower.contains("turn") && (lower.contains("not found") || lower.contains("unknown")) {
-                        return Err("Codex doesn’t have that turn in this thread any more, so nothing was made. Refresh the thread and try again.".into());
-                    }
-                    return Err("Codex could not copy this conversation, so nothing was made. Try again.".into());
+                if lower.contains("lineage") || lower.contains("forked from") {
+                    return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
                 }
-            };
-
-            let Some(native_id) = response
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-            else {
-                if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                    old.shutdown().await;
+                if req.agent_id.is_some()
+                    && (lower.contains("no rollout found for thread id")
+                        || lower.contains("not found")
+                        || lower.contains("missing"))
+                {
+                    return Err(crate::thread_starts::AGENT_FORK_GONE.into());
+                }
+                if lower.contains("turn") && (lower.contains("not found") || lower.contains("unknown")) {
+                    return Err("Codex doesn’t have that turn in this thread any more, so nothing was made. Refresh the thread and try again.".into());
                 }
                 return Err("Codex could not copy this conversation, so nothing was made. Try again.".into());
             };
 
+            *proc.session.lock().unwrap() = Some(SessionSettings { model: raw_model.clone(), effort: effort.clone(), mode: mode.clone(), instructions: None });
             let fields = crate::providers::node_record_fields(
                 &self.shared.data_directory.join(CODEX_THREADS_FILE),
                 &req.thread_id,
@@ -2467,6 +2629,10 @@ fn raw_codex_model(model_id: &str) -> String {
 /// The mode of a new thread that names none. Node's is Allow edits, which its thread then shows; this host's shows none, so it
 /// is given the narrowest.
 const DEFAULT_RUNTIME_MODE: &str = "approval-required";
+/// The reasoning effort of a thread that names none.
+const DEFAULT_EFFORT: &str = "low";
+/// Node's field for a settings change Codex has not confirmed.
+const PENDING_SETTINGS: &str = "pendingSettings";
 
 /// What Codex is told of a permission mode, as Node's `runtimePolicy` tells it.
 fn runtime_policy(mode: &str) -> [(&'static str, &'static str); 3] {
@@ -2489,6 +2655,31 @@ fn resumed_mode(record: &CodexThreadRecord, chosen: Option<&str>) -> String {
     let kept = record.runtime_mode.as_deref().unwrap_or(DEFAULT_RUNTIME_MODE);
     let chosen = chosen.unwrap_or(DEFAULT_RUNTIME_MODE);
     if runtime_mode_rank(chosen) < runtime_mode_rank(kept) { chosen } else { kept }.to_string()
+}
+
+/// Whether a settings change Node left unconfirmed holds the thread, as Node's `settingsHold` has it: only one that sets another
+/// permission mode than the confirmed one does. A record that names no mode is Node's, for Allow edits.
+fn settings_held(record: &CodexThreadRecord) -> bool {
+    let confirmed = record.runtime_mode.as_deref().unwrap_or("auto-accept-edits");
+    record.extra.get(PENDING_SETTINGS).is_some_and(|pending| pending.get("runtimeMode").and_then(Value::as_str) != Some(confirmed))
+}
+
+/// Whether Codex's answer to a start, resume or fork names this mode's whole policy as the one the session has, checked as
+/// Node's `thread/start` checks it.
+fn confirms_mode(reply: &Value, mode: &str) -> bool {
+    let [approval, reviewer, sandbox] = runtime_policy(mode).map(|(_, value)| value);
+    let sandbox = match sandbox {
+        "read-only" => "readOnly",
+        "workspace-write" => "workspaceWrite",
+        _ => "dangerFullAccess",
+    };
+    reply["approvalPolicy"] == approval && reply["approvalsReviewer"] == reviewer && reply["sandbox"]["type"] == sandbox
+}
+
+/// The native ID of the thread a start or fork made, where Codex confirms the mode, the model and any effort it was asked for.
+fn confirmed_thread(reply: &Value, mode: &str, model: &str, effort: Option<&str>) -> Option<String> {
+    let confirmed = confirms_mode(reply, mode) && reply["model"] == model && effort.is_none_or(|effort| reply["reasoningEffort"] == effort);
+    reply["thread"]["id"].as_str().filter(|_| confirmed).map(ToString::to_string)
 }
 
 fn codex_activity_id(native_thread_id: &str, key: &str) -> String {
@@ -3168,8 +3359,540 @@ mod tests {
         let before = std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count();
         adapter.shared.records.lock().unwrap().get_mut("none").unwrap().extra.insert("councilJudge".into(), Value::Bool(true));
         assert_eq!(send("none", None).await.unwrap_err(), "A stopped Climb judge cannot resume. Start a fresh assessment.");
+        assert_eq!(adapter.configure_thread("none".into(), None, Some("full-access".into()), None).await.unwrap_err(), "Climb judge settings cannot be changed.");
         assert_eq!(std::fs::read_to_string(data.path().join("requests.jsonl")).unwrap().matches("thread/resume").count(), before);
         adapter.disconnect().await.unwrap();
+    }
+
+    /// A connected adapter on the fake Codex, with one thread `t`.
+    struct OnFake {
+        data: tempfile::TempDir,
+        adapter: CodexAdapter,
+        events: mpsc::UnboundedReceiver<ProviderEvent>,
+    }
+
+    impl OnFake {
+        async fn new(script: Value) -> Self {
+            Self::launched_by(script, |_| {}).await
+        }
+
+        async fn launched_by(script: Value, launcher: impl FnOnce(&mut CodexAdapterConfig)) -> Self {
+            const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs");
+            let data = tempfile::tempdir().unwrap();
+            let mut config = CodexAdapterConfig::fake(data.path().to_path_buf(), FAKE_CODEX.into());
+            launcher(&mut config);
+            let adapter = CodexAdapter::new(config);
+            let (tx, events) = mpsc::unbounded_channel();
+            let fake = Self { data, adapter, events };
+            fake.script(script);
+            fake.adapter.connect(tx).await.unwrap();
+            fake
+        }
+
+        fn script(&self, script: Value) {
+            std::fs::write(self.data.path().join("script.json"), script.to_string()).unwrap();
+        }
+
+        async fn send(&self, mode: &str) -> Result<SendMessageAck, String> {
+            self.send_as(mode, None).await
+        }
+
+        async fn send_as(&self, mode: &str, owlet_instructions: Option<&str>) -> Result<SendMessageAck, String> {
+            let request = SendMessageRequest {
+                thread_id: "t".into(),
+                record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+                message_id: Uuid::new_v4().to_string(),
+                cwd: self.data.path().to_string_lossy().into_owned(),
+                model_id: Some("fixture-model".into()),
+                reasoning_effort: Some("low".into()),
+                runtime_mode: Some(mode.into()),
+                text: "Hello".into(),
+                command_id: Uuid::new_v4().to_string(),
+                draft_id: Uuid::new_v4().to_string(),
+                attachments: Vec::new(),
+                owlet_instructions: owlet_instructions.map(str::to_string),
+            };
+            self.adapter.send_message(request).await
+        }
+
+        /// A message the scripted reply answers, to the end of its turn.
+        async fn turn(&mut self, mode: &str) {
+            self.send(mode).await.unwrap();
+            self.turn_over().await;
+        }
+
+        async fn turn_over(&mut self) {
+            while !matches!(self.events.recv().await.unwrap(), ProviderEvent::TurnCompleted { .. }) {}
+        }
+
+        async fn choose(&self, mode: &str) -> Result<(), String> {
+            self.configure(None, Some(mode), None).await
+        }
+
+        /// Puts the thread's record as Node leaves one of a change Codex did not confirm, on a host that has just started.
+        async fn left_by_node(&self, confirmed: Option<&str>, pending: Value) {
+            self.adapter.stop_thread_process("t").await;
+            let mut records = self.adapter.shared.records.lock().unwrap();
+            let record = records.get_mut("t").unwrap();
+            record.runtime_mode = confirmed.map(str::to_string);
+            record.extra.insert(PENDING_SETTINGS.into(), pending);
+        }
+
+        async fn configure(&self, model: Option<&str>, mode: Option<&str>, effort: Option<&str>) -> Result<(), String> {
+            let [model, mode, effort] = [model, mode, effort].map(|choice| choice.map(str::to_string));
+            self.adapter.configure_thread("t".into(), model, mode, effort).await
+        }
+
+        /// The thread's app-server, once it owes an answer to more than its own start.
+        async fn waiting_on_codex(&self) -> Arc<RpcProcess> {
+            loop {
+                let proc = self.adapter.thread_procs.try_lock().ok().and_then(|procs| procs.get("t").cloned());
+                if let Some(proc) = proc.filter(|proc| !proc.pending_outbound.lock().unwrap().is_empty()) {
+                    return proc;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// Each request of these methods in order, with the policy it names.
+        fn asked(&self, methods: &[&str]) -> Vec<Value> {
+            let requests = std::fs::read_to_string(self.data.path().join("requests.jsonl")).unwrap();
+            let requests = requests.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+            requests
+                .filter(|request| methods.iter().any(|method| request["method"] == *method))
+                .map(|request| json!([request["method"], request["params"]["approvalPolicy"], request["params"]["approvalsReviewer"], request["params"]["sandbox"]]))
+                .collect()
+        }
+
+        /// The policy the fake's own session has, which no resume of a loaded session changes.
+        fn session(&self) -> Value {
+            let state: Value = serde_json::from_str(&std::fs::read_to_string(self.data.path().join("state.json")).unwrap()).unwrap();
+            let native = self.record().unwrap().codex_thread_id;
+            let thread = &state["threads"][native];
+            json!([thread["approvalPolicy"], thread["approvalsReviewer"], thread["sandbox"]])
+        }
+
+        fn record(&self) -> Option<CodexThreadRecord> {
+            self.adapter.shared.records.lock().unwrap().get("t").cloned()
+        }
+
+        fn saved(&self) -> Value {
+            serde_json::from_str::<Value>(&std::fs::read_to_string(self.data.path().join(CODEX_THREADS_FILE)).unwrap()).unwrap()["t"].clone()
+        }
+
+        async fn has_app_server(&self) -> bool {
+            self.adapter.thread_procs.lock().await.contains_key("t")
+        }
+    }
+
+    const THREAD_CALLS: [&str; 4] = ["thread/start", "thread/resume", "turn/start", "turn/steer"];
+    /// Replies that name another policy than Ask for approval's or Allow edits', one field at a time.
+    fn other_settings() -> Vec<Value> {
+        vec![
+            json!({ "sandbox": { "type": "dangerFullAccess" } }),
+            json!({ "approvalPolicy": "never" }),
+            json!({ "approvalPolicy": { "granular": {} } }),
+            json!({ "approvalsReviewer": "auto_review" }),
+            json!({ "sandbox": null }),
+        ]
+    }
+
+    /// A Full access thread whose app-server is running is put into another mode before its next turn: Codex is asked for the
+    /// whole policy on an app-server that does not have the session loaded, since one that has takes none of it. The next
+    /// turn runs on that app-server and asks for nothing again.
+    #[tokio::test]
+    async fn a_running_threads_session_is_loaded_again_in_the_mode_chosen_for_it() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("full-access").await;
+        assert_eq!(fake.session(), json!(["never", "user", "danger-full-access"]));
+        for (mode, [approval, reviewer, sandbox]) in [
+            ("approval-required", ["untrusted", "user", "read-only"]),
+            ("full-access", ["never", "user", "danger-full-access"]),
+            ("auto", ["on-request", "auto_review", "workspace-write"]),
+            ("auto-accept-edits", ["on-request", "user", "workspace-write"]),
+        ] {
+            let before = fake.asked(&THREAD_CALLS).len();
+            fake.choose(mode).await.unwrap();
+            assert_eq!(fake.asked(&THREAD_CALLS)[before..], [json!(["thread/resume", approval, reviewer, sandbox])], "{mode}");
+            assert_eq!((fake.session(), &fake.saved()["runtimeMode"]), (json!([approval, reviewer, sandbox]), &json!(mode)));
+            fake.turn(mode).await;
+            assert_eq!(fake.asked(&THREAD_CALLS)[before + 1..], [json!(["turn/start", approval, reviewer, null])], "{mode}");
+            assert_eq!(fake.session(), json!([approval, reviewer, sandbox]));
+        }
+
+        // The mode the session is loaded in already asks for nothing.
+        let before = fake.asked(&THREAD_CALLS).len();
+        fake.choose("auto-accept-edits").await.unwrap();
+        assert_eq!(fake.asked(&THREAD_CALLS).len(), before);
+
+        // An owlet's instructions come only with its messages, so one that brings them loads the session again with them.
+        fake.send_as("auto-accept-edits", Some("You are Probe.")).await.unwrap();
+        let requests = std::fs::read_to_string(fake.data.path().join("requests.jsonl")).unwrap();
+        let resumed = requests.lines().rev().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|request| request["method"] == "thread/resume").unwrap();
+        assert_eq!(resumed["params"]["developerInstructions"], "You are Probe.");
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// The app-server that had the session goes with a change of mode where a launcher started it, as npm's `codex` does. What
+    /// its output still holds, here until `hold` goes, and its end add nothing to the turn the next app-server runs, and end
+    /// nothing of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_app_server_a_launcher_started_goes_with_a_change_of_mode() {
+        let mut fake = OnFake::launched_by(json!({ "reply": "Done" }), |config| {
+            std::fs::write(config.data_directory.join("hold"), "").unwrap();
+            let node = std::mem::replace(&mut config.executable, "sh".into());
+            let launcher = format!("(while [ -e \"$1/hold\" ]; do sleep 0.01; done; cat \"$1/late-$$\") & {node} \"$0\" \"$@\"; exit");
+            config.prefix_args.splice(0..0, ["-c".to_string(), launcher]);
+        })
+        .await;
+        fake.turn("full-access").await;
+        // A request it still owes an answer fails when its output ends.
+        let (owed, ended) = oneshot::channel();
+        let launcher = {
+            let procs = fake.adapter.thread_procs.lock().await;
+            procs["t"].pending_outbound.lock().unwrap().insert(-1, owed);
+            let child = procs["t"].child.lock().unwrap();
+            child.as_ref().unwrap().id().unwrap()
+        };
+        fake.choose("approval-required").await.unwrap();
+        fake.script(json!({}));
+        fake.send("approval-required").await.unwrap();
+        let thread = fake.record().unwrap().codex_thread_id;
+        let turn = fake.adapter.shared.active_turns.lock().unwrap()["t"].clone();
+        let late = [
+            json!({ "id": 1, "method": "item/commandExecution/requestApproval", "params": { "threadId": thread, "turnId": turn, "itemId": "1", "command": "ls" } }),
+            json!({ "method": "turn/completed", "params": { "threadId": thread, "turn": { "id": turn, "status": "completed" } } }),
+        ];
+        std::fs::write(fake.data.path().join(format!("late-{launcher}")), late.map(|line| format!("{line}\n")).concat()).unwrap();
+        std::fs::remove_file(fake.data.path().join("hold")).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(30), ended).await.expect("the old app-server still runs").unwrap().is_err());
+        assert_eq!(fake.adapter.shared.active_turns.lock().unwrap().get("t"), Some(&turn));
+        assert!(fake.adapter.shared.pending_requests.lock().unwrap().is_empty());
+        fake.adapter.disconnect().await.unwrap();
+        assert!(!fake.adapter.thread_is_busy("t"));
+    }
+
+    /// A launcher's app-server that will not start goes too, rather than one more at each try.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_app_server_a_launcher_started_goes_where_it_would_not_start() {
+        let fake = OnFake::launched_by(json!({}), |config| {
+            let node = std::mem::replace(&mut config.executable, "sh".into());
+            let launcher = format!("exec 3<&0; ({node} \"$0\" \"$@\" <&3; [ -p \"$1/gone\" ] && echo > \"$1/gone\") & wait");
+            config.prefix_args.splice(0..0, ["-c".to_string(), launcher]);
+        })
+        .await;
+        let gone = fake.data.path().join("gone");
+        assert!(std::process::Command::new("mkfifo").arg(&gone).status().unwrap().success());
+        let (told, heard) = oneshot::channel();
+        let pipe = gone.clone();
+        std::thread::spawn(move || told.send(std::fs::read(pipe)));
+        fake.script(json!({ "reject": "initialize" }));
+        assert_eq!(fake.send("approval-required").await.unwrap_err(), SESSION_UNAVAILABLE);
+        tokio::time::timeout(Duration::from_secs(30), heard).await.expect("the app-server still runs").unwrap().unwrap();
+        std::fs::remove_file(gone).unwrap();
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// Where an app-server exits, what it left open is cleared before a caller it owed an answer wakes, since that caller may
+    /// try again at once on another app-server, whose requests are its own.
+    #[tokio::test]
+    async fn an_app_servers_turn_and_requests_end_before_its_callers_wake() {
+        struct OnWake<F>(F);
+        impl<F: Fn() + Send + Sync> std::task::Wake for OnWake<F> {
+            fn wake(self: Arc<Self>) {
+                (self.0)();
+            }
+        }
+        let fake = OnFake::new(json!({})).await;
+        fake.send("full-access").await.unwrap();
+        let (owed, mut answer) = oneshot::channel();
+        let (woken, mut busy) = mpsc::unbounded_channel();
+        let shared = Arc::clone(&fake.adapter.shared);
+        let waker = Arc::new(OnWake(move || woken.send(shared.active_turns.lock().unwrap().contains_key("t")).unwrap())).into();
+        assert!(std::future::Future::poll(std::pin::Pin::new(&mut answer), &mut std::task::Context::from_waker(&waker)).is_pending());
+        {
+            let procs = fake.adapter.thread_procs.lock().await;
+            procs["t"].pending_outbound.lock().unwrap().insert(-1, owed);
+            procs["t"].child.lock().unwrap().as_mut().unwrap().start_kill().unwrap();
+        }
+        assert_eq!(busy.recv().await, Some(false));
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A start whose reply does not confirm what it asked for, or that Codex refuses, sends nothing, keeps no record of a
+    /// thread and leaves no app-server that has one.
+    #[tokio::test]
+    async fn a_start_codex_does_not_confirm_sends_nothing() {
+        let fake = OnFake::new(json!({})).await;
+        for reply in other_settings().into_iter().chain([json!({ "model": "another-model" }), json!({ "reasoningEffort": "high" })]) {
+            fake.script(json!({ "threadStartSettings": reply }));
+            assert_eq!(fake.send("approval-required").await.unwrap_err(), SETTINGS_UNCONFIRMED, "{reply}");
+            assert!(fake.record().is_none() && !fake.has_app_server().await, "{reply}");
+        }
+        fake.script(json!({ "reject": "thread/start" }));
+        assert_eq!(fake.send("approval-required").await.unwrap_err(), SESSION_UNAVAILABLE);
+        assert!(!fake.has_app_server().await);
+        assert!(fake.asked(&["turn/start"]).is_empty());
+
+        fake.send("approval-required").await.unwrap();
+        assert_eq!(fake.asked(&["turn/start"]), [json!(["turn/start", "untrusted", "user", null])]);
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A resume that fails, or whose reply names other settings, sends nothing. As a change of mode it is refused and the
+    /// record stays as it was. Either way the next send runs in the mode the thread had.
+    #[tokio::test]
+    async fn a_resume_codex_does_not_confirm_sends_nothing_and_changes_nothing() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("approval-required").await;
+        let saved = fake.saved();
+        let refusal = |message: &str| json!({ "reject": "thread/resume", "rejection": { "code": -32600, "message": message } });
+        let failures = other_settings().into_iter().map(|reply| (json!({ "threadResumeSettings": reply }), SETTINGS_UNCONFIRMED, CHANGE_UNCONFIRMED));
+        for (script, unsent, unchanged) in failures.chain([
+            (json!({ "reject": "thread/resume" }), SESSION_UNAVAILABLE, CHANGE_UNCONFIRMED),
+            (refusal("no rollout found for thread id 1"), SESSION_MISSING, SESSION_MISSING),
+            (refusal("invalid paginated history lineage for 1: missing source rollout"), FORKED_THREAD_SOURCE_MISSING, FORKED_THREAD_SOURCE_MISSING),
+        ]) {
+            fake.adapter.stop_thread_process("t").await;
+            fake.script(script.clone());
+            assert_eq!(fake.send("approval-required").await.unwrap_err(), unsent, "{script}");
+            assert!(!fake.has_app_server().await, "{script}");
+            fake.script(script.clone());
+            assert_eq!(fake.choose("auto-accept-edits").await.unwrap_err(), unchanged, "{script}");
+            assert!(!fake.has_app_server().await, "{script}");
+            assert_eq!(fake.saved(), saved, "{script}");
+        }
+        assert_eq!(fake.asked(&["turn/start"]).len(), 1);
+
+        fake.script(json!({ "reply": "Done" }));
+        let before = fake.asked(&THREAD_CALLS).len();
+        fake.turn("approval-required").await;
+        assert_eq!(fake.asked(&THREAD_CALLS)[before..], [json!(["thread/resume", "untrusted", "user", "read-only"]), json!(["turn/start", "untrusted", "user", null])]);
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A change of mode Node left unconfirmed holds the thread: nothing is asked of Codex until a permission mode is chosen,
+    /// and Codex confirming it ends the hold. A change that names none ends it only from Ask for approval, where Codex confirms
+    /// that mode first, since a client that may not approve can send one.
+    #[tokio::test]
+    async fn a_change_node_left_unconfirmed_holds_the_thread_until_its_mode_is_chosen_again() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("full-access").await;
+        for (confirmed, wanted) in [(Some("full-access"), "approval-required"), (None, "approval-required"), (Some("approval-required"), "full-access")] {
+            let pending = json!({ "modelId": "fixture-model", "runtimeMode": wanted });
+            fake.left_by_node(confirmed, pending.clone()).await;
+            let before = fake.asked(&THREAD_CALLS).len();
+            assert_eq!(fake.send("approval-required").await.unwrap_err(), SETTINGS_UNCONFIRMED);
+            let widening = wanted == "full-access";
+            assert!(!fake.has_app_server().await);
+            fake.script(json!({ "reply": "Done", "reject": "thread/resume" }));
+            assert_eq!(fake.configure(None, None, Some("low")).await.unwrap_err(), if widening { CHANGE_UNCONFIRMED } else { MODE_FIRST });
+            assert_eq!(fake.asked(&THREAD_CALLS).len(), before + usize::from(widening));
+            assert_eq!(fake.record().unwrap().extra[PENDING_SETTINGS], pending);
+
+            fake.script(json!({ "reply": "Done" }));
+            fake.configure(None, (!widening).then_some("approval-required"), Some("low")).await.unwrap();
+            assert_eq!(fake.asked(&THREAD_CALLS).last(), Some(&json!(["thread/resume", "untrusted", "user", "read-only"])));
+            assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["runtimeMode"]), (None, &json!("approval-required")));
+            fake.turn("approval-required").await;
+        }
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A model or an effort alone leaves a change Node left that holds nothing as it is and goes with the next send. A mode
+    /// chosen replaces it only once Codex confirms the whole change, its model and effort too, and is saved even where the
+    /// thread already runs in it. A model chosen with no effort takes its own default, which Codex must confirm too.
+    #[tokio::test]
+    async fn a_change_that_replaces_one_node_left_is_confirmed_before_it_is_saved() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("auto-accept-edits").await;
+        let left = json!({ "modelId": "another-model", "reasoningEffort": "high", "runtimeMode": "auto-accept-edits" });
+        fake.left_by_node(Some("auto-accept-edits"), left.clone()).await;
+        let asked = |fake: &OnFake| fake.asked(&THREAD_CALLS).len();
+
+        let before = asked(&fake);
+        fake.configure(None, None, Some("low")).await.unwrap();
+        fake.configure(Some("fixture-model"), None, None).await.unwrap();
+        for reply in [json!({ "model": "fixture-model-b" }), json!({ "reasoningEffort": "medium" })] {
+            fake.script(json!({ "reply": "Done", "threadResumeSettings": reply }));
+            assert_eq!(fake.configure(None, Some("approval-required"), Some("low")).await.unwrap_err(), CHANGE_UNCONFIRMED);
+        }
+        // The model's own default effort, low, is the one Codex must confirm.
+        fake.script(json!({ "reply": "Done", "threadResumeSettings": { "reasoningEffort": "high" } }));
+        assert_eq!(fake.configure(Some("fixture-model"), Some("approval-required"), None).await.unwrap_err(), CHANGE_UNCONFIRMED);
+        let kept = fake.record().unwrap();
+        assert_eq!((asked(&fake), &kept.extra[PENDING_SETTINGS], kept.runtime_mode.as_deref()), (before + 3, &left, Some("auto-accept-edits")));
+
+        fake.script(json!({ "reply": "Done" }));
+        fake.configure(None, Some("auto-accept-edits"), Some("low")).await.unwrap();
+        assert_eq!(asked(&fake), before + 4);
+        assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["reasoningEffort"]), (None, &json!("low")));
+
+        // A send confirms only the mode, so a session it loaded in another model is no answer to the change chosen over it.
+        fake.left_by_node(Some("auto-accept-edits"), left.clone()).await;
+        fake.script(json!({ "reply": "Done", "threadResumeSettings": { "model": "fixture-model-b" } }));
+        fake.turn("auto-accept-edits").await;
+        assert_eq!(fake.choose("auto-accept-edits").await.unwrap_err(), CHANGE_UNCONFIRMED);
+        assert_eq!(fake.record().unwrap().extra[PENDING_SETTINGS], left);
+        fake.script(json!({ "reply": "Done" }));
+        fake.choose("auto-accept-edits").await.unwrap();
+        assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
+
+        // A record that names no mode, as an older Node leaves, gains the one chosen though the session already runs in it.
+        fake.adapter.shared.records.lock().unwrap().get_mut("t").unwrap().runtime_mode = None;
+        fake.turn("approval-required").await;
+        let before = asked(&fake);
+        fake.choose("approval-required").await.unwrap();
+        assert_eq!((asked(&fake), &fake.saved()["runtimeMode"]), (before, &json!("approval-required")));
+
+        // One that names no mode never loads the session wider than a send did, though the record's mode is wider.
+        let wide = json!({ "modelId": "another-model", "runtimeMode": "full-access" });
+        fake.left_by_node(Some("full-access"), wide.clone()).await;
+        fake.turn("approval-required").await;
+        let before = asked(&fake);
+        fake.configure(None, None, Some("high")).await.unwrap();
+        assert_eq!((asked(&fake), fake.session()), (before, json!(["untrusted", "user", "read-only"])));
+        assert_eq!(fake.record().unwrap().extra[PENDING_SETTINGS], wide);
+
+        // A model chosen with no effort takes its own default, as the thread then shows it.
+        fake.adapter.shared.records.lock().unwrap().get_mut("t").unwrap().reasoning_effort = Some("high".into());
+        fake.configure(Some("fixture-model"), Some("auto-accept-edits"), None).await.unwrap();
+        assert_eq!(fake.saved()["reasoningEffort"], "low");
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A change Node left that holds nothing stays as it is through a send, for Node to compare with what Codex reports, and the
+    /// record's mode stays beside it, so a narrower send leaves no hold. A change of settings taken here replaces all of it,
+    /// and a send under way brings none of it back.
+    #[tokio::test]
+    async fn only_a_change_taken_here_replaces_one_node_left() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("full-access").await;
+        let left = |mode: &str| json!({ "modelId": "another-model", "reasoningEffort": "high", "runtimeMode": mode, "speed": null, "fastMode": false });
+        for (confirmed, mode) in [(Some("full-access"), "full-access"), (None, "auto-accept-edits")] {
+            fake.left_by_node(confirmed, left(mode)).await;
+            fake.turn("approval-required").await;
+            fake.turn("approval-required").await;
+            assert_eq!((&fake.saved()[PENDING_SETTINGS], fake.saved()["runtimeMode"].as_str()), (&left(mode), confirmed));
+            assert_eq!(fake.session(), json!(["untrusted", "user", "read-only"]));
+        }
+        fake.choose("approval-required").await.unwrap();
+        assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["runtimeMode"]), (None, &json!("approval-required")));
+
+        fake.left_by_node(Some("approval-required"), left("approval-required")).await;
+        fake.script(json!({ "reject": "thread/resume" }));
+        assert_eq!(fake.choose("auto").await.unwrap_err(), CHANGE_UNCONFIRMED);
+        assert_eq!(fake.record().unwrap().extra[PENDING_SETTINGS], left("approval-required"));
+        fake.script(json!({ "reply": "Done" }));
+        fake.choose("auto").await.unwrap();
+        assert_eq!((fake.saved().get(PENDING_SETTINGS), &fake.saved()["runtimeMode"]), (None, &json!("auto")));
+
+        fake.left_by_node(Some("auto"), left("auto")).await;
+        fake.script(json!({ "reply": "Done", "holdReply": "thread/resume" }));
+        let (sent, ()) = tokio::join!(fake.send("auto"), async {
+            fake.waiting_on_codex().await;
+            fake.configure(None, Some("auto"), Some("low")).await.unwrap();
+            assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
+            std::fs::write(fake.data.path().join("control.json"), json!({ "id": "1", "type": "release-reply", "method": "thread/resume" }).to_string()).unwrap();
+        });
+        sent.unwrap();
+        fake.turn_over().await;
+        assert_eq!(fake.saved().get(PENDING_SETTINGS), None);
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// No message joins a turn that runs in another mode than its thread's, and no mode changes under a turn.
+    #[tokio::test]
+    async fn a_running_turn_takes_no_message_in_another_mode_and_no_change_of_mode() {
+        let fake = OnFake::new(json!({})).await;
+        fake.send("full-access").await.unwrap();
+        assert_eq!(fake.send("approval-required").await.unwrap_err(), TURN_IN_ANOTHER_MODE);
+        assert_eq!(fake.choose("approval-required").await.unwrap_err(), CHANGE_WHILE_BUSY);
+        fake.send("full-access").await.unwrap();
+        assert_eq!(fake.asked(&THREAD_CALLS).iter().map(|request| &request[0]).collect::<Vec<_>>(), ["thread/start", "turn/start", "turn/steer"]);
+        assert_eq!(fake.saved()["runtimeMode"], "full-access");
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// Codex has no saved session to load again where it refused the first message, so that session is forgotten, and the next
+    /// send starts one in the mode the thread then has.
+    #[tokio::test]
+    async fn a_session_whose_first_message_codex_refused_is_not_loaded_again() {
+        let fake = OnFake::new(json!({ "reject": "turn/start" })).await;
+        assert_eq!(fake.send("full-access").await.unwrap_err(), "Synthetic rejection");
+        assert!(fake.record().is_none());
+        fake.choose("approval-required").await.unwrap();
+        fake.send("approval-required").await.unwrap();
+        assert_eq!(
+            fake.asked(&["thread/start", "thread/resume"]),
+            [json!(["thread/start", "never", "user", "danger-full-access"]), json!(["thread/start", "untrusted", "user", "read-only"])]
+        );
+        assert_eq!(fake.saved()["runtimeMode"], "approval-required");
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A fork Codex does not confirm makes no thread, and is told as a copy Codex may have kept, except where Codex refused to
+    /// make one. One it confirms has its session loaded for its first send.
+    #[tokio::test]
+    async fn a_fork_codex_does_not_confirm_makes_no_thread() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("full-access").await;
+        let source = fake.adapter.shared.records.lock().unwrap().remove("t").unwrap();
+        fake.adapter.shared.records.lock().unwrap().insert("source".into(), source);
+        fake.adapter.stop_thread_process("t").await;
+        let fork = || {
+            fake.adapter.fork_thread(ThreadForkRequest {
+                thread_id: "t".into(),
+                source_thread_id: "source".into(),
+                record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+                cwd: fake.data.path().to_string_lossy().into_owned(),
+                model_id: "fixture-model".into(),
+                reasoning_effort: Some("low".into()),
+                runtime_mode: Some("approval-required".into()),
+                agent_id: None,
+                message_id: None,
+            })
+        };
+        let unconfirmed = other_settings().into_iter().map(|reply| (json!({ "threadForkSettings": reply }), None));
+        let refusal = (json!({ "reject": "thread/fork" }), Some("Codex could not copy this conversation, so nothing was made. Try again."));
+        for (script, refused) in unconfirmed.chain([refusal]) {
+            fake.script(script.clone());
+            // The end of this turn is told as the fork's app-server is let go, which keeps no other thread from its own.
+            fake.adapter.shared.active_turns.lock().unwrap().insert("t".into(), "turn".into());
+            let (answer, free) = tokio::join!(fork(), async {
+                while !matches!(fake.events.recv().await.unwrap(), ProviderEvent::TurnCompleted { .. }) {}
+                fake.adapter.thread_procs.try_lock().is_ok()
+            });
+            assert!(free, "{script}");
+            match refused {
+                Some(words) => assert_eq!(answer.unwrap_err(), words),
+                None => assert!(matches!(answer.unwrap(), ThreadForkResult { accepted: false, history_error: None, .. }), "{script}"),
+            }
+            assert!(fake.record().is_none() && !fake.has_app_server().await, "{script}");
+        }
+        // Codex gone before it answers may have made the copy too. One that refused first made none, though it is gone by now.
+        for refused in [false, true] {
+            fake.script(json!({ "hangOn": "thread/fork" }));
+            let (answer, ()) = tokio::join!(fork(), async {
+                let proc = fake.waiting_on_codex().await;
+                if refused {
+                    proc.life.end();
+                    let (_, owed) = proc.pending_outbound.lock().unwrap().drain().next().unwrap();
+                    owed.send(Err("Synthetic rejection".into())).unwrap();
+                } else {
+                    proc.child.lock().unwrap().as_mut().unwrap().start_kill().unwrap();
+                }
+            });
+            assert_eq!((answer.is_err(), answer.is_ok_and(|fork| fork.accepted)), (refused, false));
+            assert!(fake.record().is_none());
+        }
+        fake.script(json!({}));
+        assert!(fork().await.unwrap().accepted);
+        fake.send("approval-required").await.unwrap();
+        assert!(fake.asked(&["thread/resume"]).is_empty());
+        fake.adapter.disconnect().await.unwrap();
     }
 
     /// A thread's start, resume and fork config carry its servers as Node's `threadConfig` writes them.

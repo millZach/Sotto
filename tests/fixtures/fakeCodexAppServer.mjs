@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { appendFileSync, existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 // Hand-written shapes from Codex 0.154.0's generated response schemas.
@@ -85,23 +85,27 @@ const running = pid => { try { process.kill(pid, 0); return true } catch (error)
 /**
  * Run `change` holding the shared state, read fresh. The lock names its holder, and a holder killed mid-change
  * leaves it behind: it is taken over once that process is gone, never after a length of time, since a holder a
- * busy machine has paused is still holding it.
+ * busy machine has paused is still holding it. The lock is a link to a file that already names its holder, so no
+ * lock is ever without a name, even where its holder was killed as it took it.
  */
+const named = file(`state.lock.${process.pid}.${randomUUID()}`)
+writeFileSync(named, String(process.pid), { flag: 'wx' })
+process.on('exit', () => rmSync(named, { force: true }))
 function withState(change) {
-  let lock
   for (;;) {
-    try { lock = openSync(file('state.lock'), 'wx'); break } catch (error) {
+    try { linkSync(named, file('state.lock')); break } catch (error) {
       if (!['EEXIST', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
       try {
         const before = statSync(file('state.lock'), { bigint: true }).ino
         const holder = Number(readFileSync(file('state.lock'), 'utf8'))
-        // An empty file is a holder between creating it and writing its name; the same file is checked before removing.
-        if (holder && !running(holder) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
+        // The same file is checked before removing, since a new holder may have taken it meanwhile. One naming this
+        // process is a dead holder's whose process ID this one was given, since this one is not holding it.
+        if (holder && (holder === process.pid || !running(holder)) && statSync(file('state.lock'), { bigint: true }).ino === before) rmSync(file('state.lock'), { force: true })
       } catch { /* Released meanwhile. */ }
       Atomics.wait(pause, 0, 0, 1)
     }
   }
-  try { writeSync(lock, String(process.pid)); load(); return change() } finally { closeSync(lock); rmSync(file('state.lock'), { force: true }) }
+  try { load(); return change() } finally { rmSync(file('state.lock'), { force: true }) }
 }
 // Windows refuses to rename over a file another process has open, and a test may be reading state.json right then.
 // Wait for the reader, as graceful-fs does, rather than let the refusal end this process. A test that only needs to
@@ -352,7 +356,7 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
     checkRoles(thread.id, params.config, script)
     notify('thread/started', { thread: { ...thread, turns: [] } })
     reply({ thread: { ...thread, turns: [] }, model: thread.model, cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, approvalsReviewer: thread.approvalsReviewer,
-      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier })
+      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier, ...script.threadForkSettings })
   } else if (method === 'thread/resume' || method === 'thread/read') {
     const thread = state.threads[params.threadId]
     if (thread && lineageMissing(thread)) { setTimeout(() => emit({ id, error: { code: -32600, message: `invalid paginated history lineage for ${lineageMissing(thread)}: missing source rollout` } }), delay); return }

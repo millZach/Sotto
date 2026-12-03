@@ -22,7 +22,8 @@ const STORES: readonly { file: string; parse: (value: unknown) => unknown; store
   { ...claude, store: {
     [THREAD]: { ...base, sessionId: SESSION, reasoningEffort: 'high', runtimeMode: 'full-access', lineage: [{ sessionId: EARLIER }], forkMessageIds: { a: 'b' }, answeredRequestIds: ['r-1'], journalGeneration: 3 } } },
   { ...codex, store: {
-    [THREAD]: { ...base, codexThreadId: 'codex-thread-1', reasoningEffort: 'high', runtimeMode: 'full-access' } } },
+    [THREAD]: { ...base, codexThreadId: 'codex-thread-1', reasoningEffort: 'high', runtimeMode: 'full-access',
+      pendingSettings: { modelId: 'model-2', reasoningEffort: 'medium', runtimeMode: 'full-access', speed: null, fastMode: false } } } },
   { ...muse, store: {
     [THREAD]: { ...base, museSessionId: SESSION, settingsConfirmed: false, runtimeMode: 'approval-required', pendingRuntimeMode: 'approval-required', origins: [], answeredRequestIds: ['r-1'] },
     [WAITING]: { ...base, title: 'Not started yet', settingsConfirmed: false, origins: [] } } },
