@@ -352,7 +352,7 @@ createInterface({ input: process.stdin }).on('line', line => withState(() => {
     checkRoles(thread.id, params.config, script)
     notify('thread/started', { thread: { ...thread, turns: [] } })
     reply({ thread: { ...thread, turns: [] }, model: thread.model, cwd: thread.cwd, approvalPolicy: thread.approvalPolicy, approvalsReviewer: thread.approvalsReviewer,
-      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier })
+      reasoningEffort: thread.reasoningEffort, sandbox: { type: thread.sandbox === 'read-only' ? 'readOnly' : thread.sandbox === 'danger-full-access' ? 'dangerFullAccess' : 'workspaceWrite' }, serviceTier: thread.serviceTier, ...script.threadForkSettings })
   } else if (method === 'thread/resume' || method === 'thread/read') {
     const thread = state.threads[params.threadId]
     if (thread && lineageMissing(thread)) { setTimeout(() => emit({ id, error: { code: -32600, message: `invalid paginated history lineage for ${lineageMissing(thread)}: missing source rollout` } }), delay); return }

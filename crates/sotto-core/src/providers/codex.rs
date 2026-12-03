@@ -2227,18 +2227,14 @@ impl ProviderAdapter for CodexAdapter {
                 }
             };
 
-            let Some(native_id) = response
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .and_then(Value::as_str)
-                .map(ToString::to_string)
-            else {
+            let Some(native_id) = confirmed_thread(&response, &mode, &raw_model, req.reasoning_effort.as_deref()) else {
                 if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
                     old.shutdown().await;
                 }
                 return Err("Codex could not copy this conversation, so nothing was made. Try again.".into());
             };
 
+            *proc.session.lock().unwrap() = Some(SessionSettings { model: raw_model.clone(), effort: effort.clone(), mode: mode.clone(), instructions: None });
             let fields = crate::providers::node_record_fields(
                 &self.shared.data_directory.join(CODEX_THREADS_FILE),
                 &req.thread_id,
@@ -2611,7 +2607,7 @@ fn settings_held(record: &CodexThreadRecord) -> bool {
     record.extra.get(PENDING_SETTINGS).is_some_and(|pending| pending.get("runtimeMode").and_then(Value::as_str) != Some(confirmed))
 }
 
-/// Whether Codex's answer to a start or resume names this mode's whole policy as the one the session has, checked as
+/// Whether Codex's answer to a start, resume or fork names this mode's whole policy as the one the session has, checked as
 /// Node's `thread/start` checks it.
 fn confirms_mode(reply: &Value, mode: &str) -> bool {
     let [approval, reviewer, sandbox] = runtime_policy(mode).map(|(_, value)| value);
@@ -2623,7 +2619,7 @@ fn confirms_mode(reply: &Value, mode: &str) -> bool {
     reply["approvalPolicy"] == approval && reply["approvalsReviewer"] == reviewer && reply["sandbox"]["type"] == sandbox
 }
 
-/// The native ID of the thread a start made, where Codex confirms the mode, the model and any effort it was asked for.
+/// The native ID of the thread a start or fork made, where Codex confirms the mode, the model and any effort it was asked for.
 fn confirmed_thread(reply: &Value, mode: &str, model: &str, effort: Option<&str>) -> Option<String> {
     let confirmed = confirms_mode(reply, mode) && reply["model"] == model && effort.is_none_or(|effort| reply["reasoningEffort"] == effort);
     reply["thread"]["id"].as_str().filter(|_| confirmed).map(ToString::to_string)
@@ -3598,6 +3594,39 @@ mod tests {
             [json!(["thread/start", "never", "user", "danger-full-access"]), json!(["thread/start", "untrusted", "user", "read-only"])]
         );
         assert_eq!(fake.saved()["runtimeMode"], "approval-required");
+        fake.adapter.disconnect().await.unwrap();
+    }
+
+    /// A fork whose reply does not confirm its mode makes no thread, and one that does has its session loaded for its first send.
+    #[tokio::test]
+    async fn a_fork_codex_does_not_confirm_makes_no_thread() {
+        let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
+        fake.turn("full-access").await;
+        let source = fake.adapter.shared.records.lock().unwrap().remove("t").unwrap();
+        fake.adapter.shared.records.lock().unwrap().insert("source".into(), source);
+        fake.adapter.stop_thread_process("t").await;
+        let fork = || {
+            fake.adapter.fork_thread(ThreadForkRequest {
+                thread_id: "t".into(),
+                source_thread_id: "source".into(),
+                record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "Fix the build".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
+                cwd: fake.data.path().to_string_lossy().into_owned(),
+                model_id: "fixture-model".into(),
+                reasoning_effort: Some("low".into()),
+                runtime_mode: Some("approval-required".into()),
+                agent_id: None,
+                message_id: None,
+            })
+        };
+        for reply in other_settings() {
+            fake.script(json!({ "threadForkSettings": reply }));
+            assert_eq!(fork().await.unwrap_err(), "Codex could not copy this conversation, so nothing was made. Try again.", "{reply}");
+            assert!(fake.record().is_none() && !fake.has_app_server().await, "{reply}");
+        }
+        fake.script(json!({}));
+        assert!(fork().await.unwrap().accepted);
+        fake.send("approval-required").await.unwrap();
+        assert!(fake.asked(&["thread/resume"]).is_empty());
         fake.adapter.disconnect().await.unwrap();
     }
 
