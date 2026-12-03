@@ -593,8 +593,9 @@ impl AcpProcess {
                 }
             }
             reader_closed.store(true, Ordering::SeqCst);
-            // An ended process can take no answer, so what it asked is withdrawn and holds no thread.
-            reader_shared.withdraw_requests(process);
+            // An ended process can take no answer, so what it asked is withdrawn and holds no thread, as Node's `processLost`
+            // withdraws it.
+            reader_shared.withdraw_requests(|request| request.process == process);
             // An ended process's subagents ended with it.
             reader_shared.subagents.lock().unwrap().retain(|(owner, _), _| *owner != process);
             // Marked stopped before what waits is answered, so a prompt queued before the mark is answered here and none
@@ -1065,34 +1066,24 @@ impl AcpSharedState {
     /// A thread whose process stopped under it, as Node's `lost` settles it: its requests can no longer be answered and
     /// its turn failed.
     fn lose_thread(&self, sotto_tid: &str) {
-        let cleared: Vec<String> = {
-            let mut pending = self.pending_requests.lock().unwrap();
-            let ids: Vec<String> = pending.iter().filter(|(_, request)| request.sotto_thread_id == sotto_tid).map(|(id, _)| id.clone()).collect();
-            for id in &ids {
-                pending.remove(id);
-            }
-            ids
-        };
-        for request_id in cleared {
-            self.emit(ProviderEvent::RequestCleared { thread_id: sotto_tid.to_string(), request_id });
-        }
+        self.withdraw_requests(|request| request.sotto_thread_id == sotto_tid);
         self.finish_turn(sotto_tid, "error");
     }
 
-    /// A process that ended, as Node's `processLost` settles it with `clearRequests`: the requests it asked can no longer
-    /// be answered, so each is withdrawn and no longer holds its thread.
-    fn withdraw_requests(&self, process: u64) {
-        let mut withdrawn = Vec::new();
-        self.pending_requests.lock().unwrap().retain(|request_id, request| {
-            let ended = request.process == process;
-            if ended {
-                withdrawn.push((request.sotto_thread_id.clone(), request_id.clone()));
+    /// Withdraws every request `picked` chooses, in one pass over the requests, as Node's `clearRequests` does: each is
+    /// cleared from its thread and no longer holds it.
+    ///
+    /// Each is cleared under the requests' lock, as each is opened under it, so a card's clear never reaches the coordinator
+    /// before its open, nor after the open of a card a new process asked under the same ID.
+    fn withdraw_requests(&self, picked: impl Fn(&InboundAcpRequest) -> bool) {
+        let mut pending = self.pending_requests.lock().unwrap();
+        pending.retain(|request_id, request| {
+            let withdraw = picked(request);
+            if withdraw {
+                self.emit(ProviderEvent::RequestCleared { thread_id: request.sotto_thread_id.clone(), request_id: request_id.clone() });
             }
-            !ended
+            !withdraw
         });
-        for (thread_id, request_id) in withdrawn {
-            self.emit(ProviderEvent::RequestCleared { thread_id, request_id });
-        }
     }
 
     /// Whether a Devin or Cursor thread is working: a turn running, a request waiting, or a send under way.
@@ -1402,7 +1393,9 @@ impl AcpSharedState {
         let asked = if subagent { format!("{process}:{native_sid}:{raw_id}:{method}") } else { format!("{native_sid}:{raw_id}:{method}") };
         let req_id = format!("{}-request-{}", self.flavor.id(), acp_digest(&asked));
         let card = build_acp_request_card(self.flavor, &req_id, method, &params);
-        self.pending_requests.lock().unwrap().insert(
+        // Opened under the requests' lock, as a withdrawal clears it, so the two reach the coordinator in the order they happened.
+        let mut pending = self.pending_requests.lock().unwrap();
+        pending.insert(
             req_id,
             InboundAcpRequest {
                 raw_id,
@@ -2824,11 +2817,12 @@ impl ProviderAdapter for AcpAdapter {
                 self.shared.status.lock().unwrap().connection = "disconnected".into();
                 procs.drain().collect()
             };
+            let stopped: HashSet<u64> = procs.iter().map(|(_, p)| p.number).collect();
             for (_, p) in procs {
                 p.shutdown().await;
-                // Withdrawn here as well as when its output ends, so a connect right after finds no card left behind.
-                self.shared.withdraw_requests(p.number);
             }
+            // Withdrawn here as well as when each one's output ends, so a connect right after finds no card left behind.
+            self.shared.withdraw_requests(|request| stopped.contains(&request.process));
             let mut status = self.shared.status.lock().unwrap().clone();
             status.connection = "disconnected".into();
             *self.shared.status.lock().unwrap() = status.clone();
@@ -3007,17 +3001,16 @@ impl ProviderAdapter for AcpAdapter {
                 "id": pending.raw_id,
                 "result": result,
             });
-            let encoded = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
-            pending
-                .stdin_tx
-                .send(encoded)
-                .map_err(|_| format!("{} process closed before receiving the answer.", self.config.flavor.name()))?;
-
+            let sent = serde_json::to_string(&frame)
+                .map_err(|e| e.to_string())
+                .and_then(|encoded| pending.stdin_tx.send(encoded).map_err(|_| format!("{} process closed before receiving the answer.", self.config.flavor.name())));
+            // Taken off the adapter either way, so cleared from the thread either way: an answer its ended process could not
+            // take leaves no card behind.
             self.shared.emit(ProviderEvent::RequestCleared {
                 thread_id: pending.sotto_thread_id,
                 request_id: req.request_id,
             });
-            Ok(())
+            sent
         })
     }
 
