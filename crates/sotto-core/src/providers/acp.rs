@@ -391,6 +391,8 @@ struct AcpProcess {
     replaying: Arc<AtomicBool>,
     /// The session a Cursor thread's process has open, once its `session/new` or `session/load` was answered.
     opened: Mutex<Option<String>>,
+    /// This process's own number, which its reader passes with every frame it hands on (`thread_process`, `subagents`).
+    number: u64,
 }
 
 impl AcpProcess {
@@ -616,6 +618,7 @@ impl AcpProcess {
             closed,
             replaying,
             opened: Mutex::new(None),
+            number: process,
         }))
     }
 
@@ -927,6 +930,13 @@ struct AcpSharedState {
     /// process): what one asks on its own session, on that process, is that thread's to answer. Another process reporting
     /// the same session ID is another subagent.
     subagents: Mutex<HashMap<(u64, String), String>>,
+    /// The number of the process each thread's own session runs on (`AcpProcess::number`), so a frame naming a thread's
+    /// session is taken as the thread's only from that process.
+    thread_process: Mutex<HashMap<String, u64>>,
+    /// A test's hold on the next caller of `store_readable`, once it has read the store again and before it takes the
+    /// records.
+    #[cfg(test)]
+    read_again_hold: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// More running Cursor subagents on one process than this are not tracked, and what they ask is not shown, as Node's
@@ -974,6 +984,9 @@ impl AcpSharedState {
             put_backs: Mutex::new(HashMap::new()),
             store_unreadable: AtomicBool::new(!readable),
             subagents: Mutex::new(HashMap::new()),
+            thread_process: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            read_again_hold: Mutex::new(None),
         }
     }
 
@@ -987,7 +1000,7 @@ impl AcpSharedState {
         let Some(child) = update.get("subagentSessionId").and_then(Value::as_str).filter(|child| !child.is_empty() && child.len() <= 512) else {
             return true;
         };
-        let owner = self.resolve_sotto_thread(native_sid).or_else(|| self.subagent_owner(process, native_sid));
+        let owner = self.own_thread(process, native_sid).or_else(|| self.subagent_owner(process, native_sid));
         let mut subagents = self.subagents.lock().unwrap();
         let key = (process, child.to_string());
         if kind == Some("subagent_spawned") {
@@ -999,6 +1012,12 @@ impl AcpSharedState {
             subagents.remove(&key);
         }
         true
+    }
+
+    /// The thread whose own session `native_sid` is, where that session runs on `process`, the one that reported it: a
+    /// subagent's session ID is only its process's, and can be another thread's own on another process.
+    fn own_thread(&self, process: u64, native_sid: &str) -> Option<String> {
+        self.resolve_sotto_thread(native_sid).filter(|thread| self.thread_process.lock().unwrap().get(thread) == Some(&process))
     }
 
     /// The thread whose session started the running subagent `process` reported under `native_sid`.
@@ -1018,7 +1037,18 @@ impl AcpSharedState {
         let Ok(loaded) = read_acp_records(&self.data_directory, self.flavor) else {
             return false;
         };
+        #[cfg(test)]
+        {
+            let hold = self.read_again_hold.lock().unwrap().take();
+            if let Some(hold) = hold {
+                hold();
+            }
+        }
         let mut records = self.records.lock().unwrap();
+        // Another caller read the store again first and may have saved since: what this host holds now is newer than this read.
+        if !self.store_unreadable.load(Ordering::SeqCst) {
+            return true;
+        }
         *self.native_to_sotto.lock().unwrap() = loaded.iter().map(|(thread, record)| (record.session_id.clone(), thread.clone())).collect();
         *records = loaded;
         // Cleared under the records lock, so no send reads the threads before they are in place.
@@ -1326,7 +1356,7 @@ impl AcpSharedState {
             .and_then(Value::as_str)
             .unwrap_or("");
         // A running Cursor subagent asks on its own session, and the thread whose session started it answers.
-        let own_session = self.resolve_sotto_thread(native_sid);
+        let own_session = self.own_thread(process, native_sid);
         let subagent = own_session.is_none();
         let Some(sotto_tid) = own_session.or_else(|| self.subagent_owner(process, native_sid)) else {
             return;
@@ -1420,6 +1450,7 @@ impl AcpAdapter {
             .await?;
         proc.http_tool_servers
             .store(acp_takes_http_servers(self.config.flavor, &init), Ordering::SeqCst);
+        self.shared.thread_process.lock().unwrap().insert(sotto_thread_id.to_string(), proc.number);
         map.insert(sotto_thread_id.to_string(), Arc::clone(&proc));
         Ok(proc)
     }
@@ -2242,6 +2273,7 @@ impl AcpAdapter {
             if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
                 None
             } else {
+                self.shared.thread_process.lock().unwrap().insert(thread_id.to_string(), proc.number);
                 Some(procs.insert(thread_id.to_string(), Arc::clone(proc)))
             }
         };
@@ -4022,6 +4054,33 @@ mod tests {
         let session = adapter.shared.records.lock().unwrap()["t"].session_id.clone();
         let saved: Value = serde_json::from_str(&fs::read_to_string(&store).unwrap_or_default()).unwrap_or(Value::Null);
         assert!(saved["t"][AcpFlavor::Grok.session_id_field()] == session.as_str(), "the session the send made was not saved");
+        let _ = adapter.disconnect().await;
+    }
+
+    /// A store that is not one and can't be moved aside counts as unreadable, so a send is refused rather than making a
+    /// session no save could keep; once it can be moved aside, the next try starts empty, as Node does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_malformed_store_that_cannot_be_moved_aside_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join(AcpFlavor::Grok.threads_file()), "not a store").unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+        // A user who may write in a folder that says no, such as root, can't show this.
+        if fs::write(data.join("probe"), "").is_ok() {
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+        let refused = adapter.send_message(send("t", "m-1", dir.path())).await;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(&refused, Err(said) if said == AcpFlavor::Grok.store_unreadable()), "the send was not refused");
+        assert!(session_servers(&data).is_empty(), "a session was made");
+        assert!(adapter.shared.store_readable(), "the store was not read again once it could be moved aside");
+        let moved = fs::read_dir(&data).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(moved, "the store was not moved aside");
         let _ = adapter.disconnect().await;
     }
 }

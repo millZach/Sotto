@@ -136,12 +136,13 @@ pub(crate) fn load_thread_records<T>(path: &std::path::Path, parse: impl Fn(&ser
     let Ok(raw) = std::fs::read_to_string(path) else {
         return std::collections::HashMap::new();
     };
-    thread_records_in(path, &raw, || StoreKeys::of(path), parse)
+    thread_records_in(path, &raw, || StoreKeys::of(path), parse).unwrap_or_default()
 }
 
 /// `load_thread_records`, for a caller that must not take a store it could not read for an empty one: the file and the
 /// thread bindings beside it (`StoreKeys::read`) are each read once, and an error where either is there but can't be read,
-/// so nothing is loaded from a half-read store. No file is no threads.
+/// or where a file that is not a store could not be moved aside, so nothing is loaded from a half-read store and no save
+/// goes over one. No file is no threads.
 pub(crate) fn read_thread_records<T>(
     path: &std::path::Path,
     parse: impl Fn(&serde_json::Value) -> Option<T>,
@@ -152,16 +153,17 @@ pub(crate) fn read_thread_records<T>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(std::collections::HashMap::new()),
         Err(error) => return Err(error),
     };
-    Ok(thread_records_in(path, &raw, || keys, parse))
+    thread_records_in(path, &raw, || keys, parse)
 }
 
-/// The records `raw`, the text of the store at `path`, holds, by Sotto thread ID under `keys`.
+/// The records `raw`, the text of the store at `path`, holds, by Sotto thread ID under `keys`: none where it is not a
+/// store, once it is moved aside, and the move's error where it could not be.
 fn thread_records_in<T>(
     path: &std::path::Path,
     raw: &str,
     keys: impl FnOnce() -> StoreKeys,
     parse: impl Fn(&serde_json::Value) -> Option<T>,
-) -> std::collections::HashMap<String, T> {
+) -> std::io::Result<std::collections::HashMap<String, T>> {
     let mut out = std::collections::HashMap::new();
     match serde_json::from_str::<serde_json::Value>(raw) {
         Ok(serde_json::Value::Object(map)) => {
@@ -179,11 +181,9 @@ fn thread_records_in<T>(
                 }
             }
         }
-        _ => {
-            let _ = std::fs::rename(path, crate::workspace::corrupt_copy_path(path));
-        }
+        _ => std::fs::rename(path, crate::workspace::corrupt_copy_path(path))?,
     }
-    out
+    Ok(out)
 }
 
 /// Writes a provider's `*-threads.json` whole: every record this host holds, under its key on disk (`StoreKeys`) and

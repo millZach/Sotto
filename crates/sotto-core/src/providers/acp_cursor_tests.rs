@@ -722,3 +722,57 @@ async fn a_saved_session_id_longer_than_node_keeps_is_never_opened() {
     assert!(fixture.saved()["t"] == node, "the thread's saved record changed");
     let _ = adapter.disconnect().await;
 }
+
+/// Two callers that read an unreadable store again at once: the one that takes the threads second finds them already
+/// taken and keeps what this host holds, so a change the first saved meanwhile stays, in memory and on disk.
+#[test]
+fn a_second_read_of_the_store_never_puts_back_what_the_first_has_changed() {
+    let fixture = Fixture::new();
+    let node = json!({ "cursorSessionId": "s-node", "projectId": "project-1", "cwd": fixture.folder(), "title": "From Node", "createdAt": "2026-11-30T09:00:00.000Z",
+        "modelId": "gpt-fixture", "runtimeMode": "full-access", "turns": 1, "origins": [], "answeredRequestIds": [] });
+    fs::write(fixture.records(), json!({ "t": node }).to_string()).unwrap();
+    let bindings = fixture.data().join("threads.json");
+    fs::write(&bindings, "not a list").unwrap();
+    let shared = Arc::new(AcpSharedState::new(AcpFlavor::Cursor, fixture.data()));
+    fs::write(&bindings, json!({ "bindings": [] }).to_string()).unwrap();
+
+    let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    *shared.read_again_hold.lock().unwrap() = Some(Box::new(move || {
+        read_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+    }));
+    let second = std::thread::spawn({
+        let shared = Arc::clone(&shared);
+        move || shared.store_readable()
+    });
+    read_rx.recv().unwrap();
+    assert!(shared.store_readable(), "the first read again failed");
+    {
+        let mut records = shared.records.lock().unwrap();
+        records.get_mut("t").unwrap().runtime_mode = Some(cursor::Mode::Ask);
+        assert!(shared.write_held(&records, None).is_ok(), "the change was not saved");
+    }
+    go_tx.send(()).unwrap();
+    assert!(second.join().unwrap(), "the second read again failed");
+    assert_eq!(shared.records.lock().unwrap()["t"].runtime_mode, Some(cursor::Mode::Ask), "the second read put back what the first changed");
+    assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required");
+}
+
+/// A subagent's session ID can be another thread's own on another process; what it asks still reaches the thread whose
+/// process reported it, which is the process its answer goes to.
+#[tokio::test]
+async fn a_subagent_under_another_threads_session_id_asks_its_own_thread() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    for (thread, message) in [("a", "m-a"), ("b", "m-b")] {
+        ok(adapter.send_message(fixture.sending(thread, message, Some("full-access"))).await, "the send");
+        prompt_taken(&fixture, message).await;
+    }
+    let requests = |thread: &str| adapter.shared.pending_requests.lock().unwrap().values().filter(|request| request.sotto_thread_id == thread).count();
+    let task = json!({ "type": "background-task", "text": "Draw it", "child": session_of(&adapter, "b"), "permission": "Write the drawing?" });
+    fixture.control(&session_of(&adapter, "a"), task);
+    eventually(|| requests("a") == 1, "the subagent's request did not reach the thread whose process reported it").await;
+    assert_eq!(requests("b"), 0, "the subagent's request reached another thread");
+    let _ = adapter.disconnect().await;
+}
