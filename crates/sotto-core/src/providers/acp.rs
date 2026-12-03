@@ -516,17 +516,20 @@ impl AcpProcess {
                             DevinFrame::ChangedMode(session) => {
                                 // Node's `frame` throws `Devin changed the session mode.`, which closes the process and
                                 // fails the turn it was running: nothing more runs under a mode the thread does not show.
-                                // Marked first, before any lock, so from here nothing more is written to Devin and no
-                                // prompt is queued, even while a prompt being queued holds the process.
-                                state.changed_mode.store(true, Ordering::SeqCst);
-                                state.stop(true);
-                                // Killed in place, not taken, so the stop that follows waits for it to exit before a
-                                // new process loads the session.
+                                // Killed first, before waiting on a prompt being queued, so a frame still being written
+                                // goes to a process already being killed. Killed in place, not taken, so the stop that
+                                // follows waits for it to exit before a new process loads the session; the process's own
+                                // lock is only ever held for an instant. A prompt Devin read before its announcement
+                                // reached Sotto is the same window Node has.
                                 if let Some(child) = reader_child.upgrade() {
                                     if let Some(child) = child.lock().unwrap().as_mut() {
                                         let _ = child.start_kill();
                                     }
                                 }
+                                // Then marked, still before any wait, so from here nothing more is written to Devin and no
+                                // prompt is queued, even while a prompt being queued holds the process.
+                                state.changed_mode.store(true, Ordering::SeqCst);
+                                state.stop(true);
                                 if let Some(thread_id) = reader_shared.resolve_sotto_thread(&session) {
                                     reader_shared.lose_thread(&thread_id);
                                 }
@@ -740,6 +743,22 @@ impl AcpThreadRecord {
     /// requires, so Node reads it after a rollback (ADR-0214); the model is the one the thread asked for, which Node
     /// confirms again when it next loads the session.
     pub(crate) fn created(flavor: AcpFlavor, data_directory: &std::path::Path, req: &SendMessageRequest, session_id: String) -> Self {
+        Self::created_from(flavor, req, session_id, |defaults| {
+            crate::providers::node_record_fields(&data_directory.join(flavor.threads_file()), &req.thread_id, &req.record_seed, defaults)
+        })
+    }
+
+    /// `created`, starting from `entry` rather than the thread's entry on disk: the one a refused send still owes it.
+    fn created_over(flavor: AcpFlavor, entry: Option<&Value>, req: &SendMessageRequest, session_id: String) -> Self {
+        Self::created_from(flavor, req, session_id, |defaults| crate::providers::node_record_fields_over(entry, &req.record_seed, defaults))
+    }
+
+    fn created_from(
+        flavor: AcpFlavor,
+        req: &SendMessageRequest,
+        session_id: String,
+        fields: impl FnOnce(&[(&str, Value)]) -> Map<String, Value>,
+    ) -> Self {
         let requested_model = req
             .model_id
             .as_deref()
@@ -749,12 +768,7 @@ impl AcpThreadRecord {
                     .unwrap_or_else(|| m.to_string())
             })
             .unwrap_or_default();
-        let extra = crate::providers::node_record_fields(
-            &data_directory.join(flavor.threads_file()),
-            &req.thread_id,
-            &req.record_seed,
-            &flavor.node_record_defaults(requested_model, req.runtime_mode.as_deref()),
-        );
+        let extra = fields(&flavor.node_record_defaults(requested_model, req.runtime_mode.as_deref()));
         // The setting the session is opened in, set over whatever an earlier record on disk said: the session runs in it.
         let provider_mode = (flavor == AcpFlavor::Devin).then(|| devin::mode_of(req.provider_mode.as_deref()).id.to_string());
         Self { session_id, cwd: req.cwd.clone(), model_id: None, reasoning_effort: None, provider_mode, extra }
@@ -1524,7 +1538,12 @@ impl AcpAdapter {
         let timeout = self.config.request_timeout_ms;
         let session_id = match record {
             None => {
-                let mut record = AcpThreadRecord::created(AcpFlavor::Devin, &self.shared.data_directory, req, String::new());
+                // A thread a refused send still owes its entry starts from that entry, not from what the send left on disk.
+                let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+                let mut record = match owed {
+                    Some(entry) => AcpThreadRecord::created_over(AcpFlavor::Devin, entry.as_ref(), req, String::new()),
+                    None => AcpThreadRecord::created(AcpFlavor::Devin, &self.shared.data_directory, req, String::new()),
+                };
                 let servers = self.tool_servers(proc, &req.thread_id, false).await?;
                 let created = proc.call("session/new", json!({ "cwd": req.cwd, "mcpServers": servers }), timeout).await?;
                 let sid = created

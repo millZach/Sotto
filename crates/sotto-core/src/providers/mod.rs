@@ -81,16 +81,24 @@ pub(crate) struct StoreKeys {
 
 impl StoreKeys {
     pub(crate) fn of(path: &std::path::Path) -> Self {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// `of`, for a caller that must not guess a key: an error where `threads.json` is there but can't be read or isn't a
+    /// JSON object, rather than no bindings.
+    pub(crate) fn read(path: &std::path::Path) -> std::io::Result<Self> {
         use serde_json::Value;
         let mut keys = Self::default();
         let Some(provider) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix("-threads.json")) else {
-            return keys;
+            return Ok(keys);
         };
-        let Some(registry) = std::fs::read_to_string(path.with_file_name("threads.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        else {
-            return keys;
+        let registry = match std::fs::read_to_string(path.with_file_name("threads.json")) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(registry @ Value::Object(_)) => registry,
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread bindings are not an object")),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(keys),
+            Err(error) => return Err(error),
         };
         for binding in registry.get("bindings").and_then(Value::as_array).into_iter().flatten() {
             let text = |key: &str| binding.get(key).and_then(Value::as_str);
@@ -103,7 +111,7 @@ impl StoreKeys {
             keys.to_disk.insert(thread_id.to_string(), session_id.to_string());
             keys.to_sotto.insert(session_id.to_string(), thread_id.to_string());
         }
-        keys
+        Ok(keys)
     }
 
     /// The key a thread's record has on disk.
@@ -153,7 +161,8 @@ pub(crate) fn load_thread_records<T>(path: &std::path::Path, parse: impl Fn(&ser
 /// Writes a provider's `*-threads.json` whole: every record this host holds, under its key on disk (`StoreKeys`) and
 /// encoded with every field it read, and every entry on disk it could not read or does not write, as it was, so a Node
 /// record this build does not understand survives a Rust host and a rollback to Node (ADR-0214). A record it can read
-/// and no longer holds is one it removed, and is not written.
+/// and no longer holds is one it removed, and is not written. A file there that can't be read, or isn't a JSON object, is
+/// left as it is and nothing is written.
 pub(crate) fn save_thread_records<T>(
     path: &std::path::Path,
     records: &std::collections::HashMap<String, T>,
@@ -186,8 +195,12 @@ pub(crate) fn write_thread_records_putting_back<T>(
     let keys = StoreKeys::of(path);
     let owed = |sotto_id: &str| !records.contains_key(sotto_id) && put_backs.contains_key(sotto_id);
     let mut out = serde_json::Map::new();
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+    // Never written over with only what this host holds: what the file has would be lost.
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object"));
+            };
             for (disk_key, value) in map {
                 let sotto_id = keys.sotto(&disk_key);
                 let stray = keys.disk(sotto_id) != disk_key;
@@ -196,6 +209,8 @@ pub(crate) fn write_thread_records_putting_back<T>(
                 }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
     for (sotto_id, entry) in put_backs {
         if let (true, Some(entry)) = (owed(sotto_id), entry) {
@@ -210,16 +225,17 @@ pub(crate) fn write_thread_records_putting_back<T>(
 
 /// One thread's entry in a provider's `*-threads.json` as it is on disk, under its key there (`StoreKeys`), whether or not
 /// this build can read it. None where there is no file or no entry. A file that can't be read, or doesn't read as an
-/// object, is an error rather than an empty store: the caller can't tell what it would have to put back, so it saves
-/// nothing.
+/// object, is an error rather than an empty store, and so are bindings beside it that can't be read: the caller can't
+/// tell what it would have to put back, so it saves nothing.
 pub(crate) fn thread_record_on_disk(path: &std::path::Path, sotto_id: &str) -> std::io::Result<Option<serde_json::Value>> {
+    let keys = StoreKeys::read(path)?;
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     match serde_json::from_str::<serde_json::Value>(&raw) {
-        Ok(serde_json::Value::Object(mut map)) => Ok(map.remove(StoreKeys::of(path).disk(sotto_id))),
+        Ok(serde_json::Value::Object(mut map)) => Ok(map.remove(keys.disk(sotto_id))),
         _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "thread records are not an object")),
     }
 }
@@ -286,11 +302,21 @@ pub(crate) fn node_record_fields(
 ) -> serde_json::Map<String, serde_json::Value> {
     use serde_json::Value;
     let keys = StoreKeys::of(path);
-    let mut fields = std::fs::read_to_string(path)
+    let entry = std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|store| store.get(keys.disk(thread_id)).and_then(Value::as_object).cloned())
-        .unwrap_or_default();
+        .and_then(|mut store| store.get_mut(keys.disk(thread_id)).map(Value::take));
+    node_record_fields_over(entry.as_ref(), seed, defaults)
+}
+
+/// `node_record_fields` over `entry` rather than the thread's entry on disk.
+pub(crate) fn node_record_fields_over(
+    entry: Option<&serde_json::Value>,
+    seed: &crate::provider::ThreadRecordSeed,
+    defaults: &[(&str, serde_json::Value)],
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut fields = entry.and_then(Value::as_object).cloned().unwrap_or_default();
     if fields.get("kind").and_then(Value::as_str) != Some("personal") && !seed.project_id.is_empty() {
         fields.entry("projectId").or_insert_with(|| Value::String(seed.project_id.clone()));
     }
@@ -628,6 +654,25 @@ mod tests {
         let aside: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(aside.len(), 1);
         assert!(aside[0].starts_with("claude-threads.json.corrupt-"));
+    }
+
+    /// A store this host can't read is never written over with only what it holds: a save leaves it byte for byte, and one
+    /// that must know is told it was not written. A store that is not there is written fresh.
+    #[test]
+    fn a_store_that_cannot_be_read_is_left_as_it_is_by_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex-threads.json");
+        let records = std::collections::HashMap::from([("t".to_string(), json!({ "codexThreadId": "native-1", "cwd": "/w" }))]);
+        for unreadable in [&b"\xff\xfe not text"[..], b"{ not json", b"[1, 2]"] {
+            std::fs::write(&path, unreadable).unwrap();
+            save_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record);
+            assert_eq!(std::fs::read(&path).unwrap(), unreadable, "a save wrote over a store it could not read");
+            assert!(write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), unreadable, "a save wrote over a store it could not read");
+        }
+        std::fs::remove_file(&path).unwrap();
+        write_thread_records(&path, &records, parse_serde_record::<Value>, encode_serde_record).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "t": records["t"] }));
     }
 
     #[test]

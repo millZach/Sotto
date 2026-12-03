@@ -447,6 +447,22 @@ async fn a_send_never_writes_over_records_it_cannot_read() {
     let _ = adapter.disconnect().await;
 }
 
+/// Nor where the bindings beside the records can't be read: the thread's key on disk can't be told, so neither can what
+/// would have to be put back.
+#[tokio::test]
+async fn a_send_never_saves_where_it_cannot_read_the_bindings() {
+    let fixture = Fixture::new();
+    let path = fixture.data().join("devin-threads.json");
+    let records = json!({ "other": { "devinSessionId": "s-other", "cwd": "/w" } }).to_string();
+    fs::write(&path, &records).unwrap();
+    fs::write(fixture.data().join("threads.json"), b"\xff\xfe not text").unwrap();
+    let (adapter, _events) = fixture.adapter();
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::THREAD_NOT_SAVED);
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fs::read_to_string(&path).unwrap(), records, "the records file was written");
+    let _ = adapter.disconnect().await;
+}
+
 /// What Devin says when it turns a request down is never shown; Sotto says what happened in its own words.
 #[tokio::test]
 async fn devins_own_error_text_never_reaches_the_user() {
@@ -647,40 +663,48 @@ async fn nothing_is_written_to_devin_once_it_has_changed_its_own_mode() {
     // The writer drops the frame and closes Devin's input, so Devin ends and the reader answers the call with the end of its
     // output; the deadline only bounds a failure.
     let answered = proc.call("_cognition.ai/config/read", json!({}), 30_000).await;
-    assert_eq!(answered, Err("ACP process exited before answering.".to_string()), "Devin answered, or its input stayed open");
+    assert!(
+        matches!(answered, Err(ref error) if error == "ACP process exited before answering."),
+        "the call ended {}, not with the end of Devin's output",
+        if answered.is_ok() { "Ok" } else { "in another Err" }
+    );
     assert_eq!(first_after(&fixture.frames(), before, method("_cognition.ai/config/read")), None, "the frame reached Devin");
     let _ = adapter.disconnect().await;
 }
 
-/// The reader marks Devin's own change of mode before it waits on anything, so a prompt being queued while it waits sees the
-/// mark and is not sent.
+/// The reader stops Devin and marks its own change of mode before it waits on anything, so a frame still being written goes
+/// to a process already being killed, and a prompt being queued while it waits sees the mark and is not sent.
 #[tokio::test]
-async fn the_reader_marks_a_mode_change_before_it_waits_on_a_prompt_being_queued() {
+async fn the_reader_stops_devin_and_marks_its_change_before_it_waits_on_a_prompt_being_queued() {
     let fixture = Fixture::new();
     let (adapter, _events) = fixture.adapter();
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
     finish_turn(&fixture, &adapter, "m-1", "Reply one").await;
-    let state = adapter.thread_procs.lock().await.get("t").and_then(|proc| proc.devin.clone()).unwrap();
+    let proc = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
+    let state = proc.devin.clone().unwrap();
     let session = session_of(&adapter);
-    // Holds the process as a prompt being queued holds it, and says whether the mark came while it held it.
+    // Holds the process as a prompt being queued holds it, and says whether Devin was stopped and the change marked while
+    // it held it.
     let (holding, held) = std::sync::mpsc::channel();
     let holder = std::thread::spawn({
         let state = Arc::clone(&state);
+        let child = Arc::clone(&proc.child);
         move || {
             let _queueing = state.running.lock().unwrap();
             holding.send(()).unwrap();
+            let ended = || child.lock().unwrap().as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !state.changed_mode.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while !(ended() && state.changed_mode.load(Ordering::SeqCst)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            state.changed_mode.load(Ordering::SeqCst)
+            (ended(), state.changed_mode.load(Ordering::SeqCst))
         }
     });
     held.recv().unwrap();
     fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
     eventually(|| state.closed(), "the process that changed its mode was not stopped").await;
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
-    assert!(holder.join().unwrap(), "the reader waited before it marked the change");
+    assert_eq!(holder.join().unwrap(), (true, true), "the reader waited before it stopped Devin or marked the change");
     let _ = adapter.disconnect().await;
 }
 
@@ -740,8 +764,41 @@ async fn a_prompt_that_is_not_sent_leaves_no_turn_working() {
 async fn a_record_that_cannot_be_put_back_is_said_so_and_the_next_save_puts_it_back() {
     let fixture = Fixture::new();
     fixture.script(json!({ "holdMode": true }));
-    let node_record = json!({ "projectId": "project-1", "title": "T", "createdAt": "2026-11-30T09:00:00.000Z", "origins": [],
-        "modelId": "fixture-model", "settingsConfirmed": false, "nodeOnly": { "kept": true } });
+    let (adapter, node_record) = refused_with_its_record_not_put_back(&fixture).await;
+    // The file comes back holding the session the send saved, an entry this host can read and no longer holds.
+    let records = fixture.data().join("devin-threads.json");
+    fs::remove_dir(&records).unwrap();
+    fs::rename(fixture.data().join("devin-threads.json.aside"), &records).unwrap();
+    assert!(fixture.saved()["t"].get("devinSessionId").is_some());
+    adapter.send_message(fixture.sending_for("u", "m-2", "ask-first", "Other")).await.unwrap();
+    assert!(fixture.saved().get("u").is_some(), "the other thread was not saved");
+    assert_eq!(fixture.saved().get("t"), Some(&node_record), "the next save did not put the Node record back");
+    let _ = adapter.disconnect().await;
+}
+
+/// A send for a thread whose entry is still owed starts from that entry, so the Node record's own fields carry on into
+/// the session it makes, whatever the file holds by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_after_a_record_that_cannot_be_put_back_keeps_its_fields() {
+    let fixture = Fixture::new();
+    let (adapter, node_record) = refused_with_its_record_not_put_back(&fixture).await;
+    // The file comes back without the thread's entry.
+    let records = fixture.data().join("devin-threads.json");
+    fs::remove_dir(&records).unwrap();
+    fs::write(&records, "{}").unwrap();
+    adapter.send_message(fixture.sending("m-2", "ask-first", "Again")).await.unwrap();
+    let saved = fixture.saved()["t"].clone();
+    assert!(saved.get("devinSessionId").is_some(), "the thread's session was not saved");
+    assert_eq!((&saved["origins"], &saved["nodeOnly"]), (&node_record["origins"], &node_record["nodeOnly"]), "the Node record's own fields were lost");
+    let _ = adapter.disconnect().await;
+}
+
+/// A first send for a thread with a Node record and no session yet, refused after it saved its record, whose record file
+/// was then set aside as `devin-threads.json.aside` for a directory, so the record could not be put back.
+async fn refused_with_its_record_not_put_back(fixture: &Fixture) -> (Arc<AcpAdapter>, Value) {
+    fixture.script(json!({ "holdMode": true }));
+    let node_record = json!({ "projectId": "project-1", "title": "T", "createdAt": "2026-11-30T09:00:00.000Z",
+        "origins": [{ "kind": "watcher" }], "modelId": "fixture-model", "settingsConfirmed": false, "nodeOnly": { "kept": true } });
     fs::write(fixture.data().join("devin-threads.json"), json!({ "t": node_record }).to_string()).unwrap();
     let (adapter, _events) = fixture.adapter();
     let adapter = Arc::new(adapter);
@@ -771,12 +828,5 @@ async fn a_record_that_cannot_be_put_back_is_said_so_and_the_next_save_puts_it_b
     assert_eq!(sending.await.unwrap().unwrap_err(), devin::RECORD_NOT_PUT_BACK);
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
-    // The file comes back holding the session the send saved, an entry this host can read and no longer holds.
-    fs::remove_dir(&records).unwrap();
-    fs::rename(&aside, &records).unwrap();
-    assert!(fixture.saved()["t"].get("devinSessionId").is_some());
-    adapter.send_message(fixture.sending_for("u", "m-2", "ask-first", "Other")).await.unwrap();
-    assert!(fixture.saved().get("u").is_some(), "the other thread was not saved");
-    assert_eq!(fixture.saved().get("t"), Some(&node_record), "the next save did not put the Node record back");
-    let _ = adapter.disconnect().await;
+    (adapter, node_record)
 }
