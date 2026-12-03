@@ -88,8 +88,8 @@ const running = pid => { try { process.kill(pid, 0); return true } catch (error)
  * busy machine has paused is still holding it. The lock is a link to a file that already names its holder, so no
  * lock is ever without a name, even where its holder was killed as it took it.
  */
-const named = file(`state.lock.${process.pid}`)
-writeFileSync(named, String(process.pid))
+const named = file(`state.lock.${process.pid}.${randomUUID()}`)
+writeFileSync(named, String(process.pid), { flag: 'wx' })
 process.on('exit', () => rmSync(named, { force: true }))
 function withState(change) {
   for (;;) {
