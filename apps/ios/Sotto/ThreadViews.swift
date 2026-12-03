@@ -109,6 +109,7 @@ struct ThreadView: View {
         ThreadStatePill(state: thread.map { ThreadState($0) } ?? .done,
                         since: Words.date(thread?.summary?.runningTurnStartedAt),
                         reachable: model.status(ref.hostID) != .unreachable)
+            .equatable()
     }
 
     /// Opens the thread's waiting request once; after "Not now" it waits in the reply box.
@@ -168,7 +169,10 @@ struct ThreadRailPill: View {
             Group {
                 ThreadStatePill(state: thread.map { ThreadState($0) } ?? .done, since: Words.date(thread?.summary?.runningTurnStartedAt),
                                 reachable: model.status(ref.hostID) != .unreachable, vertical: true)
-                if let agents = model.agentsCount(ref) { AgentsButton(count: agents, tile: true) { model.railAsked = RailAsk(ref: ref, action: .agents) } }
+                    .equatable()
+                if let agents = model.agentsCount(ref) {
+                    AgentsButton(count: agents, tile: true) { model.railAsked = RailAsk(ref: ref, action: .agents) }.equatable()
+                }
                 if model.watchHost(for: ref) != nil, thread.map(ThreadGroups.offersWatch) ?? true { WatchToggle(ref: ref, title: thread?.title, tile: true) }
             }
             // As the tabs' names do, they stay at this size; a tile has no room to grow. ••• is left out, since its icon
@@ -240,7 +244,7 @@ extension ToolbarContent {
 
 /// The thread's state in the bar, in a word: a light, the word and, while it works, how long it has been at it, except at
 /// compact width, where the bar's room goes to the thread's title.
-struct ThreadStatePill: View {
+struct ThreadStatePill: View, Equatable {
     let state: ThreadState
     let since: Date?
     let reachable: Bool
@@ -248,6 +252,9 @@ struct ThreadStatePill: View {
     var vertical = false
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.duoLayout) private var duo
+    static func == (a: Self, b: Self) -> Bool {
+        a.state == b.state && a.since == b.since && a.reachable == b.reachable && a.vertical == b.vertical
+    }
     var body: some View {
         if vertical, duo != .upright {
             // Folded and sideways, the light and the word alone, the word at the sidebar row's second-line size where it
@@ -430,8 +437,8 @@ struct WatchToggle: View {
 /// changes, and its pull request, which opens as the chip does elsewhere (Zach's pick, November 3, 2026).
 struct ThreadMenu: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so whether there is history to compact follows the thread as it is read.
-    @EnvironmentObject var detailStore: DetailStore
+    /// Watched so whether there is history to compact follows the thread as it is read, without redrawing on every streaming chunk.
+    @EnvironmentObject var detailMetaStore: DetailMetaStore
     let ref: ThreadRef
     /// On the Duo's rail: a tile, with the thread's name and chips at the top of the menu.
     var onRail = false
@@ -445,6 +452,7 @@ struct ThreadMenu: View {
     @Environment(\.sottoTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     var body: some View {
+        let _ = detailMetaStore.hasCompactionHistory
         let chips = GitChips(model.thread(ref)?.worktree)
         Group {
             if onRail {
@@ -730,6 +738,10 @@ private final class FollowBox {
     var missedFollow = false
     /// Counts requests to follow, so requests made in the same moment scroll once.
     var followRequests = 0
+    /// Coalesces 20 Hz streaming text-append scrolls within a ~65 ms window without dropping the final scroll.
+    let streamScroll = StreamScrollCoalescer()
+    /// Incremented whenever the user begins scrolling so a scheduled coalesced follow never overrides a manual scroll-away.
+    var userScrollEpoch = 0
     /// Where the end sits within the page itself, which only what the page holds moves; scrolling moves `sentinel` alone.
     var endInPage: CGFloat = 0
     /// The scroll view says when a hand or a scroll it animates moves the page (iOS 18); before that it can't.
@@ -787,31 +799,73 @@ private struct ConversationRow: Identifiable, Equatable {
     }
 }
 
-/// The conversation's rows for the detail on screen, worked out once per revision. Timestamps are read once each.
+/// The conversation's rows for the detail on screen, worked out once per revision. Timestamps are read once each, and
+/// streaming text appends to the last message update only the tail row in O(1) while keeping `olderGeneration`
+/// unchanged so `OlderTurns` skips diffing every earlier row in O(1).
 private final class TimelineCache {
     private var key: String?
     private var cached: [ConversationRow] = []
+    /// Bumped whenever `cached[..<latestTurnsStart]` may have changed, so `OlderTurns.==` runs in O(1) during streaming.
+    private(set) var olderGeneration = 0
     /// The index of the first row of the latest turns, which the page lays out whole; the rows before it are made as
     /// they scroll into view. Set with the rows.
     private(set) var latestTurnsStart = 0
+    /// Whether any row in `cached[latestTurnsStart...]` carries attachments, 3D models or loading step media.
+    private(set) var recentRowsHaveMedia = false
     /// That row's identity, so a split held for a selection can be found again in the next revision's rows.
     private var latestTurnsStartID: String?
+    /// Index of the last `.message` row in `cached`, so streaming text appends stay O(1) even when steps follow it.
+    private var lastMessageRowIndex: Int?
+    private var cachedThreadID: String?
+    private var cachedMessageCount = 0
+    private var cachedActivityCount = 0
+    private var cachedEarlierAvailable = false
+    private var cachedStructuralRevision: Int?
     private var dates: [String: Date] = [:]
     /// `held` marks the copy kept on screen while the thread is read again. A fresh copy can carry the same revision, from
     /// a computer whose Sotto restarted, so it is always drawn anew. `copy` is the model's count of copies taken in: a step
     /// window moved back by Show earlier messages keeps its revision and holds more (ADR-0194).
-    func rows(for detail: ThreadDetail?, held: Bool = false, copy: Int = 0) -> [ConversationRow] {
+    func rows(for detail: ThreadDetail?, held: Bool = false, copy: Int = 0, changeKind: DetailChangeKind = .full,
+              structuralRevision: Int = 0) -> [ConversationRow] {
         guard let detail else {
+            if latestTurnsStart > 0 { olderGeneration &+= 1 }
             key = nil
             cached = []
             latestTurnsStart = 0
+            recentRowsHaveMedia = false
             latestTurnsStartID = nil
+            lastMessageRowIndex = nil
+            cachedThreadID = nil
+            cachedStructuralRevision = nil
             return []
         }
-        let next = detail.threadId + "#" + String(detail.revision) + "#" + String(copy) + (held ? "#held" : "")
+        let next = detail.threadId + "#" + String(detail.revision) + "#" + String(copy) + "#" + String(structuralRevision) + (held ? "#held" : "")
         if next == key { return cached }
         key = next
+        // Fast path: a streaming delta appended text to the already-last message with no intervening structural or
+        // activity changes (verified via `structuralRevision`; `copy` increments on every accepted delta so it is not
+        // compared here). Uses `lastMessageRowIndex` so trailing steps after the last message still hit O(1).
+        if !held,
+           case .appendedLastMessage(let threadID, let messageID) = changeKind,
+           threadID == detail.threadId,
+           cachedThreadID == detail.threadId,
+           cachedStructuralRevision == structuralRevision,
+           detail.messages.count == cachedMessageCount,
+           (detail.activities?.count ?? 0) == cachedActivityCount,
+           (detail.earlierAvailable == true) == cachedEarlierAvailable,
+           let lastMessage = detail.messages.last,
+           lastMessage.id == messageID,
+           let idx = lastMessageRowIndex,
+           idx < cached.count,
+           case .message(let prevMessage) = cached[idx].item,
+           prevMessage.id == messageID,
+           prevMessage.role == lastMessage.role {
+            cached[idx] = ConversationRow(item: .message(lastMessage), showsWho: cached[idx].showsWho)
+            if idx < latestTurnsStart { olderGeneration &+= 1 }
+            return cached
+        }
         if dates.count > 10_000 { dates = [:] }
+        let prevOlder = cached[..<latestTurnsStart]
         cached = BenchProbe.time("timeline.rows") {
             let items = ThreadTimeline.items(messages: detail.messages, activities: detail.activities ?? [],
                                              earlierAvailable: detail.earlierAvailable == true, date: { self.date($0) })
@@ -826,7 +880,26 @@ private final class TimelineCache {
             self.latestTurnsStartID = start < items.count ? items[start].id : nil
             return ConversationRow.make(items, date: { self.date($0) })
         }
+        cachedThreadID = detail.threadId
+        cachedMessageCount = detail.messages.count
+        cachedActivityCount = detail.activities?.count ?? 0
+        cachedEarlierAvailable = detail.earlierAvailable == true
+        cachedStructuralRevision = structuralRevision
+        lastMessageRowIndex = cached.lastIndex { if case .message = $0.item { return true }; return false }
+        recentRowsHaveMedia = Self.rowsHaveMedia(cached[latestTurnsStart...])
+        let nextOlder = cached[..<latestTurnsStart]
+        if !prevOlder.elementsEqual(nextOlder) { olderGeneration &+= 1 }
         return cached
+    }
+    private static func rowsHaveMedia(_ rows: ArraySlice<ConversationRow>) -> Bool {
+        rows.contains { row in
+            switch row.item {
+            case .message(let message):
+                return !(message.attachments ?? []).isEmpty || message.model3d != nil
+            case .steps(let steps):
+                return steps.contains { !($0.media ?? []).isEmpty || $0.makingImage }
+            }
+        }
     }
     private func date(_ stamp: String) -> Date? {
         if let known = dates[stamp] { return known }
@@ -855,10 +928,13 @@ private struct OlderTurnsInputs: Equatable {
 /// the heights of the rows it hadn't made afresh each time, the page's height swung by tens of thousands of points
 /// under a reply, and a reader at the end was thrown far above it and back.
 private struct OlderTurns<Row: View>: View, Equatable {
+    let olderGeneration: Int
     let rows: ArraySlice<ConversationRow>
     let inputs: OlderTurnsInputs
     @ViewBuilder let row: (ConversationRow) -> Row
-    static func == (a: Self, b: Self) -> Bool { a.inputs == b.inputs && a.rows == b.rows }
+    static func == (a: Self, b: Self) -> Bool {
+        a.olderGeneration == b.olderGeneration && a.rows.count == b.rows.count && a.inputs == b.inputs
+    }
     var body: some View {
         LazyVStack(alignment: .leading, spacing: inputs.spacing) {
             ForEach(rows) { row($0) }
@@ -908,10 +984,12 @@ private struct Conversation: View {
     var body: some View {
         let _ = BenchProbe.body("Conversation")
         let detail = model.shown(for: ref)
-        let rows = timeline.rows(for: detail, held: detail != nil && model.detail(for: ref) == nil, copy: model.detailVersion)
+        let rows = timeline.rows(for: detail, held: detail != nil && model.detail(for: ref) == nil, copy: model.detailVersion,
+                                 changeKind: detailStore.lastChangeKind, structuralRevision: detailStore.structuralRevision)
         let pending = model.replyRows(for: ref)
         let tail = Tail(revision: detail?.revision, rows: rows.count, last: rows.last?.id, pending: pending.map(\.id),
                         failed: model.failedReplies[ref.id] != nil)
+        let tailHasMedia = !pending.isEmpty || timeline.recentRowsHaveMedia
         ScrollViewReader { proxy in
             ScrollView {
                 page(detail: detail, rows: rows, pending: pending, scroll: proxy).readingWidth()
@@ -927,12 +1005,13 @@ private struct Conversation: View {
             .onPageMoving { moving in follow.moving = moving }
             .onUserScrolling { scrolling in
                 follow.userScrolling = scrolling
+                if scrolling { follow.userScrollEpoch &+= 1 }
                 guard !scrolling, follow.missedFollow else { return }
                 follow.missedFollow = false
                 // What arrived while they moved the page is followed once they let go at the bottom. A page that
                 // only moved is left where they put it.
                 follow.settle()
-                if follow.atBottom { toBottom(proxy) }
+                if follow.atBottom { toBottom(proxy, settleAfterPhotos: tailHasMedia) }
             }
             .background(barReader)
             #if DEBUG
@@ -954,8 +1033,17 @@ private struct Conversation: View {
                     .background(dockReader(proxy))
                     .sendWatchDock()
             }
-            .onChange(of: tail) { _, _ in
-                if follow.atBottom { toBottom(proxy) }
+            .onChange(of: tail) { before, after in
+                guard follow.atBottom else { return }
+                let streamingAppend: Bool
+                if case .appendedLastMessage = detailStore.lastChangeKind,
+                   before.rows == after.rows, before.last == after.last,
+                   before.pending == after.pending, before.failed == after.failed {
+                    streamingAppend = true
+                } else {
+                    streamingAppend = false
+                }
+                toBottom(proxy, settleAfterPhotos: tailHasMedia, coalesce: streamingAppend)
             }
         }
         .fullScreenCover(item: $viewing) { PhotoViewer(opened: $0, box: .thread(ref)) }
@@ -972,12 +1060,14 @@ private struct Conversation: View {
         let last = model.lastPullRequest(ref, url: url)
         return PullRequestChip(url: url, dot: last.flatMap(PullRequests.dot), rollup: last.map { PullRequests.rollup($0.checks) })
     }
+
     private func page(detail: ThreadDetail?, rows: [ConversationRow], pending: [ReplyRow], scroll: ScrollViewProxy) -> some View {
         let thread = model.thread(ref)
         let state = thread.map { ThreadState($0) } ?? .done
         return VStack(alignment: .leading, spacing: 0) {
             if duo == .none {
-                ThreadHero(ref: ref, thread: thread, watched: model.watchedByWatcher(ref), pullRequest: pullRequestChip(thread),
+                let place = model.placeLine(ref, provider: Words.provider(thread?.providerId), computer: model.name(ref.hostID))
+                ThreadHero(ref: ref, thread: thread, place: place, watched: model.watchedByWatcher(ref), pullRequest: pullRequestChip(thread),
                            topMoved: { top in follow.heroTop = top; refreshBar() },
                            titleMoved: { bottom in follow.titleBottom = bottom; refreshBar() })
                     .equatable()
@@ -1016,7 +1106,7 @@ private struct Conversation: View {
         .coordinateSpace(.named(Self.pageSpace))
         .background(alignment: .top) {
             // Reaches up under the bar, so at rest the wash meets the top edge; it scrolls away with the title.
-            Wash(warm: state.waitsOnYou, tone: washTone(state), height: 720).offset(y: -200)
+            Wash(warm: state.waitsOnYou, tone: washTone(state), height: 720).equatable().offset(y: -200)
         }
     }
 
@@ -1029,7 +1119,7 @@ private struct Conversation: View {
                          pending: [ReplyRow], scroll: ScrollViewProxy) -> some View {
         let online = model.online(ref.hostID)
         let provider = Words.provider(thread?.providerId)
-        let working = workingRun(rows, state)
+        let working = workingRun(rows.last, state)
         // The row the conversation ends on, when nothing waits under it.
         let last = pending.isEmpty && model.failedReplies[ref.id] == nil ? rows.last?.id : nil
         return VStack(alignment: .leading, spacing: Space.dense(Space.s5, density)) {
@@ -1065,15 +1155,17 @@ private struct Conversation: View {
                 // scrolled (#749). The turns before them, from Show earlier messages or a long stay on the thread, are
                 // made as they scroll into view. Laid out whole, every row of a long thread was updated and placed again
                 // for each streamed word, and opening one took seconds (#1702).
-                let split = min(timeline.latestTurnsStart, rows.count)
+                let split = timeline.latestTurnsStart
                 if split > 0 {
-                    let inputs = OlderTurnsInputs(ref: ref, provider: provider, working: working, last: last,
+                    // `rows.last` always lives in `rows[split...]`, so neither `working` nor `last` belongs to
+                    // `rows[..<split]`; keeping them nil keeps `OlderTurns.==` stable as new messages/steps arrive.
+                    let inputs = OlderTurnsInputs(ref: ref, provider: provider, working: nil, last: nil,
                                                   movedAfter: movedAfter, movedWords: moved?.words(provider: provider),
                                                   openRuns: openRuns, showsPictures: model.showsAgentPictures(ref.hostID),
                                                   opensFiles: model.opensSentFiles(ref.hostID),
                                                   spacing: Space.dense(Space.s5, density))
-                    OlderTurns(rows: rows[..<split], inputs: inputs) { row in
-                        entry(row, provider: provider, working: working, last: last, moved: moved, movedAfter: movedAfter,
+                    OlderTurns(olderGeneration: timeline.olderGeneration, rows: rows[..<split], inputs: inputs) { row in
+                        entry(row, provider: provider, working: nil, last: nil, moved: moved, movedAfter: movedAfter,
                               scroll: scroll)
                     }
                     .equatable()
@@ -1132,8 +1224,8 @@ private struct Conversation: View {
 
     /// The run the thread is working through now: the run the conversation ends on, while the thread works, whether or
     /// not one of its steps is running at this moment (between tool calls it is thinking).
-    private func workingRun(_ rows: [ConversationRow], _ state: ThreadState) -> String? {
-        guard state.workInProgress, let last = rows.last, case .steps = last.item else { return nil }
+    private func workingRun(_ tailRow: ConversationRow?, _ state: ThreadState) -> String? {
+        guard state.workInProgress, let last = tailRow, case .steps = last.item else { return nil }
         return last.id
     }
 
@@ -1247,21 +1339,42 @@ private struct Conversation: View {
         if nowTitled != titled { titled = nowTitled }
     }
 
-    /// Scrolls to the end once the new layout is in, and once more a moment later, after photos have settled their height.
-    /// Requests made in the same moment scroll once, and only the latest looks again. None scrolls while the user moves
-    /// the page; the page owes it to them for when they let go.
-    private func toBottom(_ scroll: ScrollViewProxy) {
+    /// Scrolls to the end once the new layout is in, and once more a moment later when photos may settle their height.
+    /// Rapid streaming text appends coalesce within a ~65 ms window without dropping the final scroll. None scrolls while
+    /// the user moves the page; the page owes it to them for when they let go.
+    private func toBottom(_ scroll: ScrollViewProxy, settleAfterPhotos: Bool = true, coalesce: Bool = false) {
         let box = follow
         guard !box.userScrolling else { box.missedFollow = true; return }
-        box.followRequests += 1
-        let request = box.followRequests
-        Task { @MainActor in
-            await Task.yield()
-            guard box.followRequests == request else { return }
-            guard !box.userScrolling else { box.missedFollow = true; return }
-            scroll.scrollTo(Self.end, anchor: .bottom)
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            if box.followRequests == request, box.atBottom, !box.userScrolling { scroll.scrollTo(Self.end, anchor: .bottom) }
+        func enqueueScroll() {
+            box.followRequests += 1
+            let request = box.followRequests
+            Task { @MainActor in
+                await Task.yield()
+                guard box.followRequests == request else { return }
+                guard !box.userScrolling else { box.missedFollow = true; return }
+                scroll.scrollTo(Self.end, anchor: .bottom)
+                guard settleAfterPhotos else { return }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if box.followRequests == request, box.atBottom, !box.userScrolling { scroll.scrollTo(Self.end, anchor: .bottom) }
+            }
+        }
+        if coalesce {
+            let scheduledAtBottom = box.atBottom
+            let scrollEpoch = box.userScrollEpoch
+            let immediate = box.streamScroll.beginOrSchedule {
+                let stillFollowing = box.knowsMoves ? (scheduledAtBottom && box.userScrollEpoch == scrollEpoch) : box.atBottom
+                guard stillFollowing, !box.userScrolling, !box.handOn else {
+                    if box.userScrolling || box.handOn { box.missedFollow = true }
+                    return false
+                }
+                enqueueScroll()
+                return true
+            }
+            guard immediate else { return }
+            enqueueScroll()
+        } else {
+            box.streamScroll.reset()
+            enqueueScroll()
         }
     }
 }
@@ -1457,9 +1570,11 @@ extension View {
 /// The big title, where the thread runs with its provider's logo and, while Watcher works with it, the owl, and its
 /// branch chips, at the top of the conversation.
 private struct ThreadHero: View, Equatable {
-    @EnvironmentObject var model: AppModel
     let ref: ThreadRef
     let thread: ThreadSummary?
+    /// Where it runs: the agent, the computer and the project. Passed in so `ThreadHero` needs no `AppModel` dependency
+    /// and `.equatable()` skips redraws on every conversation revision and unrelated model publish.
+    let place: String
     let watched: Bool
     /// The pull request chip's sheet and dot, where the computer offers the sheet.
     let pullRequest: PullRequestChip?
@@ -1469,7 +1584,7 @@ private struct ThreadHero: View, Equatable {
     /// Drawn again only when its thread changes, not for each new revision of the conversation under it; its readers
     /// report to the same page every time.
     static func == (a: Self, b: Self) -> Bool {
-        a.ref == b.ref && a.thread == b.thread && a.watched == b.watched && a.pullRequest == b.pullRequest
+        a.ref == b.ref && a.thread == b.thread && a.place == b.place && a.watched == b.watched && a.pullRequest == b.pullRequest
     }
     var body: some View {
         let _ = BenchProbe.body("ThreadHero")
@@ -1512,11 +1627,6 @@ private struct ThreadHero: View, Equatable {
                 PullRequestSheet(ref: ref, url: pullRequest.url, number: number).overThread()
             }
         }
-    }
-
-    /// Where it runs: the agent, the project and the computer, in the order every thread's line reads (#1861).
-    private var place: String {
-        model.placeLine(ref, provider: Words.provider(thread?.providerId), computer: model.name(ref.hostID))
     }
 
     private func edgeReader(_ edge: KeyPath<CGRect, CGFloat>, _ moved: @escaping (CGFloat) -> Void) -> some View {
@@ -1885,9 +1995,9 @@ private struct MarkdownBlockView: View, Equatable {
                     .textSelection(.enabled)
             }
         case .list(let items):
-            MarkdownListView(items: items, quoteBox: quotable ? quoteBox : nil)
+            MarkdownListView(items: items, quoteBox: quotable ? quoteBox : nil).equatable()
         case .code(let language, let code):
-            CodeBlockView(language: language, code: code)
+            CodeBlockView(language: language, code: code).equatable()
         case .quote(let text):
             Group {
                 if quotable, let quoteBox {
@@ -1906,7 +2016,7 @@ private struct MarkdownBlockView: View, Equatable {
         case .rule:
             Rectangle().fill(Palette.hairline).frame(height: 1).padding(.vertical, Space.s1)
         case .table(let table):
-            MarkdownTableView(table: table)
+            MarkdownTableView(table: table).equatable()
         }
     }
 }
@@ -1914,7 +2024,7 @@ private struct MarkdownBlockView: View, Equatable {
 /// A table on the code surface: a grid when its columns fit the message's width, and one card per row when they
 /// don't, with the first column as the card's title and every other column a label and its value (#902). Nothing
 /// scrolls sideways. A column its separator row sets trailing keeps its numbers at the trailing edge.
-private struct MarkdownTableView: View {
+private struct MarkdownTableView: View, Equatable {
     let table: MarkdownTable
     @Environment(\.sottoTheme) private var theme
     @Environment(\.sottoDensity) private var density
@@ -1928,11 +2038,15 @@ private struct MarkdownTableView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     /// How wide the cards stand, so a folded table can tell which of its columns fit on one line (`quietColumns`).
     @State private var cardsWidth: CGFloat = 0
+    static func == (a: Self, b: Self) -> Bool { a.table == b.table }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+        // Render each cell's inline Markdown once and hand the results to both `wide` and `cards` inside `ViewThatFits`.
+        let renderedHeader = table.header.map { InlineStyle.render($0, theme: theme) }
+        let renderedRows = table.rows.map { row in row.map { InlineStyle.render($0, theme: theme) } }
         ViewThatFits(in: .horizontal) {
-            wide
-            cards
+            wide(header: renderedHeader, rows: renderedRows)
+            cards(header: renderedHeader, rows: renderedRows)
         }
         .background(Palette.code, in: shape)
         .clipShape(shape)
@@ -1942,16 +2056,16 @@ private struct MarkdownTableView: View {
     private var columns: Range<Int> { 0..<table.header.count }
 
     /// The Duo held sideways sizes each column by its words (`ProportionalColumns`); every other phone keeps the grid.
-    @ViewBuilder private var wide: some View {
-        if duo.sideways { proportionalGrid } else { grid }
+    @ViewBuilder private func wide(header: [AttributedString], rows: [[AttributedString]]) -> some View {
+        if duo.sideways { proportionalGrid(header: header, rows: rows) } else { grid(header: header, rows: rows) }
     }
 
-    private var proportionalGrid: some View {
+    private func proportionalGrid(header: [AttributedString], rows: [[AttributedString]]) -> some View {
         ProportionalColumns(columns: table.header.count, cap: cellWidth, shortColumn: shortColumn) {
             ForEach(columns, id: \.self) { column in
-                proportionalCell(table.header[column], column: column, header: true)
+                proportionalCell(header[column], column: column, header: true)
             }
-            ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 ForEach(columns, id: \.self) { column in
                     proportionalCell(row[column], column: column, header: false)
                 }
@@ -1960,7 +2074,7 @@ private struct MarkdownTableView: View {
     }
 
     /// A cell of the proportional grid; a row under the header carries the hairline above it.
-    private func proportionalCell(_ text: MarkdownInline, column: Int, header: Bool) -> some View {
+    private func proportionalCell(_ text: AttributedString, column: Int, header: Bool) -> some View {
         let layout = table.alignments[column].layout
         return cellText(text, column: column, header: header)
             .frame(maxWidth: .infinity, alignment: layout.frame)
@@ -1973,8 +2087,8 @@ private struct MarkdownTableView: View {
             }
     }
 
-    private func cellText(_ text: MarkdownInline, column: Int, header: Bool) -> some View {
-        Text(InlineStyle.render(text, theme: theme))
+    private func cellText(_ text: AttributedString, column: Int, header: Bool) -> some View {
+        Text(text)
             .font((header ? Font.sotto(.caption, .semibold) : Font.sotto(.small)).monospacedDigit())
             .foregroundStyle(header ? Palette.muted : Palette.ink)
             .multilineTextAlignment(table.alignments[column].layout.text)
@@ -1982,14 +2096,14 @@ private struct MarkdownTableView: View {
             .textSelection(.enabled)
     }
 
-    private var grid: some View {
+    private func grid(header: [AttributedString], rows: [[AttributedString]]) -> some View {
         Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
             GridRow {
                 ForEach(columns, id: \.self) { column in
-                    cell(table.header[column], column: column, header: true)
+                    cell(header[column], column: column, header: true)
                 }
             }
-            ForEach(Array(table.rows.enumerated()), id: \.offset) { _, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 Rectangle().fill(Palette.hairline).frame(height: 1).gridCellUnsizedAxes(.horizontal)
                 GridRow {
                     ForEach(columns, id: \.self) { column in
@@ -2001,7 +2115,7 @@ private struct MarkdownTableView: View {
     }
 
     /// The first column takes the room the grid has to spare, so the others sit together at the trailing edge.
-    private func cell(_ text: MarkdownInline, column: Int, header: Bool) -> some View {
+    private func cell(_ text: AttributedString, column: Int, header: Bool) -> some View {
         let layout = table.alignments[column].layout
         return CappedWidth(width: cellWidth) {
             cellText(text, column: column, header: header)
@@ -2012,10 +2126,10 @@ private struct MarkdownTableView: View {
         .gridColumnAlignment(layout.column)
     }
 
-    @ViewBuilder private var cards: some View {
-        if table.rows.isEmpty {
+    @ViewBuilder private func cards(header: [AttributedString], rows: [[AttributedString]]) -> some View {
+        if rows.isEmpty {
             // A table still being written has only its header so far.
-            Text(headerLine)
+            Text(headerLine(header))
                 .font(.sotto(.caption, .semibold))
                 .foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2026,9 +2140,13 @@ private struct MarkdownTableView: View {
             // Folded, once any column fits on the quiet line the table's cards take the shorter form (`quietCard`).
             let quiet = duo.isFolded ? quietColumns : []
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
                     if index > 0 { Rectangle().fill(Palette.hairline).frame(height: 1) }
-                    if quiet.isEmpty { card(row) } else { quietCard(row, quiet: quiet) }
+                    if quiet.isEmpty {
+                        card(row, header: header)
+                    } else {
+                        quietCard(table.rows[index], renderedRow: row, header: header, quiet: quiet)
+                    }
                 }
             }
             .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { cardsWidth = $0 }
@@ -2036,26 +2154,26 @@ private struct MarkdownTableView: View {
     }
 
     /// The header cells on one line, each with its inline Markdown.
-    private var headerLine: AttributedString {
+    private func headerLine(_ header: [AttributedString]) -> AttributedString {
         var line = AttributedString()
-        for (index, cell) in table.header.enumerated() {
+        for (index, cell) in header.enumerated() {
             if index > 0 { line.append(AttributedString(" · ")) }
-            line.append(InlineStyle.render(cell, theme: theme))
+            line.append(cell)
         }
         return line
     }
 
     /// A card's title: the row's first cell under its column's small label, at the trailing edge when its column is set
     /// there.
-    private func cardTitle(_ row: [MarkdownInline]) -> some View {
+    private func cardTitle(_ title: AttributedString, header: AttributedString) -> some View {
         let trailing = table.alignments[0] == .trailing
         return VStack(alignment: trailing ? .trailing : .leading, spacing: Space.s1) {
             if !table.header[0].source.isEmpty {
-                Text(InlineStyle.render(table.header[0], theme: theme))
+                Text(header)
                     .font(.sotto(.caption, .semibold))
                     .foregroundStyle(Palette.muted)
             }
-            Text(InlineStyle.render(row[0], theme: theme))
+            Text(title)
                 .font(.sotto(.body, .semibold).monospacedDigit())
                 .multilineTextAlignment(trailing ? .trailing : .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2065,15 +2183,15 @@ private struct MarkdownTableView: View {
     }
 
     /// A card titled by the row's first cell, with every other column a label and its value.
-    private func card(_ row: [MarkdownInline]) -> some View {
+    private func card(_ row: [AttributedString], header: [AttributedString]) -> some View {
         VStack(alignment: .leading, spacing: Space.s2) {
-            cardTitle(row)
+            cardTitle(row[0], header: header[0])
             if row.count > 1 {
                 Grid(alignment: .topLeading, horizontalSpacing: Space.s3, verticalSpacing: Space.s1) {
                     ForEach(1..<row.count, id: \.self) { column in
                         GridRow {
                             CappedWidth(width: labelWidth) {
-                                Text(InlineStyle.render(table.header[column], theme: theme))
+                                Text(header[column])
                                     .foregroundStyle(Palette.muted)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -2094,12 +2212,12 @@ private struct MarkdownTableView: View {
     /// columns' fields on one quiet line joined with " · ", each after its column's name, and each other field under its own small
     /// label at the card's full width (Zach's round 8 pick A, November 10, 2026, with every field named, his pick A on
     /// December 1, 2026). VoiceOver hears each quiet field's label with its value.
-    private func quietCard(_ row: [MarkdownInline], quiet: [Int]) -> some View {
+    private func quietCard(_ row: [MarkdownInline], renderedRow: [AttributedString], header: [AttributedString], quiet: [Int]) -> some View {
         let fields = quiet.filter { !row[$0].source.isEmpty }
         let rest = row.indices.dropFirst().filter { !fields.contains($0) && !row[$0].source.isEmpty }
         return VStack(alignment: .leading, spacing: Space.s2) {
             VStack(alignment: .leading, spacing: 2) {
-                cardTitle(row)
+                cardTitle(renderedRow[0], header: header[0])
                 if !fields.isEmpty {
                     Text(joined(fields, of: row))
                         .font(.sotto(.small).monospacedDigit())
@@ -2112,12 +2230,12 @@ private struct MarkdownTableView: View {
             ForEach(rest, id: \.self) { column in
                 VStack(alignment: .leading, spacing: 2) {
                     if !table.header[column].source.isEmpty {
-                        Text(InlineStyle.render(table.header[column], theme: theme))
+                        Text(header[column])
                             .font(.sotto(.caption, .semibold))
                             .foregroundStyle(Palette.muted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    value(row[column], trailing: table.alignments[column] == .trailing)
+                    value(renderedRow[column], trailing: table.alignments[column] == .trailing)
                 }
             }
         }
@@ -2171,8 +2289,8 @@ private struct MarkdownTableView: View {
     }
 
     /// A card's value; a centred column reads as leading, since a card has no column to centre it in.
-    private func value(_ text: MarkdownInline, trailing: Bool) -> some View {
-        Text(InlineStyle.render(text, theme: theme))
+    private func value(_ text: AttributedString, trailing: Bool) -> some View {
+        Text(text)
             .font(.sotto(.small).monospacedDigit())
             .multilineTextAlignment(trailing ? .trailing : .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -2267,44 +2385,61 @@ private struct ProportionalColumns: Layout {
 }
 
 /// A list with hanging indents: the marker in its own column, muted, and the words aligned after it.
-private struct MarkdownListView: View {
+private struct MarkdownListView: View, Equatable {
     let items: [MarkdownListItem]
     /// Set when the list is in an agent's reply on a page with a reply box (ADR-0129).
     let quoteBox: ReplyQuoteBox?
-    @Environment(\.sottoTheme) private var theme
     @Environment(\.sottoDensity) private var density
-    @Environment(\.proseScale) private var scale
     @ScaledMetric(relativeTo: .body) private var digit: CGFloat = 9
+    static func == (a: Self, b: Self) -> Bool { a.items == b.items && a.quoteBox == b.quoteBox }
     var body: some View {
         let width = markerWidth
         VStack(alignment: .leading, spacing: Space.dense(Space.s2, density)) {
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
-                    marker(item.marker, width: width)
-                    if let quoteBox {
-                        ReplyText(inline: item.text, ink: .ink, box: quoteBox)
-                    } else {
-                        Text(InlineStyle.render(item.text, theme: theme))
-                            .font(.sotto(.body, times: scale))
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                }
-                .padding(.leading, CGFloat(item.depth) * (width + Space.s2))
+                MarkdownListItemRow(item: item, width: width, quoteBox: quoteBox).equatable()
             }
         }
     }
     /// Wide enough for the longest number in the list, so every item's words start at one edge.
     private var markerWidth: CGFloat {
-        let widest = items.map { item -> Int in
-            if case .number(let number) = item.marker { return String(number).count + 1 }
-            return 1
-        }.max() ?? 1
+        var widest = 1
+        for item in items {
+            if case .number(let number) = item.marker {
+                var digits = 1
+                var value = abs(number)
+                while value >= 10 { value /= 10; digits += 1 }
+                if number < 0 { digits += 1 }
+                widest = max(widest, digits + 1)
+            }
+        }
         return digit * CGFloat(max(widest, 2))
     }
-    @ViewBuilder private func marker(_ marker: MarkdownListItem.Marker, width: CGFloat) -> some View {
-        switch marker {
+}
+
+private struct MarkdownListItemRow: View, Equatable {
+    let item: MarkdownListItem
+    let width: CGFloat
+    let quoteBox: ReplyQuoteBox?
+    @Environment(\.sottoTheme) private var theme
+    @Environment(\.proseScale) private var scale
+    static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.width == b.width && a.quoteBox == b.quoteBox }
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.s2) {
+            marker
+            if let quoteBox {
+                ReplyText(inline: item.text, ink: .ink, box: quoteBox)
+            } else {
+                Text(InlineStyle.render(item.text, theme: theme))
+                    .font(.sotto(.body, times: scale))
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(.leading, CGFloat(item.depth) * (width + Space.s2))
+    }
+    @ViewBuilder private var marker: some View {
+        switch item.marker {
         case .bullet:
             Text("•").font(.sotto(.body, .bold, times: scale)).foregroundStyle(Palette.muted)
                 .frame(width: width, alignment: .center)
@@ -2382,11 +2517,12 @@ private struct WrappedCode: View {
 /// in every posture instead, each break marked ↪ (`WrappedCode`). Folded or sideways, a block of one or two lines has no
 /// header: Copy stands at the code's right end on its first line and the language goes, where the header had stood as
 /// tall as the code (Zach's round 6 pick A, November 10, 2026).
-private struct CodeBlockView: View {
+private struct CodeBlockView: View, Equatable {
     let language: String?
     let code: String
     @State private var copied = false
     @Environment(\.duoLayout) private var duo
+    static func == (a: Self, b: Self) -> Bool { a.language == b.language && a.code == b.code }
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
@@ -2454,10 +2590,98 @@ private struct CodeBlockView: View {
 }
 
 /// Styles a block's inline Markdown: code spans in monospace on the code surface, key chords as keys.
+/// Styled `AttributedString`s and per-theme `AttributeContainer`s are cached so re-renders skip rebuilding runs.
 private enum InlineStyle {
+    private final class StyledBox {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+    private final class ThemeKey: NSObject {
+        let codeInk: ThemeRGB
+        let code: ThemeRGB
+        let ink: ThemeRGB
+        let raised: ThemeRGB
+        let inline: MarkdownInline
+        let cachedHash: Int
+        init(_ theme: ThemeSwatch, _ inline: MarkdownInline) {
+            self.codeInk = theme.codeForeground
+            self.code = theme.codeBackground
+            self.ink = theme.text
+            self.raised = theme.surfaceRaised
+            self.inline = inline
+            var hasher = Hasher()
+            hasher.combine(inline)
+            hasher.combine(codeInk.red); hasher.combine(codeInk.green); hasher.combine(codeInk.blue)
+            hasher.combine(code.red); hasher.combine(code.green); hasher.combine(code.blue)
+            hasher.combine(ink.red); hasher.combine(ink.green); hasher.combine(ink.blue)
+            hasher.combine(raised.red); hasher.combine(raised.green); hasher.combine(raised.blue)
+            self.cachedHash = hasher.finalize()
+        }
+        override var hash: Int { cachedHash }
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? ThemeKey else { return false }
+            return inline == other.inline && codeInk == other.codeInk && code == other.code && ink == other.ink && raised == other.raised
+        }
+    }
+    private final class StylePair {
+        let code: AttributeContainer
+        let key: AttributeContainer
+        init(_ theme: ThemeSwatch) {
+            var codeStyle = AttributeContainer()
+            codeStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.system(.footnote, design: .monospaced)
+            codeStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.color(.codeInk)
+            codeStyle[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.color(.code)
+            self.code = codeStyle
+            var keyStyle = AttributeContainer()
+            keyStyle[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.figtree(12.5, .footnote, .semibold)
+            keyStyle[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.color(.ink)
+            keyStyle[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.color(.raised)
+            self.key = keyStyle
+        }
+    }
+    private final class StyleKey: NSObject {
+        let codeInk: ThemeRGB
+        let code: ThemeRGB
+        let ink: ThemeRGB
+        let raised: ThemeRGB
+        let cachedHash: Int
+        init(_ theme: ThemeSwatch) {
+            self.codeInk = theme.codeForeground
+            self.code = theme.codeBackground
+            self.ink = theme.text
+            self.raised = theme.surfaceRaised
+            var hasher = Hasher()
+            hasher.combine(codeInk.red); hasher.combine(codeInk.green); hasher.combine(codeInk.blue)
+            hasher.combine(code.red); hasher.combine(code.green); hasher.combine(code.blue)
+            hasher.combine(ink.red); hasher.combine(ink.green); hasher.combine(ink.blue)
+            hasher.combine(raised.red); hasher.combine(raised.green); hasher.combine(raised.blue)
+            self.cachedHash = hasher.finalize()
+        }
+        override var hash: Int { cachedHash }
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? StyleKey else { return false }
+            return codeInk == other.codeInk && code == other.code && ink == other.ink && raised == other.raised
+        }
+    }
+    private static let renderedCache: NSCache<ThemeKey, StyledBox> = {
+        let c = NSCache<ThemeKey, StyledBox>(); c.countLimit = 512; return c
+    }()
+    private static let styleCache: NSCache<StyleKey, StylePair> = {
+        let c = NSCache<StyleKey, StylePair>(); c.countLimit = 24; return c
+    }()
+    private static func styles(for theme: ThemeSwatch) -> StylePair {
+        let key = StyleKey(theme)
+        if let hit = styleCache.object(forKey: key) { return hit }
+        let built = StylePair(theme)
+        styleCache.setObject(built, forKey: key)
+        return built
+    }
     static func render(_ inline: MarkdownInline, theme: ThemeSwatch) -> AttributedString {
+        guard !inline.keys.isEmpty || inline.source.utf8.contains(0x60) else { return inline.cachedAttributed() }
+        let cacheKey = ThemeKey(theme, inline)
+        if let hit = renderedCache.object(forKey: cacheKey) { return hit.value }
         let parsed = inline.cachedAttributed()
-        guard !inline.keys.isEmpty || inline.source.contains("`") else { return parsed }
+        let pair = styles(for: theme)
         var out = AttributedString()
         for run in parsed.runs {
             var piece = AttributedString(parsed[run.range])
@@ -2466,15 +2690,16 @@ private enum InlineStyle {
                 var key = AttributedString("\u{202F}")
                 key.append(piece)
                 key.append(AttributedString("\u{202F}"))
-                key.mergeAttributes(keyStyle(theme))
+                key.mergeAttributes(pair.key)
                 out.append(key)
             } else if run.inlinePresentationIntent?.contains(.code) == true {
-                piece.mergeAttributes(codeStyle(theme))
+                piece.mergeAttributes(pair.code)
                 out.append(piece)
             } else {
                 out.append(piece)
             }
         }
+        renderedCache.setObject(StyledBox(out), forKey: cacheKey)
         return out
     }
     /// The words as `render` draws them at the body step, for a text view: Figtree in the ink given, code on the code
@@ -2509,20 +2734,6 @@ private enum InlineStyle {
             out.append(NSAttributedString(string: words, attributes: style))
         }
         return out
-    }
-    private static func codeStyle(_ theme: ThemeSwatch) -> AttributeContainer {
-        var style = AttributeContainer()
-        style[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.system(.footnote, design: .monospaced)
-        style[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.color(.codeInk)
-        style[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.color(.code)
-        return style
-    }
-    private static func keyStyle(_ theme: ThemeSwatch) -> AttributeContainer {
-        var style = AttributeContainer()
-        style[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font.figtree(12.5, .footnote, .semibold)
-        style[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = theme.color(.ink)
-        style[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = theme.color(.raised)
-        return style
     }
 }
 
@@ -3006,7 +3217,7 @@ private struct StepTrail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(steps) { record in
-                StepLine(record: record, run: steps, pictures: pictures)
+                StepLine(record: record, run: steps, pictures: pictures).equatable()
             }
         }
         .padding(.vertical, 2)
@@ -3023,7 +3234,7 @@ private struct StepTrail: View {
 
 /// One step: what kind it is, what it did, the file or command in monospace, and how long it took. The running step
 /// has a spinner and its time ticks.
-private struct StepLine: View {
+private struct StepLine: View, Equatable {
     let record: Activity
     /// The run the step is in, which a viewer opened from its pictures steps through.
     var run: [Activity] = []
@@ -3034,6 +3245,9 @@ private struct StepLine: View {
     @Environment(\.duoLayout) private var duo
     /// The video the step's strip set playing under its line.
     @State private var playing: String?
+    static func == (a: Self, b: Self) -> Bool {
+        a.record == b.record && a.run == b.run && a.pictures?.ref == b.pictures?.ref && a.pictures?.by == b.pictures?.by
+    }
     var body: some View {
         let _ = BenchProbe.body("StepLine")
         // The step's pictures sit at its line's end, before its time (ADR-0170, pictures in steps).
@@ -3303,7 +3517,7 @@ private struct UnconfirmedRow: View {
 /// A reply the computer refused, with a way to put it back in the reply box.
 private struct FailedReplyCard: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so Put it back follows what the reply box holds; typing publishes here, not on the model.
+    /// Watched so Put it back follows what the reply box holds (including whitespace); only mounted when a reply failed.
     @EnvironmentObject var draftStore: DraftStore
     let ref: ThreadRef
     let text: String
@@ -3337,11 +3551,11 @@ private struct FailedReplyCard: View {
 // MARK: - Reply box
 
 /// The reply box floating over the bottom of the page, with what the computer or the thread needs said above it.
-/// While a request waits, the box offers it instead of the field.
+/// While a request waits, the box offers it instead of the field. Draft text is watched only by `ReplyTextField` and
+/// empty/non-empty presence by `DraftPresenceStore`, so typing never redraws the dock, card or attachment controls.
 private struct ReplyDock: View, Equatable {
     @EnvironmentObject var model: AppModel
-    /// The reply box's words, watched here alone: a keystroke redraws the reply box and nothing else.
-    @EnvironmentObject var draftStore: DraftStore
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let ref: ThreadRef
     /// Whether the thread has content or is running, so the box goes small while nothing is being written (ADR-0184).
     let goesSmall: Bool
@@ -3422,11 +3636,8 @@ private struct ReplyDock: View, Equatable {
         }
     }
 
-    private var draft: Binding<String> {
-        Binding(get: { model.drafts[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
-    }
-
     private var replyField: some View {
+        let _ = draftPresenceStore.hasText(forKey: ref.id)
         let placeholder = model.thread(ref)?.status == "running" ? String(localized: "Reply while it works") : String(localized: "Reply to this thread")
         let settings = model.threadSettings(ref)
         let listening = dictation.key == ref.id
@@ -3444,7 +3655,7 @@ private struct ReplyDock: View, Equatable {
             ComposerCard(small: small, lit: settings?.atTopEffort == true, focus: { focused = true }) {
                 DraftAttachments(box: .thread(ref))
             } words: {
-                words(placeholder, small: small)
+                ReplyTextField(ref: ref, placeholder: placeholder, small: small, listening: listening, focused: $focused)
             } plus: {
                 if listening { ListeningLine() } else { AttachPhotosButton(box: .thread(ref), small: small) }
             } pill: {
@@ -3458,22 +3669,6 @@ private struct ReplyDock: View, Equatable {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: listening)
     }
 
-    private func words(_ placeholder: String, small: Bool) -> some View {
-        TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
-            .font(.sotto(.body))
-            .foregroundStyle(Palette.ink)
-            .lineLimit(small ? 1...1 : 1...6)
-            .focused($focused)
-            // Words added from a reply put the caret after them, here (ADR-0129).
-            .onChange(of: draftStore.focus) { _, focus in if focus?.key == ref.id { focused = true } }
-            .accessibilityLabel("Reply to this thread")
-            .accessibilityIdentifier("thread-reply")
-            .pasteAttaches(to: .thread(ref))
-            .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == ref.id { model.focusRequest = nil; focused = true } }
-            // Locked while the reply's photos are staged, so nothing typed now joins it, and while the mic writes in it.
-            .disabled(model.preparingSends.contains(ref.id) || dictation.key == ref.id)
-    }
-
     /// Whether the box holds something to send: words, photos or files.
     private var written: Bool { model.replyHoldsAnything(ref) }
 
@@ -3485,8 +3680,9 @@ private struct ReplyDock: View, Equatable {
         let interrupts = model.canInterrupt(ref)
         let preparing = model.preparingSends.contains(ref.id)
         let ready = written || preparing
+        let words = Binding<String>(get: { model.drafts[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
         HStack(spacing: ComposerMetrics.gap) {
-            DictateButton(key: ref.id, words: draft).disabled(preparing)
+            DictateButton(key: ref.id, words: words).disabled(preparing)
             if interrupts { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
             if ready || !interrupts { sendButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
         }
@@ -3525,6 +3721,35 @@ private struct ReplyDock: View, Equatable {
         .disabled(!canSend)
         .accessibilityLabel(queues ? (preparing ? String(localized: "Queuing reply") : String(localized: "Queue for after this turn")) : (preparing ? String(localized: "Sending reply") : String(localized: "Send reply")))
         .accessibilityIdentifier("thread-send")
+    }
+}
+
+/// Only the reply box's `TextField` subscribes to `DraftStore`, so each keystroke redraws the field alone.
+private struct ReplyTextField: View {
+    @EnvironmentObject var model: AppModel
+    @EnvironmentObject var draftStore: DraftStore
+    let ref: ThreadRef
+    let placeholder: String
+    let small: Bool
+    let listening: Bool
+    var focused: FocusState<Bool>.Binding
+    private var draft: Binding<String> {
+        Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+    }
+    var body: some View {
+        TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(small ? 1...1 : 1...6)
+            .focused(focused)
+            // Words added from a reply put the caret after them, here (ADR-0129).
+            .onChange(of: draftStore.focus) { _, focus in if focus?.key == ref.id { focused.wrappedValue = true } }
+            .accessibilityLabel("Reply to this thread")
+            .accessibilityIdentifier("thread-reply")
+            .pasteAttaches(to: .thread(ref))
+            .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == ref.id { model.focusRequest = nil; focused.wrappedValue = true } }
+            // Locked while the reply's photos are staged, so nothing typed now joins it, and while the mic writes in it.
+            .disabled(model.preparingSends.contains(ref.id) || listening)
     }
 }
 

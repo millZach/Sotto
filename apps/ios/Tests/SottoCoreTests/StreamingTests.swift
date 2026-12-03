@@ -108,6 +108,58 @@ final class StreamingTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(ThreadGroups.merged([computer]).first).settled)
         XCTAssertEqual(ThreadGroups.waiting([computer]).count, 1, "Settlement never hides a waiting question")
     }
+
+    func testInPlaceApplyMatchesApplyingAndFailsAtomically() throws {
+        var current = try decode(ThreadDetail.self, detail)
+        let d1 = try decode(ThreadDetailDelta.self, #"{"threadId":"t","baseRevision":2,"revision":3,"messageDeltas":[{"id":"m","appendText":" world"}],"activityDeltas":[]}"#)
+        XCTAssertTrue(current.apply(d1))
+        XCTAssertEqual(current.revision, 3)
+        XCTAssertEqual(current.messages.first?.text, "Hello world")
+
+        // Out-of-order activity insertion still sorts by sequence.
+        let d2 = try decode(ThreadDetailDelta.self, #"{"threadId":"t","baseRevision":3,"revision":4,"messageDeltas":[],"activityDeltas":[{"record":{"id":"a0","sequence":0,"kind":"command","status":"completed","title":"Earlier"}}]}"#)
+        XCTAssertTrue(current.apply(d2))
+        XCTAssertEqual(current.activities?.map(\.id), ["a0", "a"])
+
+        // Multi-delta failure leaves detail untouched.
+        let bad = try decode(ThreadDetailDelta.self, #"{"threadId":"t","baseRevision":4,"revision":5,"messageDeltas":[{"id":"m","appendText":" discarded"},{"id":"missing","appendText":"x"}],"activityDeltas":[]}"#)
+        XCTAssertFalse(current.apply(bad))
+        XCTAssertEqual(current.revision, 4)
+        XCTAssertEqual(current.messages.first?.text, "Hello world")
+    }
+
+    func testFastReplyEnvelopeAndCatalogReuseDecodeCorrectly() async throws {
+        // Non-catalog replies with various JSON shapes & key orders.
+        for json in [
+            #"{"v":1,"id":"r1","ok":true,"result":{"threadId":"t","revision":1,"messages":[]}}"#,
+            #"{"v":1,"id":"r2","ok":true,"result":null}"#,
+            #"{"v":1,"id":"r3","ok":true,"result":"ok"}"#,
+            #"{"v":1,"id":"r\"4","ok":true,"result":[]}"#,
+            #"{"ok":true,"id":"r5","v":1,"result":{"status":"completed"}}"#
+        ] {
+            let frame = try await Wire.readFrame(Data(json.utf8))
+            guard case .reply(_, _, let catalog, let records) = frame else { return XCTFail("Expected reply for \(json)") }
+            XCTAssertNil(catalog)
+            XCTAssertNil(records)
+        }
+        // Fail closed on invalid primitive result tokens and invalid UTF-8 bytes in `id`.
+        var invalidIDBytes = Data(#"{"v":1,"id":""#.utf8)
+        invalidIDBytes.append(contentsOf: [0xFF, 0xFE])
+        invalidIDBytes.append(contentsOf: #"","ok":true,"result":null}"#.utf8)
+        for bad in [Data(#"{"v":1,"id":"r1","ok":true,"result":NOT_JSON}"#.utf8), invalidIDBytes] {
+            do { _ = try await Wire.readFrame(bad); XCTFail("Invalid frame accepted") } catch {}
+        }
+        // Catalog reply reused via ModelCatalogCache avoids re-decoding models while returning a complete Hello.
+        let model = #"{"id":"m1","name":"M1","provider":"Claude","providerId":"claude","ready":true}"#
+        let helloBytes = Data(#"{"v":1,"id":"hello","ok":true,"result":{"hostId":"h","clientId":"c","capabilities":{"mayAnswer":true},"shell":{"hostId":"h","host":{"hostId":"h","name":"Laptop","threads":[],"projects":[],"models":[\#(model)],"modelsRevision":9,"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}}}"#.utf8)
+        let frame = try await Wire.readFrame(helloBytes)
+        guard case .reply(_, let bytes, let carried, _) = frame, let carried else { return XCTFail("Expected carried catalog") }
+        var cache = ModelCatalogCache()
+        cache.hold(carried)
+        let hello = try await Wire.readReply(bytes, as: Hello.self, reusing: cache)
+        XCTAssertEqual(hello.shell.host.models?.map(\.id), ["m1"])
+        XCTAssertEqual(hello.shell.host.modelsRevision, 9)
+    }
 }
 
 private struct CountedDetail: Decodable, Sendable {

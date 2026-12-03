@@ -239,12 +239,17 @@ public struct HostSnapshot: Decodable, Equatable, Sendable {
         threads = try c.decode([ThreadSummary].self, forKey: .threads)
         if kept.contains("projects") { projects = try c.decodeIfPresent([Project].self, forKey: .projects) ?? [] } else { projects = try c.decode([Project].self, forKey: .projects) }
         providers = try c.decodeIfPresent([Provider].self, forKey: .providers)
-        models = try c.decodeIfPresent([ThreadModel].self, forKey: .models)
         modelsRevision = try c.decodeIfPresent(Int.self, forKey: .modelsRevision)
+        if let revision = modelsRevision, (decoder.userInfo[Wire.skipCarriedModelsKey] as? Int) == revision {
+            models = nil
+            providerModeLists = nil
+        } else {
+            models = try c.decodeIfPresent([ThreadModel].self, forKey: .models)
+            providerModeLists = try c.decodeIfPresent([[ThreadModel.ProviderMode]].self, forKey: .providerModeLists)
+        }
         if kept.contains("capabilities") {
             capabilities = try c.decodeIfPresent(ProviderCapabilities.self, forKey: .capabilities) ?? ProviderCapabilities.nothingOffered
         } else { capabilities = try c.decode(ProviderCapabilities.self, forKey: .capabilities) }
-        providerModeLists = try c.decodeIfPresent([[ThreadModel.ProviderMode]].self, forKey: .providerModeLists)
     }
     /// Each of the host's parts named in `kept` put back from `held` (`Shell.putBack`).
     mutating func putBack(_ kept: Set<String>, from held: HostSnapshot) {
@@ -428,6 +433,7 @@ public struct Followup: Decodable, Identifiable, Equatable, Sendable {
 private extension KeyedDecodingContainer {
     /// The value at `key`, or nil when it is missing, null or of another type.
     func tolerant<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        guard contains(key) else { return nil }
         guard let value = try? decodeIfPresent(type, forKey: key) else { return nil }
         return value
     }
@@ -450,8 +456,8 @@ public struct ModelMoved: Decodable, Equatable, Sendable {
     }
 }
 public struct ThreadDetail: Decodable, Sendable {
-    public let threadId: String; public let revision: Int; public let messages: [Message]; public let earlierAvailable: Bool?
-    public let activities: [Activity]?
+    public let threadId: String; public internal(set) var revision: Int; public internal(set) var messages: [Message]; public let earlierAvailable: Bool?
+    public internal(set) var activities: [Activity]?
     /// The steps above this phone's step window, as its computer last cut it (ADR-0194). Computers without `step-window`
     /// never send it.
     public var earlierSteps: Int? = nil
@@ -500,7 +506,7 @@ public struct Activity: Decodable, Identifiable, Equatable, Sendable {
     }
 }
 public struct Message: Decodable, Identifiable, Equatable, Sendable {
-    public let id: String; public let role: String; public let text: String; public let commandId: String?
+    public let id: String; public let role: String; public internal(set) var text: String; public let commandId: String?
     public let attachments: [Attachment]?
     /// When the message was written, as the host sends it (ISO 8601). The thread page places steps by it.
     public var createdAt: String? = nil
@@ -595,11 +601,20 @@ public struct RequestPage: Decodable, Equatable, Identifiable, Sendable {
     public var id: String { token }
     /// Where the page opens on the computer's own tailnet address, or nil when its token or start could not make one.
     public func url(on endpoint: HostEndpoint) -> URL? {
-        guard token.range(of: #"^[A-Za-z0-9_-]{32}$"#, options: .regularExpression) != nil,
+        guard Self.isValidToken(token),
               // The endpoint is an origin with no path, so the page's path follows it directly.
               let url = URL(string: "\(endpoint.url.absoluteString)/page/\(token)/\(start)"),
               url.host == endpoint.host, url.path.hasPrefix("/page/\(token)/") else { return nil }
         return url
+    }
+    private static func isValidToken(_ token: String) -> Bool {
+        guard token.utf8.count == 32 else { return false }
+        for b in token.utf8 {
+            let valid = (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+                || (b >= 0x30 && b <= 0x39) || b == 0x5F || b == 0x2D
+            if !valid { return false }
+        }
+        return true
     }
 }
 public struct RequestOption: Decodable, Equatable, Identifiable, Sendable { public let id: String; public let label: String; public let description: String? }
@@ -626,6 +641,7 @@ public struct RequestContext: Decodable, Equatable, Sendable {
 }
 
 public enum Wire {
+    static let skipCarriedModelsKey = CodingUserInfoKey(rawValue: "SottoCore.skipCarriedModels")!
     public static let maximumFrameBytes = 16 * 1024 * 1024
     public static func decode(_ data: Data) throws -> JSONValue {
         guard data.count <= maximumFrameBytes else { throw ClientError.invalidProtocol }

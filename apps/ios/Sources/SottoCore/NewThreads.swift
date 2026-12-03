@@ -53,15 +53,21 @@ public struct ThreadModel: Decodable, Identifiable, Equatable, Sendable {
             return modes.map { ThreadPermission(id: $0.id, name: $0.name, asks: $0.asks,
                                                grants: $0.allows != "nothing", providerOwned: true) }
         }
-        let labels: [String: String] = [
-            "approval-required": String(localized: "Ask before actions", bundle: .module, comment: "A new thread's permission: the agent asks before it acts"),
-            "auto-accept-edits": String(localized: "Allow edits", bundle: .module, comment: "A new thread's permission: the agent may edit files without asking"),
-            "auto": String(localized: "Allow actions", bundle: .module, comment: "A new thread's permission: the agent may act without asking"),
-            "full-access": String(localized: "Full access", bundle: .module, comment: "A new thread's permission: the agent may do anything without asking"),
-        ]
         return (runtimeModes ?? []).compactMap { id in
-            labels[id].map { ThreadPermission(id: id, name: $0, asks: nil,
-                                             grants: id != "approval-required", providerOwned: false) }
+            let label: String
+            switch id {
+            case "approval-required":
+                label = String(localized: "Ask before actions", bundle: .module, comment: "A new thread's permission: the agent asks before it acts")
+            case "auto-accept-edits":
+                label = String(localized: "Allow edits", bundle: .module, comment: "A new thread's permission: the agent may edit files without asking")
+            case "auto":
+                label = String(localized: "Allow actions", bundle: .module, comment: "A new thread's permission: the agent may act without asking")
+            case "full-access":
+                label = String(localized: "Full access", bundle: .module, comment: "A new thread's permission: the agent may do anything without asking")
+            default:
+                return nil
+            }
+            return ThreadPermission(id: id, name: label, asks: nil, grants: id != "approval-required", providerOwned: false)
         }
     }
     /// Prefer an asking mode. A grant is never selected just because this iPhone may answer.
@@ -192,14 +198,20 @@ public enum NewThreads {
         return models
     }
     public static func availableModels(_ host: HostSnapshot) -> [ThreadModel] {
-        (host.models ?? []).filter { model in
-            guard model.ready, AntigravityCatalog.allows(model) else { return false }
-            if let providers = host.providers {
-                guard let provider = providers.first(where: { $0.id == model.providerId }) else { return false }
-                return provider.connection == "connected" && provider.capabilities.threads == true
+        guard let models = host.models, !models.isEmpty else { return [] }
+        if let providers = host.providers {
+            var eligible = Set<String>(minimumCapacity: providers.count)
+            for provider in providers where provider.connection == "connected" && provider.capabilities.threads == true {
+                eligible.insert(provider.id)
             }
-            return host.capabilities.threads == true
+            guard !eligible.isEmpty else { return [] }
+            return models.filter { model in
+                guard model.ready, AntigravityCatalog.allows(model), let providerID = model.providerId else { return false }
+                return eligible.contains(providerID)
+            }
         }
+        guard host.capabilities.threads == true else { return [] }
+        return models.filter { $0.ready && AntigravityCatalog.allows($0) }
     }
     /// The host declares its path format. Windows compares without case; POSIX preserves it.
     public static func sameFolder(_ lhs: String?, _ rhs: String, separator: String) -> Bool {

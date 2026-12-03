@@ -245,4 +245,14 @@ final class WatcherTests: XCTestCase {
         XCTAssertNil(try decode(Shell.self, base + ",\"watcher\":{\"future\":true}}").watcher)
         XCTAssertNotNil(try decode(Shell.self, base + ",\"watcher\":\(state)}").watcher)
     }
+    func testHasSameContentIgnoresObservedAtOnly() throws {
+        let first = try decode(WatcherPhoneState.self, state)
+        let laterJSON = state.replacingOccurrences(of: #""observedAt":"2026-10-11T10:00:00Z""#, with: #""observedAt":"2026-10-11T10:05:00Z""#)
+        let later = try decode(WatcherPhoneState.self, laterJSON)
+        XCTAssertNotEqual(first, later)
+        XCTAssertTrue(first.hasSameContent(as: later))
+        let workingJSON = state.replacingOccurrences(of: #""working":true"#, with: #""working":false"#)
+        let working = try decode(WatcherPhoneState.self, workingJSON)
+        XCTAssertFalse(first.hasSameContent(as: working))
+    }
 }

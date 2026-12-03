@@ -31,30 +31,89 @@ public struct ThreadDetailDelta: Decodable, Sendable {
 public extension ThreadDetail {
     /// Refuse gaps and unknown append targets atomically: the caller reads one full snapshot.
     func applying(_ delta: ThreadDetailDelta) -> ThreadDetail? {
-        guard delta.threadId == threadId, delta.baseRevision == revision, delta.revision > revision else { return nil }
-        var messages = self.messages, activities = self.activities ?? []
+        var copy = self
+        return copy.apply(delta) ? copy : nil
+    }
+
+    /// In-place variant of `applying(_:)` that mutates uniquely-referenced buffers directly (O(chunk) for streaming
+    /// tail appends and O(1) when activity order does not change), while still failing atomically on gaps or unknown targets.
+    @discardableResult
+    mutating func apply(_ delta: ThreadDetailDelta) -> Bool {
+        guard delta.threadId == threadId, delta.baseRevision == revision, delta.revision > revision else { return false }
+
+        // Fast path: single streaming append to the tail message (most frames while an agent writes).
+        if delta.messageDeltas.count == 1, delta.activityDeltas.isEmpty {
+            switch delta.messageDeltas[0] {
+            case .append(let id, let text):
+                guard let index = Self.messageIndex(for: id, in: messages) else { return false }
+                messages[index].text.append(text)
+                revision = delta.revision
+                return true
+            case .message(let message):
+                if let index = Self.messageIndex(for: message.id, in: messages) { messages[index] = message }
+                else { messages.append(message) }
+                revision = delta.revision
+                return true
+            }
+        }
+
+        // Verify all append targets exist before mutating so a failed delta leaves `self` untouched.
+        if !delta.messageDeltas.isEmpty {
+            var addedIDs: Set<String> = []
+            for change in delta.messageDeltas {
+                switch change {
+                case .message(let message):
+                    addedIDs.insert(message.id)
+                case .append(let id, _):
+                    guard addedIDs.contains(id) || Self.messageIndex(for: id, in: messages) != nil else { return false }
+                }
+            }
+        }
+
         for change in delta.messageDeltas {
             switch change {
             case .message(let message):
-                if let index = messages.firstIndex(where: { $0.id == message.id }) { messages[index] = message }
+                if let index = Self.messageIndex(for: message.id, in: messages) { messages[index] = message }
                 else { messages.append(message) }
             case .append(let id, let text):
-                guard let index = messages.firstIndex(where: { $0.id == id }) else { return nil }
-                let old = messages[index]
-                messages[index] = Message(id: old.id, role: old.role, text: old.text + text, commandId: old.commandId, attachments: old.attachments,
-                                          createdAt: old.createdAt, model3d: old.model3d)
+                guard let index = Self.messageIndex(for: id, in: messages) else { return false }
+                messages[index].text.append(text)
             }
         }
-        for change in delta.activityDeltas {
-            switch change {
-            case .record(let record):
-                if let index = activities.firstIndex(where: { $0.id == record.id }) { activities[index] = record }
-                else { activities.append(record) }
-            case .remove(let id): activities.removeAll { $0.id == id }
+
+        if !delta.activityDeltas.isEmpty {
+            var list = activities ?? []
+            var needsSort = false
+            for change in delta.activityDeltas {
+                switch change {
+                case .record(let record):
+                    if let index = Self.activityIndex(for: record.id, in: list) {
+                        if list[index].sequence != record.sequence { needsSort = true }
+                        list[index] = record
+                    } else {
+                        if let last = list.last, record.sequence < last.sequence { needsSort = true }
+                        list.append(record)
+                    }
+                case .remove(let id):
+                    list.removeAll { $0.id == id }
+                }
             }
+            if needsSort { list.sort { $0.sequence < $1.sequence } }
+            activities = list
         }
-        if !delta.activityDeltas.isEmpty { activities.sort { $0.sequence < $1.sequence } }
-        return ThreadDetail(threadId: threadId, revision: delta.revision, messages: messages,
-                            earlierAvailable: earlierAvailable, activities: activities, earlierSteps: earlierSteps)
+        revision = delta.revision
+        return true
+    }
+
+    private static func messageIndex(for id: String, in messages: [Message]) -> Int? {
+        guard !messages.isEmpty else { return nil }
+        if messages[messages.count - 1].id == id { return messages.count - 1 }
+        return messages.lastIndex { $0.id == id }
+    }
+
+    private static func activityIndex(for id: String, in activities: [Activity]) -> Int? {
+        guard !activities.isEmpty else { return nil }
+        if activities[activities.count - 1].id == id { return activities.count - 1 }
+        return activities.lastIndex { $0.id == id }
     }
 }

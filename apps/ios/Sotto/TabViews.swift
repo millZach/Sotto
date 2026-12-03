@@ -422,17 +422,88 @@ struct ThreadsView: View, Equatable {
 
     // MARK: Sections
 
-    @ViewBuilder private func sections(_ groups: FocusThreads, _ shelf: Shelf) -> some View {
+    private struct SectionData {
+        let needs: [NeedsItem]
+        let working: [HostedThread]
+        let recent: [HostedThread]
+        let settled: [HostedThread]
+        let unread: Set<String>
+        let watch: ListWatch
+        let shelfOffers: [String: AppModel.ShelfOffer]
+    }
+
+    private func sectionData(_ groups: FocusThreads) -> SectionData {
         let needs = needsItems(groups)
-        let departing = Set(needs.map { $0.row.id }).subtracting(groups.questions.map { $0.id })
-        let working = groups.working.filter { !departing.contains($0.id) }
-        let recent = groups.recent.filter { !departing.contains($0.id) }
-        let settled = groups.settled.filter { !departing.contains($0.id) }
-        let unread = Set((recent + settled).filter { groups.isUnreadFinish($0) }.map { $0.id })
-        let watched = model.watchedThreadIDs
-        if needs.isEmpty && working.isEmpty && recent.isEmpty && groups.snoozed.isEmpty && !shows(shelf, settled: settled, groups) { empty(groups) }
-        let needsColumn = VStack(alignment: .leading, spacing: 0) {
-            SectionHeading(String(localized: "Needs you", comment: "The heading over threads waiting on the user's answer."), count: needs.count, light: .warning)
+        let working: [HostedThread]
+        let recent: [HostedThread]
+        let settled: [HostedThread]
+        if sent.isEmpty {
+            working = groups.working
+            recent = groups.recent
+            settled = groups.settled
+        } else {
+            let departing = Set(needs.map(\.row.id)).subtracting(groups.questions.map(\.id))
+            if departing.isEmpty {
+                working = groups.working
+                recent = groups.recent
+                settled = groups.settled
+            } else {
+                working = groups.working.filter { !departing.contains($0.id) }
+                recent = groups.recent.filter { !departing.contains($0.id) }
+                settled = groups.settled.filter { !departing.contains($0.id) }
+            }
+        }
+        var unread: Set<String> = []
+        for row in recent where groups.isUnreadFinish(row) { unread.insert(row.id) }
+        for row in settled where groups.isUnreadFinish(row) { unread.insert(row.id) }
+        return SectionData(needs: needs, working: working, recent: recent, settled: settled,
+                           unread: unread,
+                           watch: held?.watch ?? model.listWatch(groups),
+                           shelfOffers: held?.shelfOffers ?? model.shelfOffers(groups))
+    }
+
+    @ViewBuilder private func sections(_ groups: FocusThreads, _ shelf: Shelf) -> some View {
+        let data = sectionData(groups)
+        let shelved = shows(shelf, settled: data.settled, groups)
+        if data.needs.isEmpty && data.working.isEmpty && data.recent.isEmpty && groups.snoozed.isEmpty && !shelved { empty(groups) }
+        if inColumns && duo == .upright {
+            // Upright, beside the rail, the width holds two columns (Zach's pick, November 1, 2026): what needs you over
+            // what finished, and what works beside them. A column with nothing in it gives its width to the other.
+            // Settled counts as the shelf does elsewhere, so a search whose only matches a computer read for it still shows.
+            let quiet = !data.needs.isEmpty || !data.recent.isEmpty || shelved || !groups.snoozed.isEmpty
+            HStack(alignment: .top, spacing: Space.s4) {
+                if quiet {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if !data.needs.isEmpty { needsColumn(data.needs) }
+                        if !data.recent.isEmpty || shelved || !groups.snoozed.isEmpty {
+                            recentColumn(data: data, groups: groups, shelf: shelf, shelved: shelved)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !data.working.isEmpty {
+                    workingColumn(data: data, groups: groups).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        } else if inColumns {
+            // Only the sections that hold threads become columns, as the phone shows only those, and share the width.
+            HStack(alignment: .top, spacing: Space.s4) {
+                if !data.needs.isEmpty { needsColumn(data.needs).frame(maxWidth: .infinity, alignment: .leading) }
+                if !data.working.isEmpty { workingColumn(data: data, groups: groups).frame(maxWidth: .infinity, alignment: .leading) }
+                if !data.recent.isEmpty || !groups.snoozed.isEmpty || shelved {
+                    recentColumn(data: data, groups: groups, shelf: shelf, shelved: shelved).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        } else {
+            if !data.needs.isEmpty { needsColumn(data.needs) }
+            if !data.working.isEmpty { workingColumn(data: data, groups: groups) }
+            recentColumn(data: data, groups: groups, shelf: shelf, shelved: shelved)
+        }
+    }
+
+    private func needsColumn(_ needs: [NeedsItem]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeading(String(localized: "Needs you", comment: "The heading over threads waiting on the user's answer."), count: needs.count, light: .warning).equatable()
             VStack(spacing: Space.s3) {
                 ForEach(Array(needs.enumerated()), id: \.element.row.id) { index, item in
                     RequestCard(row: item.row, asking: item.asking, request: item.request, answer: sent[item.row.id]) { choice, busy, done in
@@ -442,34 +513,63 @@ struct ThreadsView: View, Equatable {
                 }
             }
         }
-        let workingColumn = VStack(alignment: .leading, spacing: 0) {
-            SectionHeading(String(localized: "Working now"), count: working.count, light: .accent)
+    }
+
+    private func workingColumn(data: SectionData, groups: FocusThreads) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionHeading(String(localized: "Working now"), count: data.working.count, light: .accent).equatable()
             VStack(spacing: Space.s3) {
-                ForEach(working) { row in WorkingCard(row: row, working: groups.workingIn[row.id], quote: groups.quote(row)) }
+                ForEach(data.working) { row in
+                    WorkingCard(row: row, working: groups.workingIn[row.id], quote: groups.quote(row),
+                                watched: data.watch.watched.contains(row.id),
+                                canWatch: data.watch.changeable.contains(row.id),
+                                shelf: data.shelfOffers[row.id],
+                                setWatched: { on in Task { await model.setWatched(row.ref, on, title: row.thread.title) } },
+                                shelve: { action in Task { await model.shelve(row.ref, action) } })
+                        .equatable()
+                }
             }
         }
+    }
+
+    private func recentColumn(data: SectionData, groups: FocusThreads, shelf: Shelf, shelved: Bool) -> some View {
         // Held sideways, Settled is the Recent card's last row, inside the card, where it stood alone under the card with the
         // lower right of the page empty, and its threads open under it in the card (Zach's round 7 pick A, November 10,
         // 2026). Folded, upright and while searching it keeps its own place.
-        let settledInRecent = duo.sideways && !recent.isEmpty && !groups.searching && shows(shelf, settled: settled, groups)
-        let recentColumn = VStack(alignment: .leading, spacing: 0) {
-            if !recent.isEmpty {
-                SectionHeading(String(localized: "Recent", comment: "The heading over threads that finished lately."), count: recent.count)
+        let settledInRecent = duo.sideways && !data.recent.isEmpty && !groups.searching && shelved
+        let watched = data.watch.watched
+        let setWatched: (HostedThread, Bool) -> Void = { row, on in Task { await model.setWatched(row.ref, on, title: row.thread.title) } }
+        let shelve: (HostedThread, AppModel.ShelfAction) -> Void = { row, action in Task { await model.shelve(row.ref, action) } }
+        return VStack(alignment: .leading, spacing: 0) {
+            if !data.recent.isEmpty {
+                SectionHeading(String(localized: "Recent", comment: "The heading over threads that finished lately."), count: data.recent.count).equatable()
                 if settledInRecent {
-                    let rows = shelfRows(settled, shelf, groups)
+                    let rows = shelfRows(data.settled, shelf, groups)
                     VStack(spacing: 0) {
-                        ThreadRowList(rows: recent, unread: unread, watched: watched, carded: false, quote: { groups.quote($0) })
+                        ThreadRowList(rows: data.recent, unread: data.unread, watched: watched, carded: false,
+                                      quote: { groups.quote($0) },
+                                      canWatch: { data.watch.changeable.contains($0.id) },
+                                      shelfOffer: { data.shelfOffers[$0.id] },
+                                      setWatched: setWatched, shelve: shelve)
                         Rectangle().fill(Palette.hairline).frame(height: 1)
-                        settledToggle(settled.count + shelf.heldBack, inCard: true)
+                        settledToggle(data.settled.count + shelf.heldBack, inCard: true)
                         if settledExpanded && !rows.isEmpty {
                             Rectangle().fill(Palette.hairline).frame(height: 1)
-                            ThreadRowList(rows: rows, unread: unread, watched: watched, carded: false, quote: { groups.quote($0) })
+                            ThreadRowList(rows: rows, unread: data.unread, watched: watched, carded: false, lazy: true,
+                                          quote: { groups.quote($0) },
+                                          canWatch: { model.offersWatch($0) },
+                                          shelfOffer: { model.shelfOffer($0) },
+                                          setWatched: setWatched, shelve: shelve)
                         }
                     }
                     .sottoCard(.plain)
                     if settledExpanded { olderControls(groups) }
                 } else {
-                    ThreadRowList(rows: recent, unread: unread, watched: watched, quote: { groups.quote($0) })
+                    ThreadRowList(rows: data.recent, unread: data.unread, watched: watched,
+                                  quote: { groups.quote($0) },
+                                  canWatch: { data.watch.changeable.contains($0.id) },
+                                  shelfOffer: { data.shelfOffers[$0.id] },
+                                  setWatched: setWatched, shelve: shelve)
                 }
             }
             SnoozedSection(groups: groups) { row in
@@ -477,46 +577,24 @@ struct ThreadsView: View, Equatable {
                               canWatch: false, shelf: nil, identifier: "snoozed-thread-", open: { open(row.ref) },
                               setWatched: { _ in }, shelve: { _ in })
             }
-            if shows(shelf, settled: settled, groups) && !settledInRecent {
+            if shelved && !settledInRecent {
                 if groups.searching {
-                    SectionHeading(String(localized: "Settled", comment: "The heading over threads the user has put aside."), count: settled.count + shelf.older.count)
+                    SectionHeading(String(localized: "Settled", comment: "The heading over threads the user has put aside."), count: data.settled.count + shelf.older.count).equatable()
                 } else {
-                    settledToggle(settled.count + shelf.heldBack)
+                    settledToggle(data.settled.count + shelf.heldBack)
                 }
                 if settledExpanded || groups.searching {
-                    let rows = shelfRows(settled, shelf, groups)
-                    if !rows.isEmpty { ThreadRowList(rows: rows, unread: unread, watched: watched, quote: { groups.quote($0) }) }
+                    let rows = shelfRows(data.settled, shelf, groups)
+                    if !rows.isEmpty {
+                        ThreadRowList(rows: rows, unread: data.unread, watched: watched, lazy: true,
+                                      quote: { groups.quote($0) },
+                                      canWatch: { model.offersWatch($0) },
+                                      shelfOffer: { model.shelfOffer($0) },
+                                      setWatched: setWatched, shelve: shelve)
+                    }
                     olderControls(groups)
                 }
             }
-        }
-        if inColumns && duo == .upright {
-            // Upright, beside the rail, the width holds two columns (Zach's pick, November 1, 2026): what needs you over
-            // what finished, and what works beside them. A column with nothing in it gives its width to the other.
-            // Settled counts as the shelf does elsewhere, so a search whose only matches a computer read for it still shows.
-            let shelved = shows(shelf, settled: settled, groups)
-            let quiet = !needs.isEmpty || !recent.isEmpty || shelved || !groups.snoozed.isEmpty
-            HStack(alignment: .top, spacing: Space.s4) {
-                if quiet {
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !needs.isEmpty { needsColumn }
-                        if !recent.isEmpty || shelved || !groups.snoozed.isEmpty { recentColumn }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if !working.isEmpty { workingColumn.frame(maxWidth: .infinity, alignment: .leading) }
-            }
-        } else if inColumns {
-            // Only the sections that hold threads become columns, as the phone shows only those, and share the width.
-            HStack(alignment: .top, spacing: Space.s4) {
-                if !needs.isEmpty { needsColumn.frame(maxWidth: .infinity, alignment: .leading) }
-                if !working.isEmpty { workingColumn.frame(maxWidth: .infinity, alignment: .leading) }
-                if !recent.isEmpty || !groups.snoozed.isEmpty || shows(shelf, settled: settled, groups) { recentColumn.frame(maxWidth: .infinity, alignment: .leading) }
-            }
-        } else {
-            if !needs.isEmpty { needsColumn }
-            if !working.isEmpty { workingColumn }
-            recentColumn
         }
     }
 
@@ -552,6 +630,7 @@ struct ThreadsView: View, Equatable {
             guard let request = asking.thread.requests.first else { return nil }
             return NeedsItem(row: row, asking: asking, request: request)
         }
+        guard !sent.isEmpty else { return items }
         let live = Set(items.map { $0.row.id })
         let leaving = sent.values.filter { !live.contains($0.row.id) && model.show.admits($0.row.ref.hostID) }.sorted { $0.index < $1.index }
         for answer in leaving {
@@ -1115,18 +1194,23 @@ struct CardPermissionButtons: View {
 
 // MARK: - Working now
 
-/// The shelf's button for a card or row that reads the model itself.
-@MainActor @ViewBuilder private func shelfMenuButton(_ model: AppModel, _ ref: ThreadRef) -> some View {
-    if let action = model.shelfAction(ref) {
-        shelfMenuButton(action, held: model.actionHeld(ref) != nil) { Task { await model.shelve(ref, action) } }
+private func sameHostedThread(_ a: HostedThread, _ b: HostedThread) -> Bool {
+    a.ref == b.ref && a.computer == b.computer && a.status == b.status && a.project == b.project
+        && a.settled == b.settled && a.thread == b.thread
+}
+
+private func sameOptionalHostedThread(_ a: HostedThread?, _ b: HostedThread?) -> Bool {
+    switch (a, b) {
+    case (nil, nil): return true
+    case let (x?, y?): return sameHostedThread(x, y)
+    default: return false
     }
 }
 
 /// A thread at work: a breathing accent halo, how long it has been at it, and what it is doing.
-private struct WorkingCard: View {
-    @EnvironmentObject var model: AppModel
-    /// Watched for the step the open thread is running, which the thread's history carries.
-    @EnvironmentObject var detailStore: DetailStore
+/// Does not subscribe to `DetailStore` or `AppModel` directly so background working cards stay idle while an open
+/// thread streams; only `WorkingCardLiveLine` subscribes to `DetailMetaStore` for running-step changes.
+private struct WorkingCard: View, Equatable {
     @Environment(\.duoLayout) private var duo
     /// The height of the name's first line, which the light and the time centre on when they stand on its row.
     @ScaledMetric(relativeTo: .body) private var titleLine: CGFloat = TextScale.lead.size * 1.2
@@ -1135,21 +1219,32 @@ private struct WorkingCard: View {
     var working: HostedThread? = nil
     /// What was said in the thread, when Threads' search found it only by that.
     var quote: ThreadWordQuote? = nil
+    let watched: Bool
+    let canWatch: Bool
+    let shelf: AppModel.ShelfOffer?
+    let setWatched: (Bool) -> Void
+    let shelve: (AppModel.ShelfAction) -> Void
+    static func == (a: Self, b: Self) -> Bool {
+        a.watched == b.watched && a.canWatch == b.canWatch && a.shelf == b.shelf
+            && a.quote == b.quote && sameHostedThread(a.row, b.row)
+            && sameOptionalHostedThread(a.working, b.working)
+    }
     private var state: ThreadState { ThreadState(row.thread) }
     private var displayState: ThreadState { state.workInProgress ? state : .working }
     private var runningSince: String? { row.thread.summary?.runningTurnStartedAt ?? working?.thread.summary?.runningTurnStartedAt }
     private var startedISO: String? { runningSince ?? row.thread.summary?.lastMessageAt }
     var body: some View {
         Group {
-            if model.offersWatch(row) || model.shelfAction(row.ref) != nil {
+            if canWatch || shelf != nil {
                 link.contextMenu {
-                    if model.offersWatch(row) {
-                        let watched = model.watchedByWatcher(row.ref)
-                        Button { Task { await model.setWatched(row.ref, !watched, title: row.thread.title) } } label: {
+                    if canWatch {
+                        Button { setWatched(!watched) } label: {
                             Label(watched ? String(localized: "Stop watching", comment: "Context menu: Watcher stops watching this thread") : String(localized: "Watch", comment: "Context menu: Watcher keeps this thread going"), systemImage: watched ? "eye.slash" : "eye")
                         }
                     }
-                    shelfMenuButton(model, row.ref)
+                    if let shelf {
+                        shelfMenuButton(shelf.action, held: shelf.held) { shelve(shelf.action) }
+                    }
                 }
             } else {
                 link
@@ -1166,22 +1261,22 @@ private struct WorkingCard: View {
                     // Sideways, under a column already headed Working now, the card drops its Working line: the light
                     // starts the name's row and the time ends it (Zach's round 8 pick A, November 10, 2026).
                     HStack(alignment: .top, spacing: Space.s2) {
-                        Light(tone: .accent, breathing: true).frame(height: titleLine)
+                        Light(tone: .accent, breathing: true).equatable().frame(height: titleLine)
                         CardTitle(title: row.thread.title).frame(maxWidth: .infinity, alignment: .leading)
                         ShortAge(iso: startedISO)
                             .frame(height: titleLine)
                     }
                 } else {
                     HStack(spacing: Space.s2) {
-                        Light(tone: .accent, breathing: true)
+                        Light(tone: .accent, breathing: true).equatable()
                         Text(displayState.words).font(.sotto(.caption, .semibold)).foregroundStyle(Palette.accentText)
                         Spacer(minLength: Space.s2)
                         if duo != .none {
                             ShortAge(iso: startedISO)
                         } else if let since = Words.date(runningSince) {
-                            ElapsedText(since: since).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted)
-                        } else if let ago = Words.ago(row.thread.summary?.lastMessageAt) {
-                            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
+                            ElapsedText(since: since).equatable().font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted)
+                        } else if let iso = row.thread.summary?.lastMessageAt {
+                            AgoText(iso: iso).equatable()
                         }
                     }
                     .frame(minHeight: 18)
@@ -1191,18 +1286,14 @@ private struct WorkingCard: View {
                 if let quote {
                     SaidQuote(quote: quote, provider: Words.provider(row.thread.providerId)).padding(.top, Space.s1)
                 }
-                PlaceLine(providerID: row.thread.providerId, watched: model.watchedByWatcher(row.ref),
+                PlaceLine(providerID: row.thread.providerId, watched: watched,
                           text: duo != .none ? Words.placeWithoutProvider(row) : place)
                     .padding(.top, Space.s1)
-                if let liveLine {
-                    Text(liveLine).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, Space.s3)
-                }
+                WorkingCardLiveLine(ref: row.ref, fallback: fallbackLine)
             }
             .padding(Space.s4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .overlay(alignment: .bottom) { Runner() }
+            .overlay(alignment: .bottom) { Runner().equatable() }
             .sottoCard(.working)
             .contentShape(Rectangle())
         }
@@ -1219,17 +1310,13 @@ private struct WorkingCard: View {
     /// The card as VoiceOver reads it.
     private var spokenLabel: String {
         let label = SaidQuote.heard("\(row.thread.title), \(displayState.words), \(place)", quote, provider: Words.provider(row.thread.providerId))
-        return model.watchedByWatcher(row.ref)
+        return watched
             ? String(localized: "\(label), watched by Watcher", comment: "%@ is what VoiceOver reads of the thread before this: its title and where it runs.")
             : label
     }
-    /// The step running now when this iPhone holds the thread's detail; otherwise what the state says. The list
-    /// a computer shares carries no steps. On the Duo nothing when all it could say is that the agent works on its
-    /// computer (`DuoWords.workingLine`).
-    private var liveLine: String? {
-        if let detail = model.detail(for: row.ref), let step = detail.activities?.last(where: { $0.status == "running" }) {
-            return [step.title, step.subject].compactMap { $0 }.joined(separator: " ")
-        }
+    /// What the card says when no running step is loaded for this thread. On the Duo nothing when all it could say
+    /// is that the agent works on its computer (`DuoWords.workingLine`).
+    private var fallbackLine: String? {
         if state == .compacting { return String(localized: "Making room in the thread’s context.") }
         if state == .waiting { return String(localized: "A background command is still running.") }
         if row.thread.status != "running", !(row.thread.backgroundWork ?? []).isEmpty { return String(localized: "Background agents are still working.") }
@@ -1237,59 +1324,111 @@ private struct WorkingCard: View {
     }
 }
 
+/// Relative age ("4 min. ago") that advances every minute on its own without redrawing its parent card.
+private struct AgoText: View, Equatable {
+    let iso: String
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 60)) { _ in
+            if let ago = Words.ago(iso) {
+                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
+            }
+        }
+    }
+}
+
+/// The step running now when this iPhone holds the thread's detail; watches `DetailMetaStore` so it updates only when
+/// the running step changes and never on streaming message text.
+private struct WorkingCardLiveLine: View {
+    @EnvironmentObject var detailMetaStore: DetailMetaStore
+    let ref: ThreadRef
+    let fallback: String?
+    var body: some View {
+        if let line = detailMetaStore.runningStep.flatMap({ $0.ref == ref ? $0.line : nil }) ?? fallback {
+            Text(line).font(.sotto(.small)).foregroundStyle(Palette.muted).lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, Space.s3)
+        }
+    }
+}
+
 // MARK: - Recent and settled
 
-/// Quiet rows on one surface, for Recent and the settled shelf.
+/// Quiet rows on one surface, for Recent and the settled shelf. Settled is top-anchored and may hold hundreds of rows,
+/// so it lays out lazily when `lazy` is true.
 private struct ThreadRowList: View {
     let rows: [HostedThread]
     let unread: Set<String>
     var watched: Set<String> = []
     /// On a card of their own; false for rows inside a card that holds more, such as Recent's with Settled under it.
     var carded = true
+    var lazy = false
     /// What was said in a row's thread, when Threads' search found it only by that.
     var quote: (HostedThread) -> ThreadWordQuote? = { _ in nil }
+    var canWatch: (HostedThread) -> Bool = { _ in false }
+    var shelfOffer: (HostedThread) -> AppModel.ShelfOffer? = { _ in nil }
+    var setWatched: (HostedThread, Bool) -> Void = { _, _ in }
+    var shelve: (HostedThread, AppModel.ShelfAction) -> Void = { _, _ in }
     var body: some View {
         let _ = BenchProbe.body("ThreadRowList")
-        let list = VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                if index > 0 {
-                    Rectangle().fill(Palette.hairline).frame(height: 1).padding(.leading, Space.s4 + 20)
-                }
-                ThreadRow(row: row, unread: unread.contains(row.id), watched: watched.contains(row.id), quote: quote(row))
+        let list = Group {
+            if lazy {
+                LazyVStack(spacing: 0) { content }
+            } else {
+                VStack(spacing: 0) { content }
             }
         }
         if carded { list.sottoCard(.plain) } else { list }
+    }
+    @ViewBuilder private var content: some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            if index > 0 {
+                Rectangle().fill(Palette.hairline).frame(height: 1).padding(.leading, Space.s4 + 20)
+            }
+            ThreadRow(row: row, unread: unread.contains(row.id), watched: watched.contains(row.id),
+                      quote: quote(row), canWatch: canWatch(row), shelf: shelfOffer(row),
+                      setWatched: { setWatched(row, $0) }, shelve: { shelve(row, $0) })
+                .equatable()
+        }
     }
 }
 
 /// A finished, failed or settled thread. One that finished while nothing showed it (ADR-0046) has an accent
 /// light, a bold title and Just finished until it is opened here or on the desktop. A settled thread says neither
 /// that nor Turn failed.
-private struct ThreadRow: View {
+private struct ThreadRow: View, Equatable {
     let row: HostedThread
     let unread: Bool
     /// Watcher works with it: the owl follows its provider's logo.
     var watched = false
     /// What was said in the thread, when Threads' search found it only by that.
     var quote: ThreadWordQuote? = nil
-    @EnvironmentObject var model: AppModel
+    var canWatch = false
+    var shelf: AppModel.ShelfOffer? = nil
+    var setWatched: (Bool) -> Void = { _ in }
+    var shelve: (AppModel.ShelfAction) -> Void = { _ in }
     @Environment(\.sottoDensity) private var density
     @Environment(\.duoLayout) private var duo
     @Environment(\.sottoTheme) private var theme
+    static func == (a: Self, b: Self) -> Bool {
+        a.unread == b.unread && a.watched == b.watched && a.canWatch == b.canWatch
+            && a.shelf == b.shelf && a.quote == b.quote && sameHostedThread(a.row, b.row)
+    }
     private var state: ThreadState { ThreadState(row.thread) }
     /// Settled is quiet: a settled thread whose last turn failed doesn't say so here.
     private var failed: Bool { row.failed }
     var body: some View {
         let _ = BenchProbe.body("ThreadRow")
         Group {
-            if model.offersWatch(row) || model.shelfAction(row.ref) != nil {
+            if canWatch || shelf != nil {
                 link.contextMenu {
-                    if model.offersWatch(row) {
-                        Button { Task { await model.setWatched(row.ref, !watched, title: row.thread.title) } } label: {
+                    if canWatch {
+                        Button { setWatched(!watched) } label: {
                             Label(watched ? String(localized: "Stop watching", comment: "Context menu: Watcher stops watching this thread") : String(localized: "Watch", comment: "Context menu: Watcher keeps this thread going"), systemImage: watched ? "eye.slash" : "eye")
                         }
                     }
-                    shelfMenuButton(model, row.ref)
+                    if let shelf {
+                        shelfMenuButton(shelf.action, held: shelf.held) { shelve(shelf.action) }
+                    }
                 }
             } else {
                 link
@@ -1321,8 +1460,8 @@ private struct ThreadRow: View {
                         PlaceLine(providerID: row.thread.providerId, watched: watched, text: line,
                                   tone: failed ? Palette.dangerText : Palette.muted)
                         Spacer(minLength: 0)
-                        if let ago = Words.agoShort(row.thread.summary?.runningTurnStartedAt ?? row.thread.summary?.lastMessageAt) {
-                            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+                        if let iso = row.thread.summary?.runningTurnStartedAt ?? row.thread.summary?.lastMessageAt {
+                            ShortAgoText(iso: iso).equatable()
                         }
                     }
                 }
@@ -1356,5 +1495,17 @@ private struct ThreadRow: View {
         if !row.reachable { return "\(row.thread.title), \(row.status.words), \(Words.place(row))" }
         if failed { return "\(row.thread.title), \(state.words), \(Words.place(row))" }
         return "\(row.thread.title), \(Words.place(row))"
+    }
+}
+
+/// Short relative age ("2m", "3h") that advances every minute on its own without redrawing its parent `Equatable` row.
+private struct ShortAgoText: View, Equatable {
+    let iso: String
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 60)) { _ in
+            if let ago = Words.agoShort(iso) {
+                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+            }
+        }
     }
 }

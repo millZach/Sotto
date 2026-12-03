@@ -18,6 +18,10 @@ private struct DensityKey: EnvironmentKey {
     static var defaultValue: PhoneDensity { PhonePreferences().density }
 }
 
+private struct ResolvedPaletteKey: EnvironmentKey {
+    static let defaultValue: ResolvedThemePalette? = nil
+}
+
 private struct GlowKey: EnvironmentKey {
     static var defaultValue: PhoneGlow { PhonePreferences().glow }
 }
@@ -39,6 +43,12 @@ extension EnvironmentValues {
     var sottoDensity: PhoneDensity {
         get { self[DensityKey.self] }
         set { self[DensityKey.self] = newValue }
+    }
+    /// Pre-resolved colours for the chosen palette, injected once at the root so `ThemeRole.resolve` avoids
+    /// scanning palettes or constructing `Color`s on every view evaluation.
+    var sottoResolvedPalette: ResolvedThemePalette? {
+        get { self[ResolvedPaletteKey.self] }
+        set { self[ResolvedPaletteKey.self] = newValue }
     }
     /// How much larger a conversation's words are drawn than the type scale's: a step larger in a thread held
     /// sideways on the Duo (Zach's pick, November 9, 2026, round 5), 1 everywhere else.
@@ -64,15 +74,116 @@ extension EnvironmentValues {
     }
     /// The chosen palette in the appearance in effect here. Read it with `@Environment(\.sottoTheme)` where a
     /// view needs a `Color` (gradients, shadows); everywhere else, `Palette` roles resolve it themselves.
-    var sottoTheme: ThemeSwatch { ThemePalettes.named(sottoThemeID).swatch(dark: colorScheme == .dark) }
+    var sottoTheme: ThemeSwatch {
+        let pair = sottoResolvedPalette ?? ThemePalettes.resolvedPalette(sottoThemeID)
+        return pair.swatch(dark: colorScheme == .dark)
+    }
+}
+
+/// Pre-built `Color`s for one half of a palette so `ThemeRole.resolve` does a direct property read.
+final class ResolvedThemeSwatch: @unchecked Sendable {
+    let swatch: ThemeSwatch
+    let canvas: Color, surface: Color, raised: Color, overlay: Color, border: Color
+    let ink: Color, muted: Color, placeholder: Color
+    let accent: Color, onAccent: Color, accentSurface: Color, accentText: Color
+    let warning: Color, warningSurface: Color, warningText: Color
+    let danger: Color, dangerSurface: Color, dangerText: Color
+    let bubble: Color, bubbleInk: Color, code: Color, codeInk: Color
+    let hairline: Color, fillSoft: Color, fillSofter: Color
+
+    init(_ swatch: ThemeSwatch) {
+        self.swatch = swatch
+        canvas = swatch.canvas.color
+        surface = swatch.surface.color
+        raised = swatch.surfaceRaised.color
+        overlay = swatch.surfaceOverlay.color
+        border = swatch.border.color
+        ink = swatch.text.color
+        muted = swatch.mutedText.color
+        placeholder = swatch.placeholder.color
+        accent = swatch.accent.color
+        onAccent = swatch.accentForeground.color
+        accentSurface = swatch.accentSurface.color
+        accentText = swatch.accentText.color
+        warning = swatch.warning.color
+        warningSurface = swatch.warningSurface.color
+        warningText = swatch.warningText.color
+        danger = swatch.error.color
+        dangerSurface = swatch.errorSurface.color
+        dangerText = swatch.dangerText.color
+        bubble = swatch.messageSurface.color
+        bubbleInk = swatch.messageForeground.color
+        code = swatch.codeBackground.color
+        codeInk = swatch.codeForeground.color
+        hairline = ink.opacity(0.1)
+        fillSoft = ink.opacity(0.07)
+        fillSofter = ink.opacity(0.045)
+    }
+
+    func color(_ role: ThemeRoleName) -> Color {
+        switch role {
+        case .canvas: return canvas
+        case .surface: return surface
+        case .raised: return raised
+        case .overlay: return overlay
+        case .border: return border
+        case .ink: return ink
+        case .muted: return muted
+        case .placeholder: return placeholder
+        case .accent: return accent
+        case .onAccent: return onAccent
+        case .accentSurface: return accentSurface
+        case .accentText: return accentText
+        case .warning: return warning
+        case .warningSurface: return warningSurface
+        case .warningText: return warningText
+        case .danger: return danger
+        case .dangerSurface: return dangerSurface
+        case .dangerText: return dangerText
+        case .bubble: return bubble
+        case .bubbleInk: return bubbleInk
+        case .code: return code
+        case .codeInk: return codeInk
+        case .hairline: return hairline
+        case .fillSoft: return fillSoft
+        case .fillSofter: return fillSofter
+        }
+    }
+}
+
+/// Both halves of a built-in palette with pre-resolved `Color`s.
+final class ResolvedThemePalette: @unchecked Sendable {
+    let palette: ThemePalette
+    let light: ResolvedThemeSwatch
+    let dark: ResolvedThemeSwatch
+    init(_ palette: ThemePalette) {
+        self.palette = palette
+        self.light = ResolvedThemeSwatch(palette.light)
+        self.dark = ResolvedThemeSwatch(palette.dark)
+    }
+    func resolved(dark: Bool) -> ResolvedThemeSwatch { dark ? self.dark : self.light }
+    func swatch(dark: Bool) -> ThemeSwatch { dark ? palette.dark : palette.light }
 }
 
 extension ThemePalettes {
     static let defaultID = "sotto"
+    private static let defaultResolved = ResolvedThemePalette(sotto)
+    private static let byID: [String: ResolvedThemePalette] = {
+        var table: [String: ResolvedThemePalette] = [:]
+        for palette in all {
+            table[palette.id] = palette.id == defaultID ? defaultResolved : ResolvedThemePalette(palette)
+        }
+        for (old, replacement) in retired {
+            if let mapped = table[replacement] { table[old] = mapped }
+        }
+        return table
+    }()
+    static func resolvedPalette(_ id: String) -> ResolvedThemePalette {
+        byID[id] ?? byID[PhoneThemeID.current(id)] ?? defaultResolved
+    }
     /// A built-in palette by id; a retired one reads as its replacement, and an id this build does not know as Sotto.
     static func named(_ id: String) -> ThemePalette {
-        let current = PhoneThemeID.current(id)
-        return all.first { $0.id == current } ?? sotto
+        resolvedPalette(id).palette
     }
 }
 
@@ -187,7 +298,8 @@ struct ThemeRole: ShapeStyle {
         self.amount = amount
     }
     func resolve(in environment: EnvironmentValues) -> Color {
-        let color = environment.sottoTheme.color(name)
+        let pair = environment.sottoResolvedPalette ?? ThemePalettes.resolvedPalette(environment.sottoThemeID)
+        let color = pair.resolved(dark: environment.colorScheme == .dark).color(name)
         return amount == 1 ? color : color.opacity(amount)
     }
     /// The same role, more translucent. Stays a `ThemeRole`, so it mixes with other roles in a conditional.
@@ -252,10 +364,56 @@ enum TextScale {
     }
 }
 
+/// Pre-built `Font` values for the type scale so `.font(.sotto(...))` avoids constructing custom font descriptors on
+/// every view body evaluation.
+private enum SottoFonts {
+    static let isUrdu = Interface.languageCode == "ur"
+    private static func make(_ scale: TextScale, _ weight: Font.Weight) -> Font {
+        Font.figtree(scale.size, scale.style, weight)
+    }
+    static let captionRegular = make(.caption, .regular)
+    static let captionSemibold = make(.caption, .semibold)
+    static let captionBold = make(.caption, .bold)
+    static let smallRegular = make(.small, .regular)
+    static let smallSemibold = make(.small, .semibold)
+    static let smallBold = make(.small, .bold)
+    static let bodyRegular = make(.body, .regular)
+    static let bodySemibold = make(.body, .semibold)
+    static let bodyBold = make(.body, .bold)
+    static let leadRegular = make(.lead, .regular)
+    static let leadSemibold = make(.lead, .semibold)
+    static let leadBold = make(.lead, .bold)
+    static let titleRegular = make(.title, .regular)
+    static let titleSemibold = make(.title, .semibold)
+    static let titleBold = make(.title, .bold)
+    static let displayRegular = make(.display, .regular)
+    static let displaySemibold = make(.display, .semibold)
+    static let displayBold = make(.display, .bold)
+}
+
 extension Font {
     /// Figtree at a step of the type scale.
     static func sotto(_ scale: TextScale, _ weight: Font.Weight = .regular) -> Font {
-        .figtree(scale.size, scale.style, weight)
+        switch (scale, weight) {
+        case (.caption, .bold), (.caption, .heavy), (.caption, .black): return SottoFonts.captionBold
+        case (.caption, .semibold), (.caption, .medium): return SottoFonts.captionSemibold
+        case (.caption, _): return SottoFonts.captionRegular
+        case (.small, .bold), (.small, .heavy), (.small, .black): return SottoFonts.smallBold
+        case (.small, .semibold), (.small, .medium): return SottoFonts.smallSemibold
+        case (.small, _): return SottoFonts.smallRegular
+        case (.body, .bold), (.body, .heavy), (.body, .black): return SottoFonts.bodyBold
+        case (.body, .semibold), (.body, .medium): return SottoFonts.bodySemibold
+        case (.body, _): return SottoFonts.bodyRegular
+        case (.lead, .bold), (.lead, .heavy), (.lead, .black): return SottoFonts.leadBold
+        case (.lead, .semibold), (.lead, .medium): return SottoFonts.leadSemibold
+        case (.lead, _): return SottoFonts.leadRegular
+        case (.title, .bold), (.title, .heavy), (.title, .black): return SottoFonts.titleBold
+        case (.title, .semibold), (.title, .medium): return SottoFonts.titleSemibold
+        case (.title, _): return SottoFonts.titleRegular
+        case (.display, .bold), (.display, .heavy), (.display, .black): return SottoFonts.displayBold
+        case (.display, .semibold), (.display, .medium): return SottoFonts.displaySemibold
+        case (.display, _): return SottoFonts.displayRegular
+        }
     }
     /// Figtree at a step of the type scale, `times` larger: the conversation held sideways on the Duo (`proseScale`).
     static func sotto(_ scale: TextScale, _ weight: Font.Weight = .regular, times: CGFloat) -> Font {
@@ -276,7 +434,7 @@ extension Font {
         case .semibold, .medium: face = "Figtree-SemiBold"; bold = true
         default: face = "Figtree-Regular"; bold = false
         }
-        if Interface.languageCode == "ur" { return bold ? "NotoNastaliqUrdu-Bold" : "NotoNastaliqUrdu" }
+        if SottoFonts.isUrdu { return bold ? "NotoNastaliqUrdu-Bold" : "NotoNastaliqUrdu" }
         return face
     }
     static let mono = Font.system(.subheadline, design: .monospaced)
@@ -396,10 +554,12 @@ struct PhoneDisplayPreferences: ViewModifier {
     @AppStorage(PhonePreferenceKey.glow) private var glow = PhoneGlow.standard
     @Environment(\.dynamicTypeSize) private var systemSize
     func body(content: Content) -> some View {
-        let palette = ThemePalettes.named(themeID)
+        let resolved = ThemePalettes.resolvedPalette(themeID)
+        let palette = resolved.palette
         let size = PhoneTextSize.resolve(textSize, legacyLarger: legacyLarger)
         return content
             .environment(\.sottoThemeID, palette.id)
+            .environment(\.sottoResolvedPalette, resolved)
             .environment(\.sottoDensity, PhoneDensity(rawValue: density) ?? .comfortable)
             .environment(\.sottoGlow, PhoneGlow(glow))
             .tint(palette.adaptive(.accent))
@@ -414,7 +574,7 @@ struct PhoneDisplayPreferences: ViewModifier {
 /// failed or unreachable, an empty ring for quiet. A breathing light slows to still under Reduce Motion. A finished light
 /// is a larger disc with a check in it, so a thread that just finished can't pass for one at work; it keeps the halo and
 /// still takes only the dot's room.
-struct Light: View {
+struct Light: View, Equatable {
     enum Tone { case accent, warning, danger, off }
     let tone: Tone
     var size: CGFloat = 8
@@ -425,6 +585,9 @@ struct Light: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.duoLayout) private var duo
     @Environment(\.colorScheme) private var scheme
+    static func == (a: Self, b: Self) -> Bool {
+        a.tone == b.tone && a.size == b.size && a.breathing == b.breathing && a.finished == b.finished
+    }
     var body: some View {
         Group {
             if tone == .off {
@@ -555,10 +718,10 @@ final class LightLoopView: LoopingView {
 }
 
 /// A thread's state as a light: warm when it needs you, breathing accent while it works, danger when it failed.
-struct StatusDot: View {
+struct StatusDot: View, Equatable {
     let state: ThreadState
     var size: CGFloat = 8
-    var body: some View { Light(tone: tone, size: size, breathing: state.workInProgress) }
+    var body: some View { Light(tone: tone, size: size, breathing: state.workInProgress).equatable() }
     private var tone: Light.Tone {
         switch state {
         case .needsAnswer, .asked: return .warning
@@ -570,10 +733,10 @@ struct StatusDot: View {
 }
 
 /// Whether a computer can be reached: accent when online, danger when it can't be, an empty ring while connecting.
-struct ComputerDot: View {
+struct ComputerDot: View, Equatable {
     let status: ComputerStatus
     var size: CGFloat = 8
-    var body: some View { Light(tone: tone, size: size) }
+    var body: some View { Light(tone: tone, size: size).equatable() }
     private var tone: Light.Tone {
         switch status {
         case .online: return .accent
@@ -608,11 +771,11 @@ extension Text {
     }
 }
 
-/// Time since a moment, ticking each second.
-struct ElapsedText: View {
+/// Time since a moment, ticking each second. Anchored to `since` so parent redraws never reset its schedule.
+struct ElapsedText: View, Equatable {
     let since: Date
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 1)) { context in
+        TimelineView(.periodic(from: since, by: 1)) { context in
             Text(Elapsed.words(context.date.timeIntervalSince(since)))
         }
     }
@@ -622,7 +785,7 @@ struct ElapsedText: View {
 
 /// The light at the top of a page, mixed from the theme's accent into the canvas. It warms while anything needs
 /// the user and drifts slowly; under Reduce Motion it holds still.
-struct Wash: View {
+struct Wash: View, Equatable {
     enum Tone { case normal, quiet, failed }
     var warm = false
     var tone: Tone = .normal
@@ -633,6 +796,9 @@ struct Wash: View {
     @Environment(\.sottoTheme) private var theme
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static func == (a: Self, b: Self) -> Bool {
+        a.warm == b.warm && a.tone == b.tone && a.height == b.height && a.drifts == b.drifts
+    }
     var body: some View {
         // Drawn by Core Animation, which also drifts it, so the app does nothing while it moves.
         WashCanvas(primary: primary, secondary: secondary, warmth: warmth, warm: warm, drifting: drifting)
@@ -695,11 +861,11 @@ final class WashLoopView: LoopingView {
         }
     }
     required init?(coder: NSCoder) { fatalError("WashLoopView is made in code") }
-    private var painted: [UIColor] = []
+    private var painted: (UIColor, UIColor, UIColor)?
     func paint(primary: UIColor, secondary: UIColor, warmth: UIColor) {
         // A layer given its colours again, even the same ones, is drawn again; the view around it redraws far more often.
-        guard painted != [primary, secondary, warmth] else { return }
-        painted = [primary, secondary, warmth]
+        if let painted, painted.0 == primary, painted.1 == secondary, painted.2 == warmth { return }
+        painted = (primary, secondary, warmth)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         primaryBlob.colors = [primary.cgColor, primary.withAlphaComponent(0).cgColor]
@@ -788,7 +954,7 @@ struct SheetPage<Content: View>: View {
                     .background(alignment: .top) {
                         // Reaches up under the status bar, so at rest the wash meets the top edge, and on the iPhone Duo
                         // on under the strip beside the page, where the tabs stand, so the strip is the page's own.
-                        Wash(warm: warm, tone: washTone, height: washHeight + 160).offset(y: -160)
+                        Wash(warm: warm, tone: washTone, height: washHeight + 160).equatable().offset(y: -160)
                             .padding(.leading, -duo.strip.leading).padding(.trailing, -duo.strip.trailing)
                     }
                     .background(alignment: .top) {
@@ -1354,7 +1520,15 @@ struct SoftShadow<S: Shape>: View {
     }
 }
 
+extension SoftShadow: Equatable where S: Equatable {}
+
 extension View {
+    /// `.shadow` without its per-frame cost; see `SoftShadow`. `showing` false draws nothing.
+    func softShadow<S: Shape & Equatable>(_ shape: S, color: Color, radius: CGFloat, y: CGFloat = 0, showing: Bool = true) -> some View {
+        background {
+            if showing { SoftShadow(shape: shape, color: color, radius: radius, y: y).equatable() }
+        }
+    }
     /// `.shadow` without its per-frame cost; see `SoftShadow`. `showing` false draws nothing.
     func softShadow<S: Shape>(_ shape: S, color: Color, radius: CGFloat, y: CGFloat = 0, showing: Bool = true) -> some View {
         background {
@@ -1577,9 +1751,10 @@ extension View {
 
 /// The light that runs along the bottom of a working card. Absent under Reduce Motion. While it is not running it
 /// draws nothing, as the old resting streak sat out of sight past the leading edge.
-struct Runner: View {
+struct Runner: View, Equatable {
     @Environment(\.sottoTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static func == (a: Self, b: Self) -> Bool { true }
     var body: some View {
         Group {
             if running {
@@ -1748,7 +1923,7 @@ class LoopingView: UIView {
 // MARK: - Headings
 
 /// A section's heading: an optional light, the name and how many it holds.
-struct SectionHeading: View {
+struct SectionHeading: View, Equatable {
     let title: String
     var count: Int? = nil
     var light: Light.Tone? = nil
@@ -1771,7 +1946,7 @@ struct SectionHeading: View {
 }
 
 /// A group's quiet heading, as on Settings.
-struct SectionLabel: View {
+struct SectionLabel: View, Equatable {
     let text: String
     /// The room above it, which a page's first label can take in.
     var top: CGFloat = Space.s7

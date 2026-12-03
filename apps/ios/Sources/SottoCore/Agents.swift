@@ -273,40 +273,38 @@ public enum AgentsRoster {
 
     /// The kind of work a delegation is for, as the desktop names it (`DELEGATION_WORK_TITLES`).
     public static func workTitle(_ work: String?) -> String? {
-        let titles: [String: String] = [
-            "building": String(localized: "Building", bundle: .module, comment: "A kind of delegated work: writing and changing code"),
-            "ui": String(localized: "UI work", bundle: .module, comment: "A kind of delegated work: screens, styles and how they look"),
-            "code-review": String(localized: "Code review", bundle: .module, comment: "A kind of delegated work"),
-            "research": String(localized: "Research", bundle: .module, comment: "A kind of delegated work: reading and reporting back"),
-            "computer-use": String(localized: "Computer use", bundle: .module, comment: "A kind of delegated work: driving apps on the computer"),
-        ]
-        return titles[work ?? ""]
+        switch work {
+        case "building": return String(localized: "Building", bundle: .module, comment: "A kind of delegated work: writing and changing code")
+        case "ui": return String(localized: "UI work", bundle: .module, comment: "A kind of delegated work: screens, styles and how they look")
+        case "code-review": return String(localized: "Code review", bundle: .module, comment: "A kind of delegated work")
+        case "research": return String(localized: "Research", bundle: .module, comment: "A kind of delegated work: reading and reporting back")
+        case "computer-use": return String(localized: "Computer use", bundle: .module, comment: "A kind of delegated work: driving apps on the computer")
+        default: return nil
+        }
     }
     /// A delegation's outcome in the glossary's words (`DELEGATION_OUTCOME_WORDS`).
     public static func outcomeWord(_ outcome: String) -> String {
-        let unknown = String(localized: "Unknown", bundle: .module, comment: "A delegated thread's outcome when the computer can't say it")
-        let words: [String: String] = [
-            "working": String(localized: "Working", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status: it is running"),
-            "background": String(localized: "Background work", bundle: .module, comment: "A delegated thread's outcome: work goes on after its turn"),
-            "answered": String(localized: "Answered", bundle: .module, comment: "A delegated thread's outcome: it replied"),
-            "failed": String(localized: "Failed", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status"),
-            "stopped": String(localized: "Stopped", bundle: .module, comment: "A delegated thread's outcome: it was stopped"),
-            "paused": String(localized: "Paused", bundle: .module, comment: "A delegated thread's outcome"),
-            "unknown": unknown,
-            "refused": String(localized: "Refused", bundle: .module, comment: "A delegated thread's outcome: the delegation was refused"),
-        ]
-        return words[outcome] ?? unknown
+        switch outcome {
+        case "working": return String(localized: "Working", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status: it is running")
+        case "background": return String(localized: "Background work", bundle: .module, comment: "A delegated thread's outcome: work goes on after its turn")
+        case "answered": return String(localized: "Answered", bundle: .module, comment: "A delegated thread's outcome: it replied")
+        case "failed": return String(localized: "Failed", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status")
+        case "stopped": return String(localized: "Stopped", bundle: .module, comment: "A delegated thread's outcome: it was stopped")
+        case "paused": return String(localized: "Paused", bundle: .module, comment: "A delegated thread's outcome")
+        case "refused": return String(localized: "Refused", bundle: .module, comment: "A delegated thread's outcome: the delegation was refused")
+        default: return String(localized: "Unknown", bundle: .module, comment: "A delegated thread's outcome when the computer can't say it")
+        }
     }
     /// A sub-agent's status as Tools › Agents words it.
     public static func agentWord(_ status: String) -> String {
-        let words: [String: String] = [
-            "running": String(localized: "Working", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status: it is running"),
-            "completed": String(localized: "Finished", bundle: .module, comment: "A sub-agent's status"),
-            "failed": String(localized: "Failed", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status"),
-            "interrupted": String(localized: "Interrupted", bundle: .module, comment: "A sub-agent's status: it was stopped before it finished"),
-        ]
-        return words[status] ?? String(localized: "Last seen working", bundle: .module,
-                                       comment: "A sub-agent's status when the computer can no longer confirm it, last seen running")
+        switch status {
+        case "running": return String(localized: "Working", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status: it is running")
+        case "completed": return String(localized: "Finished", bundle: .module, comment: "A sub-agent's status")
+        case "failed": return String(localized: "Failed", bundle: .module, comment: "A delegated thread's outcome or a sub-agent's status")
+        case "interrupted": return String(localized: "Interrupted", bundle: .module, comment: "A sub-agent's status: it was stopped before it finished")
+        default: return String(localized: "Last seen working", bundle: .module,
+                               comment: "A sub-agent's status when the computer can no longer confirm it, last seen running")
+        }
     }
     /// The heading over an opened agent's latest words, by its run's status, as Tools › Agents heads them.
     public static func resultHeading(_ status: String) -> String {
@@ -505,11 +503,16 @@ public enum AgentsRoster {
                             models: [ThreadModel] = [], failuresSeen: Bool = true, place: (String) -> Place) -> [AgentsRow] {
         let quiet = ThreadGroups.isSettled(owner)
         let records = Dictionary((delegations ?? []).map { ($0.thread, $0) }, uniquingKeysWith: { first, _ in first })
-        var places: [String: (place: Place, titles: [String: String])] = [:]
-        func placed(_ host: String) -> (place: Place, titles: [String: String]) {
+        var places: [String: (place: Place, titles: [String: String], modelNames: [String: String])] = [:]
+        func placed(_ host: String) -> (place: Place, titles: [String: String], modelNames: [String: String]) {
             if let known = places[host] { return known }
             let found = place(host)
-            let made = (place: found, titles: Dictionary(found.projects.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }))
+            var names: [String: String] = [:]
+            if !found.models.isEmpty {
+                names.reserveCapacity(found.models.count)
+                for model in found.models where names[model.id] == nil { names[model.id] = model.name }
+            }
+            let made = (place: found, titles: Dictionary(found.projects.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }), modelNames: names)
             places[host] = made
             return made
         }
@@ -526,7 +529,7 @@ public enum AgentsRoster {
             if item.level == 1 { closeFamily() }
             let here = item.hostID == hostID, at = placed(item.hostID)
             family.append(threadRow(item.thread, level: item.level, by: item.by, record: here ? records[item.thread.id] : nil, read: here && delegations != nil, quiet: quiet,
-                                    models: at.place.models, failuresSeen: here ? failuresSeen : at.place.failuresSeen, project: at.titles[item.thread.projectId],
+                                    modelName: item.thread.modelId.flatMap { at.modelNames[$0] }, failuresSeen: here ? failuresSeen : at.place.failuresSeen, project: at.titles[item.thread.projectId],
                                     computer: at.place.computer, hostID: here ? nil : item.hostID, reachable: here || at.place.reachable))
         }
         closeFamily()
@@ -576,11 +579,19 @@ public enum AgentsRoster {
     /// same or unknown keep its order. A row whose parent is missing, or a loop of parents, still shows once, at the top
     /// (`nestedSubagents` in AgentsSurface.tsx).
     public static func nested(_ rows: [SubagentRow]) -> [(row: SubagentRow, depth: Int)] {
-        let ids = Set(rows.map(\.id))
-        let newestFirst = rows.enumerated().sorted { one, other in
-            let first = started(one.element) ?? .distantPast, second = started(other.element) ?? .distantPast
-            return first != second ? first > second : one.offset < other.offset
-        }.map { $0.element }
+        guard !rows.isEmpty else { return [] }
+        var ids = Set<String>(minimumCapacity: rows.count)
+        var order: [(offset: Int, time: TimeInterval)] = []
+        order.reserveCapacity(rows.count)
+        for (offset, row) in rows.enumerated() {
+            ids.insert(row.id)
+            let time = started(row)?.timeIntervalSinceReferenceDate ?? -.greatestFiniteMagnitude
+            order.append((offset: offset, time: time))
+        }
+        order.sort { one, other in
+            one.time != other.time ? one.time > other.time : one.offset < other.offset
+        }
+        let newestFirst = order.map { rows[$0.offset] }
         var children: [String: [SubagentRow]] = [:]
         var roots: [SubagentRow] = []
         for row in newestFirst {
@@ -605,6 +616,14 @@ public enum AgentsRoster {
     static func threadRow(_ thread: ThreadSummary, level: Int, by: ThreadSummary?, record: DelegatedThreadRecord?, read: Bool, quiet: Bool,
                           models: [ThreadModel], failuresSeen: Bool = true, project: String? = nil, computer: String? = nil, hostID: String? = nil,
                           reachable: Bool = true) -> AgentsRow {
+        let modelName = thread.modelId.flatMap { id in models.first { $0.id == id }?.name }
+        return threadRow(thread, level: level, by: by, record: record, read: read, quiet: quiet, modelName: modelName,
+                         failuresSeen: failuresSeen, project: project, computer: computer, hostID: hostID, reachable: reachable)
+    }
+
+    private static func threadRow(_ thread: ThreadSummary, level: Int, by: ThreadSummary?, record: DelegatedThreadRecord?, read: Bool, quiet: Bool,
+                                  modelName: String?, failuresSeen: Bool = true, project: String? = nil, computer: String? = nil, hostID: String? = nil,
+                                  reachable: Bool = true) -> AgentsRow {
         // A thread on a computer the phone cannot reach is as that computer last shared it (#2750): it says so, and claims
         // no work, request or failure it may no longer have.
         let waiting = reachable ? waitingFor(thread) : nil
@@ -644,9 +663,8 @@ public enum AgentsRoster {
         if let start, working || waiting != nil, end == nil { elapsed = .since(start) }
         else if let start, let end { elapsed = .took(max(0, end.timeIntervalSince(start))) }
         else { elapsed = .unknown }
-        let model = models.first { $0.id == thread.modelId }?.name
         // Provider · project · computer, as every thread's line reads (#1861), then what this one was delegated for.
-        let facts = [AgentNames.known(thread.providerId), project, computer, workTitle(record?.work), model].compactMap { $0 }.filter { !$0.isEmpty }
+        let facts = [AgentNames.known(thread.providerId), project, computer, workTitle(record?.work), modelName].compactMap { $0 }.filter { !$0.isEmpty }
         // A row on another computer is that computer's thread: its ID says so, so two computers' threads never share a row.
         var row = AgentsRow(id: hostID.map { "thread:\($0)/\(thread.id)" } ?? "thread:" + thread.id, kind: .thread, level: level, title: thread.title, threadID: thread.id, agentID: nil,
                             providerID: thread.providerId, delegatedBy: by?.title, preview: record?.brief, facts: facts, startedAt: start,
@@ -714,6 +732,7 @@ private struct Readable<Value: Decodable>: Decodable {
 private extension KeyedDecodingContainer {
     /// The value at `key`, or nil when it is missing, null or of another type.
     func readable<T: Decodable>(_ type: T.Type, _ key: Key) -> T? {
+        guard contains(key) else { return nil }
         guard let value = try? decodeIfPresent(type, forKey: key) else { return nil }
         return value
     }

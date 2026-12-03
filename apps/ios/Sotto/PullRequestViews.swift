@@ -33,10 +33,8 @@ struct PullRequestSheet: View {
         case failed(String)
     }
     @State private var phase = Phase.reading
-    @State private var part = PullRequestPart.summary
+    @StateObject private var scrollBox = PullRequestScrollBox()
     @State private var toast: String?
-    /// Set while a press of the jump chips scrolls, so the chips don't follow the parts it passes on the way.
-    @State private var jumping = false
     /// The pull request's scroll view's height, for landing a folded jump below the clock.
     @State private var viewport: CGFloat = 0
     /// Folded, whether the page has scrolled from its top, which brings in the fade under the chips' line.
@@ -53,7 +51,12 @@ struct PullRequestSheet: View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
                 header.padding(.trailing, max(0, stripReach - Space.s4))
-                if case .shown(let detail) = phase { jumpBar(detail, proxy: proxy).padding(.trailing, stripReach) }
+                if case .shown(let detail) = phase {
+                    PullRequestJumpBar(detail: detail, scrollBox: scrollBox, duo: duo, isFolded: isFolded,
+                                       foldedLanding: Self.foldedLanding, viewport: viewport,
+                                       reduceMotion: reduceMotion, proxy: proxy)
+                        .padding(.trailing, stripReach)
+                }
                 content
             }
             .ignoresSafeArea(.container, edges: foldedStrip > 0 ? .trailing : [])
@@ -114,46 +117,8 @@ struct PullRequestSheet: View {
         .padding(.top, isFolded ? Space.s2 : Space.s4)
     }
 
-    private func jumpBar(_ detail: PullRequestDetail, proxy: ScrollViewProxy) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Space.s2) {
-                ForEach(PullRequestPart.allCases) { each in
-                    Button { jump(to: each, proxy: proxy) } label: {
-                        HStack(spacing: 6) {
-                            Text(each.title)
-                            // On the Duo the chips carry no dots: red ones read as unread badges and repeated the status
-                            // lines just below. VoiceOver still names a part that failed (Zach's round 7 pick A, November
-                            // 10, 2026).
-                            if each.flagged(detail) && duo == .none { Circle().fill(Palette.danger).frame(width: 7, height: 7).accessibilityHidden(true) }
-                        }
-                    }
-                    .buttonStyle(ChipStyle(selected: part == each, tight: isFolded))
-                    .accessibilityLabel(each.flagged(detail) ? each.flaggedTitle : each.title)
-                    .accessibilityHint("Goes to this part of the pull request.")
-                    .accessibilityAddTraits(part == each ? .isSelected : [])
-                    .accessibilityIdentifier("pull-request-jump-\(each.rawValue)")
-                }
-            }
-            .padding(.horizontal, Space.gutter)
-            .padding(.vertical, isFolded ? Space.s1 : Space.s2)
-        }
-        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
-    }
-
     /// On the Duo's cover screen, where four jump chips of the usual width cut the last at the strip.
     private var isFolded: Bool { if case .folded = duo { return true } else { return false } }
-
-    private func jump(to target: PullRequestPart, proxy: ScrollViewProxy) {
-        part = target
-        jumping = true
-        // Folded, a part's heading would land level with the clock and its count run under it, so the jump lands it a
-        // step lower: what stands beside the clock keeps clear of the strip (Zach's round 5 pick A, November 9, 2026).
-        // scrollTo lines up the anchor's point on the target with the same point on the scroll view; the target is a
-        // mark with no height at the part's top, so that top lands `lift` of the scroll view's height below its top.
-        let lift: CGFloat = isFolded && viewport > 0 ? Self.foldedLanding / viewport : 0
-        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { proxy.scrollTo(target, anchor: UnitPoint(x: 0, y: lift)) }
-        Task { try? await Task.sleep(nanoseconds: 450_000_000); jumping = false }
-    }
 
     // MARK: Content
 
@@ -172,7 +137,8 @@ struct PullRequestSheet: View {
             message(words, retry: true)
         case .shown(let detail):
             ScrollView {
-                PullRequestBody(ref: ref, detail: detail)
+                PullRequestBody(ref: ref, detail: detail) { which, top in scrollBox.moved(which, top: top) }
+                    .equatable()
                     .padding(.horizontal, Space.s4)
                     .padding(.top, Space.s4)
                     .padding(.bottom, Space.s8)
@@ -203,7 +169,6 @@ struct PullRequestSheet: View {
                         .onChange(of: box.size.height) { _, height in viewport = height }
                 }
             }
-            .onPreferenceChange(PartTops.self) { value in follow(value) }
             .refreshable { await load() }
         }
     }
@@ -220,14 +185,6 @@ struct PullRequestSheet: View {
         }
         .padding(Space.gutter)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    /// The jump chips follow the scroll: the part whose top has passed under them is the one marked.
-    private func follow(_ value: [PullRequestPart: CGFloat]) {
-        guard !jumping else { return }
-        let passed = PullRequestPart.allCases.filter { (value[$0] ?? .infinity) <= 96 }
-        let next = passed.last ?? .summary
-        if next != part { part = next }
     }
 
     private func load() async {
@@ -292,25 +249,122 @@ enum PullRequestPart: String, CaseIterable, Identifiable {
     }
 }
 
-/// Where each part's top sits in the sheet's scroll.
-private struct PartTops: PreferenceKey {
-    static var defaultValue: [PullRequestPart: CGFloat] = [:]
-    static func reduce(value: inout [PullRequestPart: CGFloat], nextValue: () -> [PullRequestPart: CGFloat]) {
-        value.merge(nextValue()) { $1 }
+/// Tracks which section sits under the jump chips without invalidating `PullRequestSheet` or `PullRequestBody` while scrolling.
+@MainActor private final class PullRequestScrollBox: ObservableObject {
+    @Published private(set) var part = PullRequestPart.summary
+    private var tops: [PullRequestPart: CGFloat] = [:]
+    private var jumping = false
+    nonisolated init() {}
+
+    func moved(_ which: PullRequestPart, top: CGFloat) {
+        tops[which] = top
+        guard !jumping else { return }
+        var next = PullRequestPart.summary
+        for candidate in PullRequestPart.allCases where (tops[candidate] ?? .infinity) <= 96 {
+            next = candidate
+        }
+        if next != part { part = next }
+    }
+
+    func jump(to target: PullRequestPart, proxy: ScrollViewProxy, lift: CGFloat, reduceMotion: Bool) {
+        part = target
+        jumping = true
+        // Folded, a part's heading would land level with the clock and its count run under it, so the jump lands it a
+        // step lower: what stands beside the clock keeps clear of the strip (Zach's round 5 pick A, November 9, 2026).
+        // scrollTo lines up the anchor's point on the target with the same point on the scroll view; the target is a
+        // mark with no height at the part's top, so that top lands `lift` of the scroll view's height below its top.
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.3)) { proxy.scrollTo(target, anchor: UnitPoint(x: 0, y: lift)) }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            self?.jumping = false
+        }
+    }
+}
+
+private struct PullRequestJumpBar: View {
+    let detail: PullRequestDetail
+    @ObservedObject var scrollBox: PullRequestScrollBox
+    let duo: DuoLayout
+    let isFolded: Bool
+    let foldedLanding: CGFloat
+    let viewport: CGFloat
+    let reduceMotion: Bool
+    let proxy: ScrollViewProxy
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Space.s2) {
+                ForEach(PullRequestPart.allCases) { each in
+                    let selected = scrollBox.part == each
+                    Button {
+                        let lift: CGFloat = isFolded && viewport > 0 ? foldedLanding / viewport : 0
+                        scrollBox.jump(to: each, proxy: proxy, lift: lift, reduceMotion: reduceMotion)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(each.title)
+                            // On the Duo the chips carry no dots: red ones read as unread badges and repeated the status
+                            // lines just below. VoiceOver still names a part that failed (Zach's round 7 pick A, November
+                            // 10, 2026).
+                            if each.flagged(detail) && duo == .none { Circle().fill(Palette.danger).frame(width: 7, height: 7).accessibilityHidden(true) }
+                        }
+                    }
+                    .buttonStyle(ChipStyle(selected: selected, tight: isFolded))
+                    .accessibilityLabel(each.flagged(detail) ? each.flaggedTitle : each.title)
+                    .accessibilityHint("Goes to this part of the pull request.")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("pull-request-jump-\(each.rawValue)")
+                }
+            }
+            .padding(.horizontal, Space.gutter)
+            .padding(.vertical, isFolded ? Space.s1 : Space.s2)
+        }
+        .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 1) }
     }
 }
 
 // MARK: - The pull request
 
-/// The pull request as one page: its header, where it stands, then each part.
-private struct PullRequestBody: View {
+/// The pull request as one page: its header, where it stands, then each part. Pre-sorts checks, reviews and files
+/// once per detail and conforms to `Equatable` so scroll-chip updates never re-evaluate the body.
+private struct PullRequestBody: View, Equatable {
     @Environment(\.duoLayout) private var duo
     private var foldedStrip: CGFloat { if case .folded(let strip) = duo { return strip } else { return 0 } }
     @Environment(\.sottoTheme) private var theme
     static let space = "pull-request-sheet"
     let ref: ThreadRef
     let detail: PullRequestDetail
+    let onPartMoved: (PullRequestPart, CGFloat) -> Void
+    private let orderedChecks: [PullRequestDetail.Check]
+    private let notPassedChecks: [PullRequestDetail.Check]
+    private let reversedReviews: [PullRequestDetail.Review]
+    private let orderedFiles: [PullRequestDetail.File]?
+    private let computedFileAside: String?
     @State private var showPassed = false
+
+    init(ref: ThreadRef, detail: PullRequestDetail, onPartMoved: @escaping (PullRequestPart, CGFloat) -> Void) {
+        self.ref = ref
+        self.detail = detail
+        self.onPartMoved = onPartMoved
+        let ordered = PullRequests.ordered(detail.checks)
+        self.orderedChecks = ordered
+        self.notPassedChecks = ordered.filter { PullRequests.tone(ofCheck: $0.status) != .passed }
+        self.reversedReviews = Array(detail.reviews.reversed())
+        if let files = detail.files {
+            self.orderedFiles = PullRequests.ordered(files)
+            if let count = PullRequests.fileCount(detail) {
+                var added = 0, removed = 0
+                for file in files { added += file.additions; removed += file.deletions }
+                self.computedFileAside = "\(count), +\(added) −\(removed)"
+            } else {
+                self.computedFileAside = nil
+            }
+        } else {
+            self.orderedFiles = nil
+            self.computedFileAside = nil
+        }
+    }
+
+    static func == (a: Self, b: Self) -> Bool { a.ref == b.ref && a.detail == b.detail }
+
     var body: some View {
         // On the Duo the top sits closer and each status is one line, so Summary starts where it can be read without
         // scrolling (Zach's pick C, November 9, 2026).
@@ -320,7 +374,7 @@ private struct PullRequestBody: View {
             part(.summary, aside: nil) { summary }
             part(.checks, aside: PullRequests.rollup(detail.checks)) { checks }
             part(.reviews, aside: PullRequests.reviewLine(detail).title) { reviews }
-            part(.files, aside: fileAside) { files }
+            part(.files, aside: computedFileAside) { files }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -421,7 +475,10 @@ private struct PullRequestBody: View {
         }
         .background(alignment: .top) {
             GeometryReader { proxy in
-                Color.clear.preference(key: PartTops.self, value: [which: proxy.frame(in: .named(Self.space)).minY])
+                let top = proxy.frame(in: .named(Self.space)).minY
+                Color.clear
+                    .onAppear { onPartMoved(which, top) }
+                    .onChange(of: top) { _, value in onPartMoved(which, value) }
             }
         }
     }
@@ -446,19 +503,17 @@ private struct PullRequestBody: View {
     // MARK: Checks
 
     @ViewBuilder private var checks: some View {
-        let ordered = PullRequests.ordered(detail.checks)
-        let notPassed = ordered.filter { PullRequests.tone(ofCheck: $0.status) != .passed }
-        let passed = ordered.count - notPassed.count
+        let passed = orderedChecks.count - notPassedChecks.count
         // The passed checks fold away while any is not passed; with all passed, they are the list.
-        let folds = !notPassed.isEmpty && passed > 0
-        let shown = folds && !showPassed ? notPassed : ordered
+        let folds = !notPassedChecks.isEmpty && passed > 0
+        let shown = folds && !showPassed ? notPassedChecks : orderedChecks
         if detail.checks.isEmpty {
             Note(words: PullRequests.checksLine(detail).detail)
         } else {
-            VStack(spacing: 0) {
+            let list = Group {
                 ForEach(Array(shown.enumerated()), id: \.offset) { index, check in
                     if index > 0 { Hairline() }
-                    CheckRow(check: check)
+                    CheckRow(check: check).equatable()
                 }
                 if folds {
                     Hairline()
@@ -480,6 +535,13 @@ private struct PullRequestBody: View {
                 }
                 if detail.checksUnknown { Hairline(); Note(words: String(localized: "GitHub did not let Sotto read every check."), inCard: true) }
             }
+            Group {
+                if shown.count > 20 {
+                    LazyVStack(spacing: 0) { list }
+                } else {
+                    VStack(spacing: 0) { list }
+                }
+            }
             .sottoCard(.plain)
         }
     }
@@ -487,14 +549,14 @@ private struct PullRequestBody: View {
     // MARK: Reviews
 
     @ViewBuilder private var reviews: some View {
-        if detail.reviews.isEmpty {
+        if reversedReviews.isEmpty {
             Note(words: detail.draft ? String(localized: "Nobody has reviewed it. Reviewers wait until it is ready.") : String(localized: "Nobody has reviewed it yet."))
         } else {
             VStack(spacing: 0) {
                 // The newest review first.
-                ForEach(Array(detail.reviews.reversed().enumerated()), id: \.offset) { index, review in
+                ForEach(Array(reversedReviews.enumerated()), id: \.offset) { index, review in
                     if index > 0 { Hairline() }
-                    ReviewRow(review: review)
+                    ReviewRow(review: review).equatable()
                 }
             }
             .sottoCard(.plain)
@@ -503,25 +565,26 @@ private struct PullRequestBody: View {
 
     // MARK: Files
 
-    private var fileAside: String? {
-        guard let files = detail.files, let count = PullRequests.fileCount(detail) else { return nil }
-        let added = files.reduce(0) { $0 + $1.additions }, removed = files.reduce(0) { $0 + $1.deletions }
-        return "\(count), +\(added) −\(removed)"
-    }
-
     @ViewBuilder private var files: some View {
-        if let files = detail.files {
-            if files.isEmpty {
+        if let orderedFiles {
+            if orderedFiles.isEmpty {
                 Note(words: String(localized: "It changes no files."))
             } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(PullRequests.ordered(files).enumerated()), id: \.offset) { index, file in
+                let list = Group {
+                    ForEach(Array(orderedFiles.enumerated()), id: \.offset) { index, file in
                         if index > 0 { Hairline() }
-                        FileRow(file: file)
+                        FileRow(file: file).equatable()
                     }
-                    if let total = detail.changedFiles, total > files.count {
+                    if let total = detail.changedFiles, total > orderedFiles.count {
                         Hairline()
-                        Note(words: String(localized: "GitHub listed \(files.count) of its \(Self.fileWords(total)). Open it on GitHub for the rest.", comment: "%lld is how many files GitHub listed; %@ counts all the files, such as “40 files”."), inCard: true)
+                        Note(words: String(localized: "GitHub listed \(orderedFiles.count) of its \(Self.fileWords(total)). Open it on GitHub for the rest.", comment: "%lld is how many files GitHub listed; %@ counts all the files, such as “40 files”."), inCard: true)
+                    }
+                }
+                Group {
+                    if orderedFiles.count > 20 {
+                        LazyVStack(spacing: 0) { list }
+                    } else {
+                        VStack(spacing: 0) { list }
                     }
                 }
                 .sottoCard(.plain)
@@ -539,9 +602,10 @@ private struct PullRequestBody: View {
 
 // MARK: - Rows and marks
 
-private struct CheckRow: View {
+private struct CheckRow: View, Equatable {
     @Environment(\.openURL) private var openURL
     let check: PullRequestDetail.Check
+    static func == (a: Self, b: Self) -> Bool { a.check == b.check }
     var body: some View {
         let tone = PullRequests.tone(ofCheck: check.status)
         let link = PullRequests.openable(check.url)
@@ -579,9 +643,10 @@ private struct CheckRow: View {
     }
 }
 
-private struct ReviewRow: View {
+private struct ReviewRow: View, Equatable {
     @Environment(\.openURL) private var openURL
     let review: PullRequestDetail.Review
+    static func == (a: Self, b: Self) -> Bool { a.review == b.review }
     var body: some View {
         let approved = review.state == "approved"
         let link = PullRequests.openable(review.url)
@@ -615,7 +680,7 @@ private struct ReviewRow: View {
     }
 }
 
-private struct FileRow: View {
+private struct FileRow: View, Equatable {
     let file: PullRequestDetail.File
     var body: some View {
         HStack(spacing: Space.s3) {

@@ -226,6 +226,18 @@ public struct WatcherPhoneState: Decodable, Equatable, Sendable {
         guard hostId == hostID, current == nil || current?.target.hostId == hostID,
               (1...8).contains(inFlightLimit), inFlight >= 0 else { throw ClientError.invalidIdentity }
     }
+    /// Whether two Watcher states display identical content, ignoring only the host's `observedAt` freshness stamp.
+    public func hasSameContent(as other: WatcherPhoneState) -> Bool {
+        hostId == other.hostId && current == other.current && conversation == other.conversation
+            && receiptGroups == other.receiptGroups && watchedThreads == other.watchedThreads
+            && needsYou == other.needsYou && inFlight == other.inFlight && inFlightLimit == other.inFlightLimit
+            && working == other.working && recoveryNotice == other.recoveryNotice
+            && draftDeliveries == other.draftDeliveries && runtimeMode == other.runtimeMode
+            && standingWatches == other.standingWatches && ownChanges == other.ownChanges
+            && followups == other.followups && machines == other.machines
+            && newWatcher == other.newWatcher && handoverOffered == other.handoverOffered
+            && replaced == other.replaced && nextTurnOptions == other.nextTurnOptions
+    }
     /// Replaces only `machines` from a compact `watcher-phone-machines-read` response.
     public func replacingMachines(_ updated: WatcherMachines) -> WatcherPhoneState {
         var copy = self

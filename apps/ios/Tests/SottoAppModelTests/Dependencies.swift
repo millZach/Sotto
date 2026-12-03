@@ -51,6 +51,7 @@ struct HostRefusal: Error, LocalizedError {
     static var shells: [String: JSONValue] = [:]
     static var features = ["host-folders"]
     static var commandHandler: ((String, JSONValue, String) async throws -> JSONValue)?
+    static var observeHandler: ((String, [String]) async throws -> Void)?
     static var folderHandler: ((String, JSONValue) async throws -> JSONValue)?
     /// The computer's answer to `stage-attachment` and `preview`, given the request's image or preview fields.
     static var stageHandler: ((JSONValue) async throws -> JSONValue)?
@@ -117,9 +118,13 @@ struct HostRefusal: Error, LocalizedError {
             return .null
         }
 
-        if op == "observe", case .array(let ids) = operation["threadIds"], let id = ids.first?.string {
-            if Self.failDetail { throw ClientError.rejected("Thread read refused") }
-            push(.detail(threadID: id, value: try Self.detail.decode(ThreadDetail.self)))
+        if op == "observe", case .array(let ids) = operation["threadIds"] {
+            let threadIDs = ids.compactMap(\.string)
+            if let handler = Self.observeHandler { try await handler(hostID, threadIDs) }
+            if let id = threadIDs.first {
+                if Self.failDetail { throw ClientError.rejected("Thread read refused") }
+                push(.detail(threadID: id, value: try Self.detail.decode(ThreadDetail.self)))
+            }
         }
         if op == "detail" {
             if Self.holdDetail {

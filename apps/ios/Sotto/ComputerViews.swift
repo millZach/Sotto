@@ -199,7 +199,7 @@ private struct ComputerCard: View {
 
     /// Under the name: what it last shared, "3 projects, 7 threads".
     private var line: String { "\(projectWords), \(threadWords)" }
-    private var shared: ComputerThreads? { model.lists.first { $0.hostID == hostID } }
+    private var shared: ComputerThreads? { model.list(for: hostID) }
     private var projectWords: String {
         let count = shared?.projects.count ?? 0
         return count == 1 ? String(localized: "1 project") : String(localized: "\(count) projects")

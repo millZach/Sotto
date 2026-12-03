@@ -45,16 +45,22 @@ public struct FocusThreads {
     public init(_ computers: [ComputerThreads], show: ComputerFilter = .all, query: String = "", opened: ThreadRef? = nil,
                 holding: Set<String> = [], words: [String: ThreadWordMatch] = [:], now: Date = Date()) {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        searching = !query.isEmpty
+        let hasQuery = !query.isEmpty
+        let multiWordQuery = hasQuery && query.contains(where: \.isWhitespace)
+        searching = hasQuery
         self.query = query
-        self.words = query.isEmpty ? [:] : words
+        self.words = hasQuery ? words : [:]
         self.opened = opened
         // Resolve delegation across every computer the phone holds so cross-computer delegations fold and roll up even
         // when the computer menu narrows the list to one machine.
         let allRows = ThreadGroups.merged(computers, show: .all)
         let tops = ThreadGroups.delegationTops(allRows)
         self.tops = tops
-        let allByID = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var allByID: [String: HostedThread] = [:]
+        if !tops.isEmpty {
+            allByID.reserveCapacity(allRows.count)
+            for row in allRows where allByID[row.id] == nil { allByID[row.id] = row }
+        }
         // The delegated thread each listed thread stands for in Needs you (a permission ahead of a question, then the
         // most recent, as the desktop's sidebar orders them) and in Working now. Only a computer this iPhone can reach
         // claims live work or answerable requests.
@@ -84,8 +90,8 @@ public struct FocusThreads {
                 if hasVisibleTop { continue }
                 guard row.reachable && ThreadState(row.thread).waitsOnYou else { continue }
                 var onlySaid = false
-                if !query.isEmpty {
-                    let own = Self.searchable(row, nil).localizedStandardContains(query), found = self.words[row.id] != nil
+                if hasQuery {
+                    let own = Self.matches(row, nil, query: query, multiWord: multiWordQuery), found = self.words[row.id] != nil
                     guard own || found else { continue }
                     if !own { onlySaid = true } else if found { foundOwn.insert(row.id) }
                 }
@@ -96,8 +102,8 @@ public struct FocusThreads {
             let workingChild = workingBelow[row.id]
             if !row.settled && delegated == nil && workingChild == nil && ThreadGroups.isUnsent(row.thread) && row.ref != opened && !holding.contains(row.id) { continue }
             var onlySaid = false
-            if !query.isEmpty {
-                let own = Self.searchable(row, delegated).localizedStandardContains(query), found = self.words[row.id] != nil
+            if hasQuery {
+                let own = Self.matches(row, delegated, query: query, multiWord: multiWordQuery), found = self.words[row.id] != nil
                 guard own || found else { continue }
                 if !own { onlySaid = true } else if found { foundOwn.insert(row.id) }
             }
@@ -131,7 +137,7 @@ public struct FocusThreads {
     /// same way.
     public func quote(_ row: HostedThread) -> ThreadWordQuote? {
         guard let match = words[row.id], !foundOwn.contains(row.id) else { return nil }
-        guard wordOnly.contains(row.id) || !Self.searchable(row, nil).localizedStandardContains(query) else { return nil }
+        guard wordOnly.contains(row.id) || !Self.matches(row, nil, query: query, multiWord: query.contains(where: \.isWhitespace)) else { return nil }
         return ThreadWordQuote(match: match, query: query)
     }
     /// `rows` with those the search found by their own words first, then those it found only by what was said in them,
@@ -195,6 +201,21 @@ public struct FocusThreads {
 
     /// Whether a row shows the finished-unread mark: its computer says so and it is not the thread open here (ADR-0046).
     public func isUnreadFinish(_ row: HostedThread) -> Bool { row.finishedUnread && row.ref != opened }
+
+    /// Matches without building joined strings on the common single-field path, falling back to the joined text only
+    /// when a multi-word query might span two fields.
+    private static func matches(_ row: HostedThread, _ delegated: HostedThread?, query: String, multiWord: Bool) -> Bool {
+        if row.thread.title.localizedStandardContains(query) { return true }
+        if let project = row.project, project.localizedStandardContains(query) { return true }
+        if row.computer.localizedStandardContains(query) { return true }
+        if let provider = row.thread.providerId, provider.localizedStandardContains(query) { return true }
+        for request in row.thread.requests where request.text.localizedStandardContains(query) { return true }
+        if let delegated {
+            for request in delegated.thread.requests where request.text.localizedStandardContains(query) { return true }
+        }
+        guard multiWord else { return false }
+        return Self.searchable(row, delegated).localizedStandardContains(query)
+    }
 
     /// The words a search finds a row by, put together only while there is a search: the list is grouped again on
     /// every change, and nearly always with nothing typed.

@@ -27,12 +27,13 @@ struct AgentMark: View {
 /// delegated thread waits on the user. At compact width, where the bar's room goes to the thread's title, and at the
 /// largest text sizes it is the mark and the count alone. On the Duo's rail it is a tile: the mark with its count as a
 /// badge, as a tab carries one, in the warning colour only while a delegated thread waits on the user.
-struct AgentsButton: View {
+struct AgentsButton: View, Equatable {
     let count: AgentsCount
     var tile = false
     let action: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
+    static func == (a: Self, b: Self) -> Bool { a.count == b.count && a.tile == b.tile }
     var body: some View {
         let needs = count.needs > 0
         let compact = typeSize.isAccessibilitySize || sizeClass != .regular
@@ -368,40 +369,43 @@ private extension EnvironmentValues {
 }
 
 /// How long a row has worked, counting each second while it does.
-private struct RowElapsed: View {
+private struct RowElapsed: View, Equatable {
     let elapsed: AgentsElapsed
     var body: some View {
         switch elapsed {
-        case .since(let start): ElapsedText(since: start)
+        case .since(let start): ElapsedText(since: start).equatable()
         case .took(let seconds): Text(Elapsed.words(seconds))
         case .unknown: EmptyView()
         }
     }
 }
 
+/// Whether a row in the Agents sheet takes the Duo's sectioned layout: in a section, below the accessibility text sizes.
+private func agentsRowSectioned(_ inSection: Bool?, _ typeSize: DynamicTypeSize) -> Bool {
+    inSection != nil && !typeSize.isAccessibilitySize
+}
+
 /// What every row shows: its mark, its title with Thread or Agent and its time, who delegated it, its brief or
 /// description, where it runs and its status.
-private struct RowBody: View {
+private struct RowBody<Mark: View>: View {
     let row: AgentsRow
     let tag: String
-    let mark: AnyView
     /// Whether Watcher watches the sheet's own thread, which reaches a thread below through the one that delegated it.
     var sheetWatched = false
     /// Room kept at the end of the name's line in the Duo's sections, for Open to answer standing there.
     var nameRoom: CGFloat = 0
+    @ViewBuilder let mark: () -> Mark
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.agentsInSection) private var inSection
     var body: some View {
-        if RowBody.sectioned(inSection, typeSize) { sectioned } else { listed }
+        if agentsRowSectioned(inSection, typeSize) { sectioned } else { listed }
     }
-    /// Whether a row takes the Duo's sectioned layout: in a section, below the accessibility text sizes.
-    static func sectioned(_ inSection: Bool?, _ typeSize: DynamicTypeSize) -> Bool { inSection != nil && !typeSize.isAccessibilitySize }
     /// In the Duo's sections the mark sits beside the name, so the words below take the row's whole width; the kind, the
     /// time and the clock share a line, and where it runs is one line cut at its end (Zach's pick B, November 9, 2026).
     private var sectioned: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center, spacing: Space.s2) {
-                mark
+                mark()
                     .frame(width: 24, height: 24)
                     .background(Palette.fillSoft, in: Circle())
                     .foregroundStyle(Palette.ink)
@@ -413,11 +417,11 @@ private struct RowBody: View {
                 Text(tag)
                 if case .unknown = row.elapsed {} else {
                     Text(verbatim: "·")
-                    RowElapsed(elapsed: row.elapsed).monospacedDigit()
+                    RowElapsed(elapsed: row.elapsed).equatable().monospacedDigit()
                 }
                 if let started = row.startedAt {
                     Text(verbatim: "·")
-                    Text(started.formatted(date: .omitted, time: .shortened))
+                    Text(Words.clock(started))
                 }
             }
             .font(.sotto(.caption)).foregroundStyle(Palette.muted)
@@ -454,7 +458,7 @@ private struct RowBody: View {
     }
     private var listed: some View {
         HStack(alignment: .top, spacing: Space.s3) {
-            mark
+            mark()
                 .frame(width: 28, height: 28)
                 .background(Palette.fillSoft, in: Circle())
                 .foregroundStyle(Palette.ink)
@@ -467,7 +471,7 @@ private struct RowBody: View {
                         Text(tag).font(.sotto(.caption)).foregroundStyle(Palette.muted)
                         if case .unknown = row.elapsed {} else {
                             Text(verbatim: "·").font(.sotto(.caption)).foregroundStyle(Palette.muted)
-                            RowElapsed(elapsed: row.elapsed).font(.sotto(.caption).monospacedDigit()).foregroundStyle(Palette.muted)
+                            RowElapsed(elapsed: row.elapsed).equatable().font(.sotto(.caption).monospacedDigit()).foregroundStyle(Palette.muted)
                         }
                     }
                 } else if typeSize.isAccessibilitySize {
@@ -493,11 +497,11 @@ private struct RowBody: View {
                     Text(preview).font(.sotto(.small)).foregroundStyle(Palette.ink.opacity(0.86)).lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(row.meta(clock: { $0.formatted(date: .omitted, time: .shortened) }))
+                Text(row.meta(clock: Words.clock))
                     .font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(2)
                 if let status = row.status, inSection != false {
                     HStack(spacing: 6) {
-                        Light(tone: row.tone.light, size: 7, breathing: row.tone == .working)
+                        Light(tone: row.tone.light, size: 7, breathing: row.tone == .working).equatable()
                         Text(status)
                     }
                     .font(.sotto(.small, row.tone == .done || row.tone == .quiet ? .regular : .semibold))
@@ -527,7 +531,7 @@ private struct RowBody: View {
 
 /// A delegated thread: pressed, it opens. One that waits on the user says Open to answer, as the desktop does; it opens
 /// the thread, where the request is answered as any other.
-private struct AgentsThreadRow: View {
+private struct AgentsThreadRow: View, Equatable {
     let row: AgentsRow
     let sheetWatched: Bool
     let open: () -> Void
@@ -537,14 +541,20 @@ private struct AgentsThreadRow: View {
     @State private var answerWidth: CGFloat = 0
     /// In the Duo's sections Open to answer ends the name's line in the chevron's place, so the brief gets the room
     /// below (Zach's pick B, November 9, 2026, round 4).
-    private var answerBesideName: Bool { row.waitingFor != nil && RowBody.sectioned(inSection, typeSize) }
+    private var answerBesideName: Bool { row.waitingFor != nil && agentsRowSectioned(inSection, typeSize) }
+    static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.sheetWatched == b.sheetWatched }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
                 HStack(alignment: .center, spacing: Space.s2) {
-                    RowBody(row: row, tag: String(localized: "Thread", comment: "The tag on a row of the Agents sheet that is a delegated thread."), mark: ProviderLogo.asset(row.providerID) != nil ? AnyView(ProviderLogo(providerID: row.providerID))
-                        : AnyView(Image(systemName: "bubble.left").font(.system(size: 12, weight: .semibold))), sheetWatched: sheetWatched,
-                            nameRoom: answerBesideName ? answerWidth + Space.s2 : 0)
+                    RowBody(row: row, tag: String(localized: "Thread", comment: "The tag on a row of the Agents sheet that is a delegated thread."),
+                            sheetWatched: sheetWatched, nameRoom: answerBesideName ? answerWidth + Space.s2 : 0) {
+                        if ProviderLogo.asset(row.providerID) != nil {
+                            ProviderLogo(providerID: row.providerID)
+                        } else {
+                            Image(systemName: "bubble.left").font(.system(size: 12, weight: .semibold))
+                        }
+                    }
                     if !answerBesideName {
                         Image(systemName: "chevron.right").iconFont(12, weight: .semibold).foregroundStyle(Palette.muted)
                             .accessibilityHidden(true)
@@ -598,9 +608,13 @@ private struct AgentsAgentRow: View {
             Button { open.toggle() } label: {
                 HStack(alignment: .center, spacing: Space.s2) {
                     RowBody(row: row, tag: row.workflow ? String(localized: "Workflow", comment: "The tag on a row of the Agents sheet that is a workflow's run.")
-                                : String(localized: "Agent", comment: "The tag on a row of the Agents sheet that is one of the provider's own agents."),
-                            mark: row.workflow ? AnyView(Image(systemName: "square.stack.3d.up").iconFont(13, weight: .semibold))
-                                : AnyView(AgentMark(size: 15, relativeTo: .footnote)))
+                                : String(localized: "Agent", comment: "The tag on a row of the Agents sheet that is one of the provider's own agents.")) {
+                        if row.workflow {
+                            Image(systemName: "square.stack.3d.up").iconFont(13, weight: .semibold)
+                        } else {
+                            AgentMark(size: 15, relativeTo: .footnote)
+                        }
+                    }
                     Image(systemName: "chevron.right").iconFont(12, weight: .semibold).foregroundStyle(Palette.muted)
                         .rotationEffect(.degrees(open ? 90 : 0))
                         .accessibilityHidden(true)

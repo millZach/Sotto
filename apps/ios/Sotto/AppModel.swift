@@ -81,21 +81,25 @@ extension AppModel {
     /// The threads this iPhone holds something for, by `ThreadRef.id`: words, photos or files in the reply box, a refused
     /// reply, or anything sent and not yet confirmed. An unsent thread is listed only while it is one of these.
     private var holdingThreads: Set<String> {
-        var refs = Set(drafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys)
-        refs.formUnion(draftPhotos.filter { !$0.value.isEmpty }.keys)
-        refs.formUnion(draftFiles.filter { !$0.value.isEmpty }.keys)
+        if listed.holdingVersion == holdingVersion { return listed.holdingCache }
+        var refs: Set<String> = []
+        for (key, state) in draftPresenceStore.states where state.hasText { refs.insert(key) }
+        for (key, photos) in draftPhotos where !photos.isEmpty { refs.insert(key) }
+        for (key, files) in draftFiles where !files.isEmpty { refs.insert(key) }
         refs.formUnion(failedReplies.keys)
-        refs.formUnion(pending.map { ThreadRef(hostID: $0.hostID, threadID: $0.threadID).id })
+        for item in pending { refs.insert(ThreadRef(hostID: item.hostID, threadID: item.threadID).id) }
+        listed.holdingVersion = holdingVersion
+        listed.holdingCache = refs
         return refs
     }
     /// The Threads tab's badge: the threads this page's Needs you lists, so it agrees with that heading and a thread with
     /// two requests counts once (ADR-0046, amended). A Recent thread that finished unseen keeps its dot and bold title
     /// without adding to it. A delegated thread counts only through the row that stands for it (ADR-0081).
     var threadsBadge: Int {
-        if let kept = listed.badge, kept.opened == selected { return kept.count }
+        if let kept = listed.badge, kept.opened == selected, kept.holdingVersion == holdingVersion { return kept.count }
         let groups = focusThreads(opened: selected)
         let count = groups.questions.count
-        listed.badge = (opened: selected, count: count)
+        listed.badge = (opened: selected, holdingVersion: holdingVersion, count: count)
         return count
     }
     /// Whether Watcher works with this thread now: the owl after its provider's logo, and the line in its reply box.
@@ -105,17 +109,40 @@ extension AppModel {
     /// Every thread Watcher works with now, by `ThreadRef.id`, cached until `computers` or `live` changes.
     var watchedThreadIDs: Set<String> {
         if let kept = listed.watched { return kept }
-        let built = Set(computers.flatMap { computer in watcherSummary(computer.hostID)?.watched ?? [] })
-        listed.watched = built
-        return built
+        var ids: Set<String> = []
+        for computer in computers {
+            if let watched = watcherSummary(computer.hostID)?.watched { ids.formUnion(watched) }
+        }
+        listed.watched = ids
+        return ids
     }
     /// The name a thread's computer goes by here, or nil for a computer this iPhone isn't paired with.
     func computerName(_ hostID: String) -> String? { computer(hostID)?.name }
+    /// O(1) model lookup in a computer's catalog, scoped to the applied shell's catalog version and revision.
+    private func catalogModel(_ modelID: String, on hostID: String) -> ThreadModel? {
+        guard let host = live[hostID]?.shell?.host, let models = host.models else { return nil }
+        if let revision = host.modelsRevision, let version = shellCatalogVersion[hostID] {
+            if let kept = modelsByHost[hostID], kept.version == version, kept.revision == revision, kept.count == models.count {
+                return kept.map[modelID]
+            }
+            var map: [String: ThreadModel] = [:]
+            map.reserveCapacity(models.count)
+            for model in models where map[model.id] == nil { map[model.id] = model }
+            modelsByHost[hostID] = (version: version, revision: revision, count: models.count, map: map)
+            return map[modelID]
+        }
+        if let map = listed.modelsByHost[hostID] { return map[modelID] }
+        var map: [String: ThreadModel] = [:]
+        map.reserveCapacity(models.count)
+        for model in models where map[model.id] == nil { map[model.id] = model }
+        listed.modelsByHost[hostID] = map
+        return map[modelID]
+    }
     /// Watcher's model, as its computer names it: "Codex · GPT-6.1 Sol", with OpenCode's model source or Cursor's model maker
     /// when it has one.
     func watcherModel(_ hostID: String) -> String? {
         guard let current = watcherPage(hostID)?.current else { return nil }
-        let model = live[hostID]?.shell?.host.models?.first { $0.id == current.modelId }
+        let model = catalogModel(current.modelId, on: hostID)
         return ThreadModel.label(providerID: current.provider, source: model?.source, name: model?.name ?? current.modelId)
     }
 
@@ -174,7 +201,10 @@ extension AppModel {
                 guard case .ok(let machines)? = try? await connection.call(WatcherWire.readMachines, as: WatcherPhoneMachinesResult.self),
                       generations[hostID] == epoch else { continue }
                 if let shown = watcherStore.pages[hostID] {
-                    if shown.machines != machines { watcherStore.pages[hostID] = shown.replacingMachines(machines) }
+                    if shown.machines != machines {
+                        watcherStore.setPage(shown.replacingMachines(machines), for: hostID)
+                        syncWatcherMeta(for: hostID)
+                    }
                 } else {
                     await readWatcher(hostID)
                 }
@@ -206,22 +236,73 @@ extension AppModel {
     @discardableResult private func applyWatcher(_ page: WatcherPage, from hostID: String, proof: [String: Int] = [:]) -> Bool {
         guard offersWatcher(hostID), (try? page.validate(hostID: hostID)) != nil else { return false }
         setWatcherReadProblem(nil, on: hostID)
-        if let shown = watcherStore.pages[hostID], page.isOlder(than: shown) { return true }
-        showWatcher(page, on: hostID)
-        noticeWatcher(page, from: hostID)
-        settleWatcherDraft(page, on: hostID, proof: proof)
+        if let shown = watcherStore.pages[hostID], page.isOlder(than: shown, otherDate: watcherStore.observedDate(for: hostID)) { return true }
+        let contentChanged = showWatcher(page, on: hostID)
+        if contentChanged || watcherWatches[hostID] == nil {
+            noticeWatcher(page, from: hostID)
+        }
+        if watcherDrafts[hostID] != nil {
+            settleWatcherDraft(page, on: hostID, proof: proof)
+        }
         // A card that left the page settles the answer this iPhone sent it, unless that answer is still being checked.
-        for item in scoped(hostID) where item.kind == "watcher-answer" {
-            if connecting.contains(hostID) || dispatchingOperations.keys.contains(item.id) || (deliveryChecks[hostID] ?? 0) > 0 { continue }
-            do { try settle(item, shell: live[hostID]?.shell) } catch { feedback = error.localizedDescription }
+        if !pending.isEmpty {
+            for item in scoped(hostID) where item.kind == "watcher-answer" {
+                if connecting.contains(hostID) || dispatchingOperations.keys.contains(item.id) || (deliveryChecks[hostID] ?? 0) > 0 { continue }
+                do { try settle(item, shell: live[hostID]?.shell) } catch { feedback = error.localizedDescription }
+            }
         }
         return true
     }
-    /// Shows a page: the whole page on its own store, and only what the rest of the app reads on the model, so a growing
-    /// conversation redraws the Watcher tab and nothing else.
-    private func showWatcher(_ page: WatcherPage, on hostID: String) {
-        if watcherStore.pages[hostID] != page { watcherStore.pages[hostID] = page; publishOnModelIfComparing() }
-        update(hostID) { $0.watcherSummary = WatcherSummary(page) }
+    /// Shows a page: the whole page on its own store (publishing only when display content changes, ignoring `observedAt`),
+    /// its bar/hero/dock metadata on `watcherMetaStore`, and only what the rest of the app reads on the model.
+    @discardableResult private func showWatcher(_ page: WatcherPage, on hostID: String) -> Bool {
+        let changed = watcherStore.setPage(page, for: hostID, forcePublish: Self.publishesEverything)
+        if changed { publishOnModelIfComparing() }
+        if changed || live[hostID]?.watcherSummary == nil || watcherMetaStore.meta(for: hostID) == nil {
+            let summary = WatcherSummary(page)
+            if live[hostID]?.watcherSummary != summary || Self.publishesEverything {
+                update(hostID, sameCatalog: true) { $0.watcherSummary = summary }
+            }
+            syncWatcherMeta(for: hostID)
+        }
+        return changed
+    }
+    private func syncWatcherMeta(for hostID: String) {
+        guard let page = watcherStore.pages[hostID] else {
+            watcherMetaStore.set(nil, for: hostID)
+            return
+        }
+        var watchedCount = 0
+        for row in page.watchedThreads where row.watched { watchedCount += 1 }
+        let hasOwnRequest = page.needsYou.contains { page.isOwn($0) }
+        let hasPendingDelivery = page.draftDeliveries?.contains(where: { ["queued", "submitting", "uncertain"].contains($0.status) }) == true
+            || page.followups?.contains(where: { $0.status == "dispatching" || $0.status == "uncertain" }) == true
+        let next = WatcherMetaStore.Meta(
+            current: page.current,
+            working: page.working,
+            hasMessages: !page.conversation.messages.isEmpty,
+            watchedCount: watchedCount,
+            inFlight: page.inFlight,
+            inFlightLimit: page.inFlightLimit,
+            needsYouCount: page.needsYou.count,
+            hasOwnRequest: hasOwnRequest,
+            permission: page.permission,
+            runtimeMode: page.runtimeMode,
+            machines: page.machines,
+            recoveryNotice: page.recoveryNotice,
+            nextTurnOptions: page.nextTurnOptions,
+            newWatcher: page.newWatcher,
+            handoverOffered: page.handoverOffered == true,
+            hasPendingDelivery: hasPendingDelivery,
+            readProblem: watcherReadProblems[hostID],
+            sending: watcherSending[hostID] != nil,
+            managingPermission: watcherManaging.contains(Self.permissionKey(hostID)),
+            managingComposer: watcherManaging.contains(Self.composerKey(hostID)),
+            permissionPick: watcherPermissionPicks[hostID],
+            settingPick: watcherSettingPicks[hostID],
+            stopping: watcherStopping.contains(hostID)
+        )
+        watcherMetaStore.set(next, for: hostID)
     }
     /// Watcher's own requests and errors alert under the switches every thread uses; its finished turns never do.
     private func noticeWatcher(_ page: WatcherPage, from hostID: String) {
@@ -261,10 +342,9 @@ extension AppModel {
     /// file read, photos only to a Watcher whose model takes them, and files only to a computer that takes them for Watcher.
     func canSendToWatcher(_ hostID: String) -> Bool {
         let box = PhotoBox.watcher(hostID: hostID), photos = self.photos(box), files = self.files(box)
-        let text = drafts[box.id] ?? ""
-        let written = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let written = draftPresenceStore.hasText(forKey: box.id)
         return online(hostID) && watcherSendHeld(hostID) == nil && watcherSending[hostID] == nil && !preparingSends.contains(box.id)
-            && (written || !photos.isEmpty || !files.isEmpty) && text.utf16.count <= 20_000
+            && (written || !photos.isEmpty || !files.isEmpty) && draftPresenceStore.withinWatcherLimit(forKey: box.id)
             && !photos.contains(where: \.preparing) && (photos.isEmpty || photoSupport(box) == .available)
             && !files.contains(where: \.reading) && (files.isEmpty || fileSupport(box) == .available)
     }
@@ -659,7 +739,7 @@ extension AppModel {
     /// The modes Watcher's model offers on this computer, in Sotto's order.
     func watcherPermissionModes(_ hostID: String) -> [String] {
         let current = watcherPage(hostID)?.current
-        return WatcherPermissions.offered(current.flatMap { current in live[hostID]?.shell?.host.models?.first { $0.id == current.modelId } })
+        return WatcherPermissions.offered(current.flatMap { catalogModel($0.modelId, on: hostID) })
     }
     /// What is still in force while Watcher's provider hasn't confirmed the mode chosen; nil once it has, and before
     /// Watcher runs, when nothing is.
@@ -1093,6 +1173,29 @@ struct Live: Equatable {
     /// What the rest of the app reads of Watcher's page, from a computer that runs Watcher and offers it to this iPhone
     /// (`watcher-phone`). The page itself is in `WatcherStore`.
     var watcherSummary: WatcherSummary?
+
+    /// Compares two states, skipping the 753-element model catalog scan when both shells share the same catalog revision on the same connection.
+    func equals(_ other: Live, sameCatalog: Bool) -> Bool {
+        guard status == other.status, mayAnswer == other.mayAnswer, features == other.features,
+              problem == other.problem, watcherSummary == other.watcherSummary else { return false }
+        switch (shell, other.shell) {
+        case (nil, nil): return true
+        case (let a?, let b?):
+            guard sameCatalog else { return a == b }
+            guard a.hostId == b.hostId, a.deliveries == b.deliveries, a.deliveredDrafts == b.deliveredDrafts,
+                  a.globalLaneBusy == b.globalLaneBusy, a.busyThreadIds == b.busyThreadIds, a.error == b.error,
+                  a.clientCapabilities == b.clientCapabilities, a.configuration == b.configuration,
+                  a.watcher == b.watcher, a.followups == b.followups, a.followupReceipts == b.followupReceipts,
+                  a.unconfirmedSettings == b.unconfirmedSettings, a.threadRecords == b.threadRecords,
+                  a.keptParts == b.keptParts, a.settledHeldBack == b.settledHeldBack else { return false }
+            let ah = a.host, bh = b.host
+            return ah.hostId == bh.hostId && ah.name == bh.name && ah.threads == bh.threads
+                && ah.projects == bh.projects && ah.providers == bh.providers
+                && ah.modelsRevision == bh.modelsRevision && ah.models?.count == bh.models?.count
+                && ah.capabilities == bh.capabilities && ah.providerModeLists == bh.providerModeLists
+        default: return false
+        }
+    }
 }
 
 /// What the share extension handed over, moved out of its inbox and waiting for a box (ADR-0157).
@@ -1374,21 +1477,210 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     }
 }
 
-/// The open thread's history. A store of its own for the same reason: a working thread's message arrives a few words at
-/// a time, up to twenty times a second, and only the conversation and the Working now cards watch it.
-@MainActor final class DetailStore: ObservableObject {
-    @Published var detail: ThreadDetail?
-    /// The open thread as it was last read, kept on screen while it is read again: after its computer reconnects, the
-    /// app comes back, or the user returns to the thread. A fresh copy replaces it.
-    @Published var held: HeldDetail?
+/// Empty vs non-empty (and Watcher's 20,000 UTF-16 limit) per reply box, by key. Publishes only when a box transitions
+/// between those states, so send buttons, docks and failed-reply cards never redraw on every keystroke.
+@MainActor final class DraftPresenceStore: ObservableObject {
+    struct State: Equatable {
+        let hasText: Bool
+        let withinWatcherLimit: Bool
+    }
+    @Published private(set) var states: [String: State] = [:]
+    func hasText(forKey key: String) -> Bool { states[key]?.hasText == true }
+    func isEmpty(forKey key: String) -> Bool { !hasText(forKey: key) }
+    func withinWatcherLimit(forKey key: String) -> Bool { states[key]?.withinWatcherLimit ?? true }
+
+    @discardableResult func sync(_ text: [String: String]) -> Bool {
+        var next: [String: State] = [:]
+        next.reserveCapacity(text.count)
+        for (key, value) in text where !value.isEmpty {
+            let trimmedEmpty = value.allSatisfy { $0.isWhitespace || $0.isNewline }
+            let withinLimit = value.utf16.count <= 20_000
+            if !trimmedEmpty || !withinLimit {
+                next[key] = State(hasText: !trimmedEmpty, withinWatcherLimit: withinLimit)
+            }
+        }
+        guard next != states else { return false }
+        states = next
+        return true
+    }
 }
 
-/// Watcher's pages, by computer. A store of its own for the same reason: while Watcher answers, its conversation changes
-/// with every shell its computer sends, and only the Watcher tab reads it. The tab's dot and badge and the owl on watched
-/// threads read a summary on the model, which changes far less often.
+/// What the latest `DetailStore.detail` update changed, so `TimelineCache` can fast-path streaming text appends.
+enum DetailChangeKind: Equatable {
+    case full
+    case appendedLastMessage(threadID: String, messageID: String)
+}
+
+/// The open thread's history. A store of its own for the same reason: a working thread's message arrives a few words at
+/// a time, up to twenty times a second, and only the conversation watches it.
+@MainActor final class DetailStore: ObservableObject {
+    private var _detail: ThreadDetail?
+    var detail: ThreadDetail? {
+        get { _detail }
+        set { setDetail(newValue, change: .full) }
+    }
+    /// The open thread as it was last read, kept on screen while it is read again: after its computer reconnects, the
+    /// app comes back, or the user returns to the thread. A fresh copy replaces it.
+    private var _held: HeldDetail?
+    var held: HeldDetail? {
+        get { _held }
+        set {
+            if _held == nil && newValue == nil { return }
+            objectWillChange.send()
+            structuralRevision &+= 1
+            _held = newValue
+        }
+    }
+    /// Hint for `TimelineCache` on whether the last update only appended text to the already-last message.
+    private(set) var lastChangeKind: DetailChangeKind = .full
+    /// Incremented on every structural detail change (full replace, clear, held change, or non-tail-append delta) so
+    /// `TimelineCache` never reuses a stale prefix if an activity delta precedes a text append before SwiftUI renders.
+    private(set) var structuralRevision: Int = 0
+
+    func setDetail(_ next: ThreadDetail?, change: DetailChangeKind = .full) {
+        if _detail == nil && next == nil {
+            lastChangeKind = .full
+            return
+        }
+        objectWillChange.send()
+        lastChangeKind = change
+        if case .appendedLastMessage = change {} else { structuralRevision &+= 1 }
+        _detail = next
+    }
+
+    /// Applies `delta` in-place while `_detail` is uniquely referenced (O(chunk) on streaming appends) without publishing on failure.
+    func applyDelta(_ delta: ThreadDetailDelta, change: DetailChangeKind) -> Bool {
+        guard var copy = _detail else { return false }
+        _detail = nil
+        guard copy.apply(delta) else {
+            _detail = copy
+            return false
+        }
+        objectWillChange.send()
+        lastChangeKind = change
+        if case .appendedLastMessage = change {} else { structuralRevision &+= 1 }
+        _detail = copy
+        return true
+    }
+}
+
+/// Narrow metadata derived from `DetailStore` that changes rarely (never on streaming text appends), so `ComputerBanner`,
+/// `ThreadMenu`, and background `WorkingCard`s stay at 0 Hz while the open thread streams.
+@MainActor final class DetailMetaStore: ObservableObject {
+    struct RunningStep: Equatable {
+        let ref: ThreadRef
+        let line: String
+    }
+    private(set) var shownRef: ThreadRef?
+    private(set) var hasCompactionHistory = false
+    private(set) var runningStep: RunningStep?
+
+    func update(shownRef nextShown: ThreadRef?, hasCompactionHistory nextHistory: Bool, runningStep nextStep: RunningStep?) {
+        guard shownRef != nextShown || hasCompactionHistory != nextHistory || runningStep != nextStep else { return }
+        objectWillChange.send()
+        shownRef = nextShown
+        hasCompactionHistory = nextHistory
+        runningStep = nextStep
+    }
+}
+
+/// Watcher's pages and Watcher-only UI state, by computer. A store of its own so while Watcher answers, its conversation
+/// and send state redraw only the Watcher tab. `observedAt`-only refreshes update the stored page without publishing.
 @MainActor final class WatcherStore: ObservableObject {
-    @Published var pages: [String: WatcherPage] = [:] {
-        didSet { refreshStartReceipts() }
+    private var _pages: [String: WatcherPage] = [:]
+    private var observedDates: [String: Date] = [:]
+
+    var pages: [String: WatcherPage] {
+        get { _pages }
+        set {
+            var changed = false
+            for key in Set(_pages.keys).union(newValue.keys) {
+                let old = _pages[key], next = newValue[key]
+                switch (old, next) {
+                case (nil, nil): break
+                case (let a?, let b?): if !a.hasSameContent(as: b) { changed = true }
+                default: changed = true
+                }
+                if changed { break }
+            }
+            if changed { objectWillChange.send() }
+            _pages = newValue
+            for (key, page) in newValue { observedDates[key] = Stamp.date(page.observedAt) }
+            for key in observedDates.keys where newValue[key] == nil { observedDates[key] = nil }
+            refreshStartReceipts()
+        }
+    }
+
+    func observedDate(for hostID: String) -> Date? { observedDates[hostID] }
+
+    @discardableResult func setPage(_ page: WatcherPage?, for hostID: String, forcePublish: Bool = false) -> Bool {
+        let old = _pages[hostID]
+        let changed: Bool
+        switch (old, page) {
+        case (nil, nil): changed = false
+        case (let a?, let b?): changed = !a.hasSameContent(as: b)
+        default: changed = true
+        }
+        if changed || forcePublish { objectWillChange.send() }
+        _pages[hostID] = page
+        if let page {
+            if old?.observedAt != page.observedAt { observedDates[hostID] = Stamp.date(page.observedAt) }
+        } else {
+            observedDates[hostID] = nil
+        }
+        if changed || (page == nil) != (startReceiptsKey[hostID] == nil) {
+            refreshStartReceipts(for: hostID)
+        }
+        return changed
+    }
+
+    private var _sending: [String: WatcherSending] = [:]
+    var sending: [String: WatcherSending] {
+        get { _sending }
+        set { guard newValue != _sending else { return }; objectWillChange.send(); _sending = newValue }
+    }
+    private var _sendingPhotos: [String: [DraftPhoto]] = [:]
+    var sendingPhotos: [String: [DraftPhoto]] {
+        get { _sendingPhotos }
+        set {
+            if _sendingPhotos.isEmpty && newValue.isEmpty { return }
+            objectWillChange.send()
+            _sendingPhotos = newValue
+        }
+    }
+    private var _sendingFiles: [String: [DraftFile]] = [:]
+    var sendingFiles: [String: [DraftFile]] {
+        get { _sendingFiles }
+        set {
+            if _sendingFiles.isEmpty && newValue.isEmpty { return }
+            objectWillChange.send()
+            _sendingFiles = newValue
+        }
+    }
+    private var _setAside: [String: [WatcherSetAside]] = [:]
+    var setAside: [String: [WatcherSetAside]] {
+        get { _setAside }
+        set { guard newValue != _setAside else { return }; objectWillChange.send(); _setAside = newValue }
+    }
+    private var _readProblems: [String: String] = [:]
+    var readProblems: [String: String] {
+        get { _readProblems }
+        set { guard newValue != _readProblems else { return }; objectWillChange.send(); _readProblems = newValue }
+    }
+    private var _stopping: Set<String> = []
+    var stopping: Set<String> {
+        get { _stopping }
+        set { guard newValue != _stopping else { return }; objectWillChange.send(); _stopping = newValue }
+    }
+    private var _permissionPicks: [String: String] = [:]
+    var permissionPicks: [String: String] {
+        get { _permissionPicks }
+        set { guard newValue != _permissionPicks else { return }; objectWillChange.send(); _permissionPicks = newValue }
+    }
+    private var _settingPicks: [String: WatcherSettingPick] = [:]
+    var settingPicks: [String: WatcherSettingPick] {
+        get { _settingPicks }
+        set { guard newValue != _settingPicks else { return }; objectWillChange.send(); _settingPicks = newValue }
     }
     /// The starts each computer's machines were last read for, so a placement is read for once however often the tab opens.
     var machinesReadFor: [String: String] = [:]
@@ -1398,12 +1690,25 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     /// Precomputed comma-joined `"start"` operation IDs per computer, read by `AppModel.readWatcherMachinesAfterStarts`.
     private(set) var startReceiptsKey: [String: String] = [:]
 
+    private func refreshStartReceipts(for hostID: String) {
+        guard let page = _pages[hostID] else {
+            startReceiptsKey.removeValue(forKey: hostID)
+            startReceiptsRevision.removeValue(forKey: hostID)
+            return
+        }
+        let key = Self.startsKey(in: page)
+        if startReceiptsKey[hostID] != key {
+            startReceiptsKey[hostID] = key
+            startReceiptsRevision[hostID, default: 0] &+= 1
+        }
+    }
+
     private func refreshStartReceipts() {
-        for hostID in Array(startReceiptsKey.keys) where pages[hostID] == nil {
+        for hostID in Array(startReceiptsKey.keys) where _pages[hostID] == nil {
             startReceiptsKey.removeValue(forKey: hostID)
             startReceiptsRevision.removeValue(forKey: hostID)
         }
-        for (hostID, page) in pages {
+        for (hostID, page) in _pages {
             let key = Self.startsKey(in: page)
             if startReceiptsKey[hostID] != key {
                 startReceiptsKey[hostID] = key
@@ -1420,6 +1725,42 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
             }
         }
         return ids.joined(separator: ",")
+    }
+}
+
+/// Watcher bar/hero/dock/permission metadata, publishing only when non-conversation metadata changes so Watcher's header,
+/// hero, machines line, permission chip and dock stay at 0 Hz while Watcher streams conversation text.
+@MainActor final class WatcherMetaStore: ObservableObject {
+    struct Meta: Equatable {
+        let current: WatcherPage.Current?
+        let working: Bool
+        let hasMessages: Bool
+        let watchedCount: Int
+        let inFlight: Int
+        let inFlightLimit: Int
+        let needsYouCount: Int
+        let hasOwnRequest: Bool
+        let permission: String
+        let runtimeMode: String?
+        let machines: WatcherMachines?
+        let recoveryNotice: String?
+        let nextTurnOptions: WatcherPage.NextTurnOptions?
+        let newWatcher: String?
+        let handoverOffered: Bool
+        let hasPendingDelivery: Bool
+        let readProblem: String?
+        let sending: Bool
+        let managingPermission: Bool
+        let managingComposer: Bool
+        let permissionPick: String?
+        let settingPick: WatcherSettingPick?
+        let stopping: Bool
+    }
+    @Published private(set) var meta: [String: Meta] = [:]
+    func meta(for hostID: String) -> Meta? { meta[hostID] }
+    func set(_ next: Meta?, for hostID: String) {
+        if meta[hostID] == next { return }
+        meta[hostID] = next
     }
 }
 
@@ -1489,17 +1830,34 @@ struct RailAsk: Equatable {
         var groups: [GroupKey: FocusThreads] = [:]
         var refs: Set<String>?
         var watched: Set<String>?
-        var badge: (opened: ThreadRef?, count: Int)?
+        var badge: (opened: ThreadRef?, holdingVersion: Int, count: Int)?
         var agents: [ThreadRef: AgentsCount?] = [:]
+        var computersByID: [String: SavedComputer]?
+        var lists: [ComputerThreads]?
+        var listByHost: [String: ComputerThreads]?
+        var providersByHost: [String: [String: Provider]] = [:]
+        var modelsByHost: [String: [String: ThreadModel]] = [:]
+        var holdingVersion = -1
+        var holdingCache: Set<String> = []
     }
-    @Published private(set) var pending: [PendingOperation] = []
+    /// Incremented whenever `draftPresenceStore`, `draftPhotos`, `draftFiles`, `failedReplies` or `pending` change.
+    private var holdingVersion = 0
+    /// Model catalogs indexed by model ID, scoped to `(shellCatalogVersion, modelsRevision, count)`.
+    private var modelsByHost: [String: (version: UInt64, revision: Int, count: Int, map: [String: ThreadModel])] = [:]
+    /// Monotonic version of the model catalog currently stored in `live[hostID]?.shell`, bumped only when `applyShell`
+    /// accepts a new catalog so pre-`hello` lookups during reconnect can never poison the new connection's cache.
+    private var nextCatalogVersion: UInt64 = 0
+    private var shellCatalogVersion: [String: UInt64] = [:]
+    /// Last applied `(connectionGeneration, modelsRevision)` per computer, for O(1) catalog equality on repeat shells.
+    private var catalogRevisions: [String: (generation: UUID?, revision: Int)] = [:]
+    @Published private(set) var pending: [PendingOperation] = [] { didSet { holdingVersion += 1 } }
     /// Finding or pairing a computer.
     @Published private(set) var working = false
     @Published private(set) var storageReady = false
     /// The computer being removed, while its pairing is revoked.
     @Published private(set) var removing: String?
     /// What just happened on the tabs. A problem stays until the user dismisses it; a confirmation passes (`confirm`).
-    @Published var feedback: String? { didSet { feedbackOperations = []; passing = nil; feedbackExpiry?.cancel(); shelfUndo = nil } }
+    @Published var feedback: String? { didSet { feedbackOperations = []; if passing != nil { passing = nil }; feedbackExpiry?.cancel(); if shelfUndo != nil { shelfUndo = nil } } }
     /// The Settle or Restore the computer just confirmed, offered back as Undo beside its words until they go (#1859).
     @Published private(set) var shelfUndo: ShelfUndo?
     struct ShelfUndo: Equatable { let ref: ThreadRef; let action: ShelfAction }
@@ -1526,9 +1884,15 @@ struct RailAsk: Equatable {
     /// Unsent replies, by `ThreadRef.id`. They live in `draftStore`, which publishes on its own: only the reply box and
     /// what depends on it watch that, so a keystroke redraws the reply box, not every view that watches the model.
     let draftStore = DraftStore()
+    /// Publishes only empty ↔ non-empty and 20,000-char limit transitions per reply box.
+    let draftPresenceStore = DraftPresenceStore()
     var drafts: [String: String] {
         get { draftStore.text }
-        set { draftStore.text = newValue; publishOnModelIfComparing() }
+        set {
+            draftStore.text = newValue
+            if draftPresenceStore.sync(newValue) { holdingVersion += 1 }
+            publishOnModelIfComparing()
+        }
     }
     /// Words selected in a reply, added to the end of the draft under `key` as a reply quote, the box then focused
     /// (ADR-0129). False when the words are only white space, which adds nothing.
@@ -1540,13 +1904,39 @@ struct RailAsk: Equatable {
     }
     /// The open thread's history, in `detailStore`, which publishes on its own in the same way.
     let detailStore = DetailStore()
+    /// Narrow open-thread metadata (`shownRef`, `hasCompactionHistory`, `runningStep`) that stays at 0 Hz during text streaming.
+    let detailMetaStore = DetailMetaStore()
     /// Watcher's pages, in `watcherStore`, which publishes on its own in the same way.
     let watcherStore = WatcherStore()
+    /// Narrow Watcher header/hero/dock/permission metadata that stays at 0 Hz during Watcher conversation streaming.
+    let watcherMetaStore = WatcherMetaStore()
     /// The 3D models' views (the Meshy plan's ticket 7), in `models3dStore`, which publishes on its own in the same way.
     let models3dStore = Models3dStore()
     private var openDetail: ThreadDetail? {
         get { detailStore.detail }
-        set { detailStore.detail = newValue; publishOnModelIfComparing() }
+        set { detailStore.setDetail(newValue, change: .full); publishOnModelIfComparing(); syncDetailMeta() }
+    }
+    private func setOpenDetail(_ next: ThreadDetail?, change: DetailChangeKind, activityChanged: Bool) {
+        detailStore.setDetail(next, change: change)
+        publishOnModelIfComparing()
+        syncDetailMeta(activityChanged: activityChanged)
+    }
+    private func syncDetailMeta(activityChanged: Bool = true) {
+        let shownDetail = selected.flatMap { shown(for: $0) }
+        let shownRef = shownDetail != nil ? selected : nil
+        let hasHistory = shownDetail.map { !$0.messages.isEmpty || $0.earlierAvailable == true } ?? false
+        let runningStep: DetailMetaStore.RunningStep?
+        if activityChanged {
+            if let selected, let detail = detail(for: selected), let step = detail.activities?.last(where: { $0.status == "running" }) {
+                let line = [step.title, step.subject].compactMap { $0 }.joined(separator: " ")
+                runningStep = DetailMetaStore.RunningStep(ref: selected, line: line)
+            } else {
+                runningStep = nil
+            }
+        } else {
+            runningStep = detailMetaStore.runningStep
+        }
+        detailMetaStore.update(shownRef: shownRef, hasCompactionHistory: hasHistory, runningStep: runningStep)
     }
     /// Why the open thread could not be read. It changes rarely, so it stays on the model. Every new revision clears it,
     /// so a revision sets it only when it holds something, and an unchanged nil publishes nothing.
@@ -1578,9 +1968,9 @@ struct RailAsk: Equatable {
     @Published private(set) var arriving: [String: ArrivingReply] = [:]
     /// What each reply's thread showed when it was sent, by operation ID, to tell its own message from the others'.
     private var sentFrom: [String: ReplySentFrom] = [:]
-    @Published private(set) var failedReplies: [String: String] = [:]
+    @Published private(set) var failedReplies: [String: String] = [:] { didSet { holdingVersion += 1 } }
     /// Photos in each reply box, by `PhotoBox.id`, in the order they were chosen.
-    @Published private(set) var draftPhotos: [String: [DraftPhoto]] = [:]
+    @Published private(set) var draftPhotos: [String: [DraftPhoto]] = [:] { didSet { holdingVersion += 1 } }
     /// Why the last photo chosen for a reply box wasn't added, by `PhotoBox.id`.
     @Published var photoNotices: [String: String] = [:]
     /// The photos of a reply on its way, by operation ID, and of a refused reply, by `ThreadRef.id`.
@@ -1588,7 +1978,7 @@ struct RailAsk: Equatable {
     @Published private(set) var failedPhotos: [String: [DraftPhoto]] = [:]
     /// Files in each thread's reply box, by `ThreadRef.id`, in the order they were chosen (ADR-0131); and those of a reply
     /// on its way, by operation ID, and of a refused reply, by `ThreadRef.id`. Their notices are the photos'.
-    @Published private(set) var draftFiles: [String: [DraftFile]] = [:]
+    @Published private(set) var draftFiles: [String: [DraftFile]] = [:] { didSet { holdingVersion += 1 } }
     /// Rises each time photos or files go into a box, from the + menu, a paste or the share sheet, so the box answers with one tap.
     @Published private(set) var attachHaptics: [String: Int] = [:]
     /// The box whose text field should have the caret next, as one a share went into. Its field takes it when it shows.
@@ -1678,22 +2068,70 @@ struct RailAsk: Equatable {
     /// The computer whose Watcher was last chosen for the Watcher tab, by its alert or the header's menu.
     @Published private var chosenWatcherHost: String?
     /// The message on its way to Watcher, by computer. It locks the box until the computer answers the send.
-    @Published private(set) var watcherSending: [String: WatcherSending] = [:]
+    var watcherSending: [String: WatcherSending] {
+        get { watcherStore.sending }
+        set {
+            let before = watcherStore.sending
+            guard newValue != before else { return }
+            watcherStore.sending = newValue
+            publishOnModelIfComparing()
+            for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
+        }
+    }
     /// The photos of the message on its way to Watcher, by computer. Watcher's box stays locked meanwhile, so they go back
     /// in it, with the words, when Watcher refuses them or doesn't confirm them.
-    @Published private(set) var watcherSendingPhotos: [String: [DraftPhoto]] = [:]
-    @Published private(set) var watcherSendingFiles: [String: [DraftFile]] = [:]
+    var watcherSendingPhotos: [String: [DraftPhoto]] {
+        get { watcherStore.sendingPhotos }
+        set {
+            if watcherStore.sendingPhotos.isEmpty && newValue.isEmpty { return }
+            watcherStore.sendingPhotos = newValue
+            publishOnModelIfComparing()
+        }
+    }
+    var watcherSendingFiles: [String: [DraftFile]] {
+        get { watcherStore.sendingFiles }
+        set {
+            if watcherStore.sendingFiles.isEmpty && newValue.isEmpty { return }
+            watcherStore.sendingFiles = newValue
+            publishOnModelIfComparing()
+        }
+    }
     /// Words that didn't reach Watcher, or that it didn't confirm, while newer words were in its box, by computer, oldest
     /// first. Each is offered back under the conversation, to go back in the box once it is empty. Nothing here is sent.
-    @Published private(set) var watcherSetAside: [String: [WatcherSetAside]] = [:]
+    var watcherSetAside: [String: [WatcherSetAside]] {
+        get { watcherStore.setAside }
+        set {
+            guard newValue != watcherStore.setAside else { return }
+            watcherStore.setAside = newValue
+            publishOnModelIfComparing()
+        }
+    }
     /// Why each computer's Watcher page couldn't be read, until a read works.
-    @Published private(set) var watcherReadProblems: [String: String] = [:]
+    var watcherReadProblems: [String: String] {
+        get { watcherStore.readProblems }
+        set {
+            let before = watcherStore.readProblems
+            guard newValue != before else { return }
+            watcherStore.readProblems = newValue
+            publishOnModelIfComparing()
+            for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
+        }
+    }
     /// A Stop all whose outcome its computer hasn't told this iPhone yet, by computer.
     private var watcherStops: [String: WatcherStopRequest] = [:]
     /// The connection each computer's Stop all receipt is being read over now.
     private var watcherStopRecoveries: [String: UUID] = [:]
     /// Computers whose Stop all is being checked or carried out.
-    @Published private(set) var watcherStopping: Set<String> = []
+    var watcherStopping: Set<String> {
+        get { watcherStore.stopping }
+        set {
+            let before = watcherStore.stopping
+            guard newValue != before else { return }
+            watcherStore.stopping = newValue
+            publishOnModelIfComparing()
+            for hostID in before.symmetricDifference(newValue) { syncWatcherMeta(for: hostID) }
+        }
+    }
     /// Whether the Watcher tab is on screen, so its own alerts stay quiet there.
     var watcherOnScreen = false
     /// The draft IDs each computer's Watcher box sent with that Watcher hasn't been confirmed to take, with their exact
@@ -1710,11 +2148,39 @@ struct RailAsk: Equatable {
     private var watcherWatches: [String: WatcherWatch] = [:]
     /// Watcher's permissions, by computer, and threads' watches, by thread, being changed until their computer answers
     /// (`AppModel.permissionKey`, `AppModel.watchKey`).
-    @Published private(set) var watcherManaging: Set<String> = []
+    @Published private(set) var watcherManaging: Set<String> = [] {
+        didSet {
+            for key in oldValue.symmetricDifference(watcherManaging) {
+                if key.hasPrefix("permission/") {
+                    syncWatcherMeta(for: String(key.dropFirst("permission/".count)))
+                } else if key.hasPrefix("composer/") {
+                    syncWatcherMeta(for: String(key.dropFirst("composer/".count)))
+                }
+            }
+        }
+    }
     /// The mode just chosen for Watcher on each computer, shown on its chip while the computer takes it.
-    @Published private(set) var watcherPermissionPicks: [String: String] = [:]
+    var watcherPermissionPicks: [String: String] {
+        get { watcherStore.permissionPicks }
+        set {
+            let before = watcherStore.permissionPicks
+            guard newValue != before else { return }
+            watcherStore.permissionPicks = newValue
+            publishOnModelIfComparing()
+            for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
+        }
+    }
     /// The model, effort or speed just chosen in Watcher's box on each computer, shown on its chip while the computer takes it.
-    @Published private(set) var watcherSettingPicks: [String: WatcherSettingPick] = [:]
+    var watcherSettingPicks: [String: WatcherSettingPick] {
+        get { watcherStore.settingPicks }
+        set {
+            let before = watcherStore.settingPicks
+            guard newValue != before else { return }
+            watcherStore.settingPicks = newValue
+            publishOnModelIfComparing()
+            for hostID in Set(before.keys).union(newValue.keys) { syncWatcherMeta(for: hostID) }
+        }
+    }
     /// What the last Watch or Stop watching press did, said with Undo for a few seconds.
     @Published private(set) var watchNotice: WatchNotice?
     /// Each pull request as this iPhone last read it while running, by computer and pull request, for the chip's dot
@@ -2141,8 +2607,10 @@ struct RailAsk: Equatable {
                                             "messageDeltas": [["id": messageID, "appendText": " " + String(words[sequence % words.count])]],
                                             "activityDeltas": [[String: Any]]()]
                 guard let change = try? JSONDecoder().decode(ThreadDetailDelta.self, from: JSONSerialization.data(withJSONObject: delta)),
-                      let next = detail.applying(change) else { continue }
-                openDetail = next; detailVersion += 1
+                      detailStore.applyDelta(change, change: .appendedLastMessage(threadID: ref.threadID, messageID: messageID)) else { continue }
+                publishOnModelIfComparing()
+                syncDetailMeta(activityChanged: false)
+                detailVersion += 1
             }
         }
     }
@@ -2826,7 +3294,14 @@ struct RailAsk: Equatable {
 
     // MARK: Reading
 
-    func computer(_ hostID: String) -> SavedComputer? { computers.first { $0.hostID == hostID } }
+    func computer(_ hostID: String) -> SavedComputer? {
+        if let map = listed.computersByID { return map[hostID] }
+        var map: [String: SavedComputer] = [:]
+        map.reserveCapacity(computers.count)
+        for item in computers where map[item.hostID] == nil { map[item.hostID] = item }
+        listed.computersByID = map
+        return map[hostID]
+    }
     /// Where a computer's question pages open (ADR-0085): the address its connection reached, which can be phone access's
     /// other port, else the one it was saved with.
     func pageEndpoint(_ hostID: String) -> HostEndpoint? { connections[hostID]?.reached ?? computer(hostID)?.endpoint }
@@ -2986,14 +3461,29 @@ struct RailAsk: Equatable {
     }
     func problem(_ hostID: String) -> String? { live[hostID]?.problem }
     var anyConnecting: Bool { computers.contains { status($0.hostID) == .connecting } }
-    /// Every computer as the lists read it, in the order they were added.
+    /// Every computer as the lists read it, in the order they were added, cached until `computers` or `live` changes.
     var lists: [ComputerThreads] {
-        computers.map { computer in
+        if let kept = listed.lists { return kept }
+        let built = computers.map { computer in
             let state = live[computer.hostID]
             return ComputerThreads(hostID: computer.hostID, name: computer.name, status: state?.status ?? .connecting,
                                    threads: state?.shell?.host.threads ?? [], projects: state?.shell?.host.projects ?? [])
         }
+        listed.lists = built
+        return built
     }
+    /// O(1) lookup for one computer's `ComputerThreads` snapshot.
+    func list(for hostID: String) -> ComputerThreads? {
+        if let map = listed.listByHost { return map[hostID] }
+        let all = lists
+        var map: [String: ComputerThreads] = [:]
+        map.reserveCapacity(all.count)
+        for item in all where map[item.hostID] == nil { map[item.hostID] = item }
+        listed.listByHost = map
+        return map[hostID]
+    }
+    /// O(1) lookup for a project's title on a computer.
+    func projectTitle(hostID: String, projectID: String) -> String? { project(projectID, on: hostID)?.title }
     /// A thread from its computer's list, or an older settled one the shelf or search read, which the list leaves out.
     /// Indexed per host on first lookup after a list change so lookups are O(1) (#1702).
     func thread(_ ref: ThreadRef) -> ThreadSummary? { liveThread(ref) ?? readSettled(ref) }
@@ -3038,7 +3528,15 @@ struct RailAsk: Equatable {
         guard selected == ref, let held = detailStore.held, held.ref == ref else { return nil }
         return held.detail
     }
-    /// Lets go of the open thread's copy, holding it on screen until a fresh one is read.
+    /// Clears the open thread, any held copy, any in-flight reload, and `detailMetaStore` together.
+    private func clearSelected() {
+        cancelDetailReload()
+        if selected != nil { selected = nil }
+        if detailStore.held != nil { detailStore.held = nil }
+        openDetail = nil
+        if detailProblem != nil { detailProblem = nil }
+    }
+    /// Lets go of the open thread's copy, holding it on screen until a fresh one is read (ADR-0033).
     private func holdDetail() {
         if let selected, let openDetail, openDetail.threadId == selected.threadID {
             detailStore.held = HeldDetail(ref: selected, detail: openDetail)
@@ -3046,10 +3544,13 @@ struct RailAsk: Equatable {
         openDetail = nil
     }
     private func scoped(_ hostID: String) -> [PendingOperation] {
-        guard let computer = self.computer(hostID) else { return [] }
+        guard !pending.isEmpty, let computer = self.computer(hostID) else { return [] }
         return pending.filter { $0.matches(hostID: hostID, clientID: computer.pairing.clientId) }
     }
-    func pending(for ref: ThreadRef) -> [PendingOperation] { scoped(ref.hostID).filter { $0.threadID == ref.threadID } }
+    func pending(for ref: ThreadRef) -> [PendingOperation] {
+        guard !pending.isEmpty else { return [] }
+        return scoped(ref.hostID).filter { $0.threadID == ref.threadID }
+    }
     /// The rows under the open thread's conversation for what is on its way or unconfirmed: each kept marker, but a reply
     /// still sending whose words the page already shows, and each reply the computer took whose words it doesn't show yet.
     func replyRows(for ref: ThreadRef) -> [ReplyRow] {
@@ -3072,13 +3573,22 @@ struct RailAsk: Equatable {
     /// isn't open to read them.
     private static let arrivingLimit: TimeInterval = 30
     func provider(for ref: ThreadRef) -> Provider? {
-        let providerID = thread(ref)?.providerId
-        return live[ref.hostID]?.shell?.host.providers?.first { $0.id == providerID }
+        guard let providerID = thread(ref)?.providerId else { return nil }
+        if let map = listed.providersByHost[ref.hostID] { return map[providerID] }
+        guard let providers = live[ref.hostID]?.shell?.host.providers else { return nil }
+        var map: [String: Provider] = [:]
+        map.reserveCapacity(providers.count)
+        for item in providers where map[item.id] == nil { map[item.id] = item }
+        listed.providersByHost[ref.hostID] = map
+        return map[providerID]
     }
     private func capabilities(for ref: ThreadRef) -> ProviderCapabilities? { provider(for: ref)?.capabilities ?? live[ref.hostID]?.shell?.host.capabilities }
     /// An answer this iPhone sent to that computer that it hasn't confirmed. Cards wait for it, so a card that
     /// moves under a finger after the first answer can't take a second tap meant for the first.
-    func answering(_ hostID: String) -> Bool { scoped(hostID).contains { ["answer", "watcher-answer"].contains($0.kind) } }
+    func answering(_ hostID: String) -> Bool {
+        guard !pending.isEmpty else { return false }
+        return scoped(hostID).contains { ["answer", "watcher-answer"].contains($0.kind) }
+    }
     private func canAct(on ref: ThreadRef) -> Bool { online(ref.hostID) && thread(ref) != nil && pending(for: ref).isEmpty }
     /// Whether the reply box can send now. While the thread works, what it sends waits in the thread's queue.
     func canSend(_ ref: ThreadRef) -> Bool {
@@ -3092,7 +3602,7 @@ struct RailAsk: Equatable {
     /// every photo prepared, and none of them on a thread whose model can't take them.
     func canSendReply(_ ref: ThreadRef) -> Bool {
         let photos = self.photos(ref), files = self.files(ref)
-        let written = !(drafts[ref.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let written = draftPresenceStore.hasText(forKey: ref.id)
         return canSend(ref) && !preparingSends.contains(ref.id) && (written || !photos.isEmpty || !files.isEmpty)
             && !photos.contains(where: \.preparing) && (photos.isEmpty || photoSupport(ref) == .available)
             && !files.contains(where: \.reading) && (files.isEmpty || fileSupport(ref) == .available)
@@ -3101,7 +3611,7 @@ struct RailAsk: Equatable {
     func replyHoldsAnything(_ ref: ThreadRef) -> Bool { boxHoldsAnything(.thread(ref), draftKey: ref.id) }
     func watcherBoxHoldsAnything(_ hostID: String) -> Bool { boxHoldsAnything(.watcher(hostID: hostID), draftKey: watcherDraftKey(hostID)) }
     private func boxHoldsAnything(_ box: PhotoBox, draftKey: String) -> Bool {
-        !(drafts[draftKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !photos(box).isEmpty || !files(box).isEmpty
+        draftPresenceStore.hasText(forKey: draftKey) || !photos(box).isEmpty || !files(box).isEmpty
     }
     func photos(_ ref: ThreadRef) -> [DraftPhoto] { photos(.thread(ref)) }
     func photos(_ box: PhotoBox) -> [DraftPhoto] { draftPhotos[box.id] ?? [] }
@@ -3265,11 +3775,28 @@ struct RailAsk: Equatable {
         guard !storageReady else { return }
         let storageProblem = String(localized: "Secure connection details could not be read. Unlock this iPhone and return to Sotto.")
         do {
+            // Query attributes once (`kSecReturnAttributes` + `kSecMatchLimitAll`, never `kSecReturnData`) so absent
+            // optional accounts (`recovery-notices`, `legacy`, `pending-operations`) cost zero Keychain data XPC calls.
+            let discoveredAccounts: [String]? = keychain.discoversExistingAccounts ? try keychain.accounts() : nil
+            let presentAccounts: Set<String>? = discoveredAccounts.map(Set.init)
+            func readItem<T: Decodable>(_ type: T.Type, account: String) throws -> T? {
+                if let presentAccounts, !presentAccounts.contains(account) { return nil }
+                return try keychain.read(type, account: account)
+            }
+            func readComputerItem(_ account: String) throws -> SavedComputer? {
+                guard let computer = try readItem(SavedComputer.self, account: account) else { return nil }
+                do { try computer.validate(); return computer }
+                catch { throw KeychainStore.UndecodableItem(account: account) }
+            }
+            func allAccounts() throws -> [String] {
+                if let discoveredAccounts { return discoveredAccounts }
+                return try keychain.accounts()
+            }
             var warnings: [String] = []
             let noticesAccount = "recovery-notices"
             let previousNotices: [String]
             var resetNotices = false
-            do { previousNotices = try keychain.read([String].self, account: noticesAccount) ?? [] }
+            do { previousNotices = try readItem([String].self, account: noticesAccount) ?? [] }
             catch is KeychainStore.UndecodableItem {
                 // This is only notice bookkeeping. Healthy pairings must still load; actual
                 // Keychain access failures keep refusing the load through the outer catch.
@@ -3284,27 +3811,27 @@ struct RailAsk: Equatable {
             var index: [String]?
             var indexAccount: String? = ComputerStore.indexAccount
             var recoveredIndex = false
-            do { index = try keychain.read([String].self, account: ComputerStore.indexAccount) }
+            do { index = try readItem([String].self, account: ComputerStore.indexAccount) }
             catch is KeychainStore.UndecodableItem {
                 // Preserve the original bytes. A separate index keeps the recovered order on later
                 // launches and is the one pairing and removal may update from now on.
                 recoveredIndex = true; indexAccount = ComputerStore.recoveredIndexAccount
-                announceRecovery = !(try keychain.accounts()).contains(ComputerStore.recoveredIndexAccount)
-                do { index = try keychain.read([String].self, account: ComputerStore.recoveredIndexAccount) }
+                let accounts = try allAccounts()
+                announceRecovery = !accounts.contains(ComputerStore.recoveredIndexAccount)
+                do { index = try readItem([String].self, account: ComputerStore.recoveredIndexAccount) }
                 catch is KeychainStore.UndecodableItem { index = nil; indexAccount = nil }
-                let accounts = try keychain.accounts()
                 let discovered = accounts.filter { $0.hasPrefix("computer.") }.map { String($0.dropFirst("computer.".count)) }.sorted()
                 index = (index ?? []) + discovered
             }
             var legacy: SavedComputer?
-            do { legacy = try readComputer(ComputerStore.legacyAccount) }
+            do { legacy = try readComputerItem(ComputerStore.legacyAccount) }
             catch is KeychainStore.UndecodableItem { unreadableComputer(ComputerStore.legacyAccount) }
             let plan = ComputerStore.plan(index: index, legacy: legacy)
             var kept: [SavedComputer] = []
             for hostID in plan.index {
                 do {
                     let computer = try plan.adopt.flatMap { $0.hostID == hostID ? $0 : nil }
-                        ?? readComputer(ComputerStore.account(hostID))
+                        ?? readComputerItem(ComputerStore.account(hostID))
                     if let computer, computer.hostID == hostID { kept.append(computer) }
                     else { unreadableComputer(ComputerStore.account(hostID)) }
                 } catch is KeychainStore.UndecodableItem {
@@ -3312,7 +3839,7 @@ struct RailAsk: Equatable {
                 }
             }
             var markers: [PendingOperation] = []
-            do { markers = try keychain.read([PendingOperation].self, account: ComputerStore.pendingAccount) ?? [] }
+            do { markers = try readItem([PendingOperation].self, account: ComputerStore.pendingAccount) ?? [] }
             catch is KeychainStore.UndecodableItem {
                 if notices.insert(ComputerStore.pendingAccount).inserted { warnings.append(Self.markersUnreadable) }
             }
@@ -3322,11 +3849,15 @@ struct RailAsk: Equatable {
             if plan.removeLegacy { try keychain.remove(account: ComputerStore.legacyAccount) }
             if resetNotices || notices != Set(previousNotices) { try keychain.write(notices.sorted(), account: noticesAccount) }
             // A terminal answer saved by a build that still had Terminal mode has nothing left to settle it.
-            pending = markers.filter { marker in
+            let filteredMarkers = markers.filter { marker in
                 marker.kind != "terminal-answer" && kept.contains { marker.matches(hostID: $0.hostID, clientID: $0.pairing.clientId) }
             }
+            if !filteredMarkers.isEmpty || !pending.isEmpty { pending = filteredMarkers }
             computers = kept; computerIndexAccount = indexAccount
-            for computer in kept { live[computer.hostID] = Live() }
+            var initialLive: [String: Live] = [:]
+            initialLive.reserveCapacity(kept.count)
+            for computer in kept { initialLive[computer.hostID] = Live() }
+            live = initialLive
             storageReady = true
             if unreadableComputers > 0 { warnings.append(Self.pairingWarning(unreadableComputers)) }
             if announceRecovery {
@@ -3343,12 +3874,6 @@ struct RailAsk: Equatable {
             pairFeedback = feedback
         }
     }
-    /// Invalid records need pairing again. A Keychain access failure still refuses the entire load.
-    private func readComputer(_ account: String) throws -> SavedComputer? {
-        guard let computer = try keychain.read(SavedComputer.self, account: account) else { return nil }
-        do { try computer.validate(); return computer }
-        catch { throw KeychainStore.UndecodableItem(account: account) }
-    }
     func phase(_ phase: ScenePhase) {
         foreground = phase == .active
         #if DEBUG && os(iOS)
@@ -3363,15 +3888,18 @@ struct RailAsk: Equatable {
         } else if phase == .background {
             cancelDetailReload()
             retries.values.forEach { $0.cancel() }; retries.removeAll(); retryAttempts.removeAll(); retryingSince.removeAll()
-            active = false; pairGeneration = UUID(); working = false; holdDetail()
+            active = false; pairGeneration = UUID(); if working { working = false }
+            modelsByHost.removeAll(); catalogRevisions.removeAll(); shellCatalogVersion.removeAll()
+            holdDetail()
             for (hostID, connection) in connections { generations[hostID] = UUID(); connection.disconnect() }
             connecting.removeAll(); watches.removeAll(); watcherWatches.removeAll()
             // A computer that gave up stays given up: coming back connects only the others.
-            live = live.mapValues { (state: Live) -> Live in
+            let nextLive = live.mapValues { (state: Live) -> Live in
                 var next = state; next.mayAnswer = false
                 if next.status != .unreachable { next.status = .connecting }
                 return next
             }
+            if nextLive != live { live = nextLive }
         }
     }
     /// Wait for the connection work scheduled by activation, including delivery checks.
@@ -3418,9 +3946,10 @@ struct RailAsk: Equatable {
         retries.removeValue(forKey: hostID)?.cancel()
         let current = UUID(); generations[hostID] = current; connecting.insert(hostID)
         shellSequences[hostID] = 0; watches[hostID] = nil; watcherWatches[hostID] = nil
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
         defer { if generations[hostID] == current { connecting.remove(hostID) } }
-        update(hostID) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil }
-        if selected?.hostID == hostID { cancelDetailReload(); holdDetail(); detailProblem = nil }
+        update(hostID, sameCatalog: true) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil }
+        if selected?.hostID == hostID { cancelDetailReload(); holdDetail(); if detailProblem != nil { detailProblem = nil } }
         var helloCarriedWatcher = false
         // Hello's page is made after every send over an earlier connection ended: it says where their drafts stand.
         let proof = watcherDrafts[hostID]?.endedSends ?? [:]
@@ -3446,7 +3975,7 @@ struct RailAsk: Equatable {
             // Hello's shell was read before its features said whether this computer runs Watcher.
             if let page = greeting.value.shell.watcher { applyWatcher(page, from: hostID, proof: proof); helloCarriedWatcher = true }
             wasOnline.insert(hostID)
-            if let selected, selected.hostID == hostID, thread(selected) == nil, selected != openedUnlisted { self.selected = nil }
+            if let selected, selected.hostID == hostID, thread(selected) == nil, selected != openedUnlisted { clearSelected() }
         } catch {
             guard generations[hostID] == current else { return }
             connections[hostID]?.disconnect()
@@ -3524,19 +4053,21 @@ struct RailAsk: Equatable {
         made.onDisconnect = { [weak self] in
             guard let self else { return }
             generations[hostID] = UUID(); connecting.remove(hostID); watches[hostID] = nil; watcherWatches[hostID] = nil
-            if selected?.hostID == hostID { cancelDetailReload() }
+            modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
+            if selected?.hostID == hostID { cancelDetailReload(); holdDetail() }
             connectionEnded(hostID, problem: ClientError.disconnected.localizedDescription, retrying: true)
         }
         connections[hostID] = made
         return made
     }
-    private func update(_ hostID: String, _ change: (inout Live) -> Void) {
-        guard computer(hostID) != nil else { return }
+    @discardableResult private func update(_ hostID: String, sameCatalog: Bool = false, _ change: (inout Live) -> Void) -> Bool {
+        guard computer(hostID) != nil else { return false }
         let before = live[hostID]
         var state = before ?? Live(); change(&state)
         // Setting `live` publishes on the whole model, so a state that changed nothing is left as it was.
-        if state == before && !Self.publishesEverything { return }
+        if let before, state.equals(before, sameCatalog: sameCatalog) && !Self.publishesEverything { return false }
         live[hostID] = state
+        return true
     }
 
     // MARK: Adding a computer
@@ -3648,24 +4179,36 @@ struct RailAsk: Equatable {
         generations[hostID] = UUID(); connecting.remove(hostID)
         connections[hostID]?.close(); connections[hostID] = nil
         let gone = Set(pending.filter { $0.hostID == hostID }.map(\.id))
-        computers = rest; live[hostID] = nil; pending = markers; watches[hostID] = nil; watcherWatches[hostID] = nil; watcherStore.pages[hostID] = nil
+        computers = rest; live[hostID] = nil; if pending != markers { pending = markers }
+        watches[hostID] = nil; watcherWatches[hostID] = nil; watcherStore.setPage(nil, for: hostID)
+        watcherMetaStore.set(nil, for: hostID)
+        modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
         if chosenWatcherHost == hostID { chosenWatcherHost = nil }
-        watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSetAside[hostID] = nil; watcherStops[hostID] = nil; watcherReadProblems[hostID] = nil
-        if selected?.hostID == hostID { cancelDetailReload(); selected = nil; openDetail = nil; detailProblem = nil }
-        if detailStore.held?.ref.hostID == hostID { detailStore.held = nil }
+        watcherDrafts[hostID] = nil; watcherSending[hostID] = nil; watcherSendingPhotos[hostID] = nil; watcherSendingFiles[hostID] = nil
+        watcherPermissionPicks[hostID] = nil; watcherSettingPicks[hostID] = nil
+        watcherSetAside[hostID] = nil; watcherStops[hostID] = nil; watcherReadProblems[hostID] = nil
+        if selected?.hostID == hostID {
+            clearSelected()
+        }
+        if detailStore.held?.ref.hostID == hostID { detailStore.held = nil; syncDetailMeta() }
         if show == .only(hostID) { show = .all }
         let prefix = hostID + "/"
-        drafts = drafts.filter { !$0.key.hasPrefix(prefix) }
-        failedReplies = failedReplies.filter { !$0.key.hasPrefix(prefix) }
-        draftPhotos = draftPhotos.filter { !$0.key.hasPrefix(prefix) }
-        failedPhotos = failedPhotos.filter { !$0.key.hasPrefix(prefix) }
-        draftFiles = draftFiles.filter { !$0.key.hasPrefix(prefix) }
-        failedFiles = failedFiles.filter { !$0.key.hasPrefix(prefix) }
-        photoNotices = photoNotices.filter { !$0.key.hasPrefix(prefix) }
-        submitted = submitted.filter { !gone.contains($0.key) }
-        submittedPhotos = submittedPhotos.filter { !gone.contains($0.key) }
-        submittedFiles = submittedFiles.filter { !gone.contains($0.key) }
-        gone.forEach { dispatchingOperations[$0] = nil; receiptFollowers[$0] = nil }
+        if drafts.keys.contains(where: { $0.hasPrefix(prefix) }) { drafts = drafts.filter { !$0.key.hasPrefix(prefix) } }
+        if failedReplies.keys.contains(where: { $0.hasPrefix(prefix) }) { failedReplies = failedReplies.filter { !$0.key.hasPrefix(prefix) } }
+        if draftPhotos.keys.contains(where: { $0.hasPrefix(prefix) }) { draftPhotos = draftPhotos.filter { !$0.key.hasPrefix(prefix) } }
+        if failedPhotos.keys.contains(where: { $0.hasPrefix(prefix) }) { failedPhotos = failedPhotos.filter { !$0.key.hasPrefix(prefix) } }
+        if draftFiles.keys.contains(where: { $0.hasPrefix(prefix) }) { draftFiles = draftFiles.filter { !$0.key.hasPrefix(prefix) } }
+        if failedFiles.keys.contains(where: { $0.hasPrefix(prefix) }) { failedFiles = failedFiles.filter { !$0.key.hasPrefix(prefix) } }
+        if photoNotices.keys.contains(where: { $0.hasPrefix(prefix) }) { photoNotices = photoNotices.filter { !$0.key.hasPrefix(prefix) } }
+        if !gone.isEmpty {
+            if submitted.keys.contains(where: { gone.contains($0) }) { submitted = submitted.filter { !gone.contains($0.key) } }
+            if submittedPhotos.keys.contains(where: { gone.contains($0) }) { submittedPhotos = submittedPhotos.filter { !gone.contains($0.key) } }
+            if submittedFiles.keys.contains(where: { gone.contains($0) }) { submittedFiles = submittedFiles.filter { !gone.contains($0.key) } }
+            for id in gone {
+                if dispatchingOperations[id] != nil { dispatchingOperations[id] = nil }
+                if receiptFollowers[id] != nil { receiptFollowers[id] = nil }
+            }
+        }
         largeRequests[hostID] = nil
         uploads[hostID] = nil
         sweepVideoCopies()
@@ -3694,12 +4237,15 @@ struct RailAsk: Equatable {
     func select(_ ref: ThreadRef?) async {
         cancelDetailReload()
         let previous = selected
-        // The thread let go of stays on screen if it is opened again, until a fresh copy is read; another thread
-        // starts empty.
+        // Only the thread just left is held on screen if opened again, until a fresh copy is read; another thread
+        // starts empty (ADR-0033).
         holdDetail()
         if let ref, detailStore.held?.ref != ref { detailStore.held = nil }
-        selected = ref; detailProblem = nil; detailVersion += 1
+        if selected != ref { selected = ref }
+        if detailProblem != nil { detailProblem = nil }
+        detailVersion += 1
         openedUnlisted = ref.flatMap { thread($0) == nil && offersOlderSettled($0.hostID) ? $0 : nil }
+        syncDetailMeta()
         let selection = UUID()
         threadSelectionGeneration = selection
         guard threadSelectionGeneration == selection, !Task.isCancelled else { return }
@@ -3730,7 +4276,8 @@ struct RailAsk: Equatable {
         }
         #endif
         if let previous, previous.hostID != ref?.hostID, online(previous.hostID), let before = connections[previous.hostID] {
-            _ = try? await before.call(["op": .string("observe"), "threadIds": .array([])])
+            // Unsubscribe the previous computer without blocking opening the newly chosen thread on another computer.
+            Task { _ = try? await before.call(["op": .string("observe"), "threadIds": .array([])]) }
         }
         // Another thread may have been opened, or its computer reconnected, while the last one was let go.
         guard let ref, selected == ref, threadSelectionGeneration == selection, !Task.isCancelled, online(ref.hostID) else { return }
@@ -3785,7 +4332,8 @@ struct RailAsk: Equatable {
     /// `widened`: a step window moved back (ADR-0194) answers with the revision the phone may already hold, and still
     /// takes its place. Whether it was taken.
     @discardableResult
-    private func applyDetail(_ next: ThreadDetail?, ref: ThreadRef, epoch: UUID, versionAtRead: Int? = nil, widened: Bool = false) throws -> Bool {
+    private func applyDetail(_ next: ThreadDetail?, ref: ThreadRef, epoch: UUID, versionAtRead: Int? = nil,
+                             widened: Bool = false, changeKind: DetailChangeKind = .full, activityChanged: Bool = true) throws -> Bool {
         guard let now = generations[ref.hostID], epoch == now, ref == selected else { return false }
         if let next, next.threadId != ref.threadID { throw ClientError.invalidIdentity }
         guard SnapshotGuard.accepts(requestGeneration: epoch, currentGeneration: now,
@@ -3793,8 +4341,9 @@ struct RailAsk: Equatable {
                                     incomingRevision: next?.revision, currentRevision: openDetail?.revision,
                                     changedSinceRead: versionAtRead.map { $0 != detailVersion } ?? false) else { return false }
         if let next, next.revision == openDetail?.revision, !widened { return true }
-        openDetail = next; detailVersion += 1
         if detailStore.held != nil { detailStore.held = nil }
+        setOpenDetail(next, change: changeKind, activityChanged: activityChanged)
+        detailVersion += 1
         if detailProblem != nil { detailProblem = nil }
         return true
     }
@@ -3877,7 +4426,7 @@ struct RailAsk: Equatable {
             if !queuing { sentFrom[operation.id] = replySentFrom(ref) }
             if !images.isEmpty { submittedPhotos[operation.id] = photos(ref); photosSent?(photos(ref), ref); draftPhotos[ref.id] = nil }
             if !stagedFiles.isEmpty { submittedFiles[operation.id] = files(ref); draftFiles[ref.id] = nil }
-            photoNotices[ref.id] = nil
+            if photoNotices[ref.id] != nil { photoNotices[ref.id] = nil }
             #if DEBUG && os(iOS)
             if isUIFixture { await deliverFixtureReply(text, operation: operation); return }
             #endif
@@ -5335,28 +5884,49 @@ struct RailAsk: Equatable {
         // conversation growing doesn't change the computer's state, which nearly every view watches.
         var kept = next
         kept.watcher = nil
-        update(hostID) {
+        let generation = generations[hostID]
+        let sameCatalog: Bool
+        if let revision = kept.host.modelsRevision {
+            let prior = catalogRevisions[hostID]
+            sameCatalog = prior?.generation == generation && prior?.revision == revision
+                && live[hostID]?.shell?.host.models?.count == kept.host.models?.count
+            if !sameCatalog {
+                catalogRevisions[hostID] = (generation: generation, revision: revision)
+                nextCatalogVersion &+= 1
+                shellCatalogVersion[hostID] = nextCatalogVersion
+                modelsByHost[hostID] = nil
+            }
+        } else {
+            sameCatalog = false
+            shellCatalogVersion[hostID] = nil
+            modelsByHost[hostID] = nil
+        }
+        let changed = update(hostID, sameCatalog: sameCatalog) {
             $0.shell = kept
             if let allowed = next.clientCapabilities?.mayAnswer { $0.mayAnswer = allowed }
         }
-        noticeChanges(next, from: hostID)
+        if changed || watches[hostID] == nil {
+            noticeChanges(next, from: hostID)
+        }
         observeThreadSettings(next, from: hostID)
         // Live evidence can arrive after the acknowledgement timed out. Never resend to settle it.
         // A Keychain write failure is local feedback, not a lost connection to the computer.
-        for item in scoped(hostID) {
-            // A connect, dispatch or solicited shell is followed by a receipt check. Keep its
-            // answer markers through intervening pushes until their own receipts are read.
-            if ["answer", "watcher-answer"].contains(item.kind), !reconcileAnswers || connecting.contains(hostID) || dispatchingOperations.keys.contains(item.id) || (deliveryChecks[hostID] ?? 0) > 0 { continue }
-            do { try settle(item, shell: next) }
-            catch { feedback = error.localizedDescription }
+        if !pending.isEmpty {
+            for item in scoped(hostID) {
+                // A connect, dispatch or solicited shell is followed by a receipt check. Keep its
+                // answer markers through intervening pushes until their own receipts are read.
+                if ["answer", "watcher-answer"].contains(item.kind), !reconcileAnswers || connecting.contains(hostID) || dispatchingOperations.keys.contains(item.id) || (deliveryChecks[hostID] ?? 0) > 0 { continue }
+                do { try settle(item, shell: next) }
+                catch { feedback = error.localizedDescription }
+            }
         }
         // Watcher's page comes with each shell from a computer that runs Watcher.
         if let page = next.watcher { applyWatcher(page, from: hostID) }
         // An older settled thread opened from the shelf or a search is not in the list until the computer hears it is open.
-        if let opened = openedUnlisted, opened.hostID == hostID, next.host.threads.contains(where: { $0.id == opened.threadID }) { openedUnlisted = nil }
-        if let selected, selected.hostID == hostID, !next.host.threads.contains(where: { $0.id == selected.threadID }), readSettled(selected) == nil,
+        if let opened = openedUnlisted, opened.hostID == hostID, liveThread(opened) != nil { openedUnlisted = nil }
+        if let selected, selected.hostID == hostID, liveThread(selected) == nil, readSettled(selected) == nil,
            selected != openedUnlisted {
-            cancelDetailReload(); self.selected = nil; openDetail = nil; detailStore.held = nil; detailProblem = nil
+            clearSelected()
         }
     }
     private func push(_ frame: IncomingFrame, from hostID: String, sequence: Int) {
@@ -5370,8 +5940,24 @@ struct RailAsk: Equatable {
                 let ref = ThreadRef(hostID: hostID, threadID: id)
                 guard selected == ref else { return }
                 if let openDetail, delta.revision <= openDetail.revision { return }
-                if let next = openDetail?.applying(delta), let epoch = generations[hostID] {
-                    try applyDetail(next, ref: ref, epoch: epoch)
+                let lastID = openDetail?.messages.last?.id
+                let pureTailAppend = delta.activityDeltas.isEmpty && lastID != nil && !delta.messageDeltas.isEmpty
+                    && delta.messageDeltas.allSatisfy {
+                        if case .append(let targetID, _) = $0 { return targetID == lastID }
+                        return false
+                    }
+                let changeKind: DetailChangeKind = pureTailAppend ? .appendedLastMessage(threadID: id, messageID: lastID!) : .full
+                if let epoch = generations[hostID],
+                   SnapshotGuard.accepts(requestGeneration: epoch, currentGeneration: epoch,
+                                         requestedThread: ref.id, selectedThread: selected?.id,
+                                         incomingRevision: delta.revision, currentRevision: openDetail?.revision,
+                                         changedSinceRead: false),
+                   detailStore.applyDelta(delta, change: changeKind) {
+                    if detailStore.held != nil { detailStore.held = nil }
+                    publishOnModelIfComparing()
+                    syncDetailMeta(activityChanged: !delta.activityDeltas.isEmpty)
+                    detailVersion += 1
+                    if detailProblem != nil { detailProblem = nil }
                 } else { detailWantedRevision = max(detailWantedRevision, delta.revision); reloadDetail(ref) }
             case .models3d(let news): apply3dModelNews(news, from: hostID)
             case .failure(let failure):
@@ -5381,6 +5967,7 @@ struct RailAsk: Equatable {
             }
         } catch {
             let words = String(localized: "The update from \(name(hostID)) could not be read. Reconnect to refresh it.", comment: "%@ is the computer's name")
+            if selected?.hostID == hostID { cancelDetailReload(); holdDetail() }
             connectionEnded(hostID, problem: words, retrying: false)
             watches[hostID] = nil; watcherWatches[hostID] = nil
             connections[hostID]?.disconnect(); feedback = words
@@ -5502,8 +6089,7 @@ extension AppModel {
         return count
     }
     private func countAgents(_ ref: ThreadRef) -> AgentsCount? {
-        guard offersAgentsView(ref.hostID), let threads = live[ref.hostID]?.shell?.host.threads,
-              let owner = threads.first(where: { $0.id == ref.threadID }) else { return nil }
+        guard offersAgentsView(ref.hostID), let owner = liveThread(ref) else { return nil }
         return AgentsRoster.count(owner, on: ref.hostID, in: agentComputers(first: ref.hostID))
     }
     /// Every computer's threads as it last shared them, the thread's own computer first, so a thread that delegated to
@@ -5525,7 +6111,7 @@ extension AppModel {
     /// The thread, its computer's threads and its model catalog as the computer last shared them, for the sheet's rows.
     func agentsSource(_ ref: ThreadRef) -> AgentsSource? {
         guard offersAgentsView(ref.hostID), let host = live[ref.hostID]?.shell?.host,
-              let owner = host.threads.first(where: { $0.id == ref.threadID }) else { return nil }
+              let owner = liveThread(ref) else { return nil }
         return AgentsSource(owner: owner, threads: host.threads, models: host.models ?? [], failuresSeen: offersFailuresSeen(ref.hostID),
                             computers: agentComputers(first: ref.hostID))
     }

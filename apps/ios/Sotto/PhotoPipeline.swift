@@ -73,13 +73,34 @@ enum PhotoPipeline {
         guard let encoded else { throw PhotoPipelineError.tooLarge }
         return PreparedPhoto(name: base + "." + encoded.ext, mimeType: encoded.mimeType, base64: encoded.data.base64EncodedString(),
                              byteCount: encoded.data.count, dimensions: ImageDimensions(original: original, sent: sent),
-                             thumbnail: scaled(source, edge: thumbnailEdge))
+                             thumbnail: downscale(image, edge: thumbnailEdge) ?? scaled(source, edge: thumbnailEdge))
     }
 
     /// A sent photo's bytes from its computer, made small for the thread or the size of the screen to open.
     static func image(_ data: Data, edge: Int) async -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, Self.uncached) else { return nil }
         return scaled(source, edge: edge)
+    }
+
+    /// Downscales an already-decoded upright `CGImage` without re-decoding the original source bytes.
+    private static func downscale(_ image: CGImage, edge: Int) -> CGImage? {
+        let longest = max(image.width, image.height)
+        guard longest > 0 else { return nil }
+        if longest <= edge { return image }
+        let scale = Double(edge) / Double(longest)
+        let width = max(1, Int((Double(image.width) * scale).rounded()))
+        let height = max(1, Int((Double(image.height) * scale).rounded()))
+        let space = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? CGColorSpace(name: CGColorSpace.sRGB)
+        guard let space else { return nil }
+        let alpha: CGImageAlphaInfo = switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: .noneSkipLast
+        default: .premultipliedLast
+        }
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: alpha.rawValue) else { return nil }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 
     /// Compact thumbnail bytes suitable for the bounded on-disk cache: keeps already-small resized bytes as-is, and

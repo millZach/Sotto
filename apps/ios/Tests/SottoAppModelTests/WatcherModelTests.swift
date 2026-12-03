@@ -1748,6 +1748,87 @@ final class WatcherModelTests: XCTestCase {
         XCTAssertTrue(WatcherPermissions.grants("auto-accept-edits"))
     }
 
+    @MainActor func testObservedAtOnlyWatcherPushPublishesZeroOnWatcherStoreAndMetaStore() async throws {
+        let model = try await fixture(spec: Spec(workerCard: false))
+        var onModel = 0, onStore = 0, onMeta = 0
+        let c1 = model.objectWillChange.sink { onModel += 1 }
+        let c2 = model.watcherStore.objectWillChange.sink { onStore += 1 }
+        let c3 = model.watcherMetaStore.objectWillChange.sink { onMeta += 1 }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
+
+        for second in 1...20 {
+            try push(Spec(workerCard: false, observedAt: String(format: "2026-10-11T09:00:%02d.000Z", second)))
+        }
+        XCTAssertEqual(onModel, 0)
+        XCTAssertEqual(onStore, 0, "Ticking observedAt with identical Watcher content must not redraw WatcherStore")
+        XCTAssertEqual(onMeta, 0, "Ticking observedAt with identical Watcher content must not redraw WatcherMetaStore")
+        XCTAssertEqual(model.watcherPage(laptop)?.observedAt, "2026-10-11T09:00:20.000Z")
+    }
+
+    @MainActor func testWatcherConversationStreamingKeepsWatcherMetaStoreAtZero() async throws {
+        let model = try await fixture(spec: Spec(workerCard: false))
+        var onModel = 0, onStore = 0, onMeta = 0
+        let c1 = model.objectWillChange.sink { onModel += 1 }
+        let c2 = model.watcherStore.objectWillChange.sink { onStore += 1 }
+        let c3 = model.watcherMetaStore.objectWillChange.sink { onMeta += 1 }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); model.phase(.background) }
+
+        try push(Spec(workerCard: false, observedAt: "2026-10-11T09:01:00.000Z", answer: "Checking"))
+        try push(Spec(workerCard: false, observedAt: "2026-10-11T09:01:01.000Z", answer: "Checking the logs"))
+        XCTAssertEqual(onModel, 0)
+        XCTAssertEqual(onStore, 2)
+        XCTAssertEqual(onMeta, 0, "Conversation-only Watcher streaming must not redraw WatcherMetaStore")
+
+        // Changing Watcher working state updates WatcherMetaStore once.
+        try push(Spec(working: false, status: "idle", workerCard: false, observedAt: "2026-10-11T09:01:02.000Z", answer: "Checking the logs"))
+        XCTAssertEqual(onMeta, 1)
+        XCTAssertEqual(model.watcherMetaStore.meta(for: laptop)?.working, false)
+    }
+
+    @MainActor func testWatcherConversationCacheMatchesDirectHelperAcrossUpdates() async throws {
+        let model = try await fixture(spec: Spec(standing: true))
+        let cache = WatcherConversationCache()
+        let page = try XCTUnwrap(model.watcherPage(laptop))
+        XCTAssertEqual(cache.items(for: page, hostID: laptop), WatcherConversation.items(page))
+        try push(Spec(observedAt: "2026-10-11T09:02:00.000Z", answer: "Updated reply", standing: true))
+        let next = try XCTUnwrap(model.watcherPage(laptop))
+        XCTAssertEqual(cache.items(for: next, hostID: laptop), WatcherConversation.items(next))
+        model.phase(.background)
+    }
+
+    @MainActor func testRestartedHostReusingCatalogRevisionAndCountUpdatesWatcherModelAndPermissionModes() async throws {
+        func shellWithCatalog(modelName: String, modes: [String], observedAt: String) throws -> JSONValue {
+            let modesJSON = modes.map { "\"\($0)\"" }.joined(separator: ",")
+            let raw = """
+            {"hostId":"\(laptop)","host":{"hostId":"\(laptop)","name":"Laptop","threads":[],"projects":[],
+            "models":[{"id":"m","name":"\(modelName)","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":[\(modesJSON)]},
+                      {"id":"other","name":"Other","provider":"Codex","providerId":"codex","ready":true,"runtimeModes":["approval-required"]}],
+            "modelsRevision":1,
+            "capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}},
+            "watcher":\(page(Spec(observedAt: observedAt)))}
+            """
+            return try JSONDecoder().decode(JSONValue.self, from: Data(raw.utf8))
+        }
+        let model = try await fixture()
+        HostConnection.shells[laptop] = try shellWithCatalog(modelName: "Old Sol", modes: ["approval-required"], observedAt: "2026-10-11T09:01:00.000Z")
+        await model.connect(laptop)
+        XCTAssertEqual(model.watcherModel(laptop), "Codex · Old Sol")
+        XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required"])
+
+        // Host restarts and sends a fresh catalog with the SAME modelsRevision (1) and SAME count (2), but new model name & modes.
+        // Also simulate a pre-hello lookup during connect() while the previous shell is still shown, verifying it cannot poison the new catalog cache.
+        HostConnection.shells[laptop] = try shellWithCatalog(modelName: "New Sol", modes: ["approval-required", "full-access"], observedAt: "2026-10-11T09:02:00.000Z")
+        var preHelloModel: String?
+        HostConnection.afterGreeting = { _ in preHelloModel = model.watcherModel(self.laptop) }
+        defer { HostConnection.afterGreeting = nil }
+        try connection.onDisconnect?()
+        await model.connect(laptop)
+        XCTAssertEqual(preHelloModel, "Codex · Old Sol", "Pre-hello lookup during reconnect reads the held previous shell")
+        XCTAssertEqual(model.watcherModel(laptop), "Codex · New Sol", "Model index must invalidate when the new hello shell is applied even after a pre-hello lookup")
+        XCTAssertEqual(model.watcherPermissionModes(laptop), ["approval-required", "full-access"])
+        model.phase(.background)
+    }
+
     func testWatcherConversationCacheMemoizesItemsAndDatesAndBoundsEagerTail() throws {
         let laptop = self.laptop
         func iso(_ seconds: Int) -> String {

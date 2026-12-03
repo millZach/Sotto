@@ -798,6 +798,40 @@ private struct FadeOnAppear: ViewModifier {
     }
 }
 
+/// Coalesces rapid streaming scroll requests within a short window (~65 ms) without dropping the final scroll.
+/// Shared by a thread's conversation and Watcher's conversation so 20 Hz text chunks never thrash scroll layout.
+final class StreamScrollCoalescer {
+    private let interval: CFTimeInterval
+    private var lastScroll: CFTimeInterval = 0
+    private var pending = false
+
+    init(interval: CFTimeInterval = 0.065) { self.interval = interval }
+
+    func reset() { pending = false }
+
+    /// Returns `true` when the caller may scroll immediately (recording the window start). Otherwise schedules one
+    /// trailing pass at the end of the current window and returns `false`; `trailing` returns `true` if it scrolled.
+    @MainActor func beginOrSchedule(_ trailing: @escaping @MainActor () -> Bool) -> Bool {
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastScroll
+        if elapsed < interval {
+            guard !pending else { return false }
+            pending = true
+            let delayNs = UInt64(max(10_000_000, (interval - elapsed) * 1_000_000_000))
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self, self.pending else { return }
+                self.pending = false
+                if trailing() { self.lastScroll = CACurrentMediaTime() }
+            }
+            return false
+        }
+        lastScroll = now
+        pending = false
+        return true
+    }
+}
+
 /// A thread, named with its computer: two computers can hold the same thread ID.
 struct ThreadRoute: Hashable { let ref: ThreadRef }
 extension View {
@@ -1541,12 +1575,51 @@ enum Words {
     static func provider(_ id: String?) -> String {
         AgentNames.name(id)
     }
-    private static let stamp: ISO8601DateFormatter = { let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f }()
-    private static let plainStamp = ISO8601DateFormatter()
     private static let relative: RelativeDateTimeFormatter = { let f = RelativeDateTimeFormatter(); f.unitsStyle = .abbreviated; return f }()
-    static func date(_ iso: String?) -> Date? { iso.flatMap { stamp.date(from: $0) ?? plainStamp.date(from: $0) } }
-    /// "4 min. ago", or nothing when the host did not say.
-    static func ago(_ iso: String?) -> String? { date(iso).map { relative.localizedString(for: $0, relativeTo: Date()) } }
+    private static let dateCache: NSCache<NSString, NSDate> = {
+        let c = NSCache<NSString, NSDate>(); c.countLimit = 2048; return c
+    }()
+    private static let clockCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>(); c.countLimit = 512; return c
+    }()
+    private static let agoCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>(); c.countLimit = 1024; return c
+    }()
+    static func date(_ iso: String?) -> Date? {
+        guard let iso, !iso.isEmpty else { return nil }
+        let key = iso as NSString
+        if let hit = dateCache.object(forKey: key) { return hit as Date }
+        guard let parsed = Stamp.date(iso) else { return nil }
+        dateCache.setObject(parsed as NSDate, forKey: key)
+        return parsed
+    }
+    /// Short time of day ("3:40 PM"), cached per minute and locale/time zone.
+    static func clock(_ date: Date) -> String {
+        let minute = Int(floor(date.timeIntervalSinceReferenceDate / 60))
+        let tz = TimeZone.current.secondsFromGMT(for: date)
+        let key = "\(minute)|\(tz)|\(Locale.current.identifier)" as NSString
+        if let hit = clockCache.object(forKey: key) { return hit as String }
+        let formatted = date.formatted(date: .omitted, time: .shortened)
+        clockCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
+    /// "4 min. ago", or nothing when the host did not say. Sub-day deltas are cached per second under a minute and
+    /// per 30s up to a day; day-or-older deltas bypass the cache so calendar-dependent phrases never collide.
+    static func ago(_ iso: String?) -> String? {
+        guard let parsed = date(iso) else { return nil }
+        let now = Date()
+        let delta = now.timeIntervalSince(parsed)
+        guard abs(delta) < 86_400 else {
+            return relative.localizedString(for: parsed, relativeTo: now)
+        }
+        let step: Double = abs(delta) < 60 ? 1 : 30
+        let bucket = Int(floor(delta / step))
+        let key = "\(Int(step))|\(bucket)|\(Locale.current.identifier)" as NSString
+        if let hit = agoCache.object(forKey: key) { return hit as String }
+        let formatted = relative.localizedString(for: parsed, relativeTo: now)
+        agoCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
     private static let shortAgo: DateComponentsFormatter = {
         let formatter = DateComponentsFormatter()
         formatter.unitsStyle = .abbreviated
@@ -1636,12 +1709,12 @@ struct FeedbackBanner: View {
 /// else what just went wrong.
 struct ComputerBanner: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so the reconnecting line follows the thread's held copy.
-    @EnvironmentObject var detailStore: DetailStore
+    /// Watched so the reconnecting line follows whether a held copy is shown, without redrawing on every streaming chunk.
+    @EnvironmentObject var detailMetaStore: DetailMetaStore
     let ref: ThreadRef
     private var hostID: String { ref.hostID }
     var body: some View {
-        if model.status(hostID) == .connecting && model.shown(for: ref) != nil {
+        if model.status(hostID) == .connecting && (detailMetaStore.shownRef == ref || model.shown(for: ref) != nil) {
             HStack(spacing: Space.s3) {
                 ProgressView().controlSize(.small)
                 Text("Reconnecting to \(model.name(hostID))…").font(.sotto(.small)).foregroundStyle(Palette.muted)

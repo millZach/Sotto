@@ -294,4 +294,86 @@ final class MarkdownTests: XCTestCase {
         XCTAssertLessThanOrEqual(Markdown.blocksKept.held.cost, 2 * (budget + text.utf8.count))
         XCTAssertLessThanOrEqual(MarkdownInline.attributedKept.held.cost, 2 * (budget + text.utf8.count))
     }
+
+    /// Incremental streaming prefix reuse must match fresh `Markdown.blocks` at every chunk boundary across every block type.
+    func testStreamingCachedBlocksMatchesFreshBlocksAtEveryBoundary() {
+        let doc = """
+        # Top heading ##
+
+        **Bold heading**
+
+        Plain paragraph with no syntax at all.
+        Second line of paragraph.
+
+        - bullet one with `code` and Ctrl+`
+        - bullet two
+          nested continuation
+
+          - nested bullet
+        1. numbered one
+        2) numbered two
+
+        | Col A | Col B | Col C |
+        |:---|:---:|---:|
+        | `a \\| b` | **bold** | plain |
+        | short |
+
+        > Quoted line one
+        > Quoted line two
+
+        ---
+
+        ```swift
+        let x = 1
+        // ``` not a closer because of comment
+        ```
+
+          ~~~
+          indented tilde fence
+          ~~~
+
+        Paragraph straight before table:
+        | Key | Value |
+        |---|---|
+        | one | two |
+        - list straight after table
+        | X | Y |
+        |-|-|
+        | 1 | 2 |
+
+        Trailing plain paragraph with emoji 🚀 and café.
+        """
+        var idx = doc.startIndex
+        var step = 0
+        while idx < doc.endIndex {
+            let advance = (step % 5) + 1
+            idx = doc.index(idx, offsetBy: advance, limitedBy: doc.endIndex) ?? doc.endIndex
+            let prefix = String(doc[..<idx])
+            XCTAssertEqual(Markdown.cachedBlocks(prefix), Markdown.blocks(prefix), "Mismatch at step \(step), len \(prefix.count)")
+            step += 1
+        }
+        // Also verify plain-text inline fast path matches Foundation's parser, and autolinkable URLs/emails never skip it.
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        for plain in ["Plain text.", "Note: step 1/2 done.", "Line one\nLine two", "Café 🚀 123 (a/b) :;.,", ""] {
+            XCTAssertFalse(MarkdownInline.hasInlineSyntax(plain), plain)
+            let inline = MarkdownInline(plain)
+            XCTAssertEqual(inline.attributed(), (try? AttributedString(markdown: plain, options: options)) ?? AttributedString(plain), plain)
+        }
+        let autolinks: [(String, [URL])] = [
+            ("See https://example.com/docs for details.", [URL(string: "https://example.com/docs")!]),
+            ("Open http://example.org/docs now.", [URL(string: "http://example.org/docs")!]),
+            ("Check www.example.com now.", [URL(string: "http://www.example.com")!]),
+            ("Email dev@example.com for access.", [URL(string: "mailto:dev@example.com")!]),
+        ]
+        for (sample, expectedLinks) in autolinks {
+            XCTAssertTrue(MarkdownInline.hasInlineSyntax(sample), sample)
+            let actual = MarkdownInline(sample).attributed()
+            let expected = (try? AttributedString(markdown: sample, options: options)) ?? AttributedString(sample)
+            XCTAssertEqual(actual, expected, sample)
+            XCTAssertEqual(actual.runs.compactMap(\.link), expectedLinks, sample)
+        }
+        let upperWWW = "Check WWW.Example.com now."
+        XCTAssertTrue(MarkdownInline.hasInlineSyntax(upperWWW), upperWWW)
+        XCTAssertEqual(MarkdownInline(upperWWW).attributed(), (try? AttributedString(markdown: upperWWW, options: options)) ?? AttributedString(upperWWW))
+    }
 }

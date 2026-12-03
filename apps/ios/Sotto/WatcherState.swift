@@ -61,8 +61,9 @@ extension WatcherPhoneState {
     /// the words.
     func holds(_ draftID: String) -> Bool { delivery(of: draftID) == "accepted" || followup(of: draftID) != nil }
     /// Older than `other`, by when the computer read it. A page read before another one already shown is left unshown.
-    func isOlder(than other: WatcherPhoneState) -> Bool {
-        guard let mine = Stamp.date(observedAt), let theirs = Stamp.date(other.observedAt) else { return false }
+    func isOlder(than other: WatcherPhoneState, otherDate: Date? = nil) -> Bool {
+        if observedAt == other.observedAt { return false }
+        guard let mine = Stamp.date(observedAt), let theirs = otherDate ?? Stamp.date(other.observedAt) else { return false }
         return mine < theirs
     }
 }
@@ -187,9 +188,21 @@ struct WatcherSummary: Equatable, Sendable {
     init(_ page: WatcherPage) {
         working = page.working
         waiting = page.needsYou.map(\.target.ref)
-        watched = Set(page.watched.map(\.target.ref.id))
-        paused = Set(page.watched.filter { $0.paused == true }.map(\.target.ref.id))
-        standing = Set(page.watched.filter { page.standingWatch($0.target.ref) != nil }.map(\.target.ref.id))
+        let standingRefs = Set((page.standingWatches ?? []).map(\.target.ref))
+        var watchedIDs: Set<String> = []
+        var pausedIDs: Set<String> = []
+        var standingIDs: Set<String> = []
+        watchedIDs.reserveCapacity(page.watchedThreads.count)
+        for thread in page.watchedThreads where thread.watched {
+            let ref = thread.target.ref
+            let id = ref.id
+            watchedIDs.insert(id)
+            if thread.paused == true { pausedIDs.insert(id) }
+            if standingRefs.contains(ref) { standingIDs.insert(id) }
+        }
+        watched = watchedIDs
+        paused = pausedIDs
+        standing = standingIDs
     }
 }
 
@@ -305,21 +318,22 @@ enum WatcherConversation {
                 else { leading.append(group) }
             }
         }
-        var items: [WatcherItem] = leading.map { .receipts($0, attached: false) }
+        var items: [WatcherItem] = []
         items.reserveCapacity(leading.count + messages.count + page.receiptGroups.count + ownByReply.count + trailing.count)
+        for group in leading { items.append(.receipts(group, attached: false)) }
         for (index, message) in messages.enumerated() {
             items.append(.message(message))
             if let groups = attached[message.id] {
-                items += groups.map { .receipts($0, attached: true) }
+                for group in groups { items.append(.receipts(group, attached: true)) }
             }
             if message.role == "assistant", let change = ownByReply[message.id], max(change.fileCount, change.files.count) > 0 {
                 items.append(.ownChange(change))
             }
             if let groups = after[index] {
-                items += groups.map { .receipts($0, attached: false) }
+                for group in groups { items.append(.receipts(group, attached: false)) }
             }
         }
-        if !trailing.isEmpty { items += trailing.map { .receipts($0, attached: false) } }
+        for group in trailing { items.append(.receipts(group, attached: false)) }
         return items
     }
 

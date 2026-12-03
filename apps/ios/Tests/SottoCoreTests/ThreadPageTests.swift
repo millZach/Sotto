@@ -184,4 +184,35 @@ final class ThreadPageTests: XCTestCase {
         XCTAssertEqual(GitChips(pending.worktree).branch, "sotto/k2")
         XCTAssertEqual(GitChips(pending.worktree).spoken, "Branch sotto/k2")
     }
+
+    // MARK: Fast ISO-8601 timestamp parsing parity
+
+    func testStampDateMatchesISO8601DateFormatterAcrossEdgeCases() throws {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        let samples = [
+            "1970-01-01T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+            "2000-02-29T12:34:56.789Z",
+            "2024-02-29T23:59:59.1Z",
+            "2026-10-15T08:05:09.123456Z",
+            "2026-10-15T08:05:09+05:30",
+            "2026-10-15T08:05:09.250-08:00",
+            "2026-12-31T23:59:59+00:00",
+            "2026-01-01T00:00:00-00:00",
+        ]
+        for sample in samples {
+            let expected = try XCTUnwrap(fractional.date(from: sample) ?? plain.date(from: sample), sample)
+            let actual = try XCTUnwrap(Stamp.date(sample), sample)
+            XCTAssertEqual(actual.timeIntervalSince1970, expected.timeIntervalSince1970, accuracy: 0.001, sample)
+        }
+        for sample in ["", "yesterday", "2026-10-21", "2025-02-29T00:00:00Z", "1900-02-29T00:00:00Z",
+                       "2026-13-01T00:00:00Z", "2026-10-01T25:00:00Z", "2026-10-01T12:00:00.Z",
+                       "2026-10-01T12:00:00Zextra", "2026-04-31T00:00:00Z"] {
+            let expected = fractional.date(from: sample) ?? plain.date(from: sample)
+            let actual = Stamp.date(sample)
+            XCTAssertEqual(actual, expected, sample)
+        }
+    }
 }

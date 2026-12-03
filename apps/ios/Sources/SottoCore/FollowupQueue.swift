@@ -8,8 +8,12 @@ public enum FollowupQueue {
 
     /// The thread's queue, in order. A message already dispatched and in the conversation is left to the conversation.
     public static func items(_ shell: Shell?, threadID: String, messages: [Message]?) -> [Followup] {
-        let mine = (shell?.followups ?? []).filter { $0.threadId == threadID }
-        let said = Set((messages ?? []).map(\.id))
+        guard let all = shell?.followups, !all.isEmpty else { return [] }
+        let mine = all.filter { $0.threadId == threadID }
+        guard !mine.isEmpty else { return [] }
+        guard mine.contains(where: { $0.status == "dispatching" && $0.messageId != nil }),
+              let messages, !messages.isEmpty else { return mine }
+        let said = Set(messages.map(\.id))
         return mine.filter { item in
             guard item.status == "dispatching", let message = item.messageId else { return true }
             return !said.contains(message)
