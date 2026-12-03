@@ -478,7 +478,8 @@ async fn a_send_never_saves_where_it_cannot_read_the_bindings() {
     fs::write(&path, &records).unwrap();
     fs::write(fixture.data().join("threads.json"), b"\xff\xfe not text").unwrap();
     let (adapter, _events) = fixture.adapter();
-    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::THREAD_NOT_SAVED);
+    // Unreadable when the host started, so the send is refused before anything starts.
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::STORE_UNREADABLE);
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     assert_eq!(fs::read_to_string(&path).unwrap(), records, "the records file was written");
     let _ = adapter.disconnect().await;
@@ -565,7 +566,7 @@ async fn letting_go_of_an_acp_process_stops_it() {
     fs::write(&script, "require('fs').writeFileSync(require('path').join(process.argv[2], 'started'), ''); setInterval(() => {}, 1000)\n").unwrap();
     let config = AcpAdapterConfig::fake(AcpFlavor::Hermes, fixture.data(), script);
     let adapter = AcpAdapter::new(config.clone());
-    let proc = AcpProcess::spawn(&config, Arc::clone(&adapter.shared), &fixture.folder(), None).unwrap();
+    let proc = AcpProcess::spawn(&config, Arc::clone(&adapter.shared), &fixture.folder(), None, None).unwrap();
     eventually(|| fixture.data().join("started").exists(), "the process never ran").await;
     // A request left waiting is answered only once the reader reaches the end of the process's output, which comes only
     // when the process ends.
@@ -772,7 +773,7 @@ async fn a_prompt_that_is_not_sent_leaves_no_turn_working() {
     proc.devin.as_ref().unwrap().changed_mode.store(true, Ordering::SeqCst);
     let refused = adapter.dispatch_prompt(&proc, &fixture.sending("m-2", "ask-first", "Next"), &session_of(&adapter), Instant::now());
     assert_eq!(refused.unwrap_err(), devin::MODE_CHANGED);
-    assert!(!adapter.shared.devin_working("t"), "the thread was left working");
+    assert!(!adapter.shared.working("t"), "the thread was left working");
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, ProviderEvent::TurnStarted { .. }), "a turn was published");
     }
@@ -850,4 +851,18 @@ async fn refused_with_its_record_not_put_back(fixture: &Fixture) -> (Arc<AcpAdap
     fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
     (adapter, node_record)
+}
+
+/// Saved Devin threads this host could not read at start are not taken for none: a setting change or a send is refused
+/// rather than reported done for a thread it never loaded, as a Cursor thread's is.
+#[tokio::test]
+async fn saved_devin_threads_that_cannot_be_read_are_never_taken_for_none() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.data().join("devin-threads.json")).unwrap();
+    let (adapter, _events) = fixture.adapter();
+    let refused = adapter.configure_thread("t".into(), None, None, Some("plan".into()), None).await;
+    assert!(matches!(&refused, Err(words) if words == devin::STORE_UNREADABLE), "the change was not refused");
+    let refused = adapter.send_message(fixture.sending("m-1", "plan", "Hello")).await;
+    assert!(matches!(&refused, Err(words) if words == devin::STORE_UNREADABLE), "the send was not refused");
+    assert!(!fixture.frames().iter().any(|frame| frame["method"] == "session/new"), "a session was made");
 }

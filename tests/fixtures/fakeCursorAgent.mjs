@@ -5,10 +5,15 @@
 // script.json may name `models` (Cursor's own list shape) and `commands` (the skills a session lists), and `httpMcp: false`
 // says the client takes no HTTP MCP servers. The `mcp-call` action calls one tool on one of a session's servers over HTTP,
 // as Cursor's model would, and records `fixture/mcp-call` with what the server answered. `dropPromptAck` loses the next prompt's
-// acknowledgement. oneshot.json scripts a side call: its `text`, `fail`, or `tool` for a model that reads a file first.
+// acknowledgement. `holdInitialize` holds the next start's `initialize` answer until the test writes `release-initialize`.
+// `ignoreModel` answers a model change without making it, `ignoreEffort` answers an effort change with nothing and without
+// making it, and `longSessionId` makes sessions with IDs longer than Node keeps. Each process records the rules file it
+// started on (`rules`, the text of `cli-config.json` in CURSOR_CONFIG_DIR, or null). oneshot.json scripts a side call:
+// its `text`, `fail`, or `tool` for a model that reads a file first.
 // `background-task` starts a subagent and moves it to the background, the way Cursor 2026.11 does (#2631): a client that
 // said it takes `subagents` hears it spawned, keeps its prompt open while it runs and hears it end on `background-task-end`;
-// any other client has its prompt answered at once and hears nothing more of it.
+// any other client has its prompt answered at once and hears nothing more of it. Its `child` names the subagent's session,
+// which two processes can then share.
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -46,7 +51,8 @@ if (args[0] === 'login') {
 
 const send = frame => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
 const record = frame => appendFileSync(path('requests.jsonl'), JSON.stringify({ ...frame, process: process.pid }) + '\n')
-record({ method: 'fixture/process', params: { pid: process.pid, version, args, cwd: process.cwd(), environment: {
+const rulesAtStart = (() => { try { return process.env.CURSOR_CONFIG_DIR ? readFileSync(join(process.env.CURSOR_CONFIG_DIR, 'cli-config.json'), 'utf8') : null } catch { return null } })()
+record({ method: 'fixture/process', params: { pid: process.pid, version, args, cwd: process.cwd(), rules: rulesAtStart, environment: {
   CURSOR_CONFIG_DIR: process.env.CURSOR_CONFIG_DIR, NO_OPEN_BROWSER: process.env.NO_OPEN_BROWSER, CURSOR_INVOKED_AS: process.env.CURSOR_INVOKED_AS,
   CURSOR_API_KEY: process.env.CURSOR_API_KEY, CURSOR_AUTH_TOKEN: process.env.CURSOR_AUTH_TOKEN, OPENAI_API_KEY: process.env.OPENAI_API_KEY } } })
 
@@ -164,13 +170,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     const ready = () => send({ id: frame.id, result: { protocolVersion: script.protocolVersion ?? 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: script.httpMcp !== false, sse: true },
       promptCapabilities: { audio: false, embeddedContext: false, image: true }, sessionCapabilities: { list: {}, ...(takesSubagents ? { subagents: {} } : {}) } },
       authMethods: [{ id: 'cursor_login', name: 'Cursor Login', description: 'Run agent login first.' }] } })
-    if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
+    // A hold is spent once, and the script moved into place whole, as `dropPromptAck`'s is.
+    if (script.holdInitialize) {
+      const staged = path(`script.json.${process.pid}.tmp`); writeFileSync(staged, JSON.stringify({ ...script, holdInitialize: undefined })); renameSync(staged, path('script.json'))
+      const timer = setInterval(() => { if (existsSync(path('release-initialize'))) { clearInterval(timer); ready() } }, 10)
+    } else if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
   } else if (frame.method === 'cursor/list_available_models') {
     send({ id: frame.id, result: { models: script.signedOutModels ? [] : CATALOG } })
   } else if (frame.method === 'session/new') {
-    const sessionId = randomUUID()
+    // `longSessionId` names a session longer than Node's record keeps, which is never saved to a file.
+    const sessionId = script.longSessionId ? randomUUID().repeat(8) : randomUUID()
     sessions.set(sessionId, { cwd: p.cwd, model: 'default', effort: undefined, mode: 'agent', history: [], mcpServers: (p.mcpServers ?? []).map(server => server.name) })
-    save(sessionId); resident.add(sessionId); keepServers(sessionId, p.mcpServers)
+    if (!script.longSessionId) save(sessionId)
+    resident.add(sessionId); keepServers(sessionId, p.mcpServers)
     record({ method: 'fixture/session-resident', params: { sessionId, resident: true } })
     send({ id: frame.id, result: { sessionId, ...answer(sessions.get(sessionId)) } })
     commands(sessionId)
@@ -189,13 +201,14 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (script.rejectSettings) { send({ id: frame.id, error: { code: -32602, message: 'Rejected' } }); return }
     if (p.configId === 'model') {
       if (!modelOf(p.value)) { send({ id: frame.id, error: { code: -32602, message: 'Unknown model' } }); return }
-      session.model = p.value; session.effort = undefined
+      if (!script.ignoreModel) { session.model = p.value; session.effort = undefined }
     } else if (p.configId === 'mode') {
       session.mode = p.value
       send({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: p.value } } })
     } else {
       const option = effortOf(modelOf(session.model))
       if (!option || option.id !== p.configId || !option.options.some(entry => entry.value === p.value)) { send({ id: frame.id, error: { code: -32602, message: 'Unknown option' } }); return }
+      if (script.ignoreEffort) { send({ id: frame.id, result: {} }); return }
       session.effort = p.value
     }
     save(p.sessionId)
@@ -280,7 +293,7 @@ function run(command) {
   // An image Cursor made: told once while it works, with no file, and again with the file it saved (ADR-0170).
   if (command.type === 'image') ask('ack', 'cursor/generate_image', { toolCallId: command.toolCallId ?? 'call_image', description: command.text, ...(command.filePath ? { filePath: command.filePath } : {}) })
   if (command.type === 'background-task') {
-    const toolCallId = `call_${randomUUID()}\nfc_fixture`, child = randomUUID(), meta = { cursor: { toolCallId, agentId: child } }
+    const toolCallId = `call_${randomUUID()}\nfc_fixture`, child = command.child ?? randomUUID(), meta = { cursor: { toolCallId, agentId: child } }
     const task = { toolCallId, description: command.text, prompt: `${command.text}\nWrite the drawing to the folder.`, subagentType: 'generalPurpose' }
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'Task', kind: 'other', status: 'pending', rawInput: { ...task, runInBackground: true } }, false)
     if (takesSubagents) update(sessionId, { sessionUpdate: 'subagent_spawned', subagentSessionId: child, name: 'generalPurpose', task: task.prompt, capabilities: {}, _meta: meta }, false)

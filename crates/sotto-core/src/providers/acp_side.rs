@@ -159,42 +159,165 @@ pub(crate) fn is_antigravity_gemini_model(model_id: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gemini-"))
 }
 
-/// Node's `writeCursorSideConfig` (`src/main/agents/cursorRpc.ts`): writes `cli-config.json` in `config_directory`
-/// denying every tool (`CURSOR_SIDE_DENY`) in allowlist mode, preserving other keys in an existing file.
+/// Node's `writeCursorConfig` (`src/main/agents/cursorRpc.ts`): Sotto's rules in the Cursor folder a thread's process and
+/// the catalog's start on, written before each starts. Sotto's own tool servers allowed by name and nothing denied, in
+/// Cursor's allowlist mode (ADR-0128); a thread's mode is its process's flags, not this file.
+pub(crate) fn write_cursor_config(config_directory: &Path, servers: &[String]) -> std::io::Result<()> {
+    let mut names: Vec<&String> = servers.iter().collect();
+    names.sort();
+    names.dedup();
+    write_cursor_rules(config_directory, names.into_iter().map(|name| format!("Mcp({name}:*)")).collect(), Vec::new())
+}
+
+/// Node's `writeCursorSideConfig`: the side-call folder's rules, nothing allowed and every tool denied (`CURSOR_SIDE_DENY`).
 pub(crate) fn write_cursor_side_config(config_directory: &Path) -> std::io::Result<()> {
+    write_cursor_rules(config_directory, Vec::new(), CURSOR_SIDE_DENY.iter().map(ToString::to_string).collect())
+}
+
+/// Node's `writeCursorRules`: `cli-config.json` in `config_directory` with `permissions` exactly `allow` and `deny`, Cursor's
+/// allowlist mode and no vim keys, and every other key Cursor keeps there as it was, in its place. Written the way Node
+/// writes it, key for key and in its order, so a Node host after this one finds it unchanged; left alone when it already
+/// says that. A file that does not read as an object is written afresh, as Node writes it.
+fn write_cursor_rules(config_directory: &Path, allow: Vec<String>, deny: Vec<String>) -> std::io::Result<()> {
     std::fs::create_dir_all(config_directory)?;
     let path = config_directory.join("cli-config.json");
     let current = std::fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.as_object().cloned())
+        .and_then(|raw| serde_json::from_str::<OrderedJson>(&raw).ok())
+        .and_then(OrderedJson::into_object)
         .unwrap_or_default();
-    let mut editor = current
-        .get("editor")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    editor.insert("vimMode".into(), Value::Bool(false));
-
+    // `{ ...current, version: 1, editor: { ...editor, vimMode: false }, permissions, approvalMode: 'allowlist' }`
+    let mut editor = current.iter().find(|(key, _)| key == "editor").and_then(|(_, value)| value.clone().into_object()).unwrap_or_default();
+    set_key(&mut editor, "vimMode", OrderedJson::Plain(Value::Bool(false)));
+    let strings = |list: Vec<String>| OrderedJson::Array(list.into_iter().map(|item| OrderedJson::Plain(Value::String(item))).collect());
     let mut next = current.clone();
-    next.insert("version".into(), json!(1));
-    next.insert("editor".into(), Value::Object(editor));
-    next.insert(
-        "permissions".into(),
-        json!({ "allow": [], "deny": CURSOR_SIDE_DENY }),
-    );
-    next.insert("approvalMode".into(), Value::String("allowlist".into()));
-
-    let current_text = serde_json::to_string_pretty(&Value::Object(current)).unwrap_or_default() + "\n";
-    let next_text = serde_json::to_string_pretty(&Value::Object(next)).unwrap_or_default() + "\n";
-    if current_text == next_text && path.exists() {
+    set_key(&mut next, "version", OrderedJson::Plain(json!(1)));
+    set_key(&mut next, "editor", OrderedJson::Object(editor));
+    set_key(&mut next, "permissions", OrderedJson::Object(vec![("allow".into(), strings(allow)), ("deny".into(), strings(deny))]));
+    set_key(&mut next, "approvalMode", OrderedJson::Plain(Value::String("allowlist".into())));
+    let text = OrderedJson::Object(next).stringify() + "\n";
+    if OrderedJson::Object(current).stringify() + "\n" == text {
         return Ok(());
     }
-    if crate::workspace::write_atomic(&path, next_text.as_bytes()).is_err() {
-        // Windows can refuse rename over a file held by a starting Cursor process; write in place as Node does.
-        std::fs::write(&path, next_text.as_bytes())?;
+    // Written beside and moved into place, so a Cursor process starting meanwhile never reads half a file. Only a move
+    // Windows refuses, while a starting Cursor holds the file, is written in place, as Node's is; a write that could not be
+    // staged writes nothing over the rules there.
+    crate::workspace::write_atomic_or_in_place(&path, text.as_bytes())
+}
+
+/// A JSON value whose objects keep their keys in the order the text gave them, as JavaScript's do; `serde_json::Value`
+/// here sorts them. Read and written only for Cursor's rules file, so Sotto's write of it reads as Node's does.
+#[derive(Debug, Clone, PartialEq)]
+enum OrderedJson {
+    Plain(Value),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+}
+
+impl OrderedJson {
+    fn into_object(self) -> Option<Vec<(String, OrderedJson)>> {
+        match self {
+            OrderedJson::Object(entries) => Some(entries),
+            _ => None,
+        }
     }
-    Ok(())
+
+    /// `JSON.stringify(value, null, 2)`.
+    fn stringify(&self) -> String {
+        let mut out = String::new();
+        self.write(0, &mut out);
+        out
+    }
+
+    fn write(&self, depth: usize, out: &mut String) {
+        let indent = |depth: usize, out: &mut String| out.extend(std::iter::repeat_n("  ", depth));
+        match self {
+            OrderedJson::Plain(value) => out.push_str(&serde_json::to_string(value).unwrap_or_default()),
+            OrderedJson::Array(items) if items.is_empty() => out.push_str("[]"),
+            OrderedJson::Object(entries) if entries.is_empty() => out.push_str("{}"),
+            OrderedJson::Array(items) => {
+                out.push_str("[\n");
+                for (index, item) in items.iter().enumerate() {
+                    indent(depth + 1, out);
+                    item.write(depth + 1, out);
+                    out.push_str(if index + 1 < items.len() { ",\n" } else { "\n" });
+                }
+                indent(depth, out);
+                out.push(']');
+            }
+            OrderedJson::Object(entries) => {
+                out.push_str("{\n");
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    indent(depth + 1, out);
+                    out.push_str(&serde_json::to_string(key).unwrap_or_default());
+                    out.push_str(": ");
+                    value.write(depth + 1, out);
+                    out.push_str(if index + 1 < entries.len() { ",\n" } else { "\n" });
+                }
+                indent(depth, out);
+                out.push('}');
+            }
+        }
+    }
+}
+
+/// Sets `key` where it is, or after the rest where it is new, as a JavaScript object spread does.
+fn set_key(entries: &mut Vec<(String, OrderedJson)>, key: &str, value: OrderedJson) {
+    match entries.iter_mut().find(|(own, _)| own == key) {
+        Some((_, slot)) => *slot = value,
+        None => entries.push((key.to_string(), value)),
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for OrderedJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = OrderedJson;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("JSON")
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(Value::Bool(value)))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(json!(value)))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(json!(value)))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<OrderedJson, E> {
+                // JavaScript writes a whole number without its point.
+                const EXACT: f64 = 9_007_199_254_740_992.0;
+                Ok(OrderedJson::Plain(if value.fract() == 0.0 && value.abs() < EXACT { json!(value as i64) } else { json!(value) }))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(Value::String(value.to_string())))
+            }
+            fn visit_unit<E>(self) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(Value::Null))
+            }
+            fn visit_none<E>(self) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Plain(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<OrderedJson, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<OrderedJson, A::Error> {
+                // A key given twice keeps its first place and its last value, as `JSON.parse` keeps it.
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
+                    set_key(&mut entries, &key, value);
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
 }
 
 /// Parses an ACP `configOptions` array for the `thought_level` option whose values include at least one recognized
@@ -766,6 +889,54 @@ mod tests {
         assert_eq!(written["editor"]["vimMode"], json!(false));
         assert_eq!(written["permissions"]["allow"], json!([]));
         assert_eq!(written["permissions"]["deny"], json!(CURSOR_SIDE_DENY));
+    }
+
+    /// Node's own text for Sotto's rules, byte for byte: afresh, and over a file a past Cursor process left, whose stale
+    /// rule and mode go and whose own keys stay where they were, with a number written as JavaScript writes it.
+    #[test]
+    fn writes_cursor_rules_as_node_writes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli-config.json");
+        write_cursor_config(dir.path(), &["sotto_watcher".into(), "sotto_browser".into(), "sotto_watcher".into()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"version\": 1,\n  \"editor\": {\n    \"vimMode\": false\n  },\n  \"permissions\": {\n    \"allow\": [\n      \"Mcp(sotto_browser:*)\",\n      \"Mcp(sotto_watcher:*)\"\n    ],\n    \"deny\": []\n  },\n  \"approvalMode\": \"allowlist\"\n}\n"
+        );
+        std::fs::write(&path, r#"{"version":1,"permissions":{"allow":["Shell(*)"],"deny":[]},"approvalMode":"unrestricted","model":{"modelId":"x","maxMode":false},"zoom":1.0,"editor":{"vimMode":true,"theme":"dark"}}"#).unwrap();
+        write_cursor_config(dir.path(), &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"version\": 1,\n  \"permissions\": {\n    \"allow\": [],\n    \"deny\": []\n  },\n  \"approvalMode\": \"allowlist\",\n  \"model\": {\n    \"modelId\": \"x\",\n    \"maxMode\": false\n  },\n  \"zoom\": 1,\n  \"editor\": {\n    \"vimMode\": false,\n    \"theme\": \"dark\"\n  }\n}\n"
+        );
+        // A file already as Node would write it is left alone, not moved into place again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let before = std::fs::metadata(&path).unwrap().ino();
+            write_cursor_config(dir.path(), &[]).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), before);
+        }
+    }
+
+    /// Rules that could not be staged beside the file, as on a full disk, write nothing over it, as Node's: only a move
+    /// Windows refuses is written in place.
+    #[cfg(unix)]
+    #[test]
+    fn rules_that_cannot_be_staged_leave_the_file_there_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli-config.json");
+        let stale = r#"{"approvalMode":"unrestricted"}"#;
+        std::fs::write(&path, stale).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A user who may write in a folder that says no, such as root, can't show this.
+        let writes_anyway = std::fs::write(dir.path().join("probe"), "").is_ok();
+        let written = (!writes_anyway).then(|| write_cursor_config(dir.path(), &[]));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(written) = written {
+            assert!(written.is_err(), "rules that could not be staged were reported written");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
+        }
     }
 
     #[test]
