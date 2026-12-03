@@ -1,5 +1,7 @@
 # The desktop lets paired phones reach its threads
 
+December 2, 2026 amendment: [ADR-0224](0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md) answers option 3's rejected relay with **Sotto Connect**, an Owl feature, whose relay passes along only records sealed between the phone and the computer, with no account. The tailnet stays the first way in.
+
 October 30, 2026 amendment: [pairing a phone lets it answer](#october-30-amendment-pairing-a-phone-lets-it-answer). The **Can answer** switch described below is gone; Remove is the only way to take a phone's answers away.
 
 October 9, 2026 amendment: [ADR-0068](0068-remove-voice-control-and-thread-management.md) records the removal. The assignment-context and coordinator-reasoning disclosure below is historical. Saved reasoning choices and credentials remain for native default resolution, but manual threads do not send context to a separate reasoning host. Phone access, pairing and Can answer policy remain unchanged.

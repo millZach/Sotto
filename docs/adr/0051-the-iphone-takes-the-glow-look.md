@@ -1,5 +1,7 @@
 # The iPhone takes the Glow look
 
+Amended December 2, 2026 by [ADR-0224](0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md): with **Sotto Connect** on for a computer and **Also when Sotto is closed** on, that computer's alerts also reach the iPhone while the app is closed, as **pushed alerts** sealed to the phone, through Apple's push service. Until then, and for everyone else, alerts arrive only while Sotto is open.
+
 Accepted October 4, 2026. Zach found the iPhone app's type and spacing uneven, its surfaces flat and colourless, and its movement abrupt, and asked for a redesign in Sotto's own character. From five whole-app studies (Layers, Glow, Editorial, Soft and Timeline) he chose **Glow**, asked for its Threads page to scroll as one sheet the way Soft does, and chose version B of three thread pages. He kept the question sheet and New thread as Glow drew them and approved the refined study as the app's new look. The studies are on `prototype/iphone-glow-redesign` under `docs/prototypes/iphone-redesign/`; `glow-refined.html` is the approved one.
 
 Amended October 26, 2026 by [ADR-0150](0150-glass-is-a-see-through-theme-held-in-owl.md): the desktop's seventh built-in, Glass, is see-through and held in Owl, so the iPhone does not offer it; its palettes stay generated from the six in `BUILT_IN_THEMES`. Amended again October 28 by ADR-0150's October 28 amendment: the iPhone offers Glass, drawn with the system's Liquid Glass, and under Glass its tabs float on a capsule of it.
