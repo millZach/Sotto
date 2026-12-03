@@ -384,7 +384,8 @@ restart where a narrower mode has to reach its role files (`releaseNarrowedRoles
 - **A loaded session is not resumed again**, as Node's `live` has it. Codex takes no settings from that resume, and it fails
   for a session with no saved rollout.
 - **Starts and forks** are checked as Node checks them: the mode, the model and any chosen effort. Node does not check the
-  policy a plain resume answers with; this host does.
+  policy a plain resume answers with; this host does. A fork that comes back in other settings, or is not answered, is told as
+  a copy Codex may have kept; only one Codex refused is told as nothing made.
 - **A change Node left unconfirmed** holds the thread as Node's `settingsHold` does, until its settings are chosen again.
 - **A session whose first message Codex refused** has no rollout to load again, so its record goes and the next send starts
   another.

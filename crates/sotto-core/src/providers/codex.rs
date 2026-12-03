@@ -2207,46 +2207,35 @@ impl ProviderAdapter for CodexAdapter {
             params.insert("ephemeral".into(), json!(false));
             params.insert("excludeTurns".into(), json!(true));
 
-            let response = match proc.call("thread/fork", Value::Object(params), self.config.request_timeout_ms).await {
-                Ok(v) => v,
-                Err(err) if err.starts_with("timeout:") => {
-                    if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                        old.shutdown().await;
-                    }
+            let answer = proc.call("thread/fork", Value::Object(params), self.config.request_timeout_ms).await;
+            let confirmed = answer.as_ref().ok().and_then(|reply| confirmed_thread(reply, &mode, &raw_model, req.reasoning_effort.as_deref()));
+            let Some(native_id) = confirmed else {
+                // Only a Codex still there to refuse it says it made no copy. The coordinator says it may have kept any other.
+                let refusal = answer.err().filter(|err| !err.starts_with("timeout:") && proc.is_alive());
+                self.stop_thread_process(&req.thread_id).await;
+                let Some(refusal) = refusal else {
                     return Ok(ThreadForkResult {
                         accepted: false,
                         history_messages: Vec::new(),
                         history_error: None,
                     });
+                };
+                let lower = refusal.to_lowercase();
+                if lower.contains("archived") {
+                    return Err(crate::thread_starts::AGENT_FORK_ARCHIVED.into());
                 }
-                Err(err) => {
-                    if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                        old.shutdown().await;
-                    }
-                    let lower = err.to_lowercase();
-                    if lower.contains("archived") {
-                        return Err(crate::thread_starts::AGENT_FORK_ARCHIVED.into());
-                    }
-                    if lower.contains("lineage") || lower.contains("forked from") {
-                        return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
-                    }
-                    if req.agent_id.is_some()
-                        && (lower.contains("no rollout found for thread id")
-                            || lower.contains("not found")
-                            || lower.contains("missing"))
-                    {
-                        return Err(crate::thread_starts::AGENT_FORK_GONE.into());
-                    }
-                    if lower.contains("turn") && (lower.contains("not found") || lower.contains("unknown")) {
-                        return Err("Codex doesn’t have that turn in this thread any more, so nothing was made. Refresh the thread and try again.".into());
-                    }
-                    return Err("Codex could not copy this conversation, so nothing was made. Try again.".into());
+                if lower.contains("lineage") || lower.contains("forked from") {
+                    return Err(crate::thread_starts::FORK_SOURCE_MISSING.into());
                 }
-            };
-
-            let Some(native_id) = confirmed_thread(&response, &mode, &raw_model, req.reasoning_effort.as_deref()) else {
-                if let Some(old) = self.thread_procs.lock().await.remove(&req.thread_id) {
-                    old.shutdown().await;
+                if req.agent_id.is_some()
+                    && (lower.contains("no rollout found for thread id")
+                        || lower.contains("not found")
+                        || lower.contains("missing"))
+                {
+                    return Err(crate::thread_starts::AGENT_FORK_GONE.into());
+                }
+                if lower.contains("turn") && (lower.contains("not found") || lower.contains("unknown")) {
+                    return Err("Codex doesn’t have that turn in this thread any more, so nothing was made. Refresh the thread and try again.".into());
                 }
                 return Err("Codex could not copy this conversation, so nothing was made. Try again.".into());
             };
@@ -3676,7 +3665,8 @@ mod tests {
         fake.adapter.disconnect().await.unwrap();
     }
 
-    /// A fork whose reply does not confirm its mode makes no thread, and one that does has its session loaded for its first send.
+    /// A fork Codex does not confirm makes no thread, and is told as a copy Codex may have kept, except where Codex refused to
+    /// make one. One it confirms has its session loaded for its first send.
     #[tokio::test]
     async fn a_fork_codex_does_not_confirm_makes_no_thread() {
         let mut fake = OnFake::new(json!({ "reply": "Done" })).await;
@@ -3697,11 +3687,35 @@ mod tests {
                 message_id: None,
             })
         };
-        for reply in other_settings() {
-            fake.script(json!({ "threadForkSettings": reply }));
-            assert_eq!(fork().await.unwrap_err(), "Codex could not copy this conversation, so nothing was made. Try again.", "{reply}");
-            assert!(fake.record().is_none() && !fake.has_app_server().await, "{reply}");
+        let unconfirmed = other_settings().into_iter().map(|reply| (json!({ "threadForkSettings": reply }), None));
+        let refusal = (json!({ "reject": "thread/fork" }), Some("Codex could not copy this conversation, so nothing was made. Try again."));
+        for (script, refused) in unconfirmed.chain([refusal]) {
+            fake.script(script.clone());
+            // The end of this turn is told as the fork's app-server is let go, which keeps no other thread from its own.
+            fake.adapter.shared.active_turns.lock().unwrap().insert("t".into(), "turn".into());
+            let (answer, free) = tokio::join!(fork(), async {
+                while !matches!(fake.events.recv().await.unwrap(), ProviderEvent::TurnCompleted { .. }) {}
+                fake.adapter.thread_procs.try_lock().is_ok()
+            });
+            assert!(free, "{script}");
+            match refused {
+                Some(words) => assert_eq!(answer.unwrap_err(), words),
+                None => assert!(matches!(answer.unwrap(), ThreadForkResult { accepted: false, history_error: None, .. }), "{script}"),
+            }
+            assert!(fake.record().is_none() && !fake.has_app_server().await, "{script}");
         }
+        // Codex gone before it answers may have made the copy too.
+        fake.script(json!({ "hangOn": "thread/fork" }));
+        let (answer, ()) = tokio::join!(fork(), async {
+            loop {
+                let asked = fake.adapter.thread_procs.try_lock().ok().and_then(|procs| procs.get("t").cloned()).filter(|proc| !proc.pending_outbound.lock().unwrap().is_empty());
+                if let Some(proc) = asked {
+                    break proc.child.lock().unwrap().as_mut().unwrap().start_kill().unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        assert!(!answer.unwrap().accepted && fake.record().is_none());
         fake.script(json!({}));
         assert!(fork().await.unwrap().accepted);
         fake.send("approval-required").await.unwrap();
