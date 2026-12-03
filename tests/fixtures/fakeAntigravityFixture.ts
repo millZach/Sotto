@@ -29,7 +29,7 @@ export async function antigravityFixture(root?: string, requestTimeoutMs?: numbe
   root ??= await mkdtemp(join(tmpdir(), 'sotto-antigravity-thread-'))
   const folder = root
   let promptLost = false, spawning = false
-  const adapterOptions: AntigravityAcpOptions = { executable: process.execPath, executableArgs: [resolve('tests/fixtures/fakeAntigravityAgent.mjs'), folder], ...session, ...options }
+  const adapterOptions: AntigravityAcpOptions = { executable: process.execPath, executableArgs: [resolve('tests/fixtures/fakeAntigravityAgent.mjs'), folder], childProcesses: async () => [], ...session, ...options }
   const deadline = options.requestTimeoutMs ?? requestTimeoutMs
   Object.defineProperty(adapterOptions, 'requestTimeoutMs', { enumerable: true, get: () => {
     if (spawning || !promptLost) return deadline
