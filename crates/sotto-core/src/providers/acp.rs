@@ -59,6 +59,17 @@ impl AcpFlavor {
         provider_label(self.id())
     }
 
+    /// What a send or a settings change says while this provider's saved threads can't be read (`store_readable`).
+    pub(crate) fn store_unreadable(self) -> &'static str {
+        match self {
+            Self::Cursor => cursor::STORE_UNREADABLE,
+            Self::Devin => devin::STORE_UNREADABLE,
+            Self::Grok => "Sotto could not read its saved Grok Build threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+            Self::Antigravity => "Sotto could not read its saved Antigravity threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+            Self::Hermes => "Sotto could not read its saved Hermes threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+        }
+    }
+
     pub fn threads_file(self) -> &'static str {
         match self {
             Self::Grok => "grok-threads.json",
@@ -492,6 +503,8 @@ impl AcpProcess {
         let reader_closed = Arc::clone(&closed);
         let replaying = Arc::new(AtomicBool::new(false));
         let reader_replaying = Arc::clone(&replaying);
+        // Which process said what, for what only that process may say again: the subagents it reported.
+        let process = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -533,7 +546,7 @@ impl AcpProcess {
                     let raw_id = val["id"].clone();
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     let http = reader_http.load(Ordering::SeqCst);
-                    reader_shared.handle_server_request(raw_id, method, params, reader_stdin.clone(), http);
+                    reader_shared.handle_server_request(process, raw_id, method, params, reader_stdin.clone(), http);
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
@@ -572,10 +585,12 @@ impl AcpProcess {
                     {
                         continue;
                     }
-                    reader_shared.handle_notification(method, params);
+                    reader_shared.handle_notification(process, method, params);
                 }
             }
             reader_closed.store(true, Ordering::SeqCst);
+            // An ended process's subagents ended with it.
+            reader_shared.subagents.lock().unwrap().retain(|(owner, _), _| *owner != process);
             // Marked stopped before what waits is answered, so a prompt queued before the mark is answered here and none
             // is queued after it.
             if let Some(state) = reader_devin.as_deref() {
@@ -904,20 +919,29 @@ struct AcpSharedState {
     /// (none for `None`), which the next save that writes puts back, so a whole-file save never drops a Node record this
     /// host could read only as the refused send left it.
     put_backs: Mutex<HashMap<String, Option<Value>>>,
-    /// The provider's saved threads could not be read when this host started, so `records` may lack threads that are
-    /// on disk. Nothing is saved over them meanwhile; Devin and Cursor read the file again before a send or a change.
+    /// The provider's saved threads, or the thread bindings beside them, could not be read, so `records` holds nothing.
+    /// Every send and settings change is refused until they read again (`store_readable`); nothing is saved meanwhile.
     store_unreadable: AtomicBool,
-    /// Each running Cursor subagent's own session and the thread whose session started it, as Cursor announces them to a
-    /// client that takes `subagents` (Node's `CursorSubagents`): what one asks on its own session is that thread's to answer.
-    subagents: Mutex<HashMap<String, String>>,
+    /// Each running Cursor subagent's own session, under the process that reported it, and the thread whose session
+    /// started it, as Cursor announces them to a client that takes `subagents` (Node's `CursorSubagents`, one per
+    /// process): what one asks on its own session, on that process, is that thread's to answer. Another process reporting
+    /// the same session ID is another subagent.
+    subagents: Mutex<HashMap<(u64, String), String>>,
 }
 
-/// More running Cursor subagents than this are not tracked, and what they ask is not shown, as Node's `MAX_TRACKED`.
+/// More running Cursor subagents on one process than this are not tracked, and what they ask is not shown, as Node's
+/// `MAX_TRACKED`.
 const MAX_SUBAGENTS: usize = 256;
+
+/// Each started process's own number, which `subagents` keys what it reported by.
+static NEXT_PROCESS: AtomicU64 = AtomicU64::new(1);
 
 impl AcpSharedState {
     fn new(flavor: AcpFlavor, data_directory: PathBuf) -> Self {
-        let (records, readable) = load_acp_records(&data_directory, flavor);
+        let (records, readable) = match read_acp_records(&data_directory, flavor) {
+            Ok(records) => (records, true),
+            Err(_) => (HashMap::new(), false),
+        };
         let mut native_to_sotto = HashMap::new();
         for (sotto_id, rec) in &records {
             native_to_sotto.insert(rec.session_id.clone(), sotto_id.clone());
@@ -955,7 +979,7 @@ impl AcpSharedState {
 
     /// A Cursor subagent started or ended on a session this host knows, the thread's own or a running subagent's: one
     /// started is tracked under that thread until its own ending. Says whether `update` was one of these.
-    fn subagent_changed(&self, native_sid: &str, update: &Value) -> bool {
+    fn subagent_changed(&self, process: u64, native_sid: &str, update: &Value) -> bool {
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
         if self.flavor != AcpFlavor::Cursor || !matches!(kind, Some("subagent_spawned" | "subagent_state_update")) {
             return false;
@@ -963,38 +987,41 @@ impl AcpSharedState {
         let Some(child) = update.get("subagentSessionId").and_then(Value::as_str).filter(|child| !child.is_empty() && child.len() <= 512) else {
             return true;
         };
-        let owner = self.resolve_sotto_thread(native_sid).or_else(|| self.subagents.lock().unwrap().get(native_sid).cloned());
+        let owner = self.resolve_sotto_thread(native_sid).or_else(|| self.subagent_owner(process, native_sid));
         let mut subagents = self.subagents.lock().unwrap();
+        let key = (process, child.to_string());
         if kind == Some("subagent_spawned") {
-            if let Some(owner) = owner.filter(|_| subagents.len() < MAX_SUBAGENTS) {
-                subagents.entry(child.to_string()).or_insert(owner);
+            let tracked = subagents.keys().filter(|(reported_by, _)| *reported_by == process).count();
+            if let Some(owner) = owner.filter(|_| tracked < MAX_SUBAGENTS) {
+                subagents.entry(key).or_insert(owner);
             }
         } else if matches!(update.get("state").and_then(Value::as_str), Some("completed" | "failed" | "cancelled" | "disconnected")) {
-            subagents.remove(child);
+            subagents.remove(&key);
         }
         true
     }
 
+    /// The thread whose session started the running subagent `process` reported under `native_sid`.
+    fn subagent_owner(&self, process: u64, native_sid: &str) -> Option<String> {
+        self.subagents.lock().unwrap().get(&(process, native_sid.to_string())).cloned()
+    }
 
-    /// Whether this host holds every thread the provider's saved threads file has. One that could not be read at start is
-    /// read again here, and the threads it holds join the ones in memory, which win; while it still can't be read, a
-    /// change or a send for any thread could report success for a thread this host never loaded, so none is made.
+
+    /// Whether this host holds every thread the provider's saved threads file has. A store that could not be read is
+    /// read again here, with its bindings, in one step; once both read, what they hold replaces the threads in memory,
+    /// which are none, as nothing could send or change a thread meanwhile. While either still can't be read, a change or a
+    /// send for any thread could report success for a thread this host never loaded, so none is made.
     fn store_readable(&self) -> bool {
         if !self.store_unreadable.load(Ordering::SeqCst) {
             return true;
         }
-        let (loaded, readable) = load_acp_records(&self.data_directory, self.flavor);
-        if !readable {
+        let Ok(loaded) = read_acp_records(&self.data_directory, self.flavor) else {
             return false;
-        }
+        };
         let mut records = self.records.lock().unwrap();
-        let mut native_to_sotto = self.native_to_sotto.lock().unwrap();
-        for (thread, record) in loaded {
-            if let std::collections::hash_map::Entry::Vacant(slot) = records.entry(thread.clone()) {
-                native_to_sotto.entry(record.session_id.clone()).or_insert(thread);
-                slot.insert(record);
-            }
-        }
+        *self.native_to_sotto.lock().unwrap() = loaded.iter().map(|(thread, record)| (record.session_id.clone(), thread.clone())).collect();
+        *records = loaded;
+        // Cleared under the records lock, so no send reads the threads before they are in place.
         self.store_unreadable.store(false, Ordering::SeqCst);
         true
     }
@@ -1154,7 +1181,7 @@ impl AcpSharedState {
         }
     }
 
-    fn handle_notification(&self, method: &str, params: Value) {
+    fn handle_notification(&self, process: u64, method: &str, params: Value) {
         if method != "session/update" && method != "_x.ai/session/update" {
             return;
         }
@@ -1162,7 +1189,7 @@ impl AcpSharedState {
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if params.get("update").is_some_and(|update| self.subagent_changed(native_sid, update)) {
+        if params.get("update").is_some_and(|update| self.subagent_changed(process, native_sid, update)) {
             return;
         }
         let Some(sotto_tid) = self.resolve_sotto_thread(native_sid) else {
@@ -1274,6 +1301,7 @@ impl AcpSharedState {
 
     fn handle_server_request(
         &self,
+        process: u64,
         raw_id: Value,
         method: &str,
         params: Value,
@@ -1298,7 +1326,9 @@ impl AcpSharedState {
             .and_then(Value::as_str)
             .unwrap_or("");
         // A running Cursor subagent asks on its own session, and the thread whose session started it answers.
-        let Some(sotto_tid) = self.resolve_sotto_thread(native_sid).or_else(|| self.subagents.lock().unwrap().get(native_sid).cloned()) else {
+        let own_session = self.resolve_sotto_thread(native_sid);
+        let subagent = own_session.is_none();
+        let Some(sotto_tid) = own_session.or_else(|| self.subagent_owner(process, native_sid)) else {
             return;
         };
 
@@ -1315,11 +1345,10 @@ impl AcpSharedState {
             }
         }
 
-        let req_id = format!(
-            "{}-request-{}",
-            self.flavor.id(),
-            acp_digest(&format!("{native_sid}:{raw_id}:{method}"))
-        );
+        // A subagent's session ID is only its own process's, and so is the request's, so another process's subagent asking
+        // under the same two is told apart by its process.
+        let asked = if subagent { format!("{process}:{native_sid}:{raw_id}:{method}") } else { format!("{native_sid}:{raw_id}:{method}") };
+        let req_id = format!("{}-request-{}", self.flavor.id(), acp_digest(&asked));
         let card = build_acp_request_card(self.flavor, &req_id, method, &params);
         self.pending_requests.lock().unwrap().insert(
             req_id,
@@ -2333,6 +2362,10 @@ impl AcpAdapter {
         }
         let generation = self.generation.load(Ordering::SeqCst);
         let saved = self.shared.records.lock().unwrap().get(&req.thread_id).map(CursorSettings::of);
+        // Node's record keeps no longer an ID, so one saved longer is never loaded, as `session/new` never keeps one.
+        if saved.as_ref().is_some_and(|saved| saved.session_id.encode_utf16().count() > cursor::MAX_SESSION_ID) {
+            return Err(cursor::SAVED_SESSION_UNKEPT.into());
+        }
         // The mode the thread shows, or Ask for approval for one Cursor has not. Where the record kept another, as a change
         // whose host save failed leaves the two, the one that lets Cursor do less runs.
         let shown = cursor::Mode::of(req.runtime_mode.as_deref());
@@ -2793,6 +2826,10 @@ impl ProviderAdapter for AcpAdapter {
             }
             let started = Instant::now();
             let flavor = self.config.flavor;
+            // A thread this host could not read has a session it would not know of, and would start another.
+            if !self.shared.store_readable() {
+                return Err(flavor.store_unreadable().into());
+            }
             let cwd_path = PathBuf::from(&req.cwd);
             let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
 
@@ -3053,6 +3090,9 @@ impl ProviderAdapter for AcpAdapter {
             if self.config.flavor == AcpFlavor::Cursor {
                 return self.configure_cursor(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(cursor::plain);
             }
+            if !self.shared.store_readable() {
+                return Err(self.config.flavor.store_unreadable().into());
+            }
             self.configure_settings(thread_id, model_id, reasoning_effort).await
         })
     }
@@ -3208,17 +3248,11 @@ fn acp_activity_id(provider: &str, native_sid: &str, key: &str) -> String {
     format!("{provider}-activity-{}", acp_digest(&format!("{provider}:{native_sid}:{key}")))
 }
 
-/// The provider's saved threads, and whether they could be read: false where the file or the thread bindings beside it
-/// exist but could not be read, which leaves the threads empty rather than what the file holds. A file that reads but is
-/// not a store is set aside as a corrupt copy and starts empty, as Node starts it.
-fn load_acp_records(data_directory: &Path, flavor: AcpFlavor) -> (HashMap<String, AcpThreadRecord>, bool) {
-    let path = data_directory.join(flavor.threads_file());
-    let file_read = match fs::read_to_string(&path) {
-        Ok(_) => true,
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-    };
-    let readable = file_read && crate::providers::StoreKeys::read(&path).is_ok();
-    (crate::providers::load_thread_records(&path, |value| AcpThreadRecord::parse(flavor, value)), readable)
+/// The provider's saved threads, read with the thread bindings beside them in one step: all of them, or an error where
+/// either file is there but could not be read, and then none. A file that reads but is not a store is set aside as a
+/// corrupt copy and starts empty, as Node starts it.
+fn read_acp_records(data_directory: &Path, flavor: AcpFlavor) -> std::io::Result<HashMap<String, AcpThreadRecord>> {
+    crate::providers::read_thread_records(&data_directory.join(flavor.threads_file()), |value| AcpThreadRecord::parse(flavor, value))
 }
 
 fn extract_grok_models(init: &Value) -> Vec<AgentModel> {
@@ -3916,6 +3950,7 @@ mod tests {
             .unwrap()
             .insert("native-1".into(), "t1".into());
         adapter.shared.handle_notification(
+            0,
             "session/update",
             json!({
                 "sessionId": "native-1",
@@ -3964,6 +3999,30 @@ mod tests {
         let next = adapter.ensure_thread_process("t", &data).await.unwrap();
         assert!(!Arc::ptr_eq(&ended, &next), "the thread kept its ended process");
         next.shutdown().await;
+    }
+
+    /// Grok Build, Antigravity and Hermes refuse a send or a change while their saved threads can't be read, as Cursor and
+    /// Devin do, rather than making a session no save could keep, and read them again on the next try.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_refuses_until_it_reads_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let store = data.join(AcpFlavor::Grok.threads_file());
+        fs::create_dir_all(&store).unwrap();
+        let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+        let words = AcpFlavor::Grok.store_unreadable();
+        let refused = adapter.send_message(send("t", "m-1", dir.path())).await;
+        assert!(matches!(&refused, Err(said) if said == words), "the send was not refused");
+        let refused = adapter.configure_thread("t".into(), None, None, None, Some("high".into())).await;
+        assert!(matches!(&refused, Err(said) if said == words), "the change was not refused");
+        assert!(session_servers(&data).is_empty(), "a session was made");
+
+        fs::remove_dir(&store).unwrap();
+        assert!(adapter.send_message(send("t", "m-2", dir.path())).await.is_ok(), "the send after the store read again failed");
+        let session = adapter.shared.records.lock().unwrap()["t"].session_id.clone();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&store).unwrap_or_default()).unwrap_or(Value::Null);
+        assert!(saved["t"][AcpFlavor::Grok.session_id_field()] == session.as_str(), "the session the send made was not saved");
+        let _ = adapter.disconnect().await;
     }
 }
 

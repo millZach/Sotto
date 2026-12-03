@@ -93,6 +93,8 @@ pub(crate) const MODEL_UNAVAILABLE: &str = "That model or account is unavailable
 pub(crate) const EFFORT_UNOFFERED: &str = "That reasoning level is not supported by this model.";
 pub(crate) const EFFORT_UNCONFIRMED: &str = "Cursor did not confirm this thread\u{2019}s effort. Your thread and draft are kept. Choose the effort again, then send.";
 pub(crate) const SETTINGS_WAIT: &str = "Cursor is working on this thread. Its settings are unchanged. Change them once the thread is idle.";
+/// A saved session whose ID is longer than `MAX_SESSION_ID`, which Node's schema can't read, is never opened.
+pub(crate) const SAVED_SESSION_UNKEPT: &str = "Sotto can\u{2019}t open this thread\u{2019}s saved Cursor session, because its ID is longer than Sotto keeps. Nothing was sent. Your Sotto history and draft are kept. Start a new thread to carry on.";
 pub(crate) const SESSION_UNKEPT: &str = "Cursor started a session Sotto can\u{2019}t keep. Nothing was sent. Your draft is kept. Try again, or reconnect Cursor.";
 pub(crate) const RULES_NOT_WRITTEN: &str = "Sotto could not write its rules for Cursor. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.";
 pub(crate) const CONNECT_RULES_NOT_WRITTEN: &str = "Could not connect Cursor. Sotto could not write its rules for Cursor. Check access to Sotto\u{2019}s data folder, then connect again.";

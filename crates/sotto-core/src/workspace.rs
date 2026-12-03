@@ -1028,12 +1028,33 @@ pub fn write_atomic_json<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
 /// Writes `bytes` to a file of its own beside `path`, `<name>.tmp-<uuid>`, readable by this user alone, and renames it
 /// into place, so no reader ever sees part of it. The temporary file goes when anything fails.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = stage_beside(path, bytes)?;
+    rename_retrying(&temp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp);
+    })
+}
+
+/// `write_atomic`, except that where the staged file is written but can't be moved into place (Windows, while another
+/// process holds `path`) it is written in place instead, as Node writes Cursor's rules. A write that could not be staged,
+/// such as on a full disk, fails with nothing written over `path`.
+pub fn write_atomic_or_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = stage_beside(path, bytes)?;
+    if rename_retrying(&temp, path).is_err() {
+        let _ = fs::remove_file(&temp);
+        fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// `bytes` written whole to a new file of its own beside `path`, `<name>.tmp-<uuid>`, readable by this user alone. The
+/// file goes when anything fails.
+fn stage_beside(path: &Path, bytes: &[u8]) -> std::io::Result<std::path::PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let temp = path.with_file_name(format!("{name}.tmp-{}", Uuid::new_v4()));
-    let res = (|| -> std::io::Result<()> {
+    let staged = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.create_new(true).write(true);
         #[cfg(unix)]
@@ -1043,14 +1064,15 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         let mut file = opts.open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rename_retrying(&temp, path)
+        file.sync_all()
     })();
-    if res.is_err() {
-        let _ = fs::remove_file(&temp);
+    match staged {
+        Ok(()) => Ok(temp),
+        Err(error) => {
+            let _ = fs::remove_file(&temp);
+            Err(error)
+        }
     }
-    res
 }
 
 /// How long a rename waits before each try again while Windows holds its target, as Node's

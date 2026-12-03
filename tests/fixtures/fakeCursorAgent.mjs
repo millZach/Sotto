@@ -12,7 +12,8 @@
 // its `text`, `fail`, or `tool` for a model that reads a file first.
 // `background-task` starts a subagent and moves it to the background, the way Cursor 2026.11 does (#2631): a client that
 // said it takes `subagents` hears it spawned, keeps its prompt open while it runs and hears it end on `background-task-end`;
-// any other client has its prompt answered at once and hears nothing more of it.
+// any other client has its prompt answered at once and hears nothing more of it. Its `child` names the subagent's session,
+// which two processes can then share.
 import { createInterface } from 'node:readline'
 import { randomUUID } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -292,7 +293,7 @@ function run(command) {
   // An image Cursor made: told once while it works, with no file, and again with the file it saved (ADR-0170).
   if (command.type === 'image') ask('ack', 'cursor/generate_image', { toolCallId: command.toolCallId ?? 'call_image', description: command.text, ...(command.filePath ? { filePath: command.filePath } : {}) })
   if (command.type === 'background-task') {
-    const toolCallId = `call_${randomUUID()}\nfc_fixture`, child = randomUUID(), meta = { cursor: { toolCallId, agentId: child } }
+    const toolCallId = `call_${randomUUID()}\nfc_fixture`, child = command.child ?? randomUUID(), meta = { cursor: { toolCallId, agentId: child } }
     const task = { toolCallId, description: command.text, prompt: `${command.text}\nWrite the drawing to the folder.`, subagentType: 'generalPurpose' }
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'Task', kind: 'other', status: 'pending', rawInput: { ...task, runInBackground: true } }, false)
     if (takesSubagents) update(sessionId, { sessionUpdate: 'subagent_spawned', subagentSessionId: child, name: 'generalPurpose', task: task.prompt, capabilities: {}, _meta: meta }, false)

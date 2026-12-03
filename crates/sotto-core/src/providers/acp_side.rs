@@ -199,11 +199,10 @@ fn write_cursor_rules(config_directory: &Path, allow: Vec<String>, deny: Vec<Str
     if OrderedJson::Object(current).stringify() + "\n" == text {
         return Ok(());
     }
-    if crate::workspace::write_atomic(&path, text.as_bytes()).is_err() {
-        // Windows can refuse rename over a file held by a starting Cursor process; write in place as Node does.
-        std::fs::write(&path, text.as_bytes())?;
-    }
-    Ok(())
+    // Written beside and moved into place, so a Cursor process starting meanwhile never reads half a file. Only a move
+    // Windows refuses, while a starting Cursor holds the file, is written in place, as Node's is; a write that could not be
+    // staged writes nothing over the rules there.
+    crate::workspace::write_atomic_or_in_place(&path, text.as_bytes())
 }
 
 /// A JSON value whose objects keep their keys in the order the text gave them, as JavaScript's do; `serde_json::Value`
@@ -916,6 +915,27 @@ mod tests {
             let before = std::fs::metadata(&path).unwrap().ino();
             write_cursor_config(dir.path(), &[]).unwrap();
             assert_eq!(std::fs::metadata(&path).unwrap().ino(), before);
+        }
+    }
+
+    /// Rules that could not be staged beside the file, as on a full disk, write nothing over it, as Node's: only a move
+    /// Windows refuses is written in place.
+    #[cfg(unix)]
+    #[test]
+    fn rules_that_cannot_be_staged_leave_the_file_there_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli-config.json");
+        let stale = r#"{"approvalMode":"unrestricted"}"#;
+        std::fs::write(&path, stale).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A user who may write in a folder that says no, such as root, can't show this.
+        let writes_anyway = std::fs::write(dir.path().join("probe"), "").is_ok();
+        let written = (!writes_anyway).then(|| write_cursor_config(dir.path(), &[]));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(written) = written {
+            assert!(written.is_err(), "rules that could not be staged were reported written");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), stale);
         }
     }
 

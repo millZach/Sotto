@@ -664,3 +664,61 @@ async fn nothing_is_saved_over_threads_this_host_could_not_read() {
     assert!(shared.write_records(None).is_err(), "a save went ahead over threads this host never loaded");
     assert_eq!(fixture.saved(), node);
 }
+
+/// Saved threads are read with their bindings in one step: where the bindings can't be read, no thread is loaded, not even
+/// under its key on disk, and once both read, what they hold replaces the threads in memory.
+#[tokio::test]
+async fn threads_whose_bindings_cannot_be_read_are_not_loaded_under_their_keys_on_disk() {
+    let fixture = Fixture::new();
+    let node = json!({ "cursorSessionId": "s-disk", "projectId": "project-1", "cwd": fixture.folder(), "title": "From Node", "createdAt": "2026-11-30T09:00:00.000Z",
+        "modelId": "gpt-fixture", "runtimeMode": "approval-required", "turns": 1, "origins": [], "answeredRequestIds": [] });
+    fs::write(fixture.records(), json!({ "s-disk": node }).to_string()).unwrap();
+    let bindings = fixture.data().join("threads.json");
+    fs::write(&bindings, "not a list").unwrap();
+    let shared = AcpSharedState::new(AcpFlavor::Cursor, fixture.data());
+    assert!(shared.records.lock().unwrap().is_empty(), "a thread was loaded from a store whose bindings could not be read");
+    assert!(!shared.store_readable(), "the store was taken as read");
+
+    let binding = json!({ "threadId": "t", "provider": "cursor", "sessionId": "s-disk", "projectId": "project-1", "createdAt": "2026-11-30T09:00:00.000Z" });
+    fs::write(&bindings, json!({ "bindings": [binding] }).to_string()).unwrap();
+    assert!(shared.store_readable(), "the saved threads were not read again");
+    let records = shared.records.lock().unwrap();
+    assert_eq!(records.keys().collect::<Vec<_>>(), ["t"]);
+    assert_eq!(records["t"].runtime_mode, Some(cursor::Mode::Ask));
+    assert_eq!(shared.resolve_sotto_thread("s-disk").as_deref(), Some("t"));
+}
+
+/// Two threads' processes can each report a subagent under the same session ID; what each one asks reaches the thread
+/// whose process reported it.
+#[tokio::test]
+async fn a_subagents_requests_reach_the_thread_whose_process_reported_it() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    for (thread, message) in [("a", "m-a"), ("b", "m-b")] {
+        ok(adapter.send_message(fixture.sending(thread, message, Some("full-access"))).await, "the send");
+        prompt_taken(&fixture, message).await;
+    }
+    let requests = |thread: &str| adapter.shared.pending_requests.lock().unwrap().values().filter(|request| request.sotto_thread_id == thread).count();
+    let task = json!({ "type": "background-task", "text": "Draw it", "child": "child-1", "permission": "Write the drawing?" });
+    fixture.control(&session_of(&adapter, "a"), task.clone());
+    eventually(|| requests("a") == 1, "the first subagent's request never reached its thread").await;
+    fixture.control(&session_of(&adapter, "b"), task);
+    eventually(|| requests("b") == 1, "the second subagent's request did not reach its own thread").await;
+    assert_eq!(requests("a"), 1, "the second subagent's request reached the first thread");
+    let _ = adapter.disconnect().await;
+}
+
+/// A saved session whose ID is longer than Node keeps is never opened: the send is refused before Cursor is asked
+/// anything, and the thread's record stays as it was.
+#[tokio::test]
+async fn a_saved_session_id_longer_than_node_keeps_is_never_opened() {
+    let fixture = Fixture::new();
+    let node = json!({ "cursorSessionId": "s".repeat(cursor::MAX_SESSION_ID + 1), "projectId": "project-1", "cwd": fixture.folder(), "title": "From Node",
+        "createdAt": "2026-11-30T09:00:00.000Z", "modelId": "gpt-fixture", "runtimeMode": "auto", "turns": 1, "origins": [], "answeredRequestIds": [] });
+    fs::write(fixture.records(), json!({ "t": node }).to_string()).unwrap();
+    let (adapter, _events) = fixture.adapter().await;
+    assert_refused(adapter.send_message(fixture.sending("t", "m-1", None)).await, cursor::SAVED_SESSION_UNKEPT, "cursor::SAVED_SESSION_UNKEPT");
+    assert!(!fixture.frames().iter().any(method("session/load")), "the saved session was loaded");
+    assert!(fixture.saved()["t"] == node, "the thread's saved record changed");
+    let _ = adapter.disconnect().await;
+}
