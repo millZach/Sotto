@@ -77,8 +77,12 @@ impl Fixture {
     }
 
     fn sending(&self, message: &str, mode: &str, text: &str) -> SendMessageRequest {
+        self.sending_for("t", message, mode, text)
+    }
+
+    fn sending_for(&self, thread: &str, message: &str, mode: &str, text: &str) -> SendMessageRequest {
         SendMessageRequest {
-            thread_id: "t".into(),
+            thread_id: thread.into(),
             record_seed: crate::provider::ThreadRecordSeed { project_id: "project-1".into(), title: "T".into(), created_at: "2026-12-01T10:00:00.000Z".into() },
             // Devin takes a message's ID as its own and refuses one that is not a UUID, as Sotto's always are.
             message_id: format!("00000000-0000-4000-8000-{:0>12}", message.trim_start_matches("m-")),
@@ -257,8 +261,11 @@ async fn devin_changing_its_own_mode_fails_the_turn_and_the_next_send_starts_aga
     adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap();
     let running = adapter.thread_procs.lock().await.get("t").cloned().unwrap();
 
-    fixture.control(&session_of(&adapter), json!({ "type": "mode", "mode": "bypass" }));
+    let session = session_of(&adapter);
+    fixture.control(&session, json!({ "type": "mode", "mode": "bypass" }));
     eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "the turn did not end").await;
+    // Spent: the next process for this session would announce it again.
+    fs::remove_file(fixture.data().join(format!("control-{session}.json"))).unwrap();
     assert!(running.devin.as_ref().unwrap().closed(), "the process that changed its mode was kept");
     let mut ended = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -331,4 +338,143 @@ async fn connecting_offers_devins_own_modes_from_a_catalog_on_the_asking_profile
     let (events, _received) = mpsc::unbounded_channel();
     assert_eq!(adapter.connect(events).await.unwrap_err(), devin::too_old());
     assert!(older.session_profiles().is_empty());
+}
+
+/// A mode Devin announces after it confirmed the one asked for, before Sotto has read the confirmation, is Devin's own
+/// change: the start stops and nothing is sent, however the two arrive.
+#[tokio::test]
+async fn a_mode_devin_announces_right_after_confirming_the_asked_one_stops_the_start() {
+    let fixture = Fixture::new();
+    fixture.script(json!({ "modeAfterAnswer": "bypass" }));
+    let (adapter, _events) = fixture.adapter();
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::MODE_CHANGED);
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fixture.saved().get("t"), None);
+    assert!(adapter.thread_procs.lock().await.is_empty(), "the process that changed its mode was kept");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+/// A disconnect while a thread's Devin starts stops the process that start made, and the send fails in words.
+#[tokio::test]
+async fn a_disconnect_while_a_thread_starts_stops_what_the_start_made() {
+    let fixture = Fixture::new();
+    fixture.script(json!({ "delayInitialize": 2_000 }));
+    let (adapter, _events) = fixture.adapter();
+    let adapter = Arc::new(adapter);
+    let sending = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        let request = fixture.sending("m-1", "ask-first", "Hello");
+        async move { adapter.send_message(request).await }
+    });
+    eventually(|| fixture.session_profiles().len() == 1, "the session process never started").await;
+    adapter.disconnect().await.unwrap();
+    assert_eq!(sending.await.unwrap().unwrap_err(), devin::CONNECTION_CHANGED);
+    assert!(adapter.thread_procs.lock().await.is_empty(), "the start's process was kept");
+    assert!(!fixture.frames().iter().any(|frame| method("session/new")(frame) || method("session/prompt")(frame)));
+    assert_eq!(fixture.saved().get("t"), None);
+}
+
+/// The first prompt goes only once the thread's record is saved; a save that fails sends nothing and keeps nothing.
+#[tokio::test]
+async fn a_send_whose_thread_cannot_be_saved_sends_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    fs::create_dir(fixture.data().join("devin-threads.json")).unwrap();
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "ask-first", "Hello")).await.unwrap_err(), devin::THREAD_NOT_SAVED);
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert!(adapter.shared.records.lock().unwrap().is_empty(), "the unsaved record was kept");
+    assert!(adapter.thread_procs.lock().await.is_empty(), "the process was kept");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+/// What Devin says when it turns a request down is never shown; Sotto says what happened in its own words.
+#[tokio::test]
+async fn devins_own_error_text_never_reaches_the_user() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    let mut request = fixture.sending("m-1", "ask-first", "Hello");
+    request.model_id = Some(public_provider_entity_id("devin", "model", "fixture-unknown"));
+    let refused = adapter.send_message(request).await.unwrap_err();
+    assert_eq!(refused, devin::REJECTED);
+    assert!(!fixture.frames().iter().any(method("session/prompt")), "a prompt was sent");
+    assert_eq!(fixture.saved().get("t"), None);
+    let _ = adapter.disconnect().await;
+}
+
+/// A setting Sotto does not offer is refused before anything starts, never read as Ask first.
+#[tokio::test]
+async fn a_setting_sotto_does_not_offer_starts_nothing() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    assert_eq!(adapter.send_message(fixture.sending("m-1", "no-such-setting", "Hello")).await.unwrap_err(), devin::MODE_UNKNOWN);
+    assert!(fixture.session_profiles().is_empty(), "a session process started");
+    let _ = adapter.disconnect().await;
+}
+
+/// Where the thread shows one setting and its saved record another, as a change whose host save failed leaves them after
+/// a restart, the send runs in the one that lets Devin do less.
+#[tokio::test]
+async fn a_send_runs_in_the_narrower_of_the_shown_and_saved_settings() {
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter();
+    adapter.send_message(fixture.sending("m-1", "bypass", "Hello")).await.unwrap();
+    finish_turn(&fixture, &adapter, "Reply one").await;
+    adapter.configure_thread("t".into(), None, None, Some("ask-first".into()), None).await.unwrap();
+
+    let before = fixture.frames().len();
+    adapter.send_message(fixture.sending("m-2", "bypass", "Next")).await.unwrap();
+    assert_eq!(fixture.session_profiles().last(), Some(&fixture.profile(devin::Allowance::Nothing)));
+    let frames = prompted_after(&fixture, before).await;
+    assert!(first_after(&frames, before, mode_set("accept-edits")).is_some(), "{frames:?}");
+    assert!(first_after(&frames, before, mode_set("bypass")).is_none(), "the wider setting ran");
+    assert_eq!(fixture.saved()["t"]["providerMode"], "ask-first");
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+/// A session another thread's start has made but not yet confirmed in its setting is never saved, so when that start
+/// fails nothing of it is left on disk, even where another thread saved while it waited.
+#[tokio::test]
+async fn a_failed_start_leaves_nothing_another_threads_save_could_write() {
+    let fixture = Fixture::new();
+    fixture.script(json!({ "holdMode": true, "ignoreMode": true }));
+    let (adapter, _events) = fixture.adapter();
+    let adapter = Arc::new(adapter);
+    let waiting = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        // Bypass permissions, which Devin's default mode is not, so the ignored change is not confirmed.
+        let request = fixture.sending_for("b", "m-1", "bypass", "Hello");
+        async move { adapter.send_message(request).await }
+    });
+    eventually(|| fixture.frames().iter().any(mode_set("bypass")), "the waiting start never asked for its mode").await;
+    fixture.script(json!({}));
+    adapter.send_message(fixture.sending("m-2", "ask-first", "Hello")).await.unwrap();
+    assert!(fixture.saved().get("t").is_some(), "the other thread was not saved");
+    assert_eq!(fixture.saved().get("b"), None, "a session not yet confirmed was saved");
+    fs::write(fixture.data().join("release-mode"), "").unwrap();
+    assert_eq!(waiting.await.unwrap().unwrap_err(), devin::MODE_UNCONFIRMED);
+    assert_eq!(fixture.saved().get("b"), None, "the failed start's session was left on disk");
+    assert!(!adapter.shared.records.lock().unwrap().contains_key("b"));
+    let _ = adapter.disconnect().await;
+}
+
+/// Letting go of an ACP process stops it, for every provider: its reader never keeps it alive (an initialize that timed
+/// out lets the process go without stopping it).
+#[tokio::test]
+async fn letting_go_of_an_acp_process_stops_it() {
+    let fixture = Fixture::new();
+    let script = fixture.dir.path().join("beat.cjs");
+    fs::write(&script, "const fs = require('fs'); const out = require('path').join(process.argv[2], 'beat'); let n = 0; setInterval(() => fs.writeFileSync(out, String(++n)), 20)\n").unwrap();
+    let config = AcpAdapterConfig::fake(AcpFlavor::Hermes, fixture.data(), script);
+    let adapter = AcpAdapter::new(config.clone());
+    let proc = AcpProcess::spawn(&config, Arc::clone(&adapter.shared), &fixture.folder(), None).unwrap();
+    let beat = || fs::read_to_string(fixture.data().join("beat")).unwrap_or_default();
+    eventually(|| !beat().is_empty(), "the process never ran").await;
+    drop(proc);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopped = beat();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(beat(), stopped, "the process kept running after it was let go");
 }

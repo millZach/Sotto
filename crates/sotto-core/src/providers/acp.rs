@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -217,9 +217,11 @@ struct DevinProcessState {
     profile: devin::Profile,
     /// The setting this process runs its thread's session in; none for the catalog process.
     mode: Option<&'static devin::Mode>,
-    /// The session this process holds and the Devin mode it confirmed on it. Any other mode Devin announces for that
-    /// session after this is its own change.
+    /// The session this process holds and the Devin mode it must run in, set before the mode is asked for. Any other mode
+    /// Devin announces for that session from then on, in the order Devin sends them, is its own change.
     confirmed: Mutex<Option<(String, String)>>,
+    /// Devin announced another mode than the one asked for, so this process was stopped.
+    changed_mode: AtomicBool,
     /// The session is open on this process: settings applied, mode confirmed and the checks passed.
     opened: AtomicBool,
     /// A saved session is loading, and what it streams is its history, not new work.
@@ -247,6 +249,7 @@ impl DevinProcessState {
             profile,
             mode,
             confirmed: Mutex::new(None),
+            changed_mode: AtomicBool::new(false),
             opened: AtomicBool::new(false),
             replaying: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -426,7 +429,8 @@ impl AcpProcess {
         let http_tool_servers = Arc::new(AtomicBool::new(false));
         let reader_http = Arc::clone(&http_tool_servers);
         let child = Arc::new(Mutex::new(Some(child)));
-        let reader_child = Arc::clone(&child);
+        // Weak, so the reader never keeps a process alive that its owner let go of: dropping the process still kills it.
+        let reader_child = Arc::downgrade(&child);
         let reader_devin = devin.clone();
 
         tokio::spawn(async move {
@@ -446,11 +450,12 @@ impl AcpProcess {
                     if let Some(id_num) = val.get("id").and_then(Value::as_i64) {
                         if let Some(tx) = reader_pending.lock().unwrap().remove(&id_num) {
                             if let Some(err) = val.get("error") {
-                                let msg = err
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("ACP provider rejected request.")
-                                    .to_string();
+                                // Devin's own error text is never shown (Node's `DevinRejected`); the others' is, as before.
+                                let msg = if reader_devin.is_some() {
+                                    devin::REJECTED.to_string()
+                                } else {
+                                    err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
+                                };
                                 let _ = tx.send(Err(msg));
                             } else {
                                 let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
@@ -473,11 +478,14 @@ impl AcpProcess {
                             DevinFrame::ChangedMode(session) => {
                                 // Node's `frame` throws `Devin changed the session mode.`, which closes the process and
                                 // fails the turn it was running: nothing more runs under a mode the thread does not show.
+                                state.changed_mode.store(true, Ordering::SeqCst);
                                 state.closed.store(true, Ordering::SeqCst);
                                 // Killed in place, not taken, so the stop that follows waits for it to exit before a
                                 // new process loads the session.
-                                if let Some(child) = reader_child.lock().unwrap().as_mut() {
-                                    let _ = child.start_kill();
+                                if let Some(child) = reader_child.upgrade() {
+                                    if let Some(child) = child.lock().unwrap().as_mut() {
+                                        let _ = child.start_kill();
+                                    }
                                 }
                                 if let Some(thread_id) = reader_shared.resolve_sotto_thread(&session) {
                                     reader_shared.lose_thread(&thread_id);
@@ -754,6 +762,9 @@ struct AcpSharedState {
     /// Devin threads whose send is opening, checking or dispatching, which no permission change may cut under (Node's
     /// `loading` and `dispatching`).
     devin_sending: Mutex<HashSet<String>>,
+    /// Devin threads whose first session is made but not yet confirmed in its setting: kept in `records` for this host,
+    /// never saved, so a start that fails leaves nothing on disk.
+    provisional: Mutex<HashSet<String>>,
 }
 
 impl AcpSharedState {
@@ -787,6 +798,7 @@ impl AcpSharedState {
             thread_commands: Mutex::new(HashMap::new()),
             thread_tools: Mutex::new(ThreadTools::default()),
             devin_sending: Mutex::new(HashSet::new()),
+            provisional: Mutex::new(HashSet::new()),
         }
     }
 
@@ -821,11 +833,32 @@ impl AcpSharedState {
     }
 
     fn save_records(&self) {
-        // Held while the file is written, so a record `forget_thread` let go is never written back from an earlier copy.
+        let _ = self.write_records(None);
+    }
+
+    /// `save_records`, for a caller that must know whether the file was written. `confirmed` is a Devin thread whose
+    /// session is now confirmed: it is saved from this write on, and stays unsaved if this write fails.
+    fn write_records(&self, confirmed: Option<&str>) -> std::io::Result<()> {
+        // Held while the file is written, so a record `forget_thread` let go is never written back from an earlier copy,
+        // and no other save comes between a confirmed session's first write and its outcome.
         let records = self.records.lock().unwrap();
         let flavor = self.flavor;
         let path = self.data_directory.join(flavor.threads_file());
-        crate::providers::save_thread_records(&path, &*records, |value| AcpThreadRecord::parse(flavor, value), |record| record.encode(flavor));
+        let parse = |value: &Value| AcpThreadRecord::parse(flavor, value);
+        let mut provisional = self.provisional.lock().unwrap();
+        let was_provisional = confirmed.is_some_and(|thread| provisional.remove(thread));
+        let written = if provisional.is_empty() {
+            crate::providers::write_thread_records(&path, &*records, parse, |record| record.encode(flavor))
+        } else {
+            // Only while a Devin start is under way: the records without the sessions it has not confirmed.
+            let kept: HashMap<String, AcpThreadRecord> =
+                records.iter().filter(|(thread, _)| !provisional.contains(*thread)).map(|(thread, record)| (thread.clone(), record.clone())).collect();
+            crate::providers::write_thread_records(&path, &kept, parse, |record| record.encode(flavor))
+        };
+        if let (Err(_), Some(thread), true) = (&written, confirmed, was_provisional) {
+            provisional.insert(thread.to_string());
+        }
+        written
     }
 
     fn resolve_sotto_thread(&self, native_session_id: &str) -> Option<String> {
@@ -1078,6 +1111,9 @@ pub struct AcpAdapter {
     config: AcpAdapterConfig,
     shared: Arc<AcpSharedState>,
     thread_procs: tokio::sync::Mutex<HashMap<String, Arc<AcpProcess>>>,
+    /// Counts disconnects, each bumped under the `thread_procs` lock, so a Devin start a disconnect overtook is stopped
+    /// rather than kept (OpenCode's `generation`).
+    generation: AtomicU64,
 }
 
 impl AcpAdapter {
@@ -1093,6 +1129,7 @@ impl AcpAdapter {
             config,
             shared,
             thread_procs: tokio::sync::Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -1311,7 +1348,7 @@ impl AcpAdapter {
         let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, Some(Arc::clone(&state)))?;
         let timeout = self.config.request_timeout_ms;
         let checked = async {
-            let initialized = proc.initialize(AcpFlavor::Devin, timeout).await?;
+            let initialized = proc.initialize(AcpFlavor::Devin, timeout).await.map_err(devin::plain)?;
             devin::require_sign_in(&initialized)?;
             proc.http_tool_servers.store(acp_takes_http_servers(AcpFlavor::Devin, &initialized), Ordering::SeqCst);
             let readback = proc
@@ -1358,8 +1395,21 @@ impl AcpAdapter {
         if let Some(stale) = stale {
             stale.shutdown().await;
         }
+        let generation = self.generation.load(Ordering::SeqCst);
         let proc = self.start_devin(cwd, mode.allows, Some(mode)).await?;
-        let replaced = self.thread_procs.lock().await.insert(thread_id.to_string(), Arc::clone(&proc));
+        let replaced = {
+            let mut procs = self.thread_procs.lock().await;
+            if generation != self.generation.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(procs.insert(thread_id.to_string(), Arc::clone(&proc)))
+            }
+        };
+        let Some(replaced) = replaced else {
+            // A disconnect overtook this start: the process it started is stopped, not kept.
+            proc.shutdown().await;
+            return Err(devin::CONNECTION_CHANGED.into());
+        };
         if let Some(replaced) = replaced {
             replaced.shutdown().await;
         }
@@ -1380,6 +1430,7 @@ impl AcpAdapter {
             if let Some(record) = self.shared.records.lock().unwrap().remove(thread_id) {
                 self.shared.native_to_sotto.lock().unwrap().remove(&record.session_id);
             }
+            self.shared.provisional.lock().unwrap().remove(thread_id);
         }
     }
 
@@ -1404,10 +1455,12 @@ impl AcpAdapter {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .filter(|sid| !sid.is_empty())
-                    .ok_or_else(|| "Devin session/new returned no sessionId.".to_string())?
+                    .ok_or_else(|| devin::SESSION_NOT_MADE.to_string())?
                     .to_string();
                 proc.record_session_config(&sid, &created);
                 record.session_id = sid.clone();
+                // Held for this host only until its mode is confirmed: another thread's save leaves it out.
+                self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
                 self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
                 self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
                 sid
@@ -1429,15 +1482,20 @@ impl AcpAdapter {
         self.apply_session_settings(proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
             .await?;
         // A session opens on Devin's own default mode, whether it was made or loaded, so the mode this thread shows is set
-        // on it before anything runs under it, and kept only once Devin says back that it is the one it runs.
+        // on it before anything runs under it, and kept only once Devin says back that it is the one it runs. The mode is
+        // expected from the moment it is asked for, so the reader holds every announcement after the request to it, in the
+        // order Devin sends them, and one Devin sends between its answer and this check stops the process.
+        *state.confirmed.lock().unwrap() = Some((session_id.clone(), mode.devin_mode.to_string()));
         let answered = proc
             .call("session/set_config_option", json!({ "sessionId": session_id, "configId": "mode", "value": mode.devin_mode }), timeout)
-            .await
-            .map_err(|_| devin::MODE_UNCONFIRMED.to_string())?;
+            .await;
+        if state.changed_mode.load(Ordering::SeqCst) {
+            return Err(devin::MODE_CHANGED.into());
+        }
+        let answered = answered.map_err(|_| devin::MODE_UNCONFIRMED.to_string())?;
         if devin::session_mode_config(&answered)?.current.as_deref() != Some(mode.devin_mode) {
             return Err(devin::MODE_UNCONFIRMED.into());
         }
-        *state.confirmed.lock().unwrap() = Some((session_id.clone(), mode.devin_mode.to_string()));
         self.devin_revalidate(proc, Path::new(&req.cwd)).await?;
         Ok(session_id)
     }
@@ -1458,9 +1516,17 @@ impl AcpAdapter {
     async fn send_devin(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
         let started = Instant::now();
         let _sending = DevinSending::hold(&self.shared, &req.thread_id).ok_or_else(|| devin::STILL_WORKING.to_string())?;
-        let mode = devin::mode_of(req.provider_mode.as_deref());
+        // The setting the thread shows, refused where Sotto does not offer it rather than read as another one.
+        let shown = match req.provider_mode.as_deref() {
+            Some(id) => devin::find_mode(id).ok_or_else(|| devin::MODE_UNKNOWN.to_string())?,
+            None => devin::mode_of(None),
+        };
         let record = self.shared.records.lock().unwrap().get(&req.thread_id).cloned();
+        // Where the record kept another setting, as a change whose host save failed leaves the two, the one that lets
+        // Devin do less runs.
+        let mode = record.as_ref().map_or(shown, |record| devin::narrower(shown, devin::mode_of(record.provider_mode.as_deref())));
         let made = record.is_none();
+        let generation = self.generation.load(Ordering::SeqCst);
         let cwd = PathBuf::from(&req.cwd);
         let (proc, _) = self.devin_process(&req.thread_id, &cwd, mode).await?;
         let Some(state) = proc.devin.clone() else { return Err(devin::PROFILE_UNCONFIRMED.into()) };
@@ -1472,7 +1538,8 @@ impl AcpAdapter {
             Ok(opened) => opened,
             Err(words) => {
                 self.devin_abandon(&req.thread_id, &proc, made).await;
-                return Err(words);
+                // A check that failed because Devin changed its mode and was stopped says so.
+                return Err(if state.changed_mode.load(Ordering::SeqCst) { devin::MODE_CHANGED.into() } else { words });
             }
         };
         state.opened.store(true, Ordering::SeqCst);
@@ -1500,20 +1567,29 @@ impl AcpAdapter {
         if refused.is_none() && working {
             refused = Some((devin::STILL_WORKING.to_string(), false));
         }
+        // Devin changed its mode while the checks ran, which any check it failed for it comes to; or a disconnect stopped it.
+        if state.changed_mode.load(Ordering::SeqCst) {
+            refused = Some((devin::MODE_CHANGED.to_string(), true));
+        }
+        if refused.is_none() && generation != self.generation.load(Ordering::SeqCst) {
+            refused = Some((devin::CONNECTION_CHANGED.to_string(), true));
+        }
         if let Some((words, stop)) = refused {
             if stop || made {
                 self.devin_abandon(&req.thread_id, &proc, made).await;
             }
             return Err(words);
         }
-        // The record says the setting the session now runs in, so a Node host after this one opens it the same way.
-        let changed = self.shared.records.lock().unwrap().get_mut(&req.thread_id).is_some_and(|record| {
-            let changed = record.provider_mode.as_deref() != Some(mode.id);
-            record.provider_mode = Some(mode.id.to_string());
-            changed
-        });
-        if fresh || changed {
-            self.shared.save_records();
+        // The record says the setting the session now runs in, so a Node host after this one opens it the same way. It is
+        // saved before the first prompt goes, and a save that fails sends nothing.
+        let previous = self.shared.records.lock().unwrap().get_mut(&req.thread_id).map(|record| record.provider_mode.replace(mode.id.to_string()));
+        let changed = previous.as_ref().is_some_and(|previous| previous.as_deref() != Some(mode.id));
+        if (fresh || changed) && self.shared.write_records(Some(&req.thread_id)).is_err() {
+            if let (Some(record), Some(previous)) = (self.shared.records.lock().unwrap().get_mut(&req.thread_id), previous.filter(|_| !made)) {
+                record.provider_mode = previous;
+            }
+            self.devin_abandon(&req.thread_id, &proc, made).await;
+            return Err(devin::THREAD_NOT_SAVED.into());
         }
         self.dispatch_prompt(&proc, &req, &session_id, started)
     }
@@ -1551,19 +1627,15 @@ impl AcpAdapter {
         }
         let folder = Some(PathBuf::from(&record.cwd)).filter(|folder| !folder.as_os_str().is_empty());
         devin::prepare_profile(&self.config.data_directory, mode.allows, folder.as_deref(), &self.devin_native_config())?;
-        {
-            let shared = &self.shared;
-            let mut records = shared.records.lock().unwrap();
-            let Some(entry) = records.get_mut(&thread_id) else { return Ok(()) };
-            let previous = entry.provider_mode.replace(mode.id.to_string());
-            let path = shared.data_directory.join(AcpFlavor::Devin.threads_file());
-            let parse = |value: &Value| AcpThreadRecord::parse(AcpFlavor::Devin, value);
-            if crate::providers::write_thread_records(&path, &records, parse, |record| record.encode(AcpFlavor::Devin)).is_err() {
-                if let Some(entry) = records.get_mut(&thread_id) {
-                    entry.provider_mode = previous;
-                }
-                return Err(devin::SETTING_NOT_SAVED.into());
+        // Saved as every other save is, so another thread's unconfirmed session stays off the disk.
+        let Some(previous) = self.shared.records.lock().unwrap().get_mut(&thread_id).map(|entry| entry.provider_mode.replace(mode.id.to_string())) else {
+            return Ok(());
+        };
+        if self.shared.write_records(None).is_err() {
+            if let Some(entry) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
+                entry.provider_mode = previous;
             }
+            return Err(devin::SETTING_NOT_SAVED.into());
         }
         let stopped = self.thread_procs.lock().await.remove(&thread_id);
         if let Some(stopped) = stopped {
@@ -1911,7 +1983,7 @@ impl ProviderAdapter for AcpAdapter {
             };
             let (version, models) = if flavor == AcpFlavor::Devin {
                 // Devin is never started without its owned profile, not even to list its models (ADR-0022).
-                self.devin_catalog().await.map_err(record_err)?
+                self.devin_catalog().await.map_err(devin::plain).map_err(record_err)?
             } else {
                 self.probe_catalog().await.map_err(record_err)?
             };
@@ -1999,7 +2071,11 @@ impl ProviderAdapter for AcpAdapter {
 
     fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let procs: Vec<_> = self.thread_procs.lock().await.drain().collect();
+            let procs: Vec<_> = {
+                let mut procs = self.thread_procs.lock().await;
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                procs.drain().collect()
+            };
             for (_, p) in procs {
                 p.shutdown().await;
             }
@@ -2050,7 +2126,7 @@ impl ProviderAdapter for AcpAdapter {
     fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
         Box::pin(async move {
             if self.config.flavor == AcpFlavor::Devin {
-                return self.send_devin(req).await;
+                return self.send_devin(req).await.map_err(devin::plain);
             }
             let started = Instant::now();
             let flavor = self.config.flavor;
@@ -2309,7 +2385,7 @@ impl ProviderAdapter for AcpAdapter {
     ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             if self.config.flavor == AcpFlavor::Devin {
-                return self.configure_devin(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await;
+                return self.configure_devin(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(devin::plain);
             }
             self.configure_settings(thread_id, model_id, reasoning_effort).await
         })

@@ -261,21 +261,29 @@ createInterface({ input: process.stdin }).on('line', line => {
    if (script.delayLoad) setTimeout(loaded, script.delayLoad); else loaded()
   })()
  } else if (frame.method === 'session/set_config_option') {
-  const session = read(nativePath(p.sessionId), null)
-  const known = p.configId === 'model' ? offeredModels().some(model => model.value === p.value)
-   : p.configId === 'thought_level' ? levelsOf(session?.model).includes(p.value) && !script.refuseThinking
-   : p.configId === 'mode' && MODES.some(mode => mode.value === p.value)
-  if (!session || owner(p.sessionId) !== process.pid || !known) { reject(frame.id); return }
-  // A session switched to another model starts on that model's default level.
-  // `ignoreThinking` in the script answers a level change without making it, and `ignoreMode` a mode change.
-  if (p.configId === 'mode') { if (!script.ignoreMode) session.mode = p.value } else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
-  write(nativePath(p.sessionId), session)
-  // Native 3000.10.31 announces a mode change before it answers the request that made it.
-  if (p.configId === 'mode' && !script.ignoreMode) {
-   update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: p.value })
-   update(p.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions(session) })
-  }
-  result(frame.id, { configOptions: configOptions(session) })
+  // `holdMode` holds a mode change until the test writes `release-mode`, so it can act while Sotto waits on it.
+  const held = p.configId === 'mode' && script.holdMode === true
+  if (held) write('script.json', { ...script, holdMode: false })
+  void (async () => {
+   if (held) await released('release-mode')
+   const session = read(nativePath(p.sessionId), null)
+   const known = p.configId === 'model' ? offeredModels().some(model => model.value === p.value)
+    : p.configId === 'thought_level' ? levelsOf(session?.model).includes(p.value) && !script.refuseThinking
+    : p.configId === 'mode' && MODES.some(mode => mode.value === p.value)
+   if (!session || owner(p.sessionId) !== process.pid || !known) { reject(frame.id); return }
+   // A session switched to another model starts on that model's default level.
+   // `ignoreThinking` in the script answers a level change without making it, and `ignoreMode` a mode change.
+   if (p.configId === 'mode') { if (!script.ignoreMode) session.mode = p.value } else if (p.configId === 'thought_level') { if (!script.ignoreThinking) session.thinking = p.value } else { session.model = p.value; delete session.thinking }
+   write(nativePath(p.sessionId), session)
+   // Native 3000.10.31 announces a mode change before it answers the request that made it.
+   if (p.configId === 'mode' && !script.ignoreMode) {
+    update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: p.value })
+    update(p.sessionId, { sessionUpdate: 'config_option_update', configOptions: configOptions(session) })
+   }
+   result(frame.id, { configOptions: configOptions(session) })
+   // `modeAfterAnswer` has Devin announce another mode right after it answers, in the same write.
+   if (p.configId === 'mode' && script.modeAfterAnswer) update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: script.modeAfterAnswer })
+  })()
  } else if (frame.method === 'session/prompt') {
   if (owner(p.sessionId) !== process.pid || active.has(p.sessionId)) { reject(frame.id, -32015); return }
   const id = p._meta?.['cognition.ai/clientMessageId']

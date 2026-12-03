@@ -36,6 +36,15 @@ impl Allowance {
             Self::Everything => "everything",
         }
     }
+
+    /// How much this allowance lets Devin do unasked, so two can be compared.
+    fn reach(self) -> u8 {
+        match self {
+            Self::Nothing => 0,
+            Self::Edits => 1,
+            Self::Everything => 2,
+        }
+    }
 }
 
 /// Node's `RUNTIME_OF_ALLOWANCE`, by the allowance's own name, as a provider mode's `allows` carries it.
@@ -90,8 +99,31 @@ pub(crate) fn mode_of(id: Option<&str>) -> &'static Mode {
     id.and_then(find_mode).unwrap_or(&MODES[0])
 }
 
+/// The setting a send runs in where the thread shows one and its saved record another, as a failed save can leave them:
+/// the one that lets Devin do less unasked, and the shown one where they allow the same.
+pub(crate) fn narrower(shown: &'static Mode, saved: &'static Mode) -> &'static Mode {
+    if saved.allows.reach() < shown.allows.reach() { saved } else { shown }
+}
+
+/// What a Devin action that failed on the wire says: a request Devin turned down or one it never answered, in words, never
+/// Devin's own text or the request's name (Node's `DevinRejected`). Sotto's own sentences pass as they are.
+pub(crate) fn plain(error: String) -> String {
+    if error.starts_with("timeout:") || error.starts_with("ACP process") {
+        UNANSWERED.into()
+    } else {
+        error
+    }
+}
+
 pub(crate) const MODES_UNREPORTED: &str = "Devin did not report its permission modes. Your threads are kept. Use a Devin CLI version Sotto has checked, then reconnect.";
-pub(crate) const MODE_UNCONFIRMED: &str = "Devin did not confirm the selected permission setting.";
+pub(crate) const MODE_UNCONFIRMED: &str = "Devin did not confirm the selected permission setting. Nothing was sent. Your thread and draft are kept. Try again, or reconnect Devin.";
+pub(crate) const MODE_CHANGED: &str = "Devin changed this thread\u{2019}s permission setting by itself, so Sotto stopped it. Nothing was sent. Your thread and draft are kept. Send again to start it in the setting it shows.";
+pub(crate) const MODE_UNKNOWN: &str = "This thread\u{2019}s Devin permission setting is not one Sotto offers. Nothing was sent. Your draft is kept. Choose a permission setting for the thread, then send.";
+pub(crate) const REJECTED: &str = "Devin turned down a request Sotto made for this thread. Nothing was sent. Your thread and draft are kept. Review the thread\u{2019}s settings, then try again.";
+pub(crate) const UNANSWERED: &str = "Devin stopped answering. Nothing was sent. Your thread and draft are kept. Try again, or reconnect Devin.";
+pub(crate) const SESSION_NOT_MADE: &str = "Devin did not start a session for this thread. Nothing was sent. Your draft is kept. Try again, or reconnect Devin.";
+pub(crate) const THREAD_NOT_SAVED: &str = "Sotto could not save this Devin thread. Nothing was sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.";
+pub(crate) const CONNECTION_CHANGED: &str = "The Devin connection changed while this thread was starting. Nothing was sent. Your draft is kept. Try again.";
 pub(crate) const MODE_UNOFFERED: &str = "Devin does not offer that permission setting.";
 pub(crate) const ONLY_EFFORT_AND_PERMISSIONS: &str = "Devin can only change this thread\u{2019}s effort and permissions. Start a new thread to choose a model.";
 pub(crate) const WORKING_SETTING_UNCHANGED: &str = "Devin is working on this thread. Your permission setting is unchanged. Change it once the thread is idle.";
@@ -262,12 +294,18 @@ const PROFILE_CHANGED: &str = "The Sotto approval profile for Devin has changed.
 const NATIVE_CONFIGURATION: &str = "This folder or Devin installation has native configuration that Sotto cannot safely combine with its approval policy. Your thread is kept. Use a folder without native Devin configuration.";
 const CONFIGURATION_UNCHECKED: &str = "Sotto could not check Devin configuration. Your thread is kept. Check folder access and reconnect Devin.";
 const RELATIVE_FOLDER: &str = "Devin needs an absolute working folder. Your thread is kept.";
+const NO_HOME: &str = "Sotto could not find your home folder, so it could not check Devin\u{2019}s own configuration. Your thread is kept. Set HOME for the host, then reconnect Devin.";
 const NATIVE_FILES: [&str; 5] = ["config.json", "config.local.json", "hooks.v1.json", "mcp_config.json", "mcp_config.local.json"];
 
 /// Where Devin keeps its own user configuration (Node's `nativeConfigDirectory`).
 pub(crate) fn native_config_directory() -> PathBuf {
-    let options = crate::cli_lookup::CliLookupOptions::from_process_env();
-    let home = options.home.clone().unwrap_or_default();
+    native_config_in(&crate::cli_lookup::CliLookupOptions::from_process_env(), std::env::home_dir)
+}
+
+/// The home folder as Node's `homedir()` finds it: `HOME` (`USERPROFILE` on Windows), and where that is unset, the account's
+/// own. One found nowhere leaves a relative path, which `assert_working_directory` refuses.
+fn native_config_in(options: &crate::cli_lookup::CliLookupOptions, account_home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
+    let home = options.home.clone().or_else(account_home).unwrap_or_default();
     if cfg!(windows) {
         let appdata = options.env.get("APPDATA").filter(|value| !value.is_empty()).map(PathBuf::from);
         appdata.unwrap_or_else(|| home.join("AppData").join("Roaming")).join("devin")
@@ -288,6 +326,9 @@ fn reject_existing(path: &Path) -> Result<(), String> {
 /// Node's `assertDevinWorkingDirectory`: no native hooks in Devin's own folder, and no native `.devin` file in the working
 /// folder or any folder above it, which is everywhere Devin reads one from.
 pub(crate) fn assert_working_directory(cwd: Option<&Path>, native_config: &Path) -> Result<(), String> {
+    if !native_config.is_absolute() {
+        return Err(NO_HOME.into());
+    }
     reject_existing(&native_config.join("hooks.v1.json"))?;
     let Some(cwd) = cwd else { return Ok(()) };
     if !cwd.is_absolute() {
@@ -314,7 +355,8 @@ pub(crate) fn prepare_profile(data_directory: &Path, allows: Allowance, cwd: Opt
     assert_working_directory(cwd, native_config)?;
     let path = policy_path(data_directory, allows);
     let _one_at_a_time = PREPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    write_new(&path, &policy_text(allows)).map_err(|_| PROFILE_UNWRITTEN.to_string())?;
+    let text = policy_text(allows);
+    publish_new(&path, |file| std::io::Write::write_all(file, text.as_bytes())).map_err(|_| PROFILE_UNWRITTEN.to_string())?;
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| PROFILE_UNREAD.to_string())?;
     if metadata.file_type().is_symlink() {
         return Err(PROFILE_CHANGED.into());
@@ -326,12 +368,20 @@ pub(crate) fn prepare_profile(data_directory: &Path, allows: Allowance, cwd: Opt
     Ok(Profile { path, allows })
 }
 
-/// Writes the file only where none is, readable by its owner alone; one already there is left for the check.
-fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// Publishes the file only where none is, readable by its owner alone; one already there is left for the check. It is
+/// written whole beside its final name first and then linked there, which never replaces a file, so a write cut short
+/// leaves nothing at the final name and the next start writes it again.
+fn publish_new(path: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("no folder"));
+    };
+    std::fs::create_dir_all(parent)?;
+    let draft = parent.join(format!(".{}.{}.partial", name.to_string_lossy(), uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -339,10 +389,15 @@ fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
-        Ok(mut file) => file.write_all(text.as_bytes()),
+    let written = options.open(&draft).and_then(|mut file| {
+        write(&mut file)?;
+        file.sync_all()
+    });
+    let published = written.and_then(|()| std::fs::hard_link(&draft, path));
+    let _ = std::fs::remove_file(&draft);
+    match published {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
+        other => other,
     }
 }
 
@@ -1049,6 +1104,46 @@ mod tests {
         assert_eq!(assert_working_directory(None, &native), Err(NATIVE_CONFIGURATION.into()));
     }
 
+    /// A profile write cut short leaves nothing at the profile's name, so the next start writes it whole rather than finding
+    /// a changed profile it can never get past.
+    #[test]
+    fn a_profile_write_cut_short_leaves_no_profile_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = policy_path(dir.path(), Allowance::Nothing);
+        let cut = publish_new(&path, |file| {
+            std::io::Write::write_all(file, &policy_text(Allowance::Nothing).as_bytes()[..20])?;
+            Err(std::io::Error::other("cut short"))
+        });
+        assert!(cut.is_err());
+        assert!(std::fs::symlink_metadata(&path).is_err(), "a partial profile was published");
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 0, "the partial write was left behind");
+        let profile = prepare_profile(dir.path(), Allowance::Nothing, None, &dir.path().join("native")).unwrap();
+        assert_eq!(std::fs::read_to_string(&profile.path).unwrap(), policy_text(Allowance::Nothing));
+    }
+
+    /// With no `HOME`, Devin's own folder is under the account's home, as Node's `homedir()` finds it; with no home at all,
+    /// nothing is checked against a folder relative to wherever the host runs, and the thread is refused.
+    #[test]
+    fn devins_own_folder_is_under_the_accounts_home_or_the_thread_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let unset = crate::cli_lookup::CliLookupOptions { env: std::collections::HashMap::new(), home: None, windows: cfg!(windows), macos: false, login_shell_path: None };
+        let found = native_config_in(&unset, || Some(dir.path().to_path_buf()));
+        assert!(found.is_absolute() && found.starts_with(dir.path()), "{found:?}");
+        let nowhere = native_config_in(&unset, || None);
+        assert_eq!(assert_working_directory(Some(dir.path()), &nowhere), Err(NO_HOME.into()));
+        assert_eq!(prepare_profile(dir.path(), Allowance::Nothing, Some(dir.path()), &nowhere), Err(NO_HOME.into()));
+    }
+
+    /// Where a thread shows one setting and its saved record another, a send runs in the one that allows less.
+    #[test]
+    fn of_two_settings_the_one_that_allows_less_runs() {
+        let mode = |id: &str| find_mode(id).unwrap();
+        assert_eq!(narrower(mode("bypass"), mode("ask-first")).id, "ask-first");
+        assert_eq!(narrower(mode("ask-first"), mode("bypass")).id, "ask-first");
+        assert_eq!(narrower(mode("smart"), mode("plan")).id, "plan");
+        assert_eq!(narrower(mode("plan"), mode("ask")).id, "plan", "the shown one where both allow the same");
+    }
+
     #[test]
     fn a_readback_matches_only_the_profile_this_process_was_given() {
         let dir = tempfile::tempdir().unwrap();
@@ -1099,10 +1194,12 @@ mod tests {
         assert_eq!(verify_plugin_info(&info("(none)").replace("  source: account-upload:p\n", ""), "p"), Err(PLUGIN_REFUSAL.into()));
         assert_eq!(verify_plugin_info(&info("(none)").replace("/p:welcome", "/q:welcome"), "p"), Err(PLUGIN_REFUSAL.into()));
 
-        let show = "Skill: p:welcome\n\nProvider: Devin\nDescription: Synthetic skill.\nBase directory: /skills/welcome\nTriggers: user\n\nContent:\nbody\n";
-        assert_eq!(verify_skill_show(show, "p:welcome"), Ok("/skills/welcome".to_string()));
+        // An absolute folder on every platform: `/skills/welcome` is not one on Windows.
+        let base = std::env::temp_dir().join("skills").join("welcome").to_string_lossy().into_owned();
+        let show = format!("Skill: p:welcome\n\nProvider: Devin\nDescription: Synthetic skill.\nBase directory: {base}\nTriggers: user\n\nContent:\nbody\n");
+        assert_eq!(verify_skill_show(&show, "p:welcome"), Ok(base.clone()));
         assert_eq!(verify_skill_show(&show.replace("Triggers: user\n", "Triggers: user\nAllowed tools: Exec\n"), "p:welcome"), Err(PLUGIN_REFUSAL.into()));
-        assert_eq!(verify_skill_show(&show.replace("/skills/welcome", "skills/welcome"), "p:welcome"), Err(PLUGIN_REFUSAL.into()));
+        assert_eq!(verify_skill_show(&show.replace(&base, "skills/welcome"), "p:welcome"), Err(PLUGIN_REFUSAL.into()));
 
         assert_eq!(verify_skill_file("---\nname: s\ndescription: d\ndisable-model-invocation: true\ntriggers:\n  - user\n---\nbody\n"), Ok(()));
         assert_eq!(verify_skill_file("no frontmatter"), Ok(()));
