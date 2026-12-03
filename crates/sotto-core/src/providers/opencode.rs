@@ -2326,8 +2326,13 @@ async fn set_rules(shared: &OpenCodeSharedState, thread_id: &str, server: &Threa
     }
     // Most often the late echo of the change before it overtook this one, which one read tells.
     let _ = read_rules(server, &session_id, timeout_ms).await;
-    let confirmed = server.session_rules.lock().unwrap().held.as_ref() == Some(&wanted);
-    if confirmed { Ok(()) } else { Err(RulesNotSet::Unanswered) }
+    let mut known = server.session_rules.lock().unwrap();
+    if known.held.as_ref() == Some(&wanted) {
+        return Ok(());
+    }
+    // The change reported during that read is not counted as other rules, so what it said may be the older news.
+    known.held = None;
+    Err(RulesNotSet::Unanswered)
 }
 
 /// A send waits a moment for its server's tool servers, never longer: a connect that hangs does not hold the prompt.
@@ -3086,7 +3091,7 @@ mod tests {
     /// session this adapter knows yet, are put right before the first prompt.
     #[tokio::test]
     async fn rules_changed_while_a_session_is_made_are_put_right_before_its_first_prompt() {
-        let fake = Fake::new(json!({ "migrationMs": 1 }));
+        let fake = Fake::new(json!({ "migrationMs": 1, "holdCreateAnswer": "answer-create" }));
         let adapter = OpenCodeAdapter::new(fake.config());
         adapter.connect(mpsc::unbounded_channel().0).await.unwrap();
         let server = adapter.thread_server("a", &fake.folder()).await.unwrap();
@@ -3098,6 +3103,7 @@ mod tests {
         let (_, made) = server.handle.http_json("GET", "/api/session", None, 3_000).await.unwrap();
         let full = json!(rules_of("full-access"));
         give_rules(&adapter, made["data"][0]["id"].as_str().unwrap(), full.clone()).await;
+        fs::write(fake.data.join("answer-create"), "").unwrap();
         sent.await.unwrap();
         assert_eq!(changes_and_prompts(&fake), [full, json!(rules_of("approval-required")), Value::Null]);
         adapter.disconnect().await.unwrap();
@@ -3232,7 +3238,7 @@ mod tests {
                 set.push(set_rules(&adapter.shared, "a", &server, Some(mode), 15_000).await);
             }
             assert_eq!((methods.lock().unwrap().join(" ").as_str(), &set), (asked, &ends));
-            assert_eq!(server.session_rules.lock().unwrap().held.as_ref() == Some(&ask), ends.last() == Some(&done), "{asked}");
+            assert_eq!(server.session_rules.lock().unwrap().held.as_ref(), (ends.last() == Some(&done)).then_some(&ask), "{asked}");
         }
     }
 
