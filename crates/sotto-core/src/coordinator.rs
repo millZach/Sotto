@@ -303,9 +303,10 @@ fn runtime_of_provider_mode(model: Option<&AgentModel>, provider_mode: &str) -> 
 /// sends run in: Ask first where it names none or one Sotto does not offer, which its first send then refuses. So a runtime
 /// mode named beside the setting never shows less than the thread runs in, whether or not Devin's catalog is loaded yet.
 /// A Cursor thread shows the one of Cursor's own modes its sends run in: Ask for approval for none, or for one Cursor has
-/// not, such as Allow edits (Node's `cursorRuntimeMode`). Another provider's own setting shows what its catalog entry
-/// allows, and a thread without one the mode it was given. The thread is Devin's or Cursor's by the provider it was made
-/// on, which a command that names no model takes from its project.
+/// not, such as Allow edits (Node's `cursorRuntimeMode`). A Hermes thread only runs in Full access (Node's
+/// `HERMES_RUNTIME_MODES`). Another provider's own setting shows what its catalog entry allows, and a thread without one
+/// the mode it was given. The thread is Devin's, Cursor's or Hermes's by the provider it was made on, which a command that
+/// names no model takes from its project.
 fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str, provider_mode: Option<&str>, runtime_mode: Option<String>) -> Option<String> {
     let model = resolve_model(models, model_id);
     if provider_id == "devin" || model.is_some_and(|model| model.provider_id == "devin") {
@@ -317,6 +318,9 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
     }
     if is_antigravity(provider_id, model) {
         return Some(antigravity_allowed_mode(models, model, runtime_mode.as_deref()).id().to_string());
+    }
+    if is_hermes(provider_id, model) {
+        return Some(crate::providers::hermes::Mode::Full.id().to_string());
     }
     let resolved_provider = model.map_or(provider_id, |m| m.provider_id.as_str());
     if resolved_provider == "claude" || resolved_provider == "muse" {
@@ -336,6 +340,11 @@ fn is_cursor(provider_id: &str, model: Option<&AgentModel>) -> bool {
 /// Whether a thread is Antigravity's, by the provider it was made on or its model's.
 fn is_antigravity(provider_id: &str, model: Option<&AgentModel>) -> bool {
     provider_id == "antigravity" || model.is_some_and(|model| model.provider_id == "antigravity")
+}
+
+/// Whether a thread is Hermes's, by the provider it was made on or its model's.
+fn is_hermes(provider_id: &str, model: Option<&AgentModel>) -> bool {
+    provider_id == "hermes" || model.is_some_and(|model| model.provider_id == "hermes")
 }
 
 /// The Antigravity mode allowed for `model` / `models`: falls back from `Auto` to Ask when the account's
@@ -3740,7 +3749,7 @@ impl CoordinatorActor {
                 let _ = reply.send(found);
             }
             ActorMessage::WatcherCreateThread { command, reply } => {
-                let res = self.cmd_create_thread(&command, true, false);
+                let res = self.cmd_create_thread(&command, true, false, true);
                 if res.is_ok() {
                     self.shell_dirty = true;
                     self.flush_dirty();
@@ -4517,7 +4526,7 @@ impl CoordinatorActor {
             "create-thread" => {
                 // A command in a lane starts with no error of its own, as Node's command path clears it.
                 self.error = None;
-                let res = self.cmd_create_thread(&command, from_move, from_move);
+                let res = self.cmd_create_thread(&command, from_move, from_move, client.may_answer);
                 self.finish_sync_command(lane, &client, res, reply);
             }
             "select-thread" => {
@@ -5653,6 +5662,13 @@ impl CoordinatorActor {
                     thread.runtime_mode = Some(mode.id().into());
                     thread.provider_mode = None;
                 }
+                // A Hermes thread with no saved mode runs in Full access and shows it.
+                if thread.provider_id == "hermes" {
+                    if thread.runtime_mode.is_none() {
+                        thread.runtime_mode = Some(crate::providers::hermes::Mode::Full.id().to_string());
+                    }
+                    thread.provider_mode = None;
+                }
                 thread.updated_at = now_iso();
                 // For an unstarted thread, no provider holds these settings yet, so roll back memory and
                 // workspace.json on save failure (Node `workspace.ts:6503`). For a started thread, the
@@ -5799,6 +5815,9 @@ impl CoordinatorActor {
                     // Said once: a message Cursor took clears it, as Node's Cursor adapter deletes it on a send.
                     if t.provider_id == "cursor" {
                         t.extra.remove(REQUEST_NOTICE);
+                    }
+                    if t.provider_id == "hermes" && t.runtime_mode.is_none() {
+                        t.runtime_mode = Some(crate::providers::hermes::Mode::Full.id().to_string());
                     }
                 }
                 self.refresh_thread_summary(&thread_id);
@@ -6981,6 +7000,15 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
+        // Moving an unstarted thread onto Hermes must never silently widen a narrower mode or grant Full access without permission.
+        if model.provider_id == "hermes" && runtime_mode.is_none() {
+            if thread.runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id()) {
+                return Err(crate::providers::hermes::MODE_NOT_SUPPORTED.into());
+            }
+            if thread.runtime_mode.is_none() && !client.may_answer {
+                return Err(REMOTE_PERMISSION_DENIED.into());
+            }
+        }
         // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973). The
         // session is the chosen model's provider's: the thread's own has none by here where the two differ.
         // Where its adapter knows the mode it runs in, that one alone may be chosen, which puts right a thread that shows another.
@@ -7005,6 +7033,7 @@ impl CoordinatorActor {
         command: &Map<String, Value>,
         preserve_selection: bool,
         from_move: bool,
+        may_answer: bool,
     ) -> Result<(), CoordinatorError> {
         let Some(project_id) = command.get("projectId").and_then(Value::as_str) else {
             return Err(CoordinatorError::invalid("Thread projectId is required."));
@@ -7146,6 +7175,18 @@ impl CoordinatorActor {
                         "That provider permission mode is not offered by the selected model.",
                     ));
                 }
+            }
+        }
+        // A Hermes thread only runs in Full access (Node's `runtimeModeOf`): refuse any narrower or unsupported mode
+        // rather than silently widening it, and require answer permission since Full access is a grant (ADR-0004).
+        if is_hermes(&provider_id, resolve_model(&self.models, &model_id)) {
+            if provider_mode.is_some()
+                || runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id())
+            {
+                return Err(CoordinatorError::invalid(crate::providers::hermes::MODE_NOT_SUPPORTED));
+            }
+            if !may_answer {
+                return Err(CoordinatorError::forbidden(REMOTE_PERMISSION_DENIED));
             }
         }
         // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
@@ -10515,6 +10556,10 @@ impl CoordinatorActor {
                 }
                 runtime_mode = resolved;
             }
+        } else if model.provider_id == "hermes" {
+            // Hermes runs only in Full access (ADR-0004): require answer permission even when no default mode is set.
+            runtime_mode = Some(crate::providers::hermes::Mode::Full.id().to_string());
+            needs_grant = true;
         }
         if runtime_mode.is_none() && matches!(model.provider_id.as_str(), "claude" | "muse") {
             runtime_mode = Some("approval-required".into());
@@ -13620,6 +13665,13 @@ fn load_persisted_workspace(dir: &Path) -> Result<LoadedWorkspace, String> {
         let cleared: HashSet<&str> = cleared_thread_ids.iter().map(String::as_str).collect();
         threads.retain(|thread| !cleared.contains(thread.id.as_str()));
         forget_unlinked_pull_requests(&mut root, |id| cleared.contains(id));
+    }
+    // Older Hermes threads with no saved runtimeMode run in Full access (Node's `aliasSchema` default); normalize on
+    // load so the chip always shows Full access before the user decides to send rather than "Provider default".
+    for thread in &mut threads {
+        if thread.provider_id == "hermes" && thread.runtime_mode.is_none() {
+            thread.runtime_mode = Some(crate::providers::hermes::Mode::Full.id().to_string());
+        }
     }
     let workspace_configuration = root
         .remove("configuration")

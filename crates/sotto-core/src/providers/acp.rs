@@ -25,10 +25,11 @@ use super::antigravity;
 use super::cursor;
 use super::devin;
 use super::grok;
+use super::hermes;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, SessionMode, MODE_ON_NODE,
+    SendMessageRequest, SessionMode,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::ThreadTools;
@@ -68,7 +69,7 @@ impl AcpFlavor {
             Self::Devin => devin::STORE_UNREADABLE,
             Self::Grok => grok::STORE_UNREADABLE,
             Self::Antigravity => antigravity::STORE_UNREADABLE,
-            Self::Hermes => "Sotto could not read its saved Hermes threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+            Self::Hermes => hermes::STORE_UNREADABLE,
         }
     }
 
@@ -90,10 +91,14 @@ impl AcpFlavor {
         let modes: &[&str] = match self {
             Self::Grok | Self::Cursor => &["approval-required", "auto", "full-access"],
             Self::Antigravity => &["approval-required", "auto-accept-edits", "auto", "full-access"],
-            Self::Devin | Self::Hermes => &[],
+            Self::Hermes => &["full-access"],
+            Self::Devin => &[],
         };
         if let Some(mode) = runtime_mode.filter(|mode| modes.contains(mode)) {
             defaults.push(("runtimeMode", Value::String(mode.to_string())));
+        } else if self == Self::Hermes {
+            // Node's Hermes `aliasSchema` only allows `full-access` (defaulting to it), so created records always write it.
+            defaults.push(("runtimeMode", Value::String(hermes::Mode::Full.id().into())));
         }
         if matches!(self, Self::Grok | Self::Devin) {
             defaults.push(("settingsConfirmed", Value::Bool(false)));
@@ -676,7 +681,7 @@ struct AcpProcess {
     closed: Arc<AtomicBool>,
     /// A saved session is loading, and the conversation it streams is its history, not new work.
     replaying: Arc<AtomicBool>,
-    /// The session a Cursor thread's process has open, once its `session/new` or `session/load` was answered.
+    /// The session a Cursor or Hermes thread's process has open, once its `session/new`, `session/load` or `session/resume` was answered.
     opened: Mutex<Option<String>>,
     /// This process's own number, which its reader passes with every frame it hands on (`thread_process`, `subagents`).
     number: u64,
@@ -853,8 +858,8 @@ impl AcpProcess {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
                             }
                             let reply = if let Some(err) = val.get("error") {
-                                // Devin's, Cursor's, Grok's and Antigravity's own error text is never shown (Node's
-                                // `DevinRejected`, `CursorRejected`, `GrokRejected` and `AntigravityRejected`); the others' is, as before.
+                                // Devin's, Cursor's, Grok's, Antigravity's and Hermes's own error text is never shown (Node's
+                                // `DevinRejected`, `CursorRejected`, `GrokRejected`, `AntigravityRejected` and `HermesRejected`).
                                 let msg = if reader_devin.is_some() {
                                     devin::REJECTED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Cursor {
@@ -863,12 +868,27 @@ impl AcpProcess {
                                     grok::REJECTED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Antigravity {
                                     antigravity::REFUSED.to_string()
+                                } else if reader_shared.flavor == AcpFlavor::Hermes {
+                                    if err.get("code").and_then(Value::as_i64) == Some(-32601) {
+                                        hermes::METHOD_NOT_FOUND.to_string()
+                                    } else {
+                                        hermes::REFUSED.to_string()
+                                    }
                                 } else {
                                     err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
                                 };
                                 Err(msg)
+                            } else if let Some(result) = val.get("result") {
+                                let result = result.clone();
+                                if let Some(waiter) = agy_waiter {
+                                    apply_antigravity_response_config(&reader_session_state, waiter, &result);
+                                }
+                                Ok(result)
+                            } else if reader_shared.flavor == AcpFlavor::Hermes {
+                                // Node's `frameSchema` requires `result` xor `error`; a frame missing both never confirms anything.
+                                Err(hermes::UNREADABLE_REPLY.to_string())
                             } else {
-                                let result = val.get("result").cloned().unwrap_or(Value::Null);
+                                let result = Value::Null;
                                 if let Some(waiter) = agy_waiter {
                                     apply_antigravity_response_config(&reader_session_state, waiter, &result);
                                 }
@@ -1210,6 +1230,10 @@ impl AcpProcess {
             // is stripped by `antigravity_environment`.
             self.call("authenticate", json!({ "methodId": "oauth-personal" }), timeout_ms)
                 .await?;
+        } else if flavor == AcpFlavor::Hermes
+            && res.get("protocolVersion").and_then(Value::as_i64) != Some(hermes::ACP_VERSION)
+        {
+            return Err(hermes::UNSUPPORTED_PROTOCOL.into());
         }
         Ok(res)
     }
@@ -1599,15 +1623,14 @@ struct AcpSharedState {
     thread_commands: Mutex<HashMap<String, Vec<Value>>>,
     /// The host's scoped tool servers, handed over once before any thread starts.
     thread_tools: Mutex<ThreadTools>,
-    /// Devin, Cursor and Antigravity threads whose send is opening, checking or dispatching, which no permission change
-    /// may cut under (Node's `loading` and `dispatching`), and Cursor/Antigravity threads whose permission mode is changing.
+    /// Devin, Cursor, Grok, Antigravity and Hermes threads whose send is opening, checking or dispatching, which no
+    /// permission change may cut under (Node's `loading` and `dispatching`), or whose permission mode is changing.
     sending: Mutex<HashSet<String>>,
     /// Narrowed effective Antigravity mode for a thread whose `send_antigravity` is opening/resuming/applying settings,
     /// so a permission request arriving during `session/resume` of a saved-Full/shown-Ask thread never auto-approves.
     sending_mode: Mutex<HashMap<String, antigravity::Mode>>,
-    /// Devin threads whose first session is made but not yet confirmed in its setting, and Cursor threads whose first
-    /// session is made but not yet saved: kept in `records` for this host, never saved by another thread's save, so a start
-    /// that fails leaves nothing on disk.
+    /// Threads whose first session is made but not yet confirmed and saved: kept in `records` for this host, never
+    /// saved by another thread's save, so a start that fails leaves nothing on disk.
     provisional: Mutex<HashSet<String>>,
     /// Devin threads whose entry on disk a refused first send could not put back as it was: the entry each should have
     /// (none for `None`), which the next save that writes puts back, so a whole-file save never drops a Node record this
@@ -2291,7 +2314,67 @@ impl AcpAdapter {
                     applied_effort = raw_effort.clone();
                 }
             }
-            AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity | AcpFlavor::Hermes => {
+            AcpFlavor::Hermes => {
+                if let Some(ref mid) = raw_model {
+                    if model_changed {
+                        if let Some(wire_model) = hermes::model_value(mid) {
+                            proc.call(
+                                "session/set_model",
+                                json!({
+                                    "sessionId": session_id,
+                                    "modelId": wire_model,
+                                }),
+                                self.config.request_timeout_ms,
+                            )
+                            .await?;
+                        }
+                        let mut map = proc.session_state.lock().unwrap();
+                        let state = map.entry(session_id.to_string()).or_default();
+                        state.model = Some(mid.clone());
+                    }
+                }
+                let cur_state = proc
+                    .session_state
+                    .lock()
+                    .unwrap()
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(ref eff) = raw_effort {
+                    if cur_state.effort.as_deref() == Some(eff.as_str()) {
+                        applied_effort = Some(eff.clone());
+                    } else {
+                        let wire_effort = hermes::effort_value(eff);
+                        match proc
+                            .call(
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": session_id,
+                                    "configId": "reasoning_effort",
+                                    "value": wire_effort,
+                                }),
+                                self.config.request_timeout_ms,
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                proc.record_session_config(session_id, &res);
+                                let mut map = proc.session_state.lock().unwrap();
+                                let state = map.entry(session_id.to_string()).or_default();
+                                // Preserve Hermes's reported effort when present (Node's `applySettings`, ADR-0124).
+                                let observed = state.effort.as_deref().map(|v| if v == "none" { "off".to_string() } else { v.to_string() });
+                                let effective = observed.unwrap_or_else(|| eff.clone());
+                                state.effort = Some(effective.clone());
+                                applied_effort = Some(effective);
+                            }
+                            // Only degrade on `-32601` (older Hermes without effort control), matching Node `hermes.ts:1062`.
+                            Err(err) if err == hermes::METHOD_NOT_FOUND => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+            }
+            AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity => {
                 if let Some(ref mid) = raw_model {
                     if model_changed {
                         self.call_session_config(proc, session_id, "model", mid).await?;
@@ -2325,11 +2408,11 @@ impl AcpAdapter {
                         .clone()
                         .or_else(|| active_model.and_then(|m| self.shared.effort_options.lock().unwrap().get(m).cloned()))
                         .or_else(|| Some("thinking_level".into())),
-                    AcpFlavor::Devin | AcpFlavor::Hermes => cur_state
+                    AcpFlavor::Devin => cur_state
                         .effort_option
                         .clone()
                         .or_else(|| Some("reasoning_effort".into())),
-                    AcpFlavor::Grok => None,
+                    AcpFlavor::Grok | AcpFlavor::Hermes => None,
                 };
                 if let Some(ref eff) = raw_effort {
                     if cur_state.effort.as_deref() == Some(eff.as_str()) {
@@ -4614,6 +4697,495 @@ impl AcpAdapter {
     }
 }
 
+/// What a Hermes send or change reads of a thread's record, and puts back when it goes no further: the fields they
+/// change and the few they read, never the whole record, which carries the thread's history.
+#[derive(Debug, Clone, PartialEq)]
+struct HermesSettings {
+    session_id: String,
+    cwd: String,
+    personal: bool,
+    runtime_mode: Option<String>,
+    model_id: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl HermesSettings {
+    fn of(record: &AcpThreadRecord) -> Self {
+        Self {
+            session_id: record.session_id.clone(),
+            cwd: record.cwd.clone(),
+            personal: record.extra.get("kind").and_then(Value::as_str) == Some("personal"),
+            runtime_mode: record.extra.get("runtimeMode").and_then(Value::as_str).map(ToString::to_string),
+            model_id: record.model_id.clone(),
+            reasoning_effort: record.reasoning_effort.clone(),
+        }
+    }
+
+    fn same(&self, record: &AcpThreadRecord) -> bool {
+        self.runtime_mode.as_deref() == record.extra.get("runtimeMode").and_then(Value::as_str)
+            && self.model_id == record.model_id
+            && self.reasoning_effort == record.reasoning_effort
+    }
+
+    fn put_back(&self, record: &mut AcpThreadRecord) {
+        match &self.runtime_mode {
+            Some(mode) => {
+                record.extra.insert("runtimeMode".into(), Value::String(mode.clone()));
+            }
+            None => {
+                record.extra.remove("runtimeMode");
+            }
+        }
+        record.model_id = self.model_id.clone();
+        record.reasoning_effort = self.reasoning_effort.clone();
+    }
+}
+
+impl AcpAdapter {
+    /// The thread's own Hermes process, holding `session` where it has one. One holding another session or that has
+    /// ended is stopped and replaced (Node's `startProcess`).
+    async fn hermes_process(&self, thread_id: &str, cwd: &Path, session: Option<&str>, generation: u64) -> Result<Arc<AcpProcess>, String> {
+        let stale = {
+            let mut procs = self.thread_procs.lock().await;
+            let fits = |proc: &Arc<AcpProcess>| {
+                !proc.closed() && session.is_some() && proc.opened_session().as_deref() == session
+            };
+            if let Some(proc) = procs.get(thread_id).filter(|proc| fits(proc)) {
+                return Ok(Arc::clone(proc));
+            }
+            procs.remove(thread_id)
+        };
+        if let Some(stale) = stale {
+            stale.shutdown().await;
+        }
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None, None)?;
+        let initialized = match proc.initialize(AcpFlavor::Hermes, self.config.request_timeout_ms).await {
+            Ok(initialized) => initialized,
+            Err(words) => {
+                proc.shutdown().await;
+                return Err(words);
+            }
+        };
+        proc.http_tool_servers.store(acp_takes_http_servers(AcpFlavor::Hermes, &initialized), Ordering::SeqCst);
+        self.keep_started(thread_id, &proc, generation, hermes::CONNECTION_CHANGED).await?;
+        Ok(proc)
+    }
+
+    /// Resumes an existing saved Hermes session on `proc` via `session/resume`, skipping replayed history and failing
+    /// closed on error.
+    async fn hermes_open_saved(&self, proc: &AcpProcess, thread_id: &str, saved: &HermesSettings, cwd: &str) -> Result<String, String> {
+        let servers = self.tool_servers(proc, thread_id, saved.personal).await?;
+        proc.replaying.store(true, Ordering::SeqCst);
+        let resumed = proc
+            .call(
+                "session/resume",
+                json!({ "sessionId": saved.session_id, "cwd": cwd, "mcpServers": servers }),
+                self.config.request_timeout_ms,
+            )
+            .await;
+        proc.replaying.store(false, Ordering::SeqCst);
+        let resumed = resumed.map_err(|words| {
+            if words == hermes::REFUSED || words == hermes::METHOD_NOT_FOUND {
+                hermes::SESSION_NOT_OPENED.to_string()
+            } else {
+                words
+            }
+        })?;
+        proc.record_session_config(&saved.session_id, &resumed);
+        *proc.opened.lock().unwrap() = Some(saved.session_id.clone());
+        Ok(saved.session_id.clone())
+    }
+
+    /// Node's `load` (`session/resume`), and the session half of its `create` (`session/new` + Windows ChatGPT
+    /// `session/load`). A session made here stays provisional until its permission mode is confirmed and saved.
+    async fn hermes_open(&self, proc: &AcpProcess, req: &SendMessageRequest, saved: Option<&HermesSettings>) -> Result<String, String> {
+        let timeout = self.config.request_timeout_ms;
+        if let Some(saved) = saved {
+            return self.hermes_open_saved(proc, &req.thread_id, saved, &req.cwd).await;
+        }
+        // A thread whose earlier failed first send could not restore its entry starts from that owed entry.
+        let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+        let mut record = match owed {
+            Some(entry) => AcpThreadRecord::created_over(AcpFlavor::Hermes, entry.as_ref(), req, String::new()),
+            None => AcpThreadRecord::created(AcpFlavor::Hermes, &self.shared.data_directory, req, String::new()),
+        };
+        let servers = self.tool_servers(proc, &req.thread_id, false).await?;
+        let saved_model = record.extra.get("modelId").and_then(Value::as_str);
+        let attach_after_create = hermes_attaches_after_create(cfg!(windows), AcpFlavor::Hermes, !servers.is_empty(), saved_model);
+        let created = proc
+            .call(
+                "session/new",
+                json!({
+                    "cwd": req.cwd,
+                    "mcpServers": if attach_after_create { Vec::new() } else { servers.clone() },
+                }),
+                timeout,
+            )
+            .await?;
+        let sid = created
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|sid| !sid.is_empty())
+            .ok_or_else(|| hermes::SESSION_NOT_MADE.to_string())?
+            .to_string();
+        // Node's `aliasSchema` keeps at most 512 UTF-16 code units; reject longer IDs so rollback stays intact.
+        if sid.encode_utf16().count() > hermes::MAX_SESSION_ID {
+            return Err(hermes::SESSION_UNKEPT.into());
+        }
+        proc.record_session_config(&sid, &created);
+        if attach_after_create {
+            let attached = proc
+                .call("session/load", json!({ "sessionId": sid, "cwd": req.cwd, "mcpServers": servers }), timeout)
+                .await?;
+            proc.record_session_config(&sid, &attached);
+        }
+        record.session_id = sid.clone();
+        self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
+        self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+        self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
+        *proc.opened.lock().unwrap() = Some(sid.clone());
+        Ok(sid)
+    }
+
+    /// Sends Hermes's `session/set_mode` (`dont_ask`) and confirms its answer, failing closed on any refusal,
+    /// disconnect, timeout, malformed reply or conflicting mode in the response (Node's `applySettings`).
+    async fn apply_hermes_mode(&self, proc: &AcpProcess, session_id: &str, mode: hermes::Mode, unconfirmed: &str) -> Result<(), String> {
+        let res = proc
+            .call(
+                "session/set_mode",
+                json!({ "sessionId": session_id, "modeId": mode.acp_mode_id() }),
+                self.config.request_timeout_ms,
+            )
+            .await
+            .map_err(|_| unconfirmed.to_string())?;
+        hermes::confirm_set_mode_result(&res, mode).map_err(|_| unconfirmed.to_string())
+    }
+
+    /// Stops a Hermes send or configure that went no further: its process stops, and the thread's record says what it
+    /// did before the action, here and on disk, which a session the send made has none of.
+    async fn hermes_abandon(&self, thread_id: &str, proc: &Arc<AcpProcess>, saved: Option<&HermesSettings>) {
+        if let Some(saved) = saved {
+            if let Some(record) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+                saved.put_back(record);
+            }
+        }
+        self.abandon_start(thread_id, proc, saved.is_none()).await;
+    }
+
+    /// Persists Hermes settings under one hold of `records`, comparing against `before` (taken prior to any live
+    /// mutation so changes applied in place are always written to disk) and rolling back to `before` on write failure.
+    fn save_hermes_settings(
+        &self,
+        thread_id: &str,
+        before: &HermesSettings,
+        next_model: Option<String>,
+        next_effort: Option<String>,
+        mode: Option<hermes::Mode>,
+        live_applied: bool,
+    ) -> Result<(), String> {
+        let mut records = self.shared.records.lock().unwrap();
+        let Some(entry) = records.get_mut(thread_id) else {
+            return Ok(());
+        };
+        if !live_applied {
+            entry.model_id = next_model;
+            entry.reasoning_effort = next_effort;
+        }
+        if let Some(mode) = mode {
+            entry.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
+        }
+        if !before.same(entry) && self.shared.write_held(&records, None).is_err() {
+            if let Some(entry) = records.get_mut(thread_id) {
+                before.put_back(entry);
+            }
+            return Err(SETTINGS_NOT_SAVED.into());
+        }
+        Ok(())
+    }
+
+    /// A Hermes send, matching Node's `create`, `load`, `applySettings` and `send`: refuses unsupported or narrower
+    /// modes before starting Hermes, opens (`session/new` or `session/resume`) on the thread's own process, applies and
+    /// confirms `session/set_mode` (`dont_ask`), applies model/effort, saves the record, and only then dispatches the
+    /// prompt. Any failure stops the process, rolls back any newly written first-send record, and sends nothing.
+    async fn send_hermes(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
+        let started = Instant::now();
+        let _sending = SendHold::hold(&self.shared, &req.thread_id).ok_or_else(|| hermes::RECEIVING.to_string())?;
+        if self.shared.active_turns.lock().unwrap().contains_key(&req.thread_id) {
+            return Err(hermes::STILL_WORKING.into());
+        }
+        if self.shared.has_request(&req.thread_id) {
+            return Err(hermes::REQUEST_PENDING.into());
+        }
+        if !self.connected() {
+            return Err(hermes::CONNECT_FIRST.into());
+        }
+        if !self.shared.store_readable() {
+            return Err(hermes::STORE_UNREADABLE.into());
+        }
+        if req.provider_mode.is_some() {
+            return Err(hermes::MODE_NOT_SUPPORTED.into());
+        }
+        let mode = hermes::Mode::parse(req.runtime_mode.as_deref())?;
+        let saved = self.shared.records.lock().unwrap().get(&req.thread_id).map(HermesSettings::of);
+        if saved.as_ref().is_some_and(|saved| saved.session_id.encode_utf16().count() > hermes::MAX_SESSION_ID) {
+            return Err(hermes::SAVED_SESSION_UNKEPT.into());
+        }
+        // Never run wider than a saved record's mode either (e.g. a thread saved as Ask on an earlier build).
+        if let Some(saved) = &saved {
+            hermes::Mode::parse(saved.runtime_mode.as_deref())?;
+        }
+        let made = saved.is_none();
+        let generation = self.generation.load(Ordering::SeqCst);
+        let session = saved.as_ref().map(|saved| saved.session_id.as_str());
+        let proc = self.hermes_process(&req.thread_id, Path::new(&req.cwd), session, generation).await?;
+        let opened = match proc.opened_session() {
+            Some(session) => Ok(session),
+            None => self.hermes_open(&proc, &req, saved.as_ref()).await,
+        };
+        let session_id = match opened {
+            Ok(session) => session,
+            Err(words) => {
+                self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                    hermes::CONNECTION_CHANGED.into()
+                } else {
+                    words
+                });
+            }
+        };
+        if let Err(words) = self.apply_hermes_mode(&proc, &session_id, mode, hermes::MODE_UNCONFIRMED).await {
+            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                hermes::CONNECTION_CHANGED.into()
+            } else {
+                words
+            });
+        }
+        let applied = self
+            .apply_session_settings(&proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
+            .await;
+        if let Err(words) = applied {
+            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(words);
+        }
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(hermes::CONNECTION_CHANGED.into());
+        }
+        // Snapshot the thread's on-disk entry before saving, matching Devin (ADR-0214), so a prompt dispatch failure
+        // restores the exact previous entry (including a sessionless Node record or absence) rather than leaking a new
+        // session binding.
+        let path = self.shared.records_path();
+        let (saved_now, before_disk) = {
+            let mut records = self.shared.records.lock().unwrap();
+            let changed = records.get_mut(&req.thread_id).map(|entry| {
+                entry.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
+                saved.as_ref().is_none_or(|saved| !saved.same(entry))
+            });
+            match changed {
+                None => (false, None),
+                Some(false) => (true, None),
+                Some(true) => {
+                    let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+                    let before = owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok);
+                    let ok = before.as_ref().is_ok() && self.shared.write_held(&records, Some(&req.thread_id)).is_ok();
+                    (ok, before.ok())
+                }
+            }
+        };
+        if !saved_now {
+            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(hermes::THREAD_NOT_SAVED.into());
+        }
+        let mut words = match self.dispatch_prompt(&proc, &req, &session_id, started) {
+            Ok(ack) => return Ok(ack),
+            Err(words) => words,
+        };
+        // No prompt went out: restore the previous on-disk entry (and drop a newly created session binding).
+        if let Some(before) = before_disk {
+            let mut records = self.shared.records.lock().unwrap();
+            if made {
+                if let Some(record) = records.remove(&req.thread_id) {
+                    self.shared.native_to_sotto.lock().unwrap().remove(&record.session_id);
+                }
+            } else if let Some(saved) = &saved {
+                if let Some(record) = records.get_mut(&req.thread_id) {
+                    saved.put_back(record);
+                }
+            }
+            if crate::providers::put_back_thread_record(&path, &req.thread_id, before.as_ref()).is_err() {
+                self.shared.put_backs.lock().unwrap().insert(req.thread_id.clone(), before);
+                words = hermes::RECORD_NOT_PUT_BACK.to_string();
+            }
+        }
+        self.abandon_start(&req.thread_id, &proc, made).await;
+        Err(words)
+    }
+
+    /// Node's `configure` for Hermes: rejects `providerMode` and any `runtimeMode` other than Full access once Hermes
+    /// owns or keeps the thread (unstarted threads moving to another provider are not vetoed). Any permission mode
+    /// change waits until the thread is quiet, confirms `session/set_mode` (`dont_ask`) with Hermes before saving, and
+    /// fails closed if Hermes cannot confirm it.
+    async fn configure_hermes(
+        &self,
+        thread_id: String,
+        model_id: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), String> {
+        if !self.shared.store_readable() {
+            return Err(hermes::STORE_UNREADABLE.into());
+        }
+        let saved = {
+            let records = self.shared.records.lock().unwrap();
+            records.get(&thread_id).filter(|_| !self.shared.provisional.lock().unwrap().contains(&thread_id)).map(HermesSettings::of)
+        };
+        let Some(saved) = saved else {
+            let _quiet = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| {
+                if runtime_mode.is_some() || provider_mode.is_some() {
+                    hermes::WORKING_MODE_UNCHANGED
+                } else {
+                    hermes::SETTINGS_WAIT
+                }
+                .to_string()
+            })?;
+            // An unstarted Hermes thread moving onto another provider's model takes that destination provider's modes.
+            let moving_elsewhere = model_id
+                .as_deref()
+                .and_then(crate::workspace::parse_public_provider_entity_id)
+                .is_some_and(|(prov, _, _)| prov != "hermes");
+            if moving_elsewhere {
+                return Ok(());
+            }
+            if provider_mode.is_some() {
+                return Err(hermes::MODE_NOT_SUPPORTED.into());
+            }
+            if let Some(chosen) = runtime_mode.as_deref() {
+                hermes::Mode::parse_explicit(chosen)?;
+            }
+            return Ok(());
+        };
+        if provider_mode.is_some() {
+            return Err(hermes::MODE_NOT_SUPPORTED.into());
+        }
+        let mode = match runtime_mode.as_deref() {
+            Some(chosen) => Some(hermes::Mode::parse_explicit(chosen)?),
+            None => None,
+        };
+        if !self.connected() {
+            return Err(hermes::CONNECT_FIRST.into());
+        }
+        let raw_model = model_id.as_deref().map(raw_model_id);
+        let raw_effort = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let next_model = raw_model.clone().or_else(|| saved.model_id.clone());
+        let next_effort = raw_effort.clone().or_else(|| saved.reasoning_effort.clone());
+        let settings_change = next_model != saved.model_id || next_effort != saved.reasoning_effort;
+        let mode_changes = mode.is_some_and(|m| saved.runtime_mode.as_deref() != Some(m.id()));
+        // Any permission mode configuration waits until the thread is quiet, and holds off sends while applying.
+        let _changing = if mode.is_some() {
+            let hold = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| hermes::WORKING_MODE_UNCHANGED.to_string())?;
+            if self.shared.turn_or_request(&thread_id) {
+                return Err(hermes::WORKING_MODE_UNCHANGED.into());
+            }
+            Some(hold)
+        } else {
+            None
+        };
+        if mode_changes {
+            // Repairing a legacy record whose saved mode differed from Full access: resume on a fresh process, confirm
+            // `session/set_mode` (`dont_ask`) with Hermes first, and save only once confirmed.
+            if saved.session_id.encode_utf16().count() > hermes::MAX_SESSION_ID {
+                return Err(hermes::SAVED_SESSION_UNKEPT.into());
+            }
+            let generation = self.generation.load(Ordering::SeqCst);
+            let cwd = if saved.cwd.is_empty() {
+                self.config.data_directory.to_string_lossy().into_owned()
+            } else {
+                saved.cwd.clone()
+            };
+            let proc = self.hermes_process(&thread_id, Path::new(&cwd), None, generation).await?;
+            if let Err(words) = self.hermes_open_saved(&proc, &thread_id, &saved, &cwd).await {
+                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
+                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                    hermes::CONNECTION_CHANGED.into()
+                } else {
+                    words
+                });
+            }
+            if let Err(words) = self.apply_hermes_mode(&proc, &saved.session_id, hermes::Mode::Full, hermes::MODE_CHANGE_UNCONFIRMED).await {
+                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
+                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                    hermes::CONNECTION_CHANGED.into()
+                } else {
+                    words
+                });
+            }
+            let mut live_applied = false;
+            if settings_change {
+                if let Err(words) = self
+                    .apply_session_settings(&proc, &thread_id, &saved.session_id, model_id.as_deref(), reasoning_effort.as_deref(), false)
+                    .await
+                {
+                    self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
+                    return Err(words);
+                }
+                live_applied = true;
+            }
+            if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
+                return Err(hermes::CONNECTION_CHANGED.into());
+            }
+            if let Err(words) = self.save_hermes_settings(&thread_id, &saved, next_model, next_effort, mode, live_applied) {
+                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
+                return Err(words);
+            }
+            return Ok(());
+        }
+        // If a live process is open and idle (and the saved record allows Full access), confirm `session/set_mode`
+        // (`dont_ask`) and apply model/effort in place, failing closed if Hermes rejects or fails to confirm.
+        let mut live_applied = false;
+        let saved_allows_full = hermes::Mode::parse(saved.runtime_mode.as_deref()).is_ok();
+        if (mode.is_some() || settings_change) && saved_allows_full {
+            let _live_hold = if _changing.is_none() {
+                SendHold::hold(&self.shared, &thread_id)
+            } else {
+                None
+            };
+            let live_ok = _changing.is_some() || _live_hold.is_some();
+            if live_ok && !self.shared.turn_or_request(&thread_id) {
+                let proc = {
+                    let procs = self.thread_procs.lock().await;
+                    procs.get(&thread_id).filter(|p| !p.closed()).cloned()
+                };
+                if let Some(proc) = proc {
+                    if let Err(words) = self.apply_hermes_mode(&proc, &saved.session_id, hermes::Mode::Full, hermes::MODE_CHANGE_UNCONFIRMED).await {
+                        self.abandon_start(&thread_id, &proc, false).await;
+                        return Err(words);
+                    }
+                    if settings_change {
+                        if let Err(words) = self
+                            .apply_session_settings(&proc, &thread_id, &saved.session_id, model_id.as_deref(), reasoning_effort.as_deref(), false)
+                            .await
+                        {
+                            if let Some(record) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
+                                saved.put_back(record);
+                            }
+                            return Err(words);
+                        }
+                        live_applied = true;
+                    }
+                }
+            }
+        }
+        self.save_hermes_settings(&thread_id, &saved, next_model, next_effort, mode, live_applied)
+    }
+}
+
 impl AcpAdapter {
     /// What every flavour but Devin connects by: its client started in Sotto's data folder, asked for its version and
     /// models, and stopped.
@@ -4710,11 +5282,8 @@ impl AcpAdapter {
                     ready: true,
                     default_reasoning_effort: None,
                     reasoning_efforts: None,
-                    runtime_modes: Some(vec![
-                        "approval-required".into(),
-                        "auto-accept-edits".into(),
-                        "full-access".into(),
-                    ]),
+                    // Node's `HERMES_RUNTIME_MODES`: Full access is the only mode Sotto runs Hermes in.
+                    runtime_modes: Some(hermes::Mode::ALL.map(|mode| mode.id().to_string()).to_vec()),
                     provider_modes: None,
                     supports_images: Some(false),
                 }],
@@ -4801,6 +5370,9 @@ impl ProviderAdapter for AcpAdapter {
             } else if flavor == AcpFlavor::Antigravity {
                 // Antigravity's own words never reach the provider's row (Node's `connect`).
                 self.probe_catalog().await.map_err(antigravity::plain_connect).map_err(record_err)?
+            } else if flavor == AcpFlavor::Hermes {
+                // Hermes's own words never reach the provider's row (Node's `connect`).
+                self.probe_catalog().await.map_err(hermes::plain_connect).map_err(record_err)?
             } else {
                 self.probe_catalog().await.map_err(record_err)?
             };
@@ -4917,19 +5489,13 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
-    /// A Grok Build session's next action runs in the mode the thread shows: new and resumed sessions apply and confirm
-    /// `_meta` policy flags, and a mode change closes the resident session before reloading (`send_grok`, `configure_grok`).
-    /// A Devin session's next action runs in the setting the thread shows: its process is started on that setting's profile
-    /// and the mode is set and echoed back before any prompt (`send_devin`). A Cursor session's next action runs in the mode
-    /// the thread shows: a new mode stops its process, and the next send starts one in it (`send_cursor`).
+    /// Every ACP provider on the Rust host now runs in the permission mode its thread shows (`send_grok`, `send_devin`,
+    /// `send_cursor`, `send_antigravity`, `send_hermes`).
     fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
         }
-        if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity) {
-            return SessionMode::Follows;
-        }
-        SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE }
+        SessionMode::Follows
     }
 
     fn create_thread(
@@ -4956,6 +5522,9 @@ impl ProviderAdapter for AcpAdapter {
             }
             if self.config.flavor == AcpFlavor::Antigravity {
                 return self.send_antigravity(req).await.map_err(antigravity::plain);
+            }
+            if self.config.flavor == AcpFlavor::Hermes {
+                return self.send_hermes(req).await.map_err(hermes::plain);
             }
             let started = Instant::now();
             let flavor = self.config.flavor;
@@ -5220,6 +5789,9 @@ impl ProviderAdapter for AcpAdapter {
                     .configure_antigravity(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort)
                     .await
                     .map_err(antigravity::plain);
+            }
+            if self.config.flavor == AcpFlavor::Hermes {
+                return self.configure_hermes(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(hermes::plain);
             }
             if !self.shared.store_readable() {
                 return Err(self.config.flavor.store_unreadable().into());
@@ -6384,3 +6956,7 @@ mod grok_tests;
 #[cfg(test)]
 #[path = "acp_antigravity_tests.rs"]
 mod antigravity_tests;
+
+#[cfg(test)]
+#[path = "acp_hermes_tests.rs"]
+mod hermes_tests;

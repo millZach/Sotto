@@ -10,6 +10,7 @@ pub(crate) mod cursor;
 pub(crate) mod devin;
 pub(crate) mod grok;
 pub(crate) mod grok_side;
+pub(crate) mod hermes;
 pub(crate) mod side_process;
 pub mod muse;
 pub mod opencode;
@@ -578,24 +579,24 @@ mod tests {
             if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Grok | AcpFlavor::Antigravity) {
                 assert_eq!(entry["runtimeMode"], "approval-required");
             }
+            // Hermes's keeps Full access, the only mode Node's schema allows and Hermes runs in.
+            if flavor == AcpFlavor::Hermes {
+                assert_eq!(entry["runtimeMode"], "full-access");
+            }
         }
     }
 
-    /// Only Claude Code, Codex, Muse, OpenCode, Devin, Cursor, Grok Build and Antigravity put a session into a newly
-    /// chosen permission mode (#2973). Hermes keeps a session's for good, and counts one its own record names though
-    /// Sotto never saw it start, as a first send that failed leaves.
+    /// Every provider on the Rust host (Claude Code, Codex, Muse, OpenCode, Devin, Cursor, Grok Build, Antigravity
+    /// and Hermes) puts a session into its chosen permission mode (#2973).
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
-        use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_ON_NODE};
+        use crate::provider::{ProviderAdapter, SessionMode::{Follows, NoSession}};
         use acp::AcpFlavor::{Antigravity, Cursor, Devin, Grok, Hermes};
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_path_buf();
         let store = |file: &str, field: &str| std::fs::write(data.join(file), json!({ "begun": { field: "native-1", "cwd": "/w" } }).to_string()).unwrap();
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
-        let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        store(Hermes.threads_file(), Hermes.session_id_field());
-        keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Hermes, data.clone()))));
         store(Grok.threads_file(), Grok.session_id_field());
         let grok = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Grok, data.clone()));
         store(Devin.threads_file(), Devin.session_id_field());
@@ -604,12 +605,8 @@ mod tests {
         let cursor = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Cursor, data.clone()));
         store(Antigravity.threads_file(), Antigravity.session_id_field());
         let antigravity = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Antigravity, data.clone()));
-        for adapter in keeping {
-            let kept = Keeps { runs_in: None, instead: MODE_ON_NODE };
-            assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("begun", false, None)), (NoSession, kept.clone()), "{}", adapter.id());
-            assert!(matches!(adapter.session_mode("new", true, None), Keeps { .. }), "{}", adapter.id());
-            assert_eq!(adapter.session_mode("begun", true, Some("full-access")), kept, "{}", adapter.id());
-        }
+        store(Hermes.threads_file(), Hermes.session_id_field());
+        let hermes = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Hermes, data.clone()));
         let claude = claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone()));
         let muse = muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone()));
         let codex = codex::CodexAdapter::new(codex::CodexAdapterConfig::native(data.clone()));
@@ -624,7 +621,9 @@ mod tests {
         assert_eq!((cursor.session_mode("begun", false, None), cursor.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         // An Antigravity session puts agy into its mode before each prompt and delivers mode changes live.
         assert_eq!((antigravity.session_mode("begun", false, None), antigravity.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &grok, &devin, &cursor, &antigravity] {
+        // A Hermes session runs in Full access (dont_ask) on start, resume and change.
+        assert_eq!((hermes.session_mode("begun", false, None), hermes.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &grok, &devin, &cursor, &antigravity, &hermes] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }
