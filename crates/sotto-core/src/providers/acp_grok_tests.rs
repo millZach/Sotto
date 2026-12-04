@@ -44,11 +44,15 @@ impl Fixture {
     }
 
     fn frames(&self) -> Vec<Value> {
-        fs::read_to_string(self.data().join("requests.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect()
+        match fs::read_to_string(self.data().join("requests.jsonl")) {
+            Ok(raw) => raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).expect("malformed JSON in requests.jsonl"))
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => panic!("failed to read requests.jsonl: {err}"),
+        }
     }
 
     fn saved(&self) -> Value {
@@ -74,7 +78,11 @@ impl Fixture {
     }
 
     fn violations(&self) -> String {
-        fs::read_to_string(self.data().join("violations.jsonl")).unwrap_or_default()
+        match fs::read_to_string(self.data().join("violations.jsonl")) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => panic!("failed to read violations.jsonl: {err}"),
+        }
     }
 
     fn control(&self, session: &str, command: Value) {
@@ -723,9 +731,22 @@ async fn a_disconnect_during_start_or_before_send_starts_nothing_and_clears_card
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mode_drift_before_or_right_after_session_load_reply_fails_closed_before_any_prompt() {
     // Run `driftAfterLoad` across multiple iterations on a multi-thread runtime without any extra
-    // post-load RPCs so a `current_mode_update` arriving in the same stdout burst as the
-    // `session/load` reply is proved to fail closed deterministically (`SBB-2987-L2`).
-    for (knob, runs) in [("driftBeforeLoad", 2usize), ("driftAfterLoad", 10usize)] {
+    // post-load RPCs, including a reply padded near/past the 8 KiB BufReader boundary so a
+    // `current_mode_update` arriving in the same stdout burst (even split across buffer reads)
+    // is proved to fail closed deterministically (`SBB-2987-L2`).
+    let padded_catalog = json!({
+        "currentModelId": "fixture-model",
+        "availableModels": [{
+            "modelId": "fixture-model",
+            "name": format!("Fixture Grok {}", "x".repeat(8120)),
+            "_meta": { "supportsReasoningEffort": true, "reasoningEffort": "high", "reasoningEfforts": [{ "id": "high" }] }
+        }]
+    });
+    for (knob, runs, pad) in [
+        ("driftBeforeLoad", 2usize, false),
+        ("driftAfterLoad", 10usize, false),
+        ("driftAfterLoad", 5usize, true),
+    ] {
         for run in 0..runs {
             let fixture = Fixture::new();
             let (adapter, _events) = fixture.adapter().await;
@@ -734,19 +755,98 @@ async fn mode_drift_before_or_right_after_session_load_reply_fails_closed_before
             ok(adapter.disconnect().await, "disconnect");
 
             let (resumed, _events) = fixture.adapter().await;
-            fixture.script(json!({ knob: "bypassPermissions" }));
+            let mut script = json!({ knob: "bypassPermissions" });
+            if pad {
+                script["catalog"] = padded_catalog.clone();
+            }
+            fixture.script(script);
             let prompts_before = fixture.frames().iter().filter(|f| method("session/prompt")(f)).count();
             let result = resumed.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await;
-            assert_refused(result, grok::MODE_CHANGED, &format!("{knob} run {run}"));
+            assert_refused(result, grok::MODE_CHANGED, &format!("{knob} pad={pad} run {run}"));
             assert_eq!(
                 fixture.frames().iter().filter(|f| method("session/prompt")(f)).count(),
                 prompts_before,
-                "{knob} run {run} let a prompt through after mode drift"
+                "{knob} pad={pad} run {run} let a prompt through after mode drift"
             );
-            assert!(process_of(&resumed, "t").await.is_none(), "{knob} run {run} kept the drifted process");
+            assert!(process_of(&resumed, "t").await.is_none(), "{knob} pad={pad} run {run} kept the drifted process");
             let _ = resumed.disconnect().await;
         }
     }
+}
+
+#[tokio::test]
+async fn a_sessionless_node_record_narrows_a_wider_workspace_mode_to_ask() {
+    // A sessionless Node record in `grok-threads.json` (no `grokSessionId` yet) with explicit Ask
+    // or an absent `runtimeMode` (Node's Ask default) must narrow a workspace showing Full access
+    // down to Ask rather than widening it on first send.
+    for (label, saved_entry) in [
+        (
+            "explicit-ask",
+            json!({
+                "projectId": "project-1",
+                "cwd": "/tmp",
+                "title": "Node Ask",
+                "modelId": "fixture-model",
+                "settingsConfirmed": false,
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "origins": [],
+                "runtimeMode": "approval-required"
+            }),
+        ),
+        (
+            "absent-mode",
+            json!({
+                "projectId": "project-1",
+                "cwd": "/tmp",
+                "title": "Node Default Ask",
+                "modelId": "fixture-model",
+                "settingsConfirmed": false,
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "origins": []
+            }),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fs::write(fixture.records(), json!({ "t": saved_entry }).to_string()).unwrap();
+        let (adapter, _events) = fixture.adapter().await;
+        ok(
+            adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await,
+            &format!("{label} first send"),
+        );
+        finish_turn(&fixture, &adapter, "t", "m-1", "Done").await;
+        let sid = session_of(&adapter, "t");
+        assert_eq!(fixture.effective_mode(&sid).as_deref(), Some("default"), "{label} widened past saved Ask");
+        assert_eq!(fixture.saved()["t"]["runtimeMode"], "approval-required", "{label} saved wrong mode");
+        assert!(fixture.violations().is_empty(), "{label} violations: {}", fixture.violations());
+        ok(adapter.disconnect().await, "disconnect");
+    }
+
+    // A sessionless Node record carrying `pendingRuntimeMode` must also fail closed.
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.records(),
+        json!({
+            "t": {
+                "projectId": "project-1",
+                "cwd": "/tmp",
+                "title": "Node Pending",
+                "modelId": "fixture-model",
+                "settingsConfirmed": false,
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "origins": [],
+                "pendingRuntimeMode": "approval-required"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (adapter, _events) = fixture.adapter().await;
+    assert_refused(
+        adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await,
+        grok::PENDING_MODE_UNCONFIRMED,
+        "sessionless pendingRuntimeMode",
+    );
+    let _ = adapter.disconnect().await;
 }
 
 #[tokio::test]

@@ -721,6 +721,10 @@ impl AcpProcess {
             let _ = fs::create_dir_all(&hermes_home);
             cmd.env("HERMES_HOME", hermes_home);
         }
+        #[cfg(unix)]
+        if config.flavor == AcpFlavor::Grok {
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -788,11 +792,11 @@ impl AcpProcess {
             let mut line = String::new();
             let mut deferred_replies: Vec<DeferredReply> = Vec::new();
             loop {
-                // Deliver buffered RPC replies only once every already-buffered line from the current
-                // stdout burst has been processed, so a `current_mode_update` arriving right behind a
-                // `session/load` or `session/new` reply is always observed (and kills the process) before
-                // the caller resumes (`SBB-2987-L2`).
-                if !deferred_replies.is_empty() && !reader.buffer().contains(&b'\n') {
+                // For Grok, deliver buffered RPC replies only once the reader buffer is completely drained,
+                // so a `current_mode_update` arriving in the same stdout burst right behind `session/load`
+                // or `session/new` — even if its trailing newline straddles the buffer boundary — is always
+                // observed (and kills the process) before the caller resumes (`SBB-2987-L2`).
+                if !deferred_replies.is_empty() && reader.buffer().is_empty() {
                     for (tx, reply) in deferred_replies.drain(..) {
                         let _ = tx.send(reply);
                     }
@@ -839,7 +843,7 @@ impl AcpProcess {
                             } else {
                                 Ok(val.get("result").cloned().unwrap_or(Value::Null))
                             };
-                            if reader.buffer().contains(&b'\n') {
+                            if reader_grok.is_some() && !reader.buffer().is_empty() {
                                 deferred_replies.push((tx, reply));
                             } else {
                                 let _ = tx.send(reply);
@@ -851,7 +855,15 @@ impl AcpProcess {
                     let raw_id = val["id"].clone();
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
                     let http = reader_http.load(Ordering::SeqCst);
-                    reader_shared.handle_server_request(process, raw_id, method, params, reader_stdin.clone(), http);
+                    reader_shared.handle_server_request(
+                        process,
+                        raw_id,
+                        method,
+                        params,
+                        reader_stdin.clone(),
+                        http,
+                        reader_grok.as_deref(),
+                    );
                 } else if has_method {
                     let method = val["method"].as_str().unwrap_or("");
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
@@ -887,17 +899,33 @@ impl AcpProcess {
                         match state.observe(method, &params) {
                             GrokFrame::Pass => {}
                             GrokFrame::ChangedMode => {
-                                // Fail closed if Grok announces a mode other than the confirmed one: kill the process
-                                // (and its Windows `.cmd` tree), stop any queued frame from being written, withdraw
-                                // only this process's cards, and fail only this process's thread turn (ADR-0038).
-                                if let Some(child) = reader_child.upgrade() {
-                                    if let Some(child) = child.lock().unwrap().as_mut() {
-                                        kill_acp_child_tree_now(child);
-                                    }
-                                }
+                                // Fail closed if Grok announces a mode other than the confirmed one: mark stopped
+                                // immediately so no queued prompt can write to stdin, withdraw only this process's
+                                // cards, then terminate the entire process tree (Unix process group or Windows
+                                // `taskkill /T` while the launcher is still alive) (ADR-0038).
                                 state.changed_mode.store(true, Ordering::SeqCst);
                                 state.stop(true);
                                 reader_shared.lose_process_thread(&state.thread_id, process);
+                                if let Some(child_arc) = reader_child.upgrade() {
+                                    let alive_pid = {
+                                        let mut guard = child_arc.lock().unwrap();
+                                        guard.as_mut().and_then(|child| match child.try_wait() {
+                                            Ok(Some(_)) => None,
+                                            _ => child.id(),
+                                        })
+                                    };
+                                    #[cfg(unix)]
+                                    if let Some(pid) = alive_pid {
+                                        signal_unix_process_group_kill(pid);
+                                    }
+                                    #[cfg(windows)]
+                                    if let Some(pid) = alive_pid {
+                                        taskkill_windows_tree(pid).await;
+                                    }
+                                    if let Some(child) = child_arc.lock().unwrap().as_mut() {
+                                        let _ = child.start_kill();
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -930,8 +958,6 @@ impl AcpProcess {
 
             let mode_drift_err = if reader_grok.as_deref().is_some_and(|s| s.changed_mode.load(Ordering::SeqCst)) {
                 Some(grok::MODE_CHANGED.to_string())
-            } else if reader_devin.as_deref().is_some_and(|s| s.changed_mode.load(Ordering::SeqCst)) {
-                Some(devin::MODE_CHANGED.to_string())
             } else {
                 None
             };
@@ -1135,27 +1161,60 @@ impl AcpProcess {
         self.closed.store(true, Ordering::SeqCst);
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
-            kill_acp_child_tree_now(&mut c);
-            let _ = c.kill().await;
+            if self.grok.is_some() {
+                kill_grok_child_tree(&mut c).await;
+            } else {
+                let _ = c.kill().await;
+            }
         }
     }
 }
 
-/// Terminates an ACP child process (and its process tree on Windows when launched via a `.cmd` shim).
-fn kill_acp_child_tree_now(child: &mut Child) {
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+#[cfg(unix)]
+fn signal_unix_process_group_kill(pid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
     }
-    let _ = child.start_kill();
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            // SAFETY: `pgid > 0` targets only the Grok child's own process group (`process_group(0)`).
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn taskkill_windows_tree(pid: u32) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
+/// Terminates a Grok child and its entire process tree: on Unix via `kill(-pgid, SIGKILL)`,
+/// and on Windows by awaiting `taskkill /T /F /PID` while the launcher is still alive before
+/// falling back to `child.kill()` (ADR-0038).
+async fn kill_grok_child_tree(child: &mut Child) {
+    let alive_pid = match child.try_wait() {
+        Ok(Some(_)) => None,
+        _ => child.id(),
+    };
+    #[cfg(unix)]
+    if let Some(pid) = alive_pid {
+        signal_unix_process_group_kill(pid);
+    }
+    #[cfg(windows)]
+    if let Some(pid) = alive_pid {
+        taskkill_windows_tree(pid).await;
+    }
+    let _ = child.kill().await;
 }
 
 #[derive(Debug, Clone)]
@@ -1762,6 +1821,7 @@ impl AcpSharedState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_server_request(
         &self,
         process: u64,
@@ -1770,6 +1830,7 @@ impl AcpSharedState {
         params: Value,
         stdin_tx: mpsc::UnboundedSender<String>,
         http_tool_servers: bool,
+        grok_state: Option<&GrokProcessState>,
     ) {
         // Immediate acks for Cursor informational extension requests.
         if matches!(
@@ -1789,7 +1850,13 @@ impl AcpSharedState {
             .and_then(Value::as_str)
             .unwrap_or("");
         // A running Cursor subagent asks on its own session, and the thread whose session started it answers.
-        let own_session = self.own_thread(process, native_sid);
+        // For Grok, if a request arrives in the same stdout burst right after `session/new` before `grok_open`
+        // binds the native session ID, `GrokProcessState::confirmed_session` already owns it.
+        let own_session = self.own_thread(process, native_sid).or_else(|| {
+            grok_state
+                .filter(|state| state.confirmed_session().is_some_and(|(sid, _)| sid == native_sid))
+                .map(|state| state.thread_id.clone())
+        });
         let subagent = own_session.is_none();
         let Some(sotto_tid) = own_session.or_else(|| self.subagent_owner(process, native_sid)) else {
             return;
@@ -3368,9 +3435,25 @@ impl AcpAdapter {
         if saved.as_ref().is_some_and(|saved| saved.pending_runtime_mode.is_some()) {
             return Err(grok::PENDING_MODE_UNCONFIRMED.into());
         }
-        // Never run wider than shown or saved: where workspace.json and grok-threads.json disagree after a failed save,
-        // the narrower of the two runs.
-        let mode = saved.as_ref().map_or(shown, |saved| shown.min(saved.effective_mode()));
+        // Never run wider than shown or saved: where workspace.json and grok-threads.json disagree (including a
+        // sessionless Node record on disk that `AcpThreadRecord::parse` skips), the narrower of the two runs.
+        let saved_mode = match saved.as_ref() {
+            Some(saved) => Some(saved.effective_mode()),
+            None => match crate::providers::read_thread_entry(
+                &self.shared.data_directory.join(self.shared.flavor.threads_file()),
+                &req.thread_id,
+            ) {
+                Ok(Some(entry)) => {
+                    if entry.get("pendingRuntimeMode").is_some_and(|v| !v.is_null()) {
+                        return Err(grok::PENDING_MODE_UNCONFIRMED.into());
+                    }
+                    Some(grok::Mode::of(entry.get("runtimeMode").and_then(Value::as_str)))
+                }
+                Ok(None) => None,
+                Err(()) => return Err(grok::THREAD_NOT_SAVED.into()),
+            },
+        };
+        let mode = saved_mode.map_or(shown, |saved_mode| shown.min(saved_mode));
         let session = saved.as_ref().map(|saved| saved.session_id.as_str());
         let proc = self.grok_process(&req.thread_id, Path::new(&req.cwd), mode, session, generation).await?;
         let Some(state) = proc.grok.clone() else {

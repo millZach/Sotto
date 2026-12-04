@@ -320,6 +320,27 @@ pub(crate) async fn launch_servers(
     tools.scoped_servers(thread_id).await
 }
 
+/// Reads one thread's raw JSON entry from a Node/Rust thread store (including entries with no native session ID yet).
+/// Returns `Ok(None)` when the store file does not exist or has no entry for `thread_id`, and `Err(())` when an existing
+/// store file cannot be read or parsed as a JSON object.
+pub(crate) fn read_thread_entry(
+    path: &std::path::Path,
+    thread_id: &str,
+) -> Result<Option<serde_json::Value>, ()> {
+    use serde_json::Value;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut store: Value = serde_json::from_str(&raw).map_err(|_| ())?;
+    let Some(map) = store.as_object_mut() else {
+        return Err(());
+    };
+    let keys = StoreKeys::of(path);
+    Ok(map.remove(keys.disk(thread_id)))
+}
+
 /// The fields a record this host creates for `thread_id` starts from, so Node reads it after a rollback (ADR-0214). An
 /// entry already on disk for the thread is kept whole: a Node record with no session yet, which this host cannot read.
 /// What Node's schema requires and the entry lacks comes from the thread (`projectId`, `title`, `createdAt`, no
@@ -330,12 +351,7 @@ pub(crate) fn node_record_fields(
     seed: &crate::provider::ThreadRecordSeed,
     defaults: &[(&str, serde_json::Value)],
 ) -> serde_json::Map<String, serde_json::Value> {
-    use serde_json::Value;
-    let keys = StoreKeys::of(path);
-    let entry = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|mut store| store.get_mut(keys.disk(thread_id)).map(Value::take));
+    let entry = read_thread_entry(path, thread_id).ok().flatten();
     node_record_fields_over(entry.as_ref(), seed, defaults)
 }
 
