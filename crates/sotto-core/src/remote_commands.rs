@@ -583,7 +583,7 @@ pub fn valid_create_owlet_shape(command: &Map<String, Value>) -> bool {
     if let Some(v) = command.get("runtimeMode") {
         if !v
             .as_str()
-            .is_some_and(|s| matches!(s, "approval-required" | "auto-accept-edits" | "auto" | "full-access"))
+            .is_some_and(|s| crate::workspace::AGENT_RUNTIME_MODES.contains(&s))
         {
             return false;
         }

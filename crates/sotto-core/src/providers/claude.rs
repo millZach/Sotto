@@ -167,6 +167,7 @@ impl ClaudeThreadRecord {
 struct InboundClaudeRequest {
     request_id: String,
     sotto_thread_id: String,
+    process_id: u64,
     subtype: String,
     tool_name: String,
     native_input: Value,
@@ -174,24 +175,33 @@ struct InboundClaudeRequest {
 }
 
 type PendingControlMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type PendingEchoMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
+
+static NEXT_CLAUDE_PROCESS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct ClaudeSessionProcess {
+    process_id: u64,
     session_id: String,
     model_id: String,
     reasoning_effort: Option<String>,
     runtime_mode: Option<String>,
     owlet_instructions: Option<String>,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    stop_error: Arc<Mutex<Option<String>>>,
     client_revision: std::sync::atomic::AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
-    pending_echo: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
-    child: Mutex<Option<Child>>,
+    pending_echo: PendingEchoMap,
+    child: Arc<tokio::sync::Mutex<Option<Child>>>,
 }
 
 impl ClaudeSessionProcess {
     fn is_alive(&self) -> bool {
         self.alive.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn stop_error(&self) -> Option<String> {
+        self.stop_error.lock().unwrap().clone()
     }
 
     fn matches_settings(
@@ -219,6 +229,7 @@ impl ClaudeSessionProcess {
         runtime_mode: Option<&str>,
         resume: bool,
         metadata_only: bool,
+        council_judge: bool,
         owlet_instructions: Option<&str>,
         mcp: Option<ClaudeMcpConfig>,
     ) -> Result<Arc<Self>, String> {
@@ -256,6 +267,10 @@ impl ClaudeSessionProcess {
             let _ = fs::create_dir_all(home);
             cmd.env("SOTTO_FAKE_CLAUDE_HOME", home);
         }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -287,21 +302,30 @@ impl ClaudeSessionProcess {
             }
         });
 
+        let process_id = NEXT_CLAUDE_PROCESS_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(ref tid) = sotto_thread_id {
+            shared.active_process.lock().unwrap().insert(tid.clone(), process_id);
+        }
         let pending_control: PendingControlMap = Arc::new(Mutex::new(HashMap::new()));
-        let pending_echo: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_echo: PendingEchoMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
 
         let reader_control = Arc::clone(&pending_control);
         let reader_alive = Arc::clone(&alive);
+        let reader_stop_error = Arc::clone(&stop_error);
+        let reader_child = Arc::clone(&child);
         let reader_echo = Arc::clone(&pending_echo);
         let reader_stdin = stdin_tx.clone();
         let reader_shared = Arc::clone(&shared);
         let reader_thread = sotto_thread_id;
+        let reader_runtime_mode = runtime_mode.map(ToString::to_string);
 
         tokio::spawn(async move {
             // The launch's tool config goes once its process has ended.
             let _mcp = mcp;
+            let mut stricter_noted = false;
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -337,13 +361,13 @@ impl ClaudeSessionProcess {
                     }
                     "control_request" => {
                         if let Some(ref tid) = reader_thread {
-                            reader_shared.handle_control_request(tid, &frame, reader_stdin.clone());
+                            reader_shared.handle_control_request(tid, process_id, &frame, reader_stdin.clone());
                         }
                     }
                     "user" => {
                         if let Some(uuid) = frame.get("uuid").and_then(Value::as_str) {
                             if let Some(tx) = reader_echo.lock().unwrap().remove(uuid) {
-                                let _ = tx.send(());
+                                let _ = tx.send(Ok(()));
                             }
                         }
                     }
@@ -352,13 +376,77 @@ impl ClaudeSessionProcess {
                             let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
                             if state == "started" || state == "queued" {
                                 if let Some(tx) = reader_echo.lock().unwrap().remove(cmd_uuid) {
-                                    let _ = tx.send(());
+                                    let _ = tx.send(Ok(()));
                                 }
                             }
                         }
                     }
                     "stream_event" | "assistant" | "result" | "system" => {
                         if let Some(ref tid) = reader_thread {
+                            if ftype == "system"
+                                && frame.get("subtype").and_then(Value::as_str) == Some("init")
+                            {
+                                if council_judge {
+                                    // Match Node `claude.ts:1986`: a Climb judge must start with an empty tool list.
+                                    let empty_tools = frame
+                                        .get("tools")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(Vec::is_empty);
+                                    if !empty_tools {
+                                        reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        let _ = halt_claude_child(&reader_child).await;
+                                        let message = "Claude Code started a Climb judge with tools enabled, so Sotto stopped it.".to_string();
+                                        *reader_stop_error.lock().unwrap() = Some(message.clone());
+                                        let waiters: Vec<_> = reader_echo.lock().unwrap().drain().collect();
+                                        for (_, tx) in waiters {
+                                            let _ = tx.send(Err(message.clone()));
+                                        }
+                                        reader_shared.settle_permission_mode_stop(tid, process_id, message);
+                                        break;
+                                    }
+                                } else {
+                                    let reported = frame.get("permissionMode").and_then(Value::as_str);
+                                    match permission_mode_drift(reader_runtime_mode.as_deref(), reported) {
+                                        Some(PermissionModeDrift::Stricter) => {
+                                            if !stricter_noted {
+                                                stricter_noted = true;
+                                                reader_shared.note_stricter_permission_mode(
+                                                    tid,
+                                                    reader_runtime_mode.as_deref(),
+                                                    reported.unwrap_or_default(),
+                                                );
+                                            }
+                                        }
+                                        Some(PermissionModeDrift::Looser) => {
+                                            let reported = reported.unwrap_or_default();
+                                            reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            // Only acknowledge the echo of a prompt turn already running on this
+                                            // process (Node `claude.ts:2803-2807`); `/compact` or an early init
+                                            // frame with no active turn must fail with the stop error instead.
+                                            let active_turn_id = reader_shared.active_turn_for(tid, process_id);
+                                            if let Some(ref turn_id) = active_turn_id {
+                                                if let Some(tx) = reader_echo.lock().unwrap().remove(turn_id) {
+                                                    let _ = tx.send(Ok(()));
+                                                }
+                                            }
+                                            let confirmed = halt_claude_child(&reader_child).await;
+                                            let message = looser_mode_stopped(
+                                                reader_runtime_mode.as_deref(),
+                                                reported,
+                                                confirmed,
+                                            );
+                                            *reader_stop_error.lock().unwrap() = Some(message.clone());
+                                            let remaining: Vec<_> = reader_echo.lock().unwrap().drain().collect();
+                                            for (_, tx) in remaining {
+                                                let _ = tx.send(Err(message.clone()));
+                                            }
+                                            reader_shared.settle_permission_mode_stop(tid, process_id, message);
+                                            break;
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
                             reader_shared.handle_stream_frame(tid, ftype, &frame);
                         }
                     }
@@ -371,28 +459,38 @@ impl ClaudeSessionProcess {
             for (_, tx) in drained {
                 let _ = tx.send(Err("Claude Code exited before answering.".into()));
             }
-            reader_echo.lock().unwrap().clear();
+            let echoes: Vec<_> = reader_echo.lock().unwrap().drain().collect();
+            for (_, tx) in echoes {
+                let _ = tx.send(Err("Claude Code exited before acknowledging prompt.".into()));
+            }
             if let Some(ref tid) = reader_thread {
-                reader_shared.handle_thread_process_exit(tid);
+                reader_shared.handle_thread_process_exit(tid, process_id);
             }
         });
 
         Ok(Arc::new(Self {
+            process_id,
             session_id,
             model_id: model.to_string(),
             reasoning_effort: effort.map(ToString::to_string),
             runtime_mode: runtime_mode.map(ToString::to_string),
             owlet_instructions: owlet_instructions.map(ToString::to_string),
             alive,
+            stop_error,
             client_revision: std::sync::atomic::AtomicU64::new(0),
             stdin_tx,
             pending_control,
             pending_echo,
-            child: Mutex::new(Some(child)),
+            child,
         }))
     }
 
     async fn control_request(&self, request: Value, timeout_ms: u64) -> Result<Value, String> {
+        if !self.is_alive() {
+            return Err(self
+                .stop_error()
+                .unwrap_or_else(|| "Claude Code process is not running.".into()));
+        }
         let req_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending_control
@@ -440,6 +538,11 @@ impl ClaudeSessionProcess {
         content: Value,
         timeout_ms: u64,
     ) -> Result<bool, String> {
+        if !self.is_alive() {
+            return Err(self
+                .stop_error()
+                .unwrap_or_else(|| "Claude Code process is not running.".into()));
+        }
         let (tx, rx) = oneshot::channel();
         self.pending_echo
             .lock()
@@ -463,8 +566,11 @@ impl ClaudeSessionProcess {
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(())) => Ok(true),
-            Ok(Err(_)) => Err("Claude Code exited before acknowledging prompt.".into()),
+            Ok(Ok(Ok(()))) => Ok(true),
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => Err(self
+                .stop_error()
+                .unwrap_or_else(|| "Claude Code exited before acknowledging prompt.".into())),
             Err(_) => {
                 self.pending_echo.lock().unwrap().remove(uuid);
                 Ok(false)
@@ -473,11 +579,100 @@ impl ClaudeSessionProcess {
     }
 
     async fn shutdown(&self) {
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut c) = child {
-            let _ = c.kill().await;
-        }
+        self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = halt_claude_child(&self.child).await;
     }
+}
+
+const CLAUDE_HALT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Kills a Claude Code child and its process tree (so a wrapper script that does not `exec` Claude
+/// stops with its child), holding the child lock across the wait so a retry's `shutdown` waits for
+/// closure before starting a replacement CLI (ADR-0043). Returns `true` only when the tree kill and
+/// child exit were both confirmed; an already-exited launcher or failed tree kill returns `false`
+/// (matching Node's `ClaudeProtocol.halt`).
+async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<Option<Child>>>) -> bool {
+    let mut guard = child.lock().await;
+    let Some(c) = guard.as_mut() else {
+        return false;
+    };
+    if matches!(c.try_wait(), Ok(Some(_))) {
+        guard.take();
+        return false;
+    }
+    let Some(pid) = c.id() else {
+        let _ = c.start_kill();
+        let waited = matches!(tokio::time::timeout(CLAUDE_HALT_TIMEOUT, c.wait()).await, Ok(Ok(_)));
+        if waited {
+            guard.take();
+        }
+        return false;
+    };
+    let tree_killed = kill_claude_process_tree(pid);
+    let _ = c.start_kill();
+    let waited = matches!(tokio::time::timeout(CLAUDE_HALT_TIMEOUT, c.wait()).await, Ok(Ok(_)));
+    if waited {
+        guard.take();
+    }
+    if !tree_killed || !waited {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        confirm_unix_process_group_gone(pid).await
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn kill_claude_process_tree(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
+async fn confirm_unix_process_group_gone(pid: u32) -> bool {
+    let deadline = Instant::now() + CLAUDE_HALT_TIMEOUT;
+    let group = format!("-{pid}");
+    loop {
+        let still_alive = std::process::Command::new("kill")
+            .args(["-0", &group])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !still_alive {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let _ = kill_claude_process_tree(pid);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(windows)]
+fn kill_claude_process_tree(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 struct ActiveAssistantStream {
@@ -493,10 +688,13 @@ struct ClaudeSharedState {
     status: Mutex<AgentProviderStatus>,
     models: Mutex<Vec<AgentModel>>,
     records: Mutex<HashMap<String, ClaudeThreadRecord>>,
-    /// Sotto thread ID -> active turn prompt message ID (Claude keys turn activities by prompt message ID).
-    active_turns: Mutex<HashMap<String, String>>,
-    /// Sotto thread ID -> active turn activity JSON.
-    turn_activities: Mutex<HashMap<String, Value>>,
+    /// Sotto thread ID -> newest spawned `ClaudeSessionProcess::process_id` so an older process
+    /// finishing shutdown never clears a retry's newer turn or requests.
+    active_process: Mutex<HashMap<String, u64>>,
+    /// Sotto thread ID -> (process_id, active turn prompt message ID).
+    active_turns: Mutex<HashMap<String, (u64, String)>>,
+    /// Sotto thread ID -> (process_id, active turn activity JSON).
+    turn_activities: Mutex<HashMap<String, (u64, Value)>>,
     /// Sotto thread ID -> currently streaming assistant message state.
     streaming_assistant: Mutex<HashMap<String, ActiveAssistantStream>>,
     /// Request ID -> pending inbound `can_use_tool` / dialog request.
@@ -519,6 +717,7 @@ impl ClaudeSharedState {
             }),
             models: Mutex::new(Vec::new()),
             records: Mutex::new(records),
+            active_process: Mutex::new(HashMap::new()),
             active_turns: Mutex::new(HashMap::new()),
             turn_activities: Mutex::new(HashMap::new()),
             streaming_assistant: Mutex::new(HashMap::new()),
@@ -542,6 +741,7 @@ impl ClaudeSharedState {
     fn handle_control_request(
         &self,
         sotto_tid: &str,
+        process_id: u64,
         frame: &Value,
         stdin_tx: mpsc::UnboundedSender<String>,
     ) {
@@ -592,6 +792,7 @@ impl ClaudeSharedState {
             InboundClaudeRequest {
                 request_id: card["id"].as_str().unwrap_or("").to_string(),
                 sotto_thread_id: sotto_tid.to_string(),
+                process_id,
                 subtype,
                 tool_name,
                 native_input,
@@ -605,7 +806,12 @@ impl ClaudeSharedState {
     }
 
     fn handle_stream_frame(&self, sotto_tid: &str, ftype: &str, frame: &Value) {
-        let turn_msg_id = self.active_turns.lock().unwrap().get(sotto_tid).cloned();
+        let turn_msg_id = self
+            .active_turns
+            .lock()
+            .unwrap()
+            .get(sotto_tid)
+            .map(|(_, id)| id.clone());
 
         match ftype {
             "stream_event" => {
@@ -794,8 +1000,9 @@ impl ClaudeSharedState {
                     .lock()
                     .unwrap()
                     .remove(sotto_tid)
+                    .map(|(_, id)| id)
                     .unwrap_or_default();
-                if let Some(mut act) = self.turn_activities.lock().unwrap().remove(sotto_tid) {
+                if let Some((_, mut act)) = self.turn_activities.lock().unwrap().remove(sotto_tid) {
                     if let Some(obj) = act.as_object_mut() {
                         obj.insert("status".into(), Value::String(status.into()));
                         obj.insert("title".into(), Value::String(title.into()));
@@ -839,12 +1046,21 @@ impl ClaudeSharedState {
         }
     }
 
-    fn handle_thread_process_exit(&self, sotto_tid: &str) {
+    fn active_turn_for(&self, sotto_tid: &str, process_id: u64) -> Option<String> {
+        self.active_turns
+            .lock()
+            .unwrap()
+            .get(sotto_tid)
+            .filter(|(pid, _)| *pid == process_id)
+            .map(|(_, id)| id.clone())
+    }
+
+    fn clear_pending_requests(&self, sotto_tid: &str, process_id: u64) {
         let cleared_ids: Vec<String> = {
             let mut map = self.pending_requests.lock().unwrap();
             let ids: Vec<String> = map
                 .iter()
-                .filter(|(_, r)| r.sotto_thread_id == sotto_tid)
+                .filter(|(_, r)| r.sotto_thread_id == sotto_tid && r.process_id == process_id)
                 .map(|(k, _)| k.clone())
                 .collect();
             for id in &ids {
@@ -858,25 +1074,125 @@ impl ClaudeSharedState {
                 request_id: req_id,
             });
         }
-        let active_turn = self.active_turns.lock().unwrap().remove(sotto_tid);
-        if let Some(turn_id) = active_turn {
-            if let Some(mut act) = self.turn_activities.lock().unwrap().remove(sotto_tid) {
-                if let Some(obj) = act.as_object_mut() {
-                    obj.insert("status".into(), Value::String("failed".into()));
-                    obj.insert("title".into(), Value::String("Claude Code exited unexpectedly".into()));
-                    obj.insert("completedAt".into(), Value::String(now_iso()));
+    }
+
+    fn take_active_turn_for(&self, sotto_tid: &str, process_id: u64) -> Option<(String, Option<Value>)> {
+        let mut turns = self.active_turns.lock().unwrap();
+        if !turns.get(sotto_tid).is_some_and(|(pid, _)| *pid == process_id) {
+            return None;
+        }
+        let (_, turn_id) = turns.remove(sotto_tid)?;
+        drop(turns);
+        let mut activities = self.turn_activities.lock().unwrap();
+        let activity = if activities.get(sotto_tid).is_some_and(|(pid, _)| *pid == process_id) {
+            activities.remove(sotto_tid).map(|(_, act)| act)
+        } else {
+            None
+        };
+        Some((turn_id, activity))
+    }
+
+    fn fail_active_turn(
+        &self,
+        sotto_tid: &str,
+        process_id: u64,
+        title: &str,
+        error: Option<String>,
+        create_if_missing: bool,
+    ) -> bool {
+        let Some((turn_id, existing_activity)) = self.take_active_turn_for(sotto_tid, process_id) else {
+            return false;
+        };
+        let activity = existing_activity.or_else(|| {
+            create_if_missing.then(|| {
+                json!({
+                    "id": claude_activity_id(sotto_tid, &turn_id),
+                    "kind": "turn",
+                    "sequence": 0,
+                    "startedAt": now_iso(),
+                    "turnId": turn_id,
+                    "afterMessageId": turn_id,
+                })
+            })
+        });
+        if let Some(mut act) = activity {
+            if let Some(obj) = act.as_object_mut() {
+                obj.insert("status".into(), Value::String("failed".into()));
+                obj.insert("title".into(), Value::String(title.into()));
+                if let Some(err) = error {
+                    obj.insert("error".into(), Value::String(err));
                 }
-                self.emit(ProviderEvent::ActivityUpserted {
-                    thread_id: sotto_tid.to_string(),
-                    activity: act,
-                });
+                obj.insert("completedAt".into(), Value::String(now_iso()));
             }
-            self.emit(ProviderEvent::TurnCompleted {
+            self.emit(ProviderEvent::ActivityUpserted {
                 thread_id: sotto_tid.to_string(),
-                turn_id,
-                status: "failed".into(),
+                activity: act,
             });
         }
+        self.emit(ProviderEvent::TurnCompleted {
+            thread_id: sotto_tid.to_string(),
+            turn_id,
+            status: "failed".into(),
+        });
+        true
+    }
+
+    fn note_stricter_permission_mode(&self, sotto_tid: &str, shown: Option<&str>, reported: &str) {
+        let active_turn = self
+            .active_turns
+            .lock()
+            .unwrap()
+            .get(sotto_tid)
+            .map(|(_, id)| id.clone());
+        let mut act = json!({
+            "id": format!("claude-mode-{}", Uuid::new_v4()),
+            "kind": "status",
+            "status": "completed",
+            "title": "Stricter permission mode",
+            "text": stricter_mode_note(shown, reported),
+            "startedAt": now_iso(),
+            "sequence": 0,
+        });
+        if let Some(turn_id) = active_turn {
+            if let Some(obj) = act.as_object_mut() {
+                obj.insert("turnId".into(), Value::String(turn_id.clone()));
+                obj.insert("afterMessageId".into(), Value::String(turn_id));
+            }
+        }
+        self.emit(ProviderEvent::ActivityUpserted {
+            thread_id: sotto_tid.to_string(),
+            activity: act,
+        });
+    }
+
+    fn settle_permission_mode_stop(&self, sotto_tid: &str, process_id: u64, message: String) {
+        self.clear_pending_requests(sotto_tid, process_id);
+        if self.active_process.lock().unwrap().get(sotto_tid).copied() == Some(process_id) {
+            self.streaming_assistant.lock().unwrap().remove(sotto_tid);
+        }
+        if !self.fail_active_turn(sotto_tid, process_id, "Turn failed", Some(message.clone()), true) {
+            let act = json!({
+                "id": format!("claude-mode-{}", Uuid::new_v4()),
+                "kind": "status",
+                "status": "failed",
+                "title": "Claude Code stopped",
+                "error": message,
+                "startedAt": now_iso(),
+                "sequence": 0,
+            });
+            self.emit(ProviderEvent::ActivityUpserted {
+                thread_id: sotto_tid.to_string(),
+                activity: act,
+            });
+        }
+    }
+
+    fn handle_thread_process_exit(&self, sotto_tid: &str, process_id: u64) {
+        self.clear_pending_requests(sotto_tid, process_id);
+        if self.active_process.lock().unwrap().get(sotto_tid).copied() == Some(process_id) {
+            self.streaming_assistant.lock().unwrap().remove(sotto_tid);
+        }
+        self.fail_active_turn(sotto_tid, process_id, "Claude Code exited unexpectedly", None, false);
     }
 }
 
@@ -1011,6 +1327,7 @@ impl ClaudeAdapter {
             ),
         };
 
+        let council_judge = extra.get("councilJudge").and_then(Value::as_bool) == Some(true);
         let scoped = self.launch_servers(&req.thread_id, &extra).await?;
         let mcp = ClaudeMcpConfig::write(&self.config.data_directory, &scoped)?;
         let proc = ClaudeSessionProcess::spawn(
@@ -1024,12 +1341,18 @@ impl ClaudeAdapter {
             req.runtime_mode.as_deref(),
             resume,
             false,
+            council_judge,
             req.owlet_instructions.as_deref(),
             mcp,
         )?;
         proc.client_revision
             .store(current_rev, std::sync::atomic::Ordering::SeqCst);
         proc.initialize(self.config.request_timeout_ms).await?;
+        if !proc.is_alive() {
+            return Err(proc
+                .stop_error()
+                .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into()));
+        }
 
         let record = crate::providers::with_node_fields(
             ClaudeThreadRecord {
@@ -1114,6 +1437,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                false,
                 None,
                 None,
             ) {
@@ -1248,6 +1572,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                false,
                 None,
                 None,
             )
@@ -1377,13 +1702,19 @@ impl ProviderAdapter for ClaudeAdapter {
         Box::pin(async move {
             let started = Instant::now();
             let (proc, _session_id) = self.ensure_thread_session(&req).await?;
+            if !proc.is_alive() {
+                self.sessions.lock().await.remove(&req.thread_id);
+                return Err(proc
+                    .stop_error()
+                    .unwrap_or_else(|| "Claude Code process is not running.".into()));
+            }
             let message_id = req.message_id.clone();
 
             self.shared
                 .active_turns
                 .lock()
                 .unwrap()
-                .insert(req.thread_id.clone(), message_id.clone());
+                .insert(req.thread_id.clone(), (proc.process_id, message_id.clone()));
 
             let act = json!({
                 "id": claude_activity_id(&req.thread_id, &message_id),
@@ -1400,7 +1731,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 .turn_activities
                 .lock()
                 .unwrap()
-                .insert(req.thread_id.clone(), act.clone());
+                .insert(req.thread_id.clone(), (proc.process_id, act.clone()));
             self.shared.emit(ProviderEvent::TurnStarted {
                 thread_id: req.thread_id.clone(),
                 turn_id: message_id.clone(),
@@ -1409,9 +1740,22 @@ impl ProviderAdapter for ClaudeAdapter {
             });
 
             let content = build_claude_user_content(&req);
-            let echoed = proc
+            let echoed = match proc
                 .send_user_frame(&message_id, content, self.config.request_timeout_ms)
-                .await?;
+                .await
+            {
+                Ok(echoed) => echoed,
+                Err(err) => {
+                    self.shared.fail_active_turn(
+                        &req.thread_id,
+                        proc.process_id,
+                        "Turn failed",
+                        Some(err.clone()),
+                        false,
+                    );
+                    return Err(err);
+                }
+            };
             let latency = started.elapsed().as_millis() as u64;
 
             Ok(SendMessageAck {
@@ -1471,9 +1815,8 @@ impl ProviderAdapter for ClaudeAdapter {
             .await?;
 
             // Ensure turn completes as interrupted even if result had empty text.
-            if let Some(turn_id) = self.shared.active_turns.lock().unwrap().remove(&thread_id) {
-                if let Some(mut act) = self.shared.turn_activities.lock().unwrap().remove(&thread_id)
-                {
+            if let Some((turn_id, activity)) = self.shared.take_active_turn_for(&thread_id, proc.process_id) {
+                if let Some(mut act) = activity {
                     if let Some(obj) = act.as_object_mut() {
                         obj.insert("status".into(), Value::String("interrupted".into()));
                         obj.insert("title".into(), Value::String("Turn interrupted".into()));
@@ -1621,6 +1964,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 None,
                 false,
                 true,
+                false,
                 None,
                 None,
             ) {
@@ -2040,6 +2384,86 @@ fn map_claude_permission_mode(mode: Option<&str>) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionModeDrift {
+    Looser,
+    Stricter,
+}
+
+fn claude_shown_mode_words(mode: Option<&str>) -> &'static str {
+    match mode.unwrap_or("approval-required") {
+        "full-access" => "Full access",
+        "auto" => "Auto",
+        "auto-accept-edits" => "Allow edits",
+        _ => "Ask for approval",
+    }
+}
+
+/// Claude Code's native permission modes: `(strictness rank, plain-English label)` from strictest
+/// to loosest (Node's `STRICTNESS` and `NATIVE_WORDS` in `claudePermissionMode.ts`). An unrecognised
+/// mode cannot be vouched for, so it ranks loosest (`u8::MAX`).
+fn claude_native_mode_info(native: &str) -> (u8, &'static str) {
+    match native {
+        "plan" => (0, "plan mode"),
+        "dontAsk" => (1, "don\u{2019}t-ask mode"),
+        "default" | "manual" => (2, "Ask for approval"),
+        "acceptEdits" => (3, "Allow edits"),
+        "auto" => (4, "Auto"),
+        "bypassPermissions" => (5, "Full access"),
+        _ => (u8::MAX, "a permission mode Sotto does not know"),
+    }
+}
+
+/// Compares the `permissionMode` in Claude Code's `system/init` frame with the mode Sotto launched
+/// this session in (`permissionModeDrift` in `claudePermissionMode.ts`). Missing or non-string
+/// modes return `None`; unrecognised mode strings read as `Looser`.
+fn permission_mode_drift(shown: Option<&str>, reported: Option<&str>) -> Option<PermissionModeDrift> {
+    let reported = reported?;
+    let (expected, _) = claude_native_mode_info(map_claude_permission_mode(shown));
+    let (actual, _) = claude_native_mode_info(reported);
+    if actual > expected {
+        Some(PermissionModeDrift::Looser)
+    } else if actual < expected {
+        Some(PermissionModeDrift::Stricter)
+    } else {
+        None
+    }
+}
+
+/// Exact words from Node's `looserModeStopped` (`claudePermissionMode.ts`).
+fn looser_mode_stopped(shown: Option<&str>, reported: &str, confirmed: bool) -> String {
+    let (_, reported_words) = claude_native_mode_info(reported);
+    let head = format!(
+        "Claude Code started in {} although this thread is set to {}.",
+        reported_words,
+        claude_shown_mode_words(shown),
+    );
+    let outcome = if confirmed {
+        format!(
+            "{head} Sotto stopped it as soon as Claude Code reported its mode, before its first reply, so Claude chose no tool for this message. \
+             Anything Claude Code, its startup hooks or a wrapper script did as it started may have run in that mode, so check the project."
+        )
+    } else {
+        format!(
+            "{head} Sotto tried to stop it as soon as Claude Code reported its mode, but could not confirm that it ended, so Claude Code may still be running in that mode. \
+             End any claude process still running for this project in Task Manager, Activity Monitor or with kill, then check the project for changes."
+        )
+    };
+    format!(
+        "{outcome} Something between Sotto and Claude Code changed the mode, such as a wrapper script named claude on your PATH or Claude Code\u{2019}s managed settings. Fix that, then send your message again."
+    )
+}
+
+/// Exact words from Node's `stricterModeNote` (`claudePermissionMode.ts`).
+fn stricter_mode_note(shown: Option<&str>, reported: &str) -> String {
+    let (_, reported_words) = claude_native_mode_info(reported);
+    format!(
+        "Claude Code is running in {}, which is stricter than this thread\u{2019}s {}, so it may ask or refuse more than you chose.",
+        reported_words,
+        claude_shown_mode_words(shown),
+    )
+}
+
 fn claude_activity_id(sotto_thread_id: &str, key: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("claude:{sotto_thread_id}:{key}").as_bytes());
@@ -2340,6 +2764,7 @@ mod tests {
         let q_pending = InboundClaudeRequest {
             request_id: "r1".into(),
             sotto_thread_id: "t1".into(),
+            process_id: 1,
             subtype: "can_use_tool".into(),
             tool_name: "AskUserQuestion".into(),
             native_input: json!({
@@ -2369,6 +2794,7 @@ mod tests {
         let p_pending = InboundClaudeRequest {
             request_id: "r2".into(),
             sotto_thread_id: "t1".into(),
+            process_id: 1,
             subtype: "can_use_tool".into(),
             tool_name: "Bash".into(),
             native_input: bash_input.clone(),
@@ -2676,5 +3102,371 @@ mod tests {
             err,
             "Claude rollback is unconfirmed. Review its native sessions before forking; nothing was made."
         );
+    }
+
+    const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeClaudeThread.mjs");
+    const FAKE_CLAUDE_WRAPPER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeClaudeWrapper.mjs");
+
+    #[test]
+    fn permission_mode_drift_ranks_modes_and_treats_unknown_as_looser() {
+        assert_eq!(permission_mode_drift(Some("approval-required"), Some("plan")), Some(PermissionModeDrift::Stricter));
+        assert_eq!(permission_mode_drift(Some("approval-required"), Some("dontAsk")), Some(PermissionModeDrift::Stricter));
+        assert_eq!(permission_mode_drift(Some("approval-required"), Some("manual")), None);
+        assert_eq!(permission_mode_drift(Some("approval-required"), Some("default")), None);
+        assert_eq!(permission_mode_drift(None, Some("acceptEdits")), Some(PermissionModeDrift::Looser));
+        assert_eq!(permission_mode_drift(Some("auto-accept-edits"), Some("auto")), Some(PermissionModeDrift::Looser));
+        assert_eq!(permission_mode_drift(Some("auto"), Some("acceptEdits")), Some(PermissionModeDrift::Stricter));
+        assert_eq!(permission_mode_drift(Some("auto"), Some("bypassPermissions")), Some(PermissionModeDrift::Looser));
+        assert_eq!(permission_mode_drift(Some("full-access"), Some("auto")), Some(PermissionModeDrift::Stricter));
+        assert_eq!(permission_mode_drift(Some("full-access"), Some("bypassPermissions")), None);
+        assert_eq!(permission_mode_drift(Some("full-access"), Some("yolo")), Some(PermissionModeDrift::Looser));
+        assert_eq!(permission_mode_drift(Some("approval-required"), None), None);
+
+        assert!(looser_mode_stopped(Some("approval-required"), "yolo", true).contains(
+            "Claude Code started in a permission mode Sotto does not know although this thread is set to Ask for approval."
+        ));
+        assert!(looser_mode_stopped(Some("auto"), "bypassPermissions", false).contains(
+            "could not confirm that it ended, so Claude Code may still be running in that mode"
+        ));
+        assert_eq!(
+            stricter_mode_note(Some("full-access"), "default"),
+            "Claude Code is running in Ask for approval, which is stricter than this thread\u{2019}s Full access, so it may ask or refuse more than you chose."
+        );
+    }
+
+    fn fake_claude_adapter(root: &Path, wrapped: bool) -> ClaudeAdapter {
+        let mut cfg = ClaudeAdapterConfig::fake(root.to_path_buf(), PathBuf::from(FAKE_CLAUDE));
+        cfg.request_timeout_ms = 15_000;
+        if wrapped {
+            cfg.prefix_args = vec![
+                FAKE_CLAUDE_WRAPPER.to_string(),
+                FAKE_CLAUDE.to_string(),
+                root.to_string_lossy().into_owned(),
+            ];
+        }
+        ClaudeAdapter::new(cfg)
+    }
+
+    fn claude_send_req(thread_id: &str, message_id: &str, cwd: &Path, runtime_mode: &str, text: &str) -> SendMessageRequest {
+        SendMessageRequest {
+            thread_id: thread_id.into(),
+            record_seed: crate::provider::ThreadRecordSeed {
+                project_id: "project-1".into(),
+                title: "Mode".into(),
+                created_at: "2026-12-03T10:00:00.000Z".into(),
+            },
+            message_id: message_id.into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            model_id: Some(public_provider_entity_id("claude", "model", "claude-sonnet-4-6")),
+            reasoning_effort: None,
+            runtime_mode: Some(runtime_mode.into()),
+            provider_mode: None,
+            text: text.into(),
+            command_id: Uuid::new_v4().to_string(),
+            draft_id: Uuid::new_v4().to_string(),
+            attachments: Vec::new(),
+            owlet_instructions: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_stops_looser_system_init_and_notes_stricter_once() {
+        // 1. Looser `system/init.permissionMode` at turn start (direct and wrapped) fails closed,
+        // stops the process before it runs tools, and lets the next send start a clean CLI.
+        for wrapped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), wrapped);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({
+                    "initAtTurn": true,
+                    "initReport": { "permissionMode": "bypassPermissions" },
+                    "holdAfterInit": "tool-release"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let ack = adapter
+                .send_message(claude_send_req("t-looser", "m-1", dir.path(), "auto", "Clean up"))
+                .await
+                .unwrap();
+            assert_eq!(ack.status, "accepted");
+
+            let mut failed_error = None;
+            let mut completed_status = None;
+            let mut got_assistant = false;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        ProviderEvent::MessageAdded { .. } | ProviderEvent::MessageTextAppended { .. } => {
+                            got_assistant = true;
+                        }
+                        ProviderEvent::ActivityUpserted { activity, .. }
+                            if activity["kind"] == "turn" && activity["status"] == "failed" =>
+                        {
+                            failed_error = activity["error"].as_str().map(str::to_string);
+                        }
+                        ProviderEvent::TurnCompleted { status, .. } => {
+                            completed_status = Some(status);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("turn should settle as failed when system/init reports a looser mode");
+
+            assert_eq!(completed_status.as_deref(), Some("failed"), "wrapped={wrapped}");
+            assert!(!got_assistant, "no assistant output should be emitted from a looser CLI (wrapped={wrapped})");
+            let err = failed_error.expect("failed turn activity should carry looser-mode error");
+            assert!(
+                err.contains("Claude Code started in Full access although this thread is set to Auto."),
+                "unexpected error (wrapped={wrapped}): {err}"
+            );
+            assert!(
+                err.contains("Sotto stopped it as soon as Claude Code reported its mode, before its first reply"),
+                "unexpected error (wrapped={wrapped}): {err}"
+            );
+            // Verify the stopped CLI process actually exited (directly, without sleeping) before
+            // releasing `tool-release`, and verify no tool ran.
+            let session_id = adapter
+                .shared
+                .records
+                .lock()
+                .unwrap()
+                .get("t-looser")
+                .map(|r| r.session_id.clone())
+                .expect("session record should exist");
+            let settings_path = dir.path().join(format!("settings-{session_id}.json"));
+            let settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+            let cli_pid = settings["pid"].as_u64().expect("fake CLI records its pid") as u32;
+            #[cfg(unix)]
+            {
+                let still_alive = std::process::Command::new("kill")
+                    .args(["-0", &cli_pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(!still_alive, "stopped Claude CLI pid {cli_pid} must be dead (wrapped={wrapped})");
+            }
+            fs::write(dir.path().join("tool-release"), "").unwrap();
+            assert!(!dir.path().join("tool-ran").exists(), "stopped CLI must not run tools (wrapped={wrapped})");
+
+            // Removing the bad init report lets the next send start a fresh CLI and succeed.
+            fs::remove_file(dir.path().join("initialize-script.json")).unwrap();
+            fs::write(dir.path().join("script.json"), json!({ "reply": "Done." }).to_string()).unwrap();
+            adapter
+                .send_message(claude_send_req("t-looser", "m-2", dir.path(), "auto", "Retry"))
+                .await
+                .unwrap();
+            let next_status = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if let ProviderEvent::TurnCompleted { turn_id, status, .. } = ev {
+                        if turn_id == "m-2" {
+                            return status;
+                        }
+                    }
+                }
+                panic!("channel closed");
+            })
+            .await
+            .expect("retry turn should complete");
+            assert_eq!(next_status, "completed");
+            adapter.disconnect().await.unwrap();
+        }
+
+        // 2. Looser `system/init.permissionMode` emitted right after initialize (not deferred to turn)
+        // also fails closed with an unknown mode string ("yolo") and emits no assistant reply.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({
+                    "initAtTurn": false,
+                    "initReport": { "permissionMode": "yolo" },
+                    "holdAfterInit": "tool-release"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let res = adapter
+                .send_message(claude_send_req("t-early", "m-1", dir.path(), "full-access", "Hi"))
+                .await;
+            let mut saw_message = res.err();
+            if saw_message.is_none() {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(ev) = rx.recv().await {
+                        if let ProviderEvent::ActivityUpserted { activity, .. } = ev {
+                            if activity["status"] == "failed" {
+                                if let Some(err) = activity["error"].as_str() {
+                                    saw_message = Some(err.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("unknown permissionMode must fail closed");
+            }
+            let msg = saw_message.expect("expected looser-mode stop error");
+            assert!(
+                msg.contains("a permission mode Sotto does not know although this thread is set to Full access"),
+                "unexpected message: {msg}"
+            );
+            adapter.disconnect().await.unwrap();
+        }
+
+        // 3. `/compact` on a CLI whose turn `system/init` reports a looser mode fails instead of
+        // succeeding, and stops the CLI (ADR-0043).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), false);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            fs::write(dir.path().join("skills.json"), json!([{ "name": "compact", "description": "Native compaction" }]).to_string()).unwrap();
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({
+                    "initAtTurn": true,
+                    "initReport": { "permissionMode": "bypassPermissions" },
+                    "holdAfterInit": "tool-release"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            // Spawn the thread session first (init is deferred to the first user frame).
+            let req = claude_send_req("t-compact", "m-0", dir.path(), "auto", "Setup");
+            let (_proc, _) = adapter.ensure_thread_session(&req).await.unwrap();
+            let err = adapter.compact("t-compact".into()).await.unwrap_err();
+            assert!(
+                err.contains("Claude Code started in Full access although this thread is set to Auto."),
+                "compact must fail with looser-mode stop error, got: {err}"
+            );
+            adapter.disconnect().await.unwrap();
+        }
+
+        // 4. A Climb judge (`councilJudge: true`) reporting non-empty tools in `system/init` is
+        // stopped immediately (matching Node `claude.ts:1986`).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            let mut extra = Map::new();
+            extra.insert("councilJudge".into(), Value::Bool(true));
+            adapter.shared.records.lock().unwrap().insert(
+                "t-judge".into(),
+                ClaudeThreadRecord {
+                    session_id: Uuid::new_v4().to_string(),
+                    cwd: dir.path().to_string_lossy().into_owned(),
+                    model_id: Some("claude-sonnet-4-6".into()),
+                    reasoning_effort: None,
+                    runtime_mode: Some("approval-required".into()),
+                    started: false,
+                    extra,
+                },
+            );
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({
+                    "initAtTurn": true,
+                    "initReport": { "permissionMode": "bypassPermissions", "tools": ["Bash"] },
+                    "holdAfterInit": "tool-release"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let res = adapter
+                .send_message(claude_send_req("t-judge", "m-1", dir.path(), "approval-required", "Judge"))
+                .await;
+            let mut judge_err = res.err();
+            if judge_err.is_none() {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(ev) = rx.recv().await {
+                        if let ProviderEvent::ActivityUpserted { activity, .. } = ev {
+                            if activity["status"] == "failed" {
+                                if let Some(err) = activity["error"].as_str() {
+                                    judge_err = Some(err.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("Climb judge with tools must fail closed");
+            }
+            assert!(
+                judge_err.as_deref().is_some_and(|e| e.contains("Climb judge with tools enabled")),
+                "unexpected judge error: {judge_err:?}"
+            );
+            adapter.disconnect().await.unwrap();
+        }
+
+        // 5. Stricter `system/init.permissionMode` posts one note per CLI process and lets turns complete.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({
+                    "initAtTurn": true,
+                    "initReport": { "permissionMode": "default" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(dir.path().join("script.json"), json!({ "reply": "Tidied." }).to_string()).unwrap();
+
+            let mut stricter_notes = Vec::new();
+            for mid in ["m-1", "m-2"] {
+                adapter
+                    .send_message(claude_send_req("t-stricter", mid, dir.path(), "full-access", "Tidy"))
+                    .await
+                    .unwrap();
+                let mut completed = false;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            ProviderEvent::ActivityUpserted { activity, .. }
+                                if activity["kind"] == "status"
+                                    && activity["title"] == "Stricter permission mode" =>
+                            {
+                                stricter_notes.push(activity["text"].as_str().unwrap_or_default().to_string());
+                            }
+                            ProviderEvent::TurnCompleted { turn_id, status, .. } if turn_id == mid => {
+                                assert_eq!(status, "completed");
+                                completed = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("stricter turn should complete");
+                assert!(completed);
+            }
+            assert_eq!(
+                stricter_notes,
+                vec![
+                    "Claude Code is running in Ask for approval, which is stricter than this thread\u{2019}s Full access, so it may ask or refuse more than you chose."
+                ],
+                "stricter mode should be noted once per CLI process"
+            );
+            adapter.disconnect().await.unwrap();
+        }
     }
 }

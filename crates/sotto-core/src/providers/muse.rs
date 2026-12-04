@@ -2194,6 +2194,23 @@ impl ProviderAdapter for MuseAdapter {
                 .call("model/list", json!({}), self.config.request_timeout_ms)
                 .await
                 .unwrap_or_default();
+            // Probe which approval modes this Muse host accepts (Node's `probeModes`), so a host started under a
+            // ceiling never advertises modes it refuses.
+            let mut offered_modes = vec!["approval-required".to_string()];
+            for runtime_mode in ["auto", "full-access"] {
+                let params = json!({
+                    "commandId": muse_command_id(),
+                    "workspaceRoot": self.config.data_directory.to_string_lossy(),
+                    "approvalMode": muse_approval_mode(Some(runtime_mode)),
+                });
+                if probe
+                    .call("session/start", params, self.config.request_timeout_ms)
+                    .await
+                    .is_ok_and(|res| reads_as_session("session/start", &res))
+                {
+                    offered_modes.push(runtime_mode.to_string());
+                }
+            }
             probe.shutdown().await;
 
             let mut models = Vec::new();
@@ -2215,11 +2232,7 @@ impl ProviderAdapter for MuseAdapter {
                         ready: true,
                         default_reasoning_effort: None,
                         reasoning_efforts: None,
-                        runtime_modes: Some(vec![
-                            "approval-required".into(),
-                            "auto".into(),
-                            "full-access".into(),
-                        ]),
+                        runtime_modes: Some(offered_modes.clone()),
                         provider_modes: None,
                         supports_images: Some(true),
                     });
@@ -5741,6 +5754,39 @@ mod tests {
         assert!(servers(&resumes[0]).is_some(), "the new host gives the session its servers again");
         assert_eq!(frames(dir.path(), "turn/start").len(), 2);
         let _ = adapter.disconnect().await;
+    }
+
+    /// `connect` probes which permission modes Muse accepts on a memory-only host, matching Node's
+    /// `probeModes`, so a host started under an approval-mode ceiling never advertises modes it refuses.
+    #[tokio::test]
+    async fn connect_probes_offered_modes_against_host_ceiling() {
+        let (open_dir, open_adapter) = fake(json!({}));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        open_adapter.connect(tx).await.unwrap();
+        let open_models = open_adapter.models();
+        assert!(!open_models.is_empty());
+        assert_eq!(
+            open_models[0].runtime_modes.as_deref(),
+            Some(&[
+                "approval-required".to_string(),
+                "auto".to_string(),
+                "full-access".to_string(),
+            ][..]),
+        );
+        let _ = open_adapter.disconnect().await;
+        drop(open_dir);
+
+        let (capped_dir, capped_adapter) = fake(json!({ "ceiling": true }));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        capped_adapter.connect(tx).await.unwrap();
+        let capped_models = capped_adapter.models();
+        assert!(!capped_models.is_empty());
+        assert_eq!(
+            capped_models[0].runtime_modes.as_deref(),
+            Some(&["approval-required".to_string()][..]),
+        );
+        let _ = capped_adapter.disconnect().await;
+        drop(capped_dir);
     }
 
 }

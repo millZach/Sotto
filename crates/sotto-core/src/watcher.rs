@@ -4217,12 +4217,7 @@ impl WatcherMaster {
         let Some(runtime_mode) = input
             .get("runtimeMode")
             .and_then(Value::as_str)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "read-only" | "approval-required" | "auto-approve-safe" | "full-access"
-                )
-            })
+            .filter(|m| crate::workspace::AGENT_RUNTIME_MODES.contains(m))
         else {
             return watcher_refusal(
                 "INVALID_INPUT",
@@ -4231,6 +4226,30 @@ impl WatcherMaster {
             );
         };
         let current = self.records.view().current.clone();
+        if let Some(ref cur) = current {
+            match coordinator
+                .watcher_thread_model_modes(cur.target.thread_id.clone())
+                .await
+            {
+                Ok(crate::coordinator::WatcherThreadModelModes::Offers(modes)) => {
+                    if !modes.iter().any(|m| m == runtime_mode) {
+                        return watcher_refusal(
+                            "PERMISSION_NOT_COMPARABLE",
+                            "This model does not offer that permission mode.",
+                            false,
+                        );
+                    }
+                }
+                Ok(crate::coordinator::WatcherThreadModelModes::UnresolvedModel) => {
+                    return watcher_refusal(
+                        "PERMISSION_NOT_COMPARABLE",
+                        "This model does not offer that permission mode.",
+                        false,
+                    );
+                }
+                Ok(crate::coordinator::WatcherThreadModelModes::MissingThread) | Err(_) => {}
+            }
+        }
         let previous = self.records.view().last_runtime_mode.clone();
         if let Err(err) = self.records.update(|rec| {
             rec.last_runtime_mode = Some(runtime_mode.to_string());
@@ -4239,20 +4258,19 @@ impl WatcherMaster {
             return watcher_refusal("HOST_DISCONNECTED", &err, true);
         }
         if let Some(cur) = current {
-            let mut cmd = Map::new();
-            cmd.insert("type".into(), json!("configure-thread"));
-            cmd.insert("threadId".into(), json!(cur.target.thread_id));
-            cmd.insert("runtimeMode".into(), json!(runtime_mode));
-            // The thread in the command's own answer says whether the change was taken. The `error` beside it is the host's,
-            // which another thread's command can set.
-            let taken = |shell: Value| shell["host"]["threads"].as_array().is_some_and(|all| all.iter().any(|t| t["id"] == cur.target.thread_id.as_str() && t["runtimeMode"] == runtime_mode));
             if !coordinator
-                .run_command(local_desktop_client(), cmd)
+                .watcher_configure_permission(
+                    local_desktop_client(),
+                    cur.target.thread_id,
+                    runtime_mode.to_string(),
+                )
                 .await
-                .is_ok_and(taken)
+                .unwrap_or(false)
             {
                 let _ = self.records.update(|rec| {
-                    rec.last_runtime_mode = previous;
+                    if rec.last_runtime_mode.as_deref() == Some(runtime_mode) {
+                        rec.last_runtime_mode = previous;
+                    }
                     Ok(())
                 });
                 return watcher_refusal(
