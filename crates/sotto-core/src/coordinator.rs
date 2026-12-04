@@ -5550,18 +5550,22 @@ impl CoordinatorActor {
                     thread.runtime_mode = Some(crate::providers::cursor::Mode::of(thread.runtime_mode.as_deref()).id().to_string());
                 }
                 thread.updated_at = now_iso();
-                // The provider has the change; one the host could not save is not reported saved, and the
-                // thread's in-memory settings roll back so a refused widening never governs the next send.
+                // For an unstarted thread, no provider holds these settings yet, so roll back memory and
+                // workspace.json on save failure (Node `workspace.ts:6503`). For a started thread, the
+                // provider already holds the confirmed settings, so keep memory aligned with the provider
+                // (never showing Ask while e.g. OpenCode runs Full) and report `SETTINGS_NOT_SAVED`.
                 if self.save_workspace_reporting().is_err() {
-                    if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                        thread.model_id = prev_model_id;
-                        thread.provider_id = prev_provider_id;
-                        thread.reasoning_effort = prev_reasoning_effort;
-                        thread.runtime_mode = prev_runtime_mode;
-                        thread.provider_mode = prev_provider_mode;
-                        thread.updated_at = prev_updated_at;
+                    if !started {
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                            thread.model_id = prev_model_id;
+                            thread.provider_id = prev_provider_id;
+                            thread.reasoning_effort = prev_reasoning_effort;
+                            thread.runtime_mode = prev_runtime_mode;
+                            thread.provider_mode = prev_provider_mode;
+                            thread.updated_at = prev_updated_at;
+                        }
+                        let _ = self.save_workspace_file();
                     }
-                    let _ = self.save_workspace_file();
                     if let Some(tx) = configure_saved {
                         let _ = tx.send(false);
                     }
@@ -6300,37 +6304,17 @@ impl CoordinatorActor {
                             self.selection_revision = self.selection_revision.wrapping_add(1);
                         }
                         self.dirty_details.insert(new_thread_id.clone());
-                        if self.save_workspace_file().is_err() {
-                            self.rollback_new_thread(
-                                &new_thread_id,
-                                had_binding,
-                                prev_active_thread,
-                                prev_active_project,
-                                prev_selection_revision,
-                            );
-                            self.command_refused(format!(
-                                "Sotto could not save {title} to disk, so it was not opened. Check access to Sotto\u{2019}s data folder, then try again."
-                            ));
-                            return Ok(self.build_shell(client.may_answer));
-                        }
-                        if self.save_threads_registry_file().is_err() {
-                            self.rollback_new_thread(
-                                &new_thread_id,
-                                had_binding,
-                                prev_active_thread,
-                                prev_active_project,
-                                prev_selection_revision,
-                            );
-                            let rolled_back = self.save_workspace_file().is_ok();
-                            let words = if rolled_back {
-                                format!("Sotto could not save {title} to disk, so it was not opened. Check access to Sotto\u{2019}s data folder, then try again.")
-                            } else {
-                                format!("Sotto could not save {title} cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again.")
-                            };
+                        if let Err(words) = self.persist_new_thread_records(
+                            &new_thread_id,
+                            had_binding,
+                            prev_active_thread,
+                            prev_active_project,
+                            prev_selection_revision,
+                            Some(&title),
+                        ) {
                             self.command_refused(words);
                             return Ok(self.build_shell(client.may_answer));
                         }
-                        let _ = self.save_agents_file();
                         self.notice = format!("Opened {title}.");
                         let mut shell = self.build_shell(client.may_answer);
                         if let Some(obj) = shell.as_object_mut() {
@@ -6524,7 +6508,22 @@ impl CoordinatorActor {
             );
             return;
         }
-        let _ = self.save_threads_registry_file();
+        if self.save_threads_registry_file().is_err() {
+            self.configuration = before_config;
+            let rolled_back = self.save_agents_file().is_ok() && self.save_workspace_file().is_ok();
+            let words = if rolled_back {
+                "Sotto could not save these settings. Check access to Sotto\u{2019}s data folder, then try again."
+            } else {
+                "Sotto could not save these settings cleanly, and could not restore the earlier defaults on disk. After the host restarts, the new defaults may take effect. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again."
+            };
+            self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::unavailable(words)),
+                reply,
+            );
+            return;
+        }
         let spawn_detached_connects = |targets: Vec<(String, Arc<dyn ProviderAdapter>)>,
                                        events_tx: mpsc::UnboundedSender<ProviderEvent>| {
             for (provider_id, adapter) in targets {
@@ -7019,7 +7018,23 @@ impl CoordinatorActor {
         // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
         // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
         // A Cursor thread made with Allow edits, which Cursor has not, asks for approval and says so once (ADR-0128).
-        let allow_edits_on_cursor = runtime_mode.as_deref() == Some("auto-accept-edits") && is_cursor(&provider_id, resolve_model(&self.models, &model_id));
+        // A Muse thread refuses permission modes its selected model does not offer (ADR-0079).
+        let resolved_model = resolve_model(&self.models, &model_id);
+        let resolved_provider = resolved_model.map_or(provider_id.as_str(), |m| m.provider_id.as_str());
+        if resolved_provider == "muse" {
+            if let Some(ref rm) = runtime_mode {
+                let offered = resolved_model
+                    .and_then(|m| m.runtime_modes.as_deref())
+                    .map(|modes| modes.iter().any(|m| m == rm))
+                    .unwrap_or_else(|| matches!(rm.as_str(), "approval-required" | "auto" | "full-access"));
+                if !offered {
+                    return Err(CoordinatorError::invalid(
+                        "That permission mode is not offered by the selected model.",
+                    ));
+                }
+            }
+        }
+        let allow_edits_on_cursor = runtime_mode.as_deref() == Some("auto-accept-edits") && is_cursor(&provider_id, resolved_model);
         let runtime_mode = created_runtime_mode(&self.models, &provider_id, &model_id, provider_mode.as_deref(), runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
@@ -7165,55 +7180,66 @@ impl CoordinatorActor {
         if !preserve_selection {
             self.active_thread_id = Some(thread_id.clone());
         }
-        if self.save_workspace_file().is_err() {
-            self.rollback_new_thread(
-                &thread_id,
-                had_binding,
-                prev_active,
-                prev_active_project,
-                prev_selection_revision,
-            );
-            return Err(CoordinatorError::unavailable(
-                "Sotto could not save this thread. Nothing was made. Check access to Sotto\u{2019}s data folder, then try again.",
-            ));
-        }
-        if self.save_threads_registry_file().is_err() {
-            self.rollback_new_thread(
-                &thread_id,
-                had_binding,
-                prev_active,
-                prev_active_project,
-                prev_selection_revision,
-            );
-            let rolled_back = self.save_workspace_file().is_ok();
-            let words = if rolled_back {
-                "Sotto could not save this thread. Nothing was made. Check access to Sotto\u{2019}s data folder, then try again."
-            } else {
-                "Sotto could not save this thread cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again."
-            };
-            return Err(CoordinatorError::unavailable(words));
-        }
-        let _ = self.save_agents_file();
-        Ok(())
+        self.persist_new_thread_records(
+            &thread_id,
+            had_binding,
+            prev_active,
+            prev_active_project,
+            prev_selection_revision,
+            None,
+        )
+        .map_err(CoordinatorError::unavailable)
     }
 
-    fn rollback_new_thread(
+    /// Persists `workspace.json`, `threads.json`, and `agents.json` for a newly inserted thread,
+    /// rolling back memory (and any already-written files) if any write fails.
+    fn persist_new_thread_records(
         &mut self,
         thread_id: &str,
         had_binding: bool,
         prev_active_thread: Option<String>,
         prev_active_project: Option<String>,
         prev_selection_revision: u64,
-    ) {
-        self.threads.retain(|t| t.id != thread_id);
-        self.details.remove(thread_id);
-        self.dirty_details.remove(thread_id);
-        if !had_binding {
-            self.thread_bindings.remove(thread_id);
+        opened_title: Option<&str>,
+    ) -> Result<(), String> {
+        let rollback = |this: &mut Self, workspace_written: bool, threads_written: bool| -> String {
+            this.threads.retain(|t| t.id != thread_id);
+            this.details.remove(thread_id);
+            this.dirty_details.remove(thread_id);
+            if !had_binding {
+                this.thread_bindings.remove(thread_id);
+            }
+            this.active_thread_id = prev_active_thread.clone();
+            this.active_project_id = prev_active_project.clone();
+            this.selection_revision = prev_selection_revision;
+            let ws_ok = !workspace_written || this.save_workspace_file().is_ok();
+            let reg_ok = !threads_written || this.save_threads_registry_file().is_ok();
+            if ws_ok && reg_ok {
+                match opened_title {
+                    Some(title) => format!(
+                        "Sotto could not save {title} to disk, so it was not opened. Check access to Sotto\u{2019}s data folder, then try again."
+                    ),
+                    None => "Sotto could not save this thread. Nothing was made. Check access to Sotto\u{2019}s data folder, then try again.".into(),
+                }
+            } else {
+                match opened_title {
+                    Some(title) => format!(
+                        "Sotto could not save {title} cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again."
+                    ),
+                    None => "Sotto could not save this thread cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again.".into(),
+                }
+            }
+        };
+        if self.save_workspace_file().is_err() {
+            return Err(rollback(self, false, false));
         }
-        self.active_thread_id = prev_active_thread;
-        self.active_project_id = prev_active_project;
-        self.selection_revision = prev_selection_revision;
+        if self.save_threads_registry_file().is_err() {
+            return Err(rollback(self, true, false));
+        }
+        if self.save_agents_file().is_err() {
+            return Err(rollback(self, true, true));
+        }
+        Ok(())
     }
 
     fn cmd_rename_thread(&mut self, command: &Map<String, Value>) -> Result<(), CoordinatorError> {
@@ -10352,6 +10378,9 @@ impl CoordinatorActor {
                 }
                 runtime_mode = resolved;
             }
+        }
+        if runtime_mode.is_none() && matches!(model.provider_id.as_str(), "claude" | "muse") {
+            runtime_mode = Some("approval-required".into());
         }
         (reasoning_effort, runtime_mode, provider_mode, needs_grant)
     }

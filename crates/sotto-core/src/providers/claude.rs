@@ -179,6 +179,12 @@ type PendingEchoMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), Strin
 
 static NEXT_CLAUDE_PROCESS_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+struct ClaudeChildState {
+    child: Option<Child>,
+    initial_pid: Option<u32>,
+    confirmed_gone: bool,
+}
+
 struct ClaudeSessionProcess {
     process_id: u64,
     session_id: String,
@@ -193,8 +199,7 @@ struct ClaudeSessionProcess {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
     pending_echo: PendingEchoMap,
-    initial_pid: Option<u32>,
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    child: Arc<tokio::sync::Mutex<ClaudeChildState>>,
 }
 
 impl ClaudeSessionProcess {
@@ -323,7 +328,11 @@ impl ClaudeSessionProcess {
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let stop_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (stop_settled_tx, stop_settled) = tokio::sync::watch::channel(false);
-        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
+        let child = Arc::new(tokio::sync::Mutex::new(ClaudeChildState {
+            child: Some(child),
+            initial_pid,
+            confirmed_gone: false,
+        }));
 
         let reader_control = Arc::clone(&pending_control);
         let reader_alive = Arc::clone(&alive);
@@ -376,7 +385,34 @@ impl ClaudeSessionProcess {
                     }
                     "control_request" => {
                         if let Some(ref tid) = reader_thread {
-                            reader_shared.handle_control_request(tid, process_id, &frame, reader_stdin.clone());
+                            if council_judge
+                                && frame
+                                    .get("request")
+                                    .and_then(|r| r.get("subtype"))
+                                    .and_then(Value::as_str)
+                                    == Some("can_use_tool")
+                            {
+                                // Match Node `claude.ts:2004` (ADR-0177): a Climb judge never opens an
+                                // approvable tool card; deny every `can_use_tool` request immediately.
+                                if let Some(req_id) = frame.get("request_id").and_then(Value::as_str) {
+                                    let reply = json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "success",
+                                            "request_id": req_id,
+                                            "response": {
+                                                "behavior": "deny",
+                                                "message": "A Climb judge cannot use tools."
+                                            }
+                                        }
+                                    });
+                                    if let Ok(line) = serde_json::to_string(&reply) {
+                                        let _ = reader_stdin.send(line);
+                                    }
+                                }
+                            } else {
+                                reader_shared.handle_control_request(tid, process_id, &frame, reader_stdin.clone());
+                            }
                         }
                     }
                     "user" => {
@@ -413,7 +449,7 @@ impl ClaudeSessionProcess {
                                         .is_some_and(Vec::is_empty);
                                     if !empty_tools {
                                         reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        let outcome = halt_claude_child(&reader_child, initial_pid).await;
+                                        let outcome = halt_claude_child(&reader_child).await;
                                         let message = if outcome.tree_confirmed {
                                             "Claude Code started a Climb judge with tools enabled, so Sotto stopped it.".to_string()
                                         } else {
@@ -455,7 +491,7 @@ impl ClaudeSessionProcess {
                                                     let _ = tx.send(Ok(()));
                                                 }
                                             }
-                                            let outcome = halt_claude_child(&reader_child, initial_pid).await;
+                                            let outcome = halt_claude_child(&reader_child).await;
                                             let message = looser_mode_stopped(
                                                 reader_runtime_mode.as_deref(),
                                                 reported,
@@ -523,7 +559,6 @@ impl ClaudeSessionProcess {
             stdin_tx,
             pending_control,
             pending_echo,
-            initial_pid,
             child,
         }))
     }
@@ -635,7 +670,7 @@ impl ClaudeSessionProcess {
 
     async fn shutdown(&self) -> bool {
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
-        halt_claude_child(&self.child, self.initial_pid).await.process_gone
+        halt_claude_child(&self.child).await.process_gone
     }
 }
 
@@ -644,7 +679,7 @@ const CLAUDE_HALT_TIMEOUT: Duration = Duration::from_secs(3);
 struct HaltOutcome {
     /// True only when the launcher was still alive, the process tree was signaled, and exit was confirmed.
     tree_confirmed: bool,
-    /// True when the child and (on Unix) its process group are confirmed gone so a retry may launch cleanly.
+    /// True when the child and its process tree are confirmed gone so a retry may launch cleanly.
     process_gone: bool,
 }
 
@@ -668,41 +703,37 @@ fn finish_reader_stop(
 
 /// Kills a Claude Code child and its process tree (so a wrapper script that does not `exec` Claude
 /// stops with its child), holding the child lock across one bounded deadline so a retry's `shutdown`
-/// waits for actual closure before starting a replacement CLI (ADR-0043).
-async fn halt_claude_child(
-    child: &Arc<tokio::sync::Mutex<Option<Child>>>,
-    initial_pid: Option<u32>,
-) -> HaltOutcome {
+/// waits for actual closure before starting a replacement CLI (ADR-0043). Once confirmed gone, later
+/// calls return `process_gone: true` immediately without signaling a potentially reused PID.
+async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) -> HaltOutcome {
     let deadline = Instant::now() + CLAUDE_HALT_TIMEOUT;
-    let mut guard = child.lock().await;
-    let Some(c) = guard.as_mut() else {
-        #[cfg(unix)]
+    let mut state = child.lock().await;
+    if state.confirmed_gone {
+        return HaltOutcome { tree_confirmed: false, process_gone: true };
+    }
+    let initial_pid = state.initial_pid;
+    let Some(c) = state.child.as_mut() else {
         let process_gone = match initial_pid {
-            Some(pid) => {
-                let _ = kill_claude_process_tree(pid);
-                confirm_unix_process_group_gone(pid, deadline).await
-            }
-            None => true,
+            Some(pid) => confirm_tree_gone_after_launcher_exit(pid, deadline).await,
+            None => false,
         };
-        #[cfg(not(unix))]
-        let process_gone = true;
+        if process_gone {
+            state.confirmed_gone = true;
+        }
         return HaltOutcome { tree_confirmed: false, process_gone };
     };
     let pid = c.id().or(initial_pid);
     if matches!(c.try_wait(), Ok(Some(_))) {
-        guard.take();
-        // Even if a wrapper launcher exited on its own, its Unix process group may still hold a
-        // running Claude child; signal and confirm the group is gone before letting a retry launch.
-        #[cfg(unix)]
+        state.child.take();
+        // Even if a wrapper launcher exited on its own, its process tree may still hold a running
+        // Claude child; signal and confirm closure before letting a retry launch.
         let process_gone = match pid {
-            Some(pid) => {
-                let _ = kill_claude_process_tree(pid);
-                confirm_unix_process_group_gone(pid, deadline).await
-            }
-            None => true,
+            Some(pid) => confirm_tree_gone_after_launcher_exit(pid, deadline).await,
+            None => false,
         };
-        #[cfg(not(unix))]
-        let process_gone = true;
+        if process_gone {
+            state.confirmed_gone = true;
+        }
         return HaltOutcome { tree_confirmed: false, process_gone };
     }
     let Some(pid) = pid else {
@@ -710,16 +741,17 @@ async fn halt_claude_child(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let waited = matches!(tokio::time::timeout(remaining, c.wait()).await, Ok(Ok(_)));
         if waited {
-            guard.take();
+            state.child.take();
+            state.confirmed_gone = true;
         }
         return HaltOutcome { tree_confirmed: false, process_gone: waited };
     };
-    let tree_killed = kill_claude_process_tree(pid);
+    let tree_killed = kill_claude_process_tree(pid, deadline).await;
     let _ = c.start_kill();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let waited = matches!(tokio::time::timeout(remaining, c.wait()).await, Ok(Ok(_)));
     if waited {
-        guard.take();
+        state.child.take();
     }
     if !waited {
         return HaltOutcome { tree_confirmed: false, process_gone: false };
@@ -727,59 +759,99 @@ async fn halt_claude_child(
     #[cfg(unix)]
     {
         let group_gone = confirm_unix_process_group_gone(pid, deadline).await;
+        if group_gone {
+            state.confirmed_gone = true;
+        }
         HaltOutcome { tree_confirmed: tree_killed && group_gone, process_gone: group_gone }
     }
     #[cfg(not(unix))]
     {
+        if tree_killed {
+            state.confirmed_gone = true;
+        }
         HaltOutcome { tree_confirmed: tree_killed, process_gone: tree_killed }
     }
 }
 
+async fn confirm_tree_gone_after_launcher_exit(pid: u32, deadline: Instant) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = kill_claude_process_tree(pid, deadline).await;
+        confirm_unix_process_group_gone(pid, deadline).await
+    }
+    #[cfg(not(unix))]
+    {
+        kill_claude_process_tree(pid, deadline).await
+    }
+}
+
 #[cfg(unix)]
-fn kill_claude_process_tree(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
+async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let mut cmd = tokio::process::Command::new("kill");
+    cmd.args(["-KILL", &format!("-{pid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::null());
+    matches!(tokio::time::timeout(remaining, cmd.status()).await, Ok(Ok(s)) if s.success())
 }
 
 #[cfg(unix)]
 async fn confirm_unix_process_group_gone(pid: u32, deadline: Instant) -> bool {
     let group = format!("-{pid}");
     loop {
-        let still_alive = std::process::Command::new("kill")
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut probe = tokio::process::Command::new("kill");
+        probe
             .args(["-0", &group])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !still_alive {
-            return true;
+            .stderr(Stdio::null());
+        match tokio::time::timeout(remaining, probe.status()).await {
+            // `kill -0 -pid` ran cleanly and exited non-zero (ESRCH): the process group is gone.
+            Ok(Ok(status)) if !status.success() => return true,
+            // Failed to spawn `kill` or timed out: cannot confirm the group is gone.
+            Ok(Err(_)) | Err(_) => return false,
+            // Group still alive: re-signal and poll until deadline.
+            Ok(Ok(_)) => {}
         }
         if Instant::now() >= deadline {
             return false;
         }
-        let _ = kill_claude_process_tree(pid);
+        let _ = kill_claude_process_tree(pid, deadline).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[cfg(windows)]
-fn kill_claude_process_tree(pid: u32) -> bool {
-    use std::os::windows::process::CommandExt;
+async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return false;
+    }
+    let mut cmd = tokio::process::Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    match tokio::time::timeout(remaining, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            let _ = child.start_kill();
+            false
+        }
+    }
 }
 
 struct ActiveAssistantStream {
@@ -1251,8 +1323,12 @@ impl ClaudeSharedState {
             .unwrap()
             .get(sotto_tid)
             .map(|(_, id)| id.clone());
+        let turn_id = active_turn
+            .clone()
+            .unwrap_or_else(|| "native-history".into());
         let mut act = json!({
             "id": format!("claude-mode-{}", Uuid::new_v4()),
+            "turnId": turn_id,
             "kind": "status",
             "status": "completed",
             "title": "Stricter permission mode",
@@ -1260,10 +1336,9 @@ impl ClaudeSharedState {
             "startedAt": now_iso(),
             "sequence": 0,
         });
-        if let Some(turn_id) = active_turn {
+        if let Some(after_id) = active_turn {
             if let Some(obj) = act.as_object_mut() {
-                obj.insert("turnId".into(), Value::String(turn_id.clone()));
-                obj.insert("afterMessageId".into(), Value::String(turn_id));
+                obj.insert("afterMessageId".into(), Value::String(after_id));
             }
         }
         self.emit(ProviderEvent::ActivityUpserted {
@@ -1280,6 +1355,7 @@ impl ClaudeSharedState {
         if !self.fail_active_turn(sotto_tid, process_id, "Turn failed", Some(message.clone()), true) {
             let act = json!({
                 "id": format!("claude-mode-{}", Uuid::new_v4()),
+                "turnId": "native-history",
                 "kind": "status",
                 "status": "failed",
                 "title": "Claude Code stopped",
@@ -1820,11 +1896,14 @@ impl ProviderAdapter for ClaudeAdapter {
             let started = Instant::now();
             let (proc, _session_id) = self.ensure_thread_session(&req).await?;
             if !proc.is_alive() {
-                self.sessions.lock().await.remove(&req.thread_id);
-                return Err(proc
+                let err = proc
                     .stop_error()
                     .await
-                    .unwrap_or_else(|| "Claude Code process is not running.".into()));
+                    .unwrap_or_else(|| "Claude Code process is not running.".into());
+                if proc.shutdown().await {
+                    self.sessions.lock().await.remove(&req.thread_id);
+                }
+                return Err(err);
             }
             let message_id = req.message_id.clone();
 
@@ -1991,10 +2070,25 @@ impl ProviderAdapter for ClaudeAdapter {
                 sessions.get(&thread_id).cloned()
             }
             .ok_or_else(|| "Claude Code session is not running.".to_string())?;
+            if !proc.is_alive() {
+                return Err(proc
+                    .stop_error()
+                    .await
+                    .unwrap_or_else(|| "Claude Code session is not running.".into()));
+            }
             let uuid = Uuid::new_v4().to_string();
-            let _ = proc
+            let acked = proc
                 .send_user_frame(&uuid, Value::String("/compact".into()), self.config.request_timeout_ms)
                 .await?;
+            if !proc.is_alive() {
+                return Err(proc
+                    .stop_error()
+                    .await
+                    .unwrap_or_else(|| "Claude Code stopped before starting compaction.".into()));
+            }
+            if !acked {
+                return Err("Claude Code did not acknowledge compaction in time.".into());
+            }
             Ok(())
         })
     }
@@ -2525,12 +2619,7 @@ enum PermissionModeDrift {
 }
 
 fn claude_shown_mode_words(mode: Option<&str>) -> &'static str {
-    match mode.unwrap_or("approval-required") {
-        "full-access" => "Full access",
-        "auto" => "Auto",
-        "auto-accept-edits" => "Allow edits",
-        _ => "Ask for approval",
-    }
+    claude_native_mode_info(map_claude_permission_mode(mode)).1
 }
 
 /// Claude Code's native permission modes: `(strictness rank, plain-English label)` from strictest
