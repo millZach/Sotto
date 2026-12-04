@@ -4217,12 +4217,7 @@ impl WatcherMaster {
         let Some(runtime_mode) = input
             .get("runtimeMode")
             .and_then(Value::as_str)
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "read-only" | "approval-required" | "auto-approve-safe" | "full-access"
-                )
-            })
+            .filter(|m| crate::workspace::AGENT_RUNTIME_MODES.contains(m))
         else {
             return watcher_refusal(
                 "INVALID_INPUT",
@@ -4231,6 +4226,33 @@ impl WatcherMaster {
             );
         };
         let current = self.records.view().current.clone();
+        if let Some(ref cur) = current {
+            match coordinator
+                .watcher_thread_model_modes(cur.target.thread_id.clone())
+                .await
+            {
+                Ok(crate::coordinator::WatcherThreadModelModes::Offers(modes)) => {
+                    if !modes.iter().any(|m| m == runtime_mode) {
+                        return watcher_refusal(
+                            "PERMISSION_NOT_COMPARABLE",
+                            "This model does not offer that permission mode.",
+                            false,
+                        );
+                    }
+                }
+                Ok(crate::coordinator::WatcherThreadModelModes::UnresolvedModel) => {
+                    return watcher_refusal(
+                        "PERMISSION_NOT_COMPARABLE",
+                        "This model does not offer that permission mode.",
+                        false,
+                    );
+                }
+                Ok(crate::coordinator::WatcherThreadModelModes::MissingThread) | Err(_) => {}
+            }
+        }
+        // Match Node `watcher.ts:3268`: save `lastRuntimeMode` before changing the live thread so a
+        // failed record write never leaves the thread changed without persisting; if the provider
+        // refuses the change, restore `lastRuntimeMode` and report honestly if rollback write fails.
         let previous = self.records.view().last_runtime_mode.clone();
         if let Err(err) = self.records.update(|rec| {
             rec.last_runtime_mode = Some(runtime_mode.to_string());
@@ -4239,27 +4261,48 @@ impl WatcherMaster {
             return watcher_refusal("HOST_DISCONNECTED", &err, true);
         }
         if let Some(cur) = current {
-            let mut cmd = Map::new();
-            cmd.insert("type".into(), json!("configure-thread"));
-            cmd.insert("threadId".into(), json!(cur.target.thread_id));
-            cmd.insert("runtimeMode".into(), json!(runtime_mode));
-            // The thread in the command's own answer says whether the change was taken. The `error` beside it is the host's,
-            // which another thread's command can set.
-            let taken = |shell: Value| shell["host"]["threads"].as_array().is_some_and(|all| all.iter().any(|t| t["id"] == cur.target.thread_id.as_str() && t["runtimeMode"] == runtime_mode));
-            if !coordinator
-                .run_command(local_desktop_client(), cmd)
+            match coordinator
+                .watcher_configure_permission(
+                    local_desktop_client(),
+                    cur.target.thread_id,
+                    runtime_mode.to_string(),
+                )
                 .await
-                .is_ok_and(taken)
             {
-                let _ = self.records.update(|rec| {
-                    rec.last_runtime_mode = previous;
-                    Ok(())
-                });
-                return watcher_refusal(
-                    "PROVIDER_UNAVAILABLE",
-                    "Watcher’s permissions could not be changed. Check its provider and try again.",
-                    true,
-                );
+                Ok(crate::coordinator::WatcherConfigureResult::Saved) => {}
+                Ok(crate::coordinator::WatcherConfigureResult::AppliedUnsaved) => {
+                    // The provider already changed the started thread's mode and the coordinator kept
+                    // it in memory, so keep `last_runtime_mode` aligned with the running thread
+                    // instead of rolling back to the old mode (`SBB-2986-L2`).
+                    return watcher_refusal(
+                        "HOST_DISCONNECTED",
+                        "Watcher’s permissions changed on the running thread, but Sotto could not save its settings to disk. After the host restarts, it may come back with its earlier ones.",
+                        true,
+                    );
+                }
+                Ok(crate::coordinator::WatcherConfigureResult::Refused) | Err(_) => {
+                    if self
+                        .records
+                        .update(|rec| {
+                            if rec.last_runtime_mode.as_deref() == Some(runtime_mode) {
+                                rec.last_runtime_mode = previous;
+                            }
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        return watcher_refusal(
+                            "HOST_DISCONNECTED",
+                            "Watcher’s permissions could not be changed, and Sotto could not restore its saved default on disk. Check Watcher’s permissions before reopening it.",
+                            true,
+                        );
+                    }
+                    return watcher_refusal(
+                        "PROVIDER_UNAVAILABLE",
+                        "Watcher’s permissions could not be changed. Check its provider and try again.",
+                        true,
+                    );
+                }
             }
         }
         let state = self.state(coordinator, router).await;

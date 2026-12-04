@@ -315,6 +315,10 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
     if is_cursor(provider_id, model) {
         return Some(crate::providers::cursor::Mode::of(runtime_mode.as_deref()).id().to_string());
     }
+    let resolved_provider = model.map_or(provider_id, |m| m.provider_id.as_str());
+    if resolved_provider == "claude" || resolved_provider == "muse" {
+        return Some(runtime_mode.unwrap_or_else(|| "approval-required".into()));
+    }
     provider_mode.and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode)
 }
 
@@ -1112,7 +1116,50 @@ struct PendingCommand {
     selected_thread_id: Option<String>,
     /// Internal move origin (`commandFromMove`, #1178): evaluated at lane dispatch right before running.
     move_guard: Option<MoveGuard>,
+    /// Typed outcome channel for Watcher's `configure-thread` permission change (avoids string-matching `notice`).
+    configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
     reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+}
+
+/// Typed result of Watcher's `configure-thread` permission change (`SBB-2986-L2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatcherConfigureResult {
+    /// Provider accepted and host persisted the new settings.
+    Saved,
+    /// Provider accepted on a started thread (live thread runs the new mode), but host save failed.
+    AppliedUnsaved,
+    /// Provider refused, thread disappeared, or unstarted thread save failed and rolled back.
+    Refused,
+}
+
+struct SelectionSnapshot {
+    active_thread_id: Option<String>,
+    active_project_id: Option<String>,
+    selection_revision: u64,
+}
+
+impl SelectionSnapshot {
+    fn capture(state: &CoordinatorActor) -> Self {
+        Self {
+            active_thread_id: state.active_thread_id.clone(),
+            active_project_id: state.active_project_id.clone(),
+            selection_revision: state.selection_revision,
+        }
+    }
+
+    fn restore(&self, state: &mut CoordinatorActor) {
+        state.active_thread_id = self.active_thread_id.clone();
+        state.active_project_id = self.active_project_id.clone();
+        state.selection_revision = self.selection_revision;
+    }
+}
+
+/// Lightweight O(1) lookup result for Watcher's model permission check (`watcher.ts:3264-3266`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatcherThreadModelModes {
+    MissingThread,
+    UnresolvedModel,
+    Offers(Vec<String>),
 }
 
 /// A prompt of Watcher's for a thread, with what its own check admitted it on that may have changed since.
@@ -1158,6 +1205,7 @@ enum AsyncCommandOutcome {
         runtime_mode: Option<String>,
         provider_mode: Option<String>,
         result: Result<(), String>,
+        configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
     },
     ManualSend {
         thread_id: String,
@@ -1650,6 +1698,16 @@ enum ActorMessage {
         thread_id: String,
         settle: bool,
         reply: oneshot::Sender<Result<(), CoordinatorError>>,
+    },
+    WatcherThreadModelModes {
+        thread_id: String,
+        reply: oneshot::Sender<WatcherThreadModelModes>,
+    },
+    WatcherConfigurePermission {
+        client: ClientContext,
+        thread_id: String,
+        runtime_mode: String,
+        reply: oneshot::Sender<WatcherConfigureResult>,
     },
     GetProjectsForOrigins {
         reply: oneshot::Sender<Vec<(String, String, Option<String>)>>,
@@ -2564,6 +2622,42 @@ impl CoordinatorHandle {
         reply_rx
             .await
             .map_err(|_| "Host coordinator stopped.".to_string())?
+    }
+
+    pub async fn watcher_thread_model_modes(
+        &self,
+        thread_id: String,
+    ) -> Result<WatcherThreadModelModes, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::WatcherThreadModelModes {
+                thread_id,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
+    }
+
+    pub async fn watcher_configure_permission(
+        &self,
+        client: ClientContext,
+        thread_id: String,
+        runtime_mode: String,
+    ) -> Result<WatcherConfigureResult, CoordinatorError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorMessage::WatcherConfigurePermission {
+                client,
+                thread_id,
+                runtime_mode,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))?;
+        reply_rx
+            .await
+            .map_err(|_| CoordinatorError::unavailable("Host coordinator stopped."))
     }
 
     pub async fn move_fence_of(&self, thread_id: String) -> Result<Option<String>, CoordinatorError> {
@@ -3803,6 +3897,7 @@ impl CoordinatorActor {
                     match_head_commit: None,
                     selected_thread_id: None,
                     move_guard: Some(guard),
+                    configure_saved: None,
                     reply,
                 });
             }
@@ -3908,7 +4003,42 @@ impl CoordinatorActor {
                     match_head_commit,
                     selected_thread_id,
                     move_guard: None,
+                    configure_saved: None,
                     reply,
+                });
+            }
+            ActorMessage::WatcherThreadModelModes { thread_id, reply } => {
+                let outcome = match self.threads.iter().find(|t| t.id == thread_id) {
+                    None => WatcherThreadModelModes::MissingThread,
+                    Some(thread) => match resolve_model(&self.models, &thread.model_id) {
+                        Some(model) if model.ready => WatcherThreadModelModes::Offers(
+                            model.runtime_modes.clone().unwrap_or_default(),
+                        ),
+                        _ => WatcherThreadModelModes::UnresolvedModel,
+                    },
+                };
+                let _ = reply.send(outcome);
+            }
+            ActorMessage::WatcherConfigurePermission {
+                client,
+                thread_id,
+                runtime_mode,
+                reply,
+            } => {
+                let mut command = Map::new();
+                command.insert("type".into(), json!("configure-thread"));
+                command.insert("threadId".into(), json!(thread_id));
+                command.insert("runtimeMode".into(), json!(runtime_mode));
+                let (shell_tx, _shell_rx) = oneshot::channel();
+                self.enqueue_or_dispatch(PendingCommand {
+                    client,
+                    command,
+                    decision_id: None,
+                    match_head_commit: None,
+                    selected_thread_id: None,
+                    move_guard: None,
+                    configure_saved: Some(reply),
+                    reply: shell_tx,
                 });
             }
             ActorMessage::GetThreadProject { thread_id, reply } => {
@@ -4254,6 +4384,7 @@ impl CoordinatorActor {
             match_head_commit,
             selected_thread_id,
             move_guard,
+            configure_saved,
             reply,
         } = pending;
 
@@ -4400,12 +4531,20 @@ impl CoordinatorActor {
             "disconnect" => self.spawn_cmd_disconnect(lane, client, &command, reply),
             "configure-thread" => {
                 if let Err(err) = configure_shape(&command) {
+                    if let Some(tx) = configure_saved {
+                        let _ = tx.send(WatcherConfigureResult::Refused);
+                    }
                     return self.finish_sync_command(lane, &client, Err(err), reply);
                 }
                 self.error = None;
                 match self.configure_refusal(&client, &command) {
-                    Ok(()) => self.spawn_cmd_configure_thread(lane, client, &command, reply),
-                    Err(words) => self.refuse_sync_command(lane, &client, words, reply),
+                    Ok(()) => self.spawn_cmd_configure_thread(lane, client, &command, configure_saved, reply),
+                    Err(words) => {
+                        if let Some(tx) = configure_saved {
+                            let _ = tx.send(WatcherConfigureResult::Refused);
+                        }
+                        self.refuse_sync_command(lane, &client, words, reply);
+                    }
                 }
             }
             "manual-send" => self.route_prompt(lane, client, PromptKind::Send, &command, reply),
@@ -4709,13 +4848,20 @@ impl CoordinatorActor {
         lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
+        configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         let Some(tid) = command.get("threadId").and_then(Value::as_str).map(ToString::to_string) else {
+            if let Some(tx) = configure_saved {
+                let _ = tx.send(WatcherConfigureResult::Refused);
+            }
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("threadId is required.")), reply);
             return;
         };
         let Some(thread) = self.threads.iter().find(|t| t.id == tid).cloned() else {
+            if let Some(tx) = configure_saved {
+                let _ = tx.send(WatcherConfigureResult::Refused);
+            }
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("Unknown thread.")), reply);
             return;
         };
@@ -4753,6 +4899,7 @@ impl CoordinatorActor {
                     runtime_mode,
                     provider_mode,
                     result,
+                    configure_saved,
                 }),
                 reply,
             });
@@ -5375,12 +5522,16 @@ impl CoordinatorActor {
                 runtime_mode,
                 provider_mode,
                 result,
+                configure_saved,
             } => {
                 if runtime_mode.is_some() || provider_mode.is_some() {
                     self.permission_changes.release(&thread_id);
                 }
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
+                    if let Some(tx) = configure_saved {
+                        let _ = tx.send(WatcherConfigureResult::Refused);
+                    }
                     self.command_refused(words);
                     return Ok(self.build_shell(client.may_answer));
                 }
@@ -5392,39 +5543,87 @@ impl CoordinatorActor {
                 let current_model = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.model_id.as_str()).unwrap_or_default();
                 let model = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model));
                 let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
-                if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    let started = session_started(thread);
-                    if let Some(m) = model_id {
-                        thread.model_id = m;
-                        if let Some((default_effort, provider_id)) = chosen {
-                            if reasoning_effort.is_none() {
-                                thread.reasoning_effort = default_effort;
-                            }
-                            if !started && !provider_id.is_empty() {
-                                thread.provider_id = provider_id;
-                            }
+                let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
+                    if let Some(tx) = configure_saved {
+                        let _ = tx.send(WatcherConfigureResult::Refused);
+                    }
+                    self.command_refused(NO_THREAD.into());
+                    return Ok(self.build_shell(client.may_answer));
+                };
+                let prev_model_id = thread.model_id.clone();
+                let prev_provider_id = thread.provider_id.clone();
+                let prev_reasoning_effort = thread.reasoning_effort.clone();
+                let prev_runtime_mode = thread.runtime_mode.clone();
+                let prev_provider_mode = thread.provider_mode.clone();
+                let prev_updated_at = thread.updated_at.clone();
+                let started = session_started(thread);
+                if let Some(m) = model_id {
+                    thread.model_id = m;
+                    if let Some((default_effort, provider_id)) = chosen {
+                        if reasoning_effort.is_none() {
+                            thread.reasoning_effort = default_effort;
+                        }
+                        if !started && !provider_id.is_empty() {
+                            thread.provider_id = provider_id;
                         }
                     }
-                    if let Some(e) = reasoning_effort {
-                        thread.reasoning_effort = Some(e);
+                }
+                if let Some(e) = reasoning_effort {
+                    thread.reasoning_effort = Some(e);
+                }
+                if let Some(r) = runtime_mode {
+                    thread.runtime_mode = Some(r);
+                }
+                if let Some(p) = provider_mode {
+                    thread.provider_mode = Some(p);
+                }
+                // A Cursor thread shows the one of Cursor's modes it runs in, as one made with no model or moved to a
+                // Cursor model before it started may carry another (Node drops it, and Cursor's adapter starts in Ask).
+                if thread.provider_id == "cursor" {
+                    thread.runtime_mode = Some(crate::providers::cursor::Mode::of(thread.runtime_mode.as_deref()).id().to_string());
+                }
+                thread.updated_at = now_iso();
+                // For an unstarted thread, no provider holds these settings yet, so roll back memory and
+                // workspace.json on save failure (Node `workspace.ts:6503`). For a started thread, the
+                // provider already holds the confirmed settings, so keep memory aligned with the provider
+                // (never showing Ask while e.g. OpenCode runs Full) and report `SETTINGS_NOT_SAVED`.
+                let ws_written = self.save_workspace_file().is_ok();
+                let save_ok = ws_written
+                    && self.save_threads_registry_file().is_ok()
+                    && self.save_agents_file().is_ok();
+                if !save_ok {
+                    let mut disk_dirty = false;
+                    if !started {
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                            thread.model_id = prev_model_id;
+                            thread.provider_id = prev_provider_id;
+                            thread.reasoning_effort = prev_reasoning_effort;
+                            thread.runtime_mode = prev_runtime_mode;
+                            thread.provider_mode = prev_provider_mode;
+                            thread.updated_at = prev_updated_at;
+                        }
+                        if ws_written {
+                            disk_dirty = self.save_workspace_file().is_err();
+                        }
                     }
-                    if let Some(r) = runtime_mode {
-                        thread.runtime_mode = Some(r);
+                    if let Some(tx) = configure_saved {
+                        let outcome = if started || disk_dirty {
+                            WatcherConfigureResult::AppliedUnsaved
+                        } else {
+                            WatcherConfigureResult::Refused
+                        };
+                        let _ = tx.send(outcome);
                     }
-                    if let Some(p) = provider_mode {
-                        thread.provider_mode = Some(p);
-                    }
-                    // A Cursor thread shows the one of Cursor's modes it runs in, as one made with no model or moved to a
-                    // Cursor model before it started may carry another (Node drops it, and Cursor's adapter starts in Ask).
-                    if thread.provider_id == "cursor" {
-                        thread.runtime_mode = Some(crate::providers::cursor::Mode::of(thread.runtime_mode.as_deref()).id().to_string());
-                    }
-                    thread.updated_at = now_iso();
-                    // The provider has the change; one the host could not save is not reported saved.
-                    if self.save_workspace_reporting().is_err() {
-                        self.command_refused(SETTINGS_NOT_SAVED.into());
-                        return Ok(self.build_shell(client.may_answer));
-                    }
+                    let refusal = if disk_dirty {
+                        "Sotto could not save this thread\u{2019}s settings cleanly, and could not restore the earlier settings on disk. After the host restarts, the new settings may take effect. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again."
+                    } else {
+                        SETTINGS_NOT_SAVED
+                    };
+                    self.command_refused(refusal.into());
+                    return Ok(self.build_shell(client.may_answer));
+                }
+                if let Some(tx) = configure_saved {
+                    let _ = tx.send(WatcherConfigureResult::Saved);
                 }
                 self.notice = "Thread settings saved.".into();
             }
@@ -6123,6 +6322,8 @@ impl CoordinatorActor {
                             worktree: Some(*worktree),
                             extra,
                         };
+                        let had_binding = self.thread_bindings.contains_key(&new_thread_id);
+                        let prev_selection = SelectionSnapshot::capture(self);
                         self.thread_bindings
                             .entry(new_thread_id.clone())
                             .or_insert_with(|| ThreadBindingRecord {
@@ -6150,8 +6351,21 @@ impl CoordinatorActor {
                             self.active_project_id = Some(project_id);
                             self.selection_revision = self.selection_revision.wrapping_add(1);
                         }
-                        self.save_workspace();
-                        self.dirty_details.insert(new_thread_id);
+                        self.dirty_details.insert(new_thread_id.clone());
+                        if let Err(words) = self.persist_new_thread_records(
+                            &new_thread_id,
+                            had_binding,
+                            prev_selection,
+                            Some(&title),
+                        ) {
+                            // Keep fork/continue refusals private to the caller's reply shell
+                            // (ADR-0090, matching `control.ts:3925` `answersInPlace`).
+                            let mut shell = self.build_shell(client.may_answer);
+                            if let Some(obj) = shell.as_object_mut() {
+                                obj.insert("error".into(), Value::String(words));
+                            }
+                            return Ok(shell);
+                        }
                         self.notice = format!("Opened {title}.");
                         let mut shell = self.build_shell(client.may_answer);
                         if let Some(obj) = shell.as_object_mut() {
@@ -6249,6 +6463,7 @@ impl CoordinatorActor {
             );
             return;
         };
+        let before_config = self.configuration.clone();
         let before_enabled = self.configuration.enabled_providers.clone();
         if let Err(err) = self.configuration.apply_patch(patch) {
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid(err)), reply);
@@ -6313,7 +6528,53 @@ impl CoordinatorActor {
             .filter_map(|id| self.providers.get(&id).cloned().map(|a| (id, a)))
             .collect();
 
-        self.save_workspace();
+        // Write `agents.json` first (authoritative for `configuration` on restart), then `workspace.json`.
+        // If `workspace.json` fails after `agents.json` succeeded, restore `agents.json` too so a refused
+        // default permission never takes effect on restart.
+        if self.save_agents_file().is_err() {
+            self.configuration = before_config;
+            self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::unavailable(
+                    "Sotto could not save these settings. Check access to Sotto\u{2019}s data folder, then try again.",
+                )),
+                reply,
+            );
+            return;
+        }
+        if self.save_workspace_file().is_err() {
+            self.configuration = before_config;
+            let rolled_back = self.save_agents_file().is_ok();
+            let words = if rolled_back {
+                "Sotto could not save these settings. Check access to Sotto\u{2019}s data folder, then try again."
+            } else {
+                "Sotto could not save these settings cleanly, and could not restore the earlier defaults on disk. After the host restarts, the new defaults may take effect. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again."
+            };
+            self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::unavailable(words)),
+                reply,
+            );
+            return;
+        }
+        if self.save_threads_registry_file().is_err() {
+            self.configuration = before_config;
+            let rolled_back = self.save_agents_file().is_ok() && self.save_workspace_file().is_ok();
+            let words = if rolled_back {
+                "Sotto could not save these settings. Check access to Sotto\u{2019}s data folder, then try again."
+            } else {
+                "Sotto could not save these settings cleanly, and could not restore the earlier defaults on disk. After the host restarts, the new defaults may take effect. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again."
+            };
+            self.finish_sync_command(
+                lane,
+                &client,
+                Err(CoordinatorError::unavailable(words)),
+                reply,
+            );
+            return;
+        }
         let spawn_detached_connects = |targets: Vec<(String, Arc<dyn ProviderAdapter>)>,
                                        events_tx: mpsc::UnboundedSender<ProviderEvent>| {
             for (provider_id, adapter) in targets {
@@ -6698,10 +6959,17 @@ impl CoordinatorActor {
             .get("titleSource")
             .and_then(Value::as_str)
             .map(ToString::to_string);
-        let runtime_mode = command
-            .get("runtimeMode")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
+        let runtime_mode = match command.get("runtimeMode").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let Some(mode) = v.as_str().filter(|m| crate::workspace::AGENT_RUNTIME_MODES.contains(m)) else {
+                    return Err(CoordinatorError::invalid(
+                        "That permission mode is not supported by this provider.",
+                    ));
+                };
+                Some(mode.to_string())
+            }
+        };
         let reasoning_effort = command
             .get("reasoningEffort")
             .and_then(Value::as_str)
@@ -6801,7 +7069,25 @@ impl CoordinatorActor {
         // A thread made in a provider's own setting shows the runtime mode that setting allows, whatever runtime mode the
         // command also named, as Node's Devin adapter projects it: a thread never shows narrower than it runs.
         // A Cursor thread made with Allow edits, which Cursor has not, asks for approval and says so once (ADR-0128).
-        let allow_edits_on_cursor = runtime_mode.as_deref() == Some("auto-accept-edits") && is_cursor(&provider_id, resolve_model(&self.models, &model_id));
+        // A Muse thread refuses permission modes its selected model does not offer (ADR-0079).
+        let resolved_model = resolve_model(&self.models, &model_id);
+        let resolved_provider = resolved_model.map_or(provider_id.as_str(), |m| m.provider_id.as_str());
+        if resolved_provider == "muse" {
+            if let Some(ref rm) = runtime_mode {
+                // ADR-0079: wider Muse modes are offered only after the host probe succeeds;
+                // without a probed model entry, allow only Ask for approval.
+                let offered = resolved_model
+                    .and_then(|m| m.runtime_modes.as_deref())
+                    .map(|modes| modes.iter().any(|m| m == rm))
+                    .unwrap_or_else(|| rm == "approval-required");
+                if !offered {
+                    return Err(CoordinatorError::invalid(
+                        "That permission mode is not offered by the selected model.",
+                    ));
+                }
+            }
+        }
+        let allow_edits_on_cursor = runtime_mode.as_deref() == Some("auto-accept-edits") && is_cursor(&provider_id, resolved_model);
         let runtime_mode = created_runtime_mode(&self.models, &provider_id, &model_id, provider_mode.as_deref(), runtime_mode);
 
         let (worktree, working_directory) = if let Some(move_id) = start_from_move {
@@ -6922,6 +7208,8 @@ impl CoordinatorActor {
                 Map::new()
             },
         };
+        let had_binding = self.thread_bindings.contains_key(&thread_id);
+        let prev_selection = SelectionSnapshot::capture(self);
         self.thread_bindings
             .entry(thread_id.clone())
             .or_insert_with(|| ThreadBindingRecord {
@@ -6941,9 +7229,61 @@ impl CoordinatorActor {
         };
         self.details.insert(thread_id.clone(), detail);
         if !preserve_selection {
-            self.active_thread_id = Some(thread_id);
+            self.active_thread_id = Some(thread_id.clone());
         }
-        self.save_workspace();
+        self.persist_new_thread_records(
+            &thread_id,
+            had_binding,
+            prev_selection,
+            None,
+        )
+        .map_err(CoordinatorError::unavailable)
+    }
+
+    /// Persists `workspace.json`, `threads.json`, and `agents.json` for a newly inserted thread,
+    /// rolling back memory (and any already-written files) if any write fails.
+    fn persist_new_thread_records(
+        &mut self,
+        thread_id: &str,
+        had_binding: bool,
+        prev_selection: SelectionSnapshot,
+        opened_title: Option<&str>,
+    ) -> Result<(), String> {
+        let rollback = |this: &mut Self, workspace_written: bool, threads_written: bool| -> String {
+            this.threads.retain(|t| t.id != thread_id);
+            this.details.remove(thread_id);
+            this.dirty_details.remove(thread_id);
+            if !had_binding {
+                this.thread_bindings.remove(thread_id);
+            }
+            prev_selection.restore(this);
+            let ws_ok = !workspace_written || this.save_workspace_file().is_ok();
+            let reg_ok = !threads_written || this.save_threads_registry_file().is_ok();
+            if ws_ok && reg_ok {
+                match opened_title {
+                    Some(title) => format!(
+                        "Sotto could not save {title} to disk, so it was not opened. Check access to Sotto\u{2019}s data folder, then try again."
+                    ),
+                    None => "Sotto could not save this thread. Nothing was made. Check access to Sotto\u{2019}s data folder, then try again.".into(),
+                }
+            } else {
+                match opened_title {
+                    Some(title) => format!(
+                        "Sotto could not save {title} cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again."
+                    ),
+                    None => "Sotto could not save this thread cleanly. After the host restarts, an unfinished thread may appear. Check access to Sotto\u{2019}s data folder, then try again.".into(),
+                }
+            }
+        };
+        if self.save_workspace_file().is_err() {
+            return Err(rollback(self, false, false));
+        }
+        if self.save_threads_registry_file().is_err() {
+            return Err(rollback(self, true, false));
+        }
+        if self.save_agents_file().is_err() {
+            return Err(rollback(self, true, true));
+        }
         Ok(())
     }
 
@@ -10084,6 +10424,9 @@ impl CoordinatorActor {
                 runtime_mode = resolved;
             }
         }
+        if runtime_mode.is_none() && matches!(model.provider_id.as_str(), "claude" | "muse") {
+            runtime_mode = Some("approval-required".into());
+        }
         (reasoning_effort, runtime_mode, provider_mode, needs_grant)
     }
 
@@ -12657,13 +13000,12 @@ impl CoordinatorActor {
     }
 
     fn save_workspace(&self) {
-        let _ = self.save_workspace_reporting();
+        let _ = self.save_workspace_file();
+        let _ = self.save_threads_registry_file();
+        let _ = self.save_agents_file();
     }
 
-    /// `save_workspace`, saying whether `workspace.json`, which holds each thread's settings, was written.
-    fn save_workspace_reporting(&self) -> Result<(), String> {
-        let saved = self.save_workspace_file();
-
+    fn save_threads_registry_file(&self) -> Result<(), String> {
         // Persist `threads.json` in TypeScript `ThreadRegistry` format (`{ bindings: [{ threadId, provider, sessionId, projectId, createdAt }] }`),
         // preserving all existing bindings (including bindings for other/unloaded providers).
         let mut merged = self.thread_bindings.clone();
@@ -12684,10 +13026,8 @@ impl CoordinatorActor {
         registry_bindings
             .sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.thread_id.cmp(&b.thread_id)));
         let registry = json!({ "bindings": registry_bindings });
-        let _ = write_atomic_json(&self.data_directory.join("threads.json"), &registry);
-
-        let _ = self.save_agents_file();
-        saved
+        write_atomic_json(&self.data_directory.join("threads.json"), &registry)
+            .map_err(|e| format!("Could not save threads.json: {e}"))
     }
 
     fn save_workspace_file(&self) -> Result<(), String> {
@@ -16757,6 +17097,228 @@ mod tests {
         let (told, kept) = changing.await.unwrap();
         assert_eq!((&told["status"], kept.as_deref()), (&json!("ok"), Some("approval-required")), "{told}");
         host.coord.shutdown().await;
+    }
+
+    /// Watcher accepts Sotto's four permission modes (`approval-required`, `auto-accept-edits`, `auto`,
+    /// `full-access`), refuses legacy names (`read-only`, `auto-approve-safe`), checks model support,
+    /// and never reports success when `configure-thread` is refused or fails to save even if the thread
+    /// already shows the requested mode (#2973).
+    #[tokio::test]
+    async fn watcher_set_permission_aligns_with_node_modes_and_refusals() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockProviderAdapter::new("codex"));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert("codex".into(), mock.clone());
+        let coord = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000099".into(),
+            false,
+            providers,
+        )
+        .unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "codex" })).await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "codex", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let thread_id = "00000000-0000-4000-8000-000000000098";
+        run(json!({
+            "type": "create-thread",
+            "threadId": thread_id,
+            "projectId": shell["host"]["projects"][0]["id"],
+            "title": "Watcher",
+            "modelId": "native:codex:model:fixture-model",
+            "workingCopy": "shared",
+            "runtimeMode": "approval-required"
+        }))
+        .await
+        .unwrap();
+
+        let mut watcher = watcher_on(dir.path(), thread_id);
+
+        // Legacy names are refused as INVALID_INPUT.
+        for legacy in ["read-only", "auto-approve-safe", "bogus"] {
+            let res = watcher.set_permission(&json!({ "runtimeMode": legacy }), &coord, None).await;
+            assert_eq!(res["status"], "refused", "{legacy}");
+            assert_eq!(res["code"], "INVALID_INPUT", "{legacy}");
+        }
+
+        // Sotto's own modes, including `auto-accept-edits` and `auto`, succeed and persist.
+        for mode in ["auto-accept-edits", "auto", "full-access", "approval-required"] {
+            let res = watcher.set_permission(&json!({ "runtimeMode": mode }), &coord, None).await;
+            assert_eq!(res["status"], "ok", "{mode}: {res}");
+            assert_eq!(watcher.records.view().last_runtime_mode.as_deref(), Some(mode));
+            let shell = coord.shell(true).await.unwrap();
+            let t = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == thread_id).unwrap();
+            assert_eq!(t["runtimeMode"], mode);
+        }
+
+        // Even when the thread already shows `approval-required`, a failed save in `configure-thread`
+        // must NOT report `{ "status": "ok" }` from `set_permission`.
+        let workspace = dir.path().join("workspace.json");
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let res = watcher.set_permission(&json!({ "runtimeMode": "approval-required" }), &coord, None).await;
+        assert_eq!(res["status"], "refused", "failed save must refuse even when mode already matches: {res}");
+        assert_eq!(res["code"], "PROVIDER_UNAVAILABLE");
+        std::fs::remove_dir(&workspace).unwrap();
+
+        // When the thread is on a model that does not offer `auto-accept-edits` (e.g. Cursor),
+        // `set_permission` returns PERMISSION_NOT_COMPARABLE without changing `last_runtime_mode`.
+        let cursor_coord = cursor_host(dir.path());
+        let cursor_run = |command: Value| cursor_coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        cursor_run(json!({ "type": "connect", "provider": "cursor" })).await.unwrap();
+        let cursor_shell = cursor_run(json!({ "type": "create-project", "provider": "cursor", "title": "CursorRepo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let cursor_tid = "00000000-0000-4000-8000-000000000097";
+        let cursor_model = cursor_shell["host"]["models"][0]["id"].as_str().unwrap().to_string();
+        cursor_run(json!({
+            "type": "create-thread",
+            "threadId": cursor_tid,
+            "projectId": cursor_shell["host"]["projects"][0]["id"],
+            "title": "Watcher Cursor",
+            "modelId": cursor_model,
+            "workingCopy": "shared",
+            "runtimeMode": "approval-required"
+        }))
+        .await
+        .unwrap();
+        let mut cursor_watcher = watcher_on(dir.path(), cursor_tid);
+        let refused = cursor_watcher.set_permission(&json!({ "runtimeMode": "auto-accept-edits" }), &cursor_coord, None).await;
+        assert_eq!(refused["status"], "refused");
+        assert_eq!(refused["code"], "PERMISSION_NOT_COMPARABLE");
+        assert_eq!(cursor_watcher.records.view().last_runtime_mode, None);
+
+        // A model-less Cursor Watcher thread also refuses `set_permission` with PERMISSION_NOT_COMPARABLE
+        // (matching Node `watcher.ts:3266`).
+        let modelless_tid = "00000000-0000-4000-8000-000000000096";
+        cursor_run(json!({
+            "type": "create-thread",
+            "threadId": modelless_tid,
+            "projectId": cursor_shell["host"]["projects"][0]["id"],
+            "title": "Model-less Cursor",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        let mut modelless_watcher = watcher_on(dir.path(), modelless_tid);
+        let refused = modelless_watcher.set_permission(&json!({ "runtimeMode": "full-access" }), &cursor_coord, None).await;
+        assert_eq!(refused["status"], "refused");
+        assert_eq!(refused["code"], "PERMISSION_NOT_COMPARABLE");
+        assert_eq!(modelless_watcher.records.view().last_runtime_mode, None);
+
+        cursor_coord.shutdown().await;
+        coord.shutdown().await;
+    }
+
+    /// `create-thread` refuses unknown `runtimeMode` strings (preventing corrupt records Node would
+    /// reject on rollback), defaults Claude and Muse threads without `runtimeMode` to Ask for approval,
+    /// and `create-thread` / `configure` surface failed saves cleanly while rolling back both memory
+    /// and `agents.json` (#2973).
+    #[tokio::test]
+    async fn create_thread_and_configure_surface_save_failures_and_reject_unknown_modes() {
+        let dir = tempdir().unwrap();
+        let mock = Arc::new(MockProviderAdapter::new("codex"));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert("codex".into(), mock);
+        providers.insert("claude".into(), Arc::new(MockProviderAdapter::new("claude")));
+        providers.insert("muse".into(), Arc::new(MockProviderAdapter::new("muse")));
+        let coord = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000088".into(),
+            false,
+            providers,
+        )
+        .unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        run(json!({ "type": "connect", "provider": "codex" })).await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let shell = run(json!({ "type": "create-project", "provider": "codex", "title": "Repo", "path": project.to_string_lossy(), "useExisting": true })).await.unwrap();
+        let project_id = shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+
+        // Unknown `runtimeMode` strings on `create-thread` are refused and never saved.
+        for bad in ["yolo", "read-only", "auto-approve-safe"] {
+            let err = run(json!({
+                "type": "create-thread",
+                "projectId": project_id,
+                "title": "Bad",
+                "modelId": "native:codex:model:fixture-model",
+                "workingCopy": "shared",
+                "runtimeMode": bad
+            }))
+            .await
+            .unwrap_err();
+            assert!(err.message.contains("not supported"), "{bad}: {}", err.message);
+        }
+        assert!(coord.shell(true).await.unwrap()["host"]["threads"].as_array().unwrap().is_empty());
+
+        // Creating Claude or Muse threads without `runtimeMode` defaults to `approval-required` (matching Node).
+        for (tid, model) in [
+            ("00000000-0000-4000-8000-000000000081", "native:claude:model:fixture-model"),
+            ("00000000-0000-4000-8000-000000000082", "native:muse:model:fixture-model"),
+        ] {
+            let made = run(json!({
+                "type": "create-thread",
+                "threadId": tid,
+                "projectId": project_id,
+                "title": "Default Mode",
+                "modelId": model,
+                "workingCopy": "shared"
+            }))
+            .await
+            .unwrap();
+            let t = made["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == tid).unwrap();
+            assert_eq!(t["runtimeMode"], "approval-required", "{model}");
+        }
+
+        // Block `workspace.json` writes: `create-thread` fails and leaves no orphan thread in memory,
+        // and `configure` fails AND rolls back `agents.json` so a refused default cannot survive restart.
+        let workspace = dir.path().join("workspace.json");
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+        let count_before = coord.shell(true).await.unwrap()["host"]["threads"].as_array().unwrap().len();
+        let err = run(json!({
+            "type": "create-thread",
+            "projectId": project_id,
+            "title": "Unsaved",
+            "modelId": "native:codex:model:fixture-model",
+            "workingCopy": "shared",
+            "runtimeMode": "approval-required"
+        }))
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("could not save"), "{}", err.message);
+        assert_eq!(coord.shell(true).await.unwrap()["host"]["threads"].as_array().unwrap().len(), count_before);
+
+        let err = run(json!({
+            "type": "configure",
+            "patch": { "newThreadRuntimeMode": "full-access" }
+        }))
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("could not save"), "{}", err.message);
+        let agents_on_disk: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("agents.json")).unwrap()).unwrap();
+        assert_ne!(agents_on_disk["configuration"]["newThreadRuntimeMode"], "full-access");
+
+        // Block `agents.json` writes: `configure` fails and rolls back `newThreadRuntimeMode`.
+        std::fs::remove_dir(&workspace).unwrap();
+        let agents = dir.path().join("agents.json");
+        std::fs::remove_file(&agents).unwrap();
+        std::fs::create_dir(&agents).unwrap();
+        let err = run(json!({
+            "type": "configure",
+            "patch": { "newThreadRuntimeMode": "full-access" }
+        }))
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("could not save"), "{}", err.message);
+        let after = coord.shell(true).await.unwrap();
+        assert_ne!(after["configuration"]["newThreadRuntimeMode"], "full-access");
+        std::fs::remove_dir(&agents).unwrap();
+
+        coord.shutdown().await;
     }
 
     /// No setting changes under a send on its way, which names the ones it left with. A change of only the effort holds

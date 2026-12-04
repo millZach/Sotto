@@ -50,7 +50,7 @@ const ANTIGRAVITY_SIGN_IN_METHODS: &[&str] = &[
     "agent-platform",
 ];
 const AGENT_SPEEDS: &[&str] = &["fast", "ultrafast"];
-const AGENT_RUNTIME_MODES: &[&str] = &[
+pub(crate) const AGENT_RUNTIME_MODES: &[&str] = &[
     "approval-required",
     "auto-accept-edits",
     "auto",
