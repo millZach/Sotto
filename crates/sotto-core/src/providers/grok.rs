@@ -10,7 +10,9 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use serde_json::{json, Value};
-use uuid::Uuid;
+
+use super::grok_side::names_an_api_key;
+use crate::protocol_fields::zod_uuid;
 
 /// The oldest Grok CLI version Sotto drives (Node's `GROK_CLI_VERSION`, ADR-0042).
 pub(crate) const CLI_VERSION: &str = "1.0.5";
@@ -88,22 +90,6 @@ impl LoadedSession {
     pub(crate) fn model_effort(&self, model_id: &str) -> Option<&str> {
         self.model_efforts.get(model_id).map(String::as_str)
     }
-}
-
-/// Matches Node's `/api.?key/iu`: `api` followed by an optional single character and `key`, ASCII case-insensitively.
-fn mentions_api_key(id: &str) -> bool {
-    let chars: Vec<char> = id.chars().map(|c| c.to_ascii_lowercase()).collect();
-    for start in 0..chars.len() {
-        if chars.get(start..start + 3) != Some(&['a', 'p', 'i']) {
-            continue;
-        }
-        if chars.get(start + 3..start + 6) == Some(&['k', 'e', 'y'])
-            || chars.get(start + 4..start + 7) == Some(&['k', 'e', 'y'])
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Validates a Grok `catalogSchema` (`models` or `_meta.modelState`), returning `(currentModelId, model -> reasoningEffort)`.
@@ -189,7 +175,7 @@ pub(crate) fn validate_initialize(init: &Value) -> Result<(), String> {
             "Could not connect Grok. Grok CLI {CLI_VERSION} or newer is required, and this client is {version}. Update Grok Build, then connect again."
         ));
     }
-    if auth_ids.iter().any(|id| mentions_api_key(id)) {
+    if auth_ids.iter().any(|id| names_an_api_key(id)) {
         return Err(API_KEY_UNSUPPORTED.into());
     }
     if !auth_ids.contains(&"cached_token") {
@@ -211,20 +197,12 @@ fn check_reported_mode(value: &Value, expected: Mode) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `sid` is a canonical hyphenated UUID string, matching Node's `z.string().uuid()` so a saved record
-/// survives a rollback to Node (ADR-0214).
-fn is_canonical_uuid(sid: &str) -> bool {
-    sid.len() == 36
-        && Uuid::parse_str(sid)
-            .is_ok_and(|parsed| parsed.hyphenated().to_string().eq_ignore_ascii_case(sid))
-}
-
 /// Validates a `session/new` reply against Node's `newSessionResponse` and checks every reported permission mode.
 pub(crate) fn validate_session_new(value: &Value, expected_mode: Mode) -> Result<(String, LoadedSession), String> {
     let sid = value
         .get("sessionId")
         .and_then(Value::as_str)
-        .filter(|sid| is_canonical_uuid(sid))
+        .filter(|sid| zod_uuid(sid))
         .ok_or_else(|| SESSION_NOT_MADE.to_string())?
         .to_string();
     let models = value.get("models").ok_or_else(|| SESSION_NOT_MADE.to_string())?;
@@ -399,6 +377,11 @@ mod tests {
         // Unhyphenated UUIDs are rejected because Node's `z.string().uuid()` rejects them on rollback.
         assert_eq!(
             validate_session_new(&json!({ "sessionId": "1b4e28ba2fa141d2883f0016d3cca427", "models": catalog }), Mode::Ask).unwrap_err(),
+            SESSION_NOT_MADE
+        );
+        // Non-RFC-variant UUID rejected by Zod 4's `z.string().uuid()` must also fail here (ADR-0214).
+        assert_eq!(
+            validate_session_new(&json!({ "sessionId": "11111111-1111-4111-1111-111111111111", "models": catalog }), Mode::Ask).unwrap_err(),
             SESSION_NOT_MADE
         );
         assert_eq!(

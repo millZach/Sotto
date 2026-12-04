@@ -6849,11 +6849,17 @@ impl CoordinatorActor {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
-            // A Cursor thread made with no model runs on Cursor's own, and a permission mode alone needs none (#2973).
+            // A Cursor or Grok Build thread made with no model runs on the provider's own default, and a
+            // permission mode change alone needs none (#2973).
             let permission_only = ["modelId", "reasoningEffort", "providerMode", "speed", "fastMode"].iter().all(|key| given(key).is_none());
-            if model.is_none() && thread.provider_id == "cursor" && permission_only {
+            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok") && permission_only {
                 if let Some(mode) = given("runtimeMode").and_then(Value::as_str) {
-                    if !crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode) {
+                    let supported = if thread.provider_id == "cursor" {
+                        crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode)
+                    } else {
+                        crate::providers::grok::Mode::parse(mode).is_some()
+                    };
+                    if !supported {
                         return Err("That permission mode is not supported by this provider.".into());
                     }
                     if mode != "approval-required" && !client.may_answer {
@@ -7072,6 +7078,16 @@ impl CoordinatorActor {
         // A Muse thread refuses permission modes its selected model does not offer (ADR-0079).
         let resolved_model = resolve_model(&self.models, &model_id);
         let resolved_provider = resolved_model.map_or(provider_id.as_str(), |m| m.provider_id.as_str());
+        if resolved_provider == "grok"
+            && (provider_mode.is_some()
+                || runtime_mode
+                    .as_deref()
+                    .is_some_and(|rm| crate::providers::grok::Mode::parse(rm).is_none()))
+        {
+            return Err(CoordinatorError::invalid(
+                "That permission mode is not supported by this provider.",
+            ));
+        }
         if resolved_provider == "muse" {
             if let Some(ref rm) = runtime_mode {
                 // ADR-0079: wider Muse modes are offered only after the host probe succeeds;

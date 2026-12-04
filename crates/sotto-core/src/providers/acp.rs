@@ -464,6 +464,7 @@ impl GrokBackgroundState {
 /// waiting for its reply, whether Grok announced a mode change on its own, the latest `model_changed`
 /// notification, and whether background work is still running.
 struct GrokProcessState {
+    thread_id: String,
     confirmed: Mutex<Option<(String, grok::Mode)>>,
     /// The `session/new` (`None` session ID) or `session/load` (`Some(sid)`) request waiting for its reply,
     /// populated before writing so the reader confirms the session in frame order and catches drift both before
@@ -478,12 +479,13 @@ struct GrokProcessState {
 
 enum GrokFrame {
     Pass,
-    ChangedMode(String),
+    ChangedMode,
 }
 
 impl GrokProcessState {
-    fn new() -> Self {
+    fn new(thread_id: String) -> Self {
         Self {
+            thread_id,
             confirmed: Mutex::new(None),
             asking: Mutex::new(None),
             running: Mutex::new(()),
@@ -581,15 +583,22 @@ impl GrokProcessState {
             return GrokFrame::Pass;
         }
         if kind == Some("current_mode_update") {
-            let announced = update
-                .get("currentModeId")
-                .or_else(|| update.get("modeId"))
-                .or_else(|| update.get("mode"))
-                .and_then(Value::as_str);
+            let mode_matches = |expected: grok::Mode| {
+                let mut saw_any = false;
+                for key in ["currentModeId", "modeId", "mode"] {
+                    if let Some(value) = update.get(key) {
+                        saw_any = true;
+                        if value.as_str() != Some(expected.native_id()) {
+                            return false;
+                        }
+                    }
+                }
+                saw_any
+            };
             let confirmed = self.confirmed.lock().unwrap().clone();
             if let (Some((own, mode)), Some(session)) = (confirmed, session) {
-                if own == session && announced != Some(mode.native_id()) {
-                    return GrokFrame::ChangedMode(own);
+                if own == session && !mode_matches(mode) {
+                    return GrokFrame::ChangedMode;
                 }
             }
             let asking = self.asking.lock().unwrap().clone();
@@ -599,8 +608,8 @@ impl GrokProcessState {
                     (None, Some(_)) => true,
                     _ => false,
                 };
-                if matches_session && announced != Some(mode.native_id()) {
-                    return GrokFrame::ChangedMode(session.unwrap_or_default().to_string());
+                if matches_session && !mode_matches(mode) {
+                    return GrokFrame::ChangedMode;
                 }
             }
         }
@@ -609,10 +618,19 @@ impl GrokProcessState {
             Some("subagent_spawned" | "subagent_finished" | "turn_completed" | "user_message_chunk" | "background_tasks")
         ) {
             let confirmed = self.confirmed.lock().unwrap().clone();
-            if let (Some((own, _)), Some(session)) = (confirmed, session) {
-                if own == session {
-                    self.background.lock().unwrap().apply(update);
-                }
+            let asking = self.asking.lock().unwrap().clone();
+            let matches_confirmed = confirmed
+                .as_ref()
+                .zip(session)
+                .is_some_and(|((own, _), actual)| own == actual);
+            let matches_asking = asking
+                .as_ref()
+                .zip(session)
+                .is_some_and(|((_, expected_sid, _), actual)| {
+                    expected_sid.as_deref().is_none_or(|expected| expected == actual)
+                });
+            if matches_confirmed || matches_asking {
+                self.background.lock().unwrap().apply(update);
             }
         }
         GrokFrame::Pass
@@ -844,19 +862,18 @@ impl AcpProcess {
                     if let Some(state) = reader_grok.as_deref() {
                         match state.observe(method, &params) {
                             GrokFrame::Pass => {}
-                            GrokFrame::ChangedMode(session) => {
-                                // Fail closed if Grok announces a mode other than the confirmed one: kill the process,
-                                // stop any queued frame from being written, withdraw its cards and fail its active turn.
+                            GrokFrame::ChangedMode => {
+                                // Fail closed if Grok announces a mode other than the confirmed one: kill the process
+                                // (and its Windows `.cmd` tree), stop any queued frame from being written, withdraw
+                                // only this process's cards, and fail only this process's thread turn (ADR-0038).
                                 if let Some(child) = reader_child.upgrade() {
                                     if let Some(child) = child.lock().unwrap().as_mut() {
-                                        let _ = child.start_kill();
+                                        kill_acp_child_tree_now(child);
                                     }
                                 }
                                 state.changed_mode.store(true, Ordering::SeqCst);
                                 state.stop(true);
-                                if let Some(thread_id) = reader_shared.resolve_sotto_thread(&session) {
-                                    reader_shared.lose_thread(&thread_id);
-                                }
+                                reader_shared.lose_process_thread(&state.thread_id, process);
                                 break;
                             }
                         }
@@ -1080,9 +1097,27 @@ impl AcpProcess {
         self.closed.store(true, Ordering::SeqCst);
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
+            kill_acp_child_tree_now(&mut c);
             let _ = c.kill().await;
         }
     }
+}
+
+/// Terminates an ACP child process (and its process tree on Windows when launched via a `.cmd` shim).
+fn kill_acp_child_tree_now(child: &mut Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    let _ = child.start_kill();
 }
 
 #[derive(Debug, Clone)]
@@ -1406,6 +1441,15 @@ impl AcpSharedState {
     fn lose_thread(&self, sotto_tid: &str) {
         self.withdraw_requests(|request| request.sotto_thread_id == sotto_tid);
         self.finish_turn(sotto_tid, "error");
+    }
+
+    /// Scoped variant for a specific process (ADR-0038): withdraws only requests belonging to `process` and fails
+    /// `sotto_tid`'s active turn only if `process` currently owns `sotto_tid`.
+    fn lose_process_thread(&self, sotto_tid: &str, process: u64) {
+        self.withdraw_requests(|request| request.process == process);
+        if self.thread_process.lock().unwrap().get(sotto_tid).copied() == Some(process) {
+            self.finish_turn(sotto_tid, "error");
+        }
     }
 
     /// Withdraws every request `picked` chooses, in one pass over the requests, as Node's `clearRequests` does: each is
@@ -2992,7 +3036,7 @@ impl AcpAdapter {
         if let Some(stale) = stale {
             stale.shutdown().await;
         }
-        let state = Arc::new(GrokProcessState::new());
+        let state = Arc::new(GrokProcessState::new(thread_id.to_string()));
         let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None, Some(state))?;
         let initialized = match proc.initialize(AcpFlavor::Grok, self.config.request_timeout_ms).await {
             Ok(initialized) => initialized,
@@ -3029,8 +3073,15 @@ impl AcpAdapter {
                             })
                     })
             };
-            if let Some(proc) = procs.get(thread_id).filter(|proc| fits(proc)) {
-                return Ok(Arc::clone(proc));
+            if let Some(proc) = procs.get(thread_id) {
+                if fits(proc) {
+                    return Ok(Arc::clone(proc));
+                }
+                if !proc.closed()
+                    && proc.grok.as_deref().is_some_and(|state| !state.closed() && state.has_background_work())
+                {
+                    return Err(grok::BACKGROUND_WORK.into());
+                }
             }
         }
         self.grok_spawn_process(thread_id, cwd, generation).await
@@ -3349,6 +3400,11 @@ impl AcpAdapter {
         if !saved_now {
             self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(grok::THREAD_NOT_SAVED.into());
+        }
+        // Re-check pending permission requests immediately before dispatch (ADR-0007, Node `grok.ts:1471`),
+        // since Grok may have opened a card while `session/load` or `session/set_model` was in flight.
+        if self.shared.has_request(&req.thread_id) {
+            return Err(grok::REQUEST_PENDING.into());
         }
         match self.dispatch_prompt(&proc, &req, &session_id, started) {
             Ok(ack) => Ok(ack),

@@ -556,7 +556,7 @@ fn js_truthy(value: &Value) -> bool {
 // What Grok answers, as Node's schemas read it.
 
 /// What Node's `/api.?key/iu` finds in a sign-in method's name.
-fn names_an_api_key(method: &str) -> bool {
+pub(crate) fn names_an_api_key(method: &str) -> bool {
     let lower: Vec<char> = method.to_lowercase().chars().collect();
     let key = |at: usize| lower.get(at..at + 3) == Some(&['k', 'e', 'y'][..]);
     (0..lower.len()).any(|at| {
