@@ -188,6 +188,7 @@ struct ClaudeSessionProcess {
     owlet_instructions: Option<String>,
     alive: Arc<std::sync::atomic::AtomicBool>,
     stop_error: Arc<Mutex<Option<String>>>,
+    stop_settled: tokio::sync::watch::Receiver<bool>,
     client_revision: std::sync::atomic::AtomicU64,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
@@ -200,7 +201,15 @@ impl ClaudeSessionProcess {
         self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn stop_error(&self) -> Option<String> {
+    async fn stop_error(&self) -> Option<String> {
+        if !self.is_alive() {
+            let mut rx = self.stop_settled.clone();
+            let _ = tokio::time::timeout(
+                CLAUDE_HALT_TIMEOUT + Duration::from_secs(1),
+                rx.wait_for(|done| *done),
+            )
+            .await;
+        }
         self.stop_error.lock().unwrap().clone()
     }
 
@@ -310,6 +319,7 @@ impl ClaudeSessionProcess {
         let pending_echo: PendingEchoMap = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let stop_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (stop_settled_tx, stop_settled) = tokio::sync::watch::channel(false);
         let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
 
         let reader_control = Arc::clone(&pending_control);
@@ -397,6 +407,7 @@ impl ClaudeSessionProcess {
                                         let _ = halt_claude_child(&reader_child).await;
                                         let message = "Claude Code started a Climb judge with tools enabled, so Sotto stopped it.".to_string();
                                         *reader_stop_error.lock().unwrap() = Some(message.clone());
+                                        let _ = stop_settled_tx.send(true);
                                         let waiters: Vec<_> = reader_echo.lock().unwrap().drain().collect();
                                         for (_, tx) in waiters {
                                             let _ = tx.send(Err(message.clone()));
@@ -436,6 +447,7 @@ impl ClaudeSessionProcess {
                                                 confirmed,
                                             );
                                             *reader_stop_error.lock().unwrap() = Some(message.clone());
+                                            let _ = stop_settled_tx.send(true);
                                             let remaining: Vec<_> = reader_echo.lock().unwrap().drain().collect();
                                             for (_, tx) in remaining {
                                                 let _ = tx.send(Err(message.clone()));
@@ -455,13 +467,19 @@ impl ClaudeSessionProcess {
             }
 
             reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = stop_settled_tx.send(true);
+            let stop_reason = reader_stop_error.lock().unwrap().clone();
             let drained: Vec<_> = reader_control.lock().unwrap().drain().collect();
             for (_, tx) in drained {
-                let _ = tx.send(Err("Claude Code exited before answering.".into()));
+                let _ = tx.send(Err(stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "Claude Code exited before answering.".into())));
             }
             let echoes: Vec<_> = reader_echo.lock().unwrap().drain().collect();
             for (_, tx) in echoes {
-                let _ = tx.send(Err("Claude Code exited before acknowledging prompt.".into()));
+                let _ = tx.send(Err(stop_reason
+                    .clone()
+                    .unwrap_or_else(|| "Claude Code exited before acknowledging prompt.".into())));
             }
             if let Some(ref tid) = reader_thread {
                 reader_shared.handle_thread_process_exit(tid, process_id);
@@ -477,6 +495,7 @@ impl ClaudeSessionProcess {
             owlet_instructions: owlet_instructions.map(ToString::to_string),
             alive,
             stop_error,
+            stop_settled,
             client_revision: std::sync::atomic::AtomicU64::new(0),
             stdin_tx,
             pending_control,
@@ -489,6 +508,7 @@ impl ClaudeSessionProcess {
         if !self.is_alive() {
             return Err(self
                 .stop_error()
+                .await
                 .unwrap_or_else(|| "Claude Code process is not running.".into()));
         }
         let req_id = Uuid::new_v4().to_string();
@@ -506,12 +526,18 @@ impl ClaudeSessionProcess {
         let encoded = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
         if self.stdin_tx.send(encoded).is_err() {
             self.pending_control.lock().unwrap().remove(&req_id);
-            return Err("Claude Code process is not running.".into());
+            return Err(self
+                .stop_error()
+                .await
+                .unwrap_or_else(|| "Claude Code process is not running.".into()));
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("Claude Code closed before answering.".into()),
+            Ok(Err(_)) => Err(self
+                .stop_error()
+                .await
+                .unwrap_or_else(|| "Claude Code closed before answering.".into())),
             Err(_) => {
                 self.pending_control.lock().unwrap().remove(&req_id);
                 Err("timeout:control_request".into())
@@ -541,6 +567,7 @@ impl ClaudeSessionProcess {
         if !self.is_alive() {
             return Err(self
                 .stop_error()
+                .await
                 .unwrap_or_else(|| "Claude Code process is not running.".into()));
         }
         let (tx, rx) = oneshot::channel();
@@ -562,7 +589,10 @@ impl ClaudeSessionProcess {
         let encoded = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
         if self.stdin_tx.send(encoded).is_err() {
             self.pending_echo.lock().unwrap().remove(uuid);
-            return Err("Claude Code process is not running.".into());
+            return Err(self
+                .stop_error()
+                .await
+                .unwrap_or_else(|| "Claude Code process is not running.".into()));
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
@@ -570,6 +600,7 @@ impl ClaudeSessionProcess {
             Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(self
                 .stop_error()
+                .await
                 .unwrap_or_else(|| "Claude Code exited before acknowledging prompt.".into())),
             Err(_) => {
                 self.pending_echo.lock().unwrap().remove(uuid);
@@ -1351,6 +1382,7 @@ impl ClaudeAdapter {
         if !proc.is_alive() {
             return Err(proc
                 .stop_error()
+                .await
                 .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into()));
         }
 
@@ -1706,6 +1738,7 @@ impl ProviderAdapter for ClaudeAdapter {
                 self.sessions.lock().await.remove(&req.thread_id);
                 return Err(proc
                     .stop_error()
+                    .await
                     .unwrap_or_else(|| "Claude Code process is not running.".into()));
             }
             let message_id = req.message_id.clone();
