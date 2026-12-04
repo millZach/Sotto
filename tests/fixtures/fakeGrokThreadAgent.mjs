@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline'
 import { spawn } from 'node:child_process'
 import { clearInterval } from 'node:timers'
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const root = process.argv[2]
 const path = name => join(root, name)
@@ -176,14 +176,24 @@ createInterface({input:process.stdin}).on('line', line => {
   pending.delete(frame.id); return
  }
  const p = frame.params ?? {}; const script = read('script.json', {})
- if (frame.method === 'initialize') send({id:frame.id,result:{protocolVersion:script.protocolVersion ?? 1,agentCapabilities:{loadSession:true,mcpCapabilities:{http:script.browserHttp ?? true},promptCapabilities:{image:false,audio:false,embeddedContext:true}},authMethods:script.authMethods ?? [{id:'cached_token'}],_meta:{agentVersion:startup.acpVersion ?? startup.cliVersion ?? '1.0.5',modelState:catalogOf(script)}}})
- else if (frame.method === 'authenticate') { if (!script.ignoreAuthenticate) send({id:frame.id,result:{}}) }
+ if (frame.method === 'initialize') {
+  const ready = () => send({id:frame.id,result:{protocolVersion:script.protocolVersion ?? 1,agentCapabilities:{loadSession:true,mcpCapabilities:{http:script.browserHttp ?? true},promptCapabilities:{image:false,audio:false,embeddedContext:true}},authMethods:script.authMethods ?? [{id:'cached_token'}],_meta:{agentVersion:startup.acpVersion ?? startup.cliVersion ?? '1.0.5',modelState:catalogOf(script)}}})
+  if (script.holdInitialize) {
+   const staged = path(`script.json.${process.pid}.tmp`); writeFileSync(staged, JSON.stringify({ ...script, holdInitialize: undefined })); renameSync(staged, path('script.json'))
+   const timer = setInterval(() => { if (existsSync(path('release-initialize'))) { clearInterval(timer); ready() } }, 10)
+  } else ready()
+ }
+ else if (frame.method === 'authenticate') {
+  if (script.rejectAuthenticate) send({id:frame.id,error:{code:-32603,message:'Not signed in'}})
+  else if (!script.ignoreAuthenticate) send({id:frame.id,result:{}})
+ }
  else if (frame.method === 'session/new') {
   checkPolicy(p._meta, p.mcpServers)
   const sessionId = randomUUID(); sessions[sessionId] = {cwd:p.cwd,updates:[],permissionMode:nativeMode(p._meta),
    mcpServers:p.mcpServers,systemPromptOverride:p._meta?.systemPromptOverride}; resident.add(sessionId); holding(sessionId, true); save()
   record({method:'fixture/session-resident',params:{sessionId,resident:true}})
-  const reply = () => send({id:frame.id,result:{sessionId,models:catalogOf(script)}})
+  const reported = script.reportedPermissionMode ? { _meta: { permissionMode: script.reportedPermissionMode } } : {}
+  const reply = () => send({id:frame.id,result:{sessionId,models:catalogOf(script),...reported}})
   // `holdCreate` keeps the answer until a `release-create` command, so a test can act while a create is open.
   if (script.holdCreate) heldCreate = reply
   else if (script.delayCreate) setTimeout(reply,script.delayCreate); else reply()
@@ -198,7 +208,12 @@ createInterface({input:process.stdin}).on('line', line => {
    else if (p._meta?.yoloMode) session.permissionMode = 'bypassPermissions'
    resident.add(p.sessionId); holding(p.sessionId, true); save()
    record({method:'fixture/session-resident',params:{sessionId:p.sessionId,resident:true}})
-   send({id:frame.id,result:{models:sessionCatalog(script,session),_meta:{sessionId:p.sessionId}}})
+   const meta = { sessionId: script.wrongLoadSessionId ?? p.sessionId, ...(script.reportedPermissionMode ? { permissionMode: script.reportedPermissionMode } : {}) }
+   const loadReply = { jsonrpc: '2.0', id: frame.id, result: { models: sessionCatalog(script, session), _meta: meta } }
+   const drift = mode => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'current_mode_update', currentModeId: mode } } })
+   if (script.driftBeforeLoad) process.stdout.write(JSON.stringify(drift(script.driftBeforeLoad)) + '\n' + JSON.stringify(loadReply) + '\n')
+   else if (script.driftAfterLoad) process.stdout.write(JSON.stringify(loadReply) + '\n' + JSON.stringify(drift(script.driftAfterLoad)) + '\n')
+   else send({id:frame.id,result:{models:sessionCatalog(script,session),_meta:meta}})
   }
  }
  else if (frame.method === '_x.ai/session/close') {
@@ -206,14 +221,15 @@ createInterface({input:process.stdin}).on('line', line => {
   const closed = resident.delete(p.sessionId); holding(p.sessionId, false)
   letGo(p.sessionId)
   record({method:'fixture/session-resident',params:{sessionId:p.sessionId,resident:false}})
-  send({id:frame.id,result:{result:{success:true,outcome:closed ? 'closed' : 'notResident'}}})
+  const closeResult = script.closeResult ?? { success: true, outcome: closed ? 'closed' : 'notResident' }
+  send({id:frame.id,result:{result:closeResult}})
  }
  else if (frame.method === 'session/set_model') {
   if (script.rejectModel) send({id:frame.id,error:{code:-32602,message:'Rejected model'}})
   else {
    if (hold(p.sessionId)?.systemPromptOverride) { sessions[p.sessionId].modelId=p.modelId; sessions[p.sessionId].reasoningEffort=p._meta?.reasoningEffort; save() }
    if (!script.modelNotificationAfterResponse) send({method:'_x.ai/session_notification',params:{sessionId:p.sessionId,update:{sessionUpdate:'model_changed',model_id:p.modelId,reasoning_effort:p._meta?.reasoningEffort ?? 'high'}}})
-   send({id:frame.id,result:{_meta:{model:{Ok:p.modelId}}}})
+   send({id:frame.id,result:{_meta:{model:{Ok:script.wrongSetModel ?? p.modelId}}}})
   }
  }
  else if (frame.method === '_x.ai/session/updates') {

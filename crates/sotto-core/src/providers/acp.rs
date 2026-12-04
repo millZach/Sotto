@@ -23,10 +23,11 @@ pub(crate) const PROCESS_ENDED: &str = "The agent stopped before it took this me
 
 use super::cursor;
 use super::devin;
+use super::grok;
 
 use crate::provider::{
     AnswerRequestInput, BoxFuture, ProviderAdapter, ProviderEvent, SendMessageAck,
-    SendMessageRequest, SessionMode, MODE_IN_A_NEW_THREAD, MODE_ON_NODE,
+    SendMessageRequest, SessionMode, MODE_ON_NODE,
 };
 use crate::stores::StoredMessage;
 use crate::thread_tools::ThreadTools;
@@ -64,7 +65,7 @@ impl AcpFlavor {
         match self {
             Self::Cursor => cursor::STORE_UNREADABLE,
             Self::Devin => devin::STORE_UNREADABLE,
-            Self::Grok => "Sotto could not read its saved Grok Build threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+            Self::Grok => grok::STORE_UNREADABLE,
             Self::Antigravity => "Sotto could not read its saved Antigravity threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
             Self::Hermes => "Sotto could not read its saved Hermes threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
         }
@@ -372,11 +373,257 @@ impl DevinProcessState {
     }
 }
 
+/// What a Grok Build process tracks for background work (matching Node's `GrokBackgroundWork`):
+/// top-level subagents and running background shell tasks whose live session must not be closed under them.
+#[derive(Default)]
+struct GrokBackgroundState {
+    subagents: HashMap<String, GrokSubagent>,
+    running_tasks: HashSet<String>,
+}
+
+struct GrokSubagent {
+    waking: bool,
+    superseded: bool,
+}
+
+impl GrokBackgroundState {
+    fn holds(&self) -> bool {
+        !self.subagents.is_empty() || !self.running_tasks.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.subagents.clear();
+        self.running_tasks.clear();
+    }
+
+    fn apply(&mut self, update: &Value) {
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return;
+        };
+        fn valid_id(v: Option<&Value>) -> Option<&str> {
+            v.and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && id.len() <= 512)
+        }
+        match kind {
+            "subagent_spawned" => {
+                if update.get("parent_subagent_id").is_some_and(|v| !v.is_null()) {
+                    return;
+                }
+                if let Some(id) = valid_id(update.get("subagent_id")) {
+                    if self.subagents.len() < MAX_SUBAGENTS {
+                        self.subagents
+                            .entry(id.to_string())
+                            .or_insert(GrokSubagent { waking: false, superseded: false });
+                    }
+                }
+            }
+            "subagent_finished" => {
+                if let Some(id) = valid_id(update.get("subagent_id")) {
+                    if update.get("will_wake") == Some(&Value::Bool(true)) {
+                        if let Some(entry) = self.subagents.get_mut(id) {
+                            entry.waking = true;
+                        }
+                    } else {
+                        self.subagents.remove(id);
+                    }
+                }
+            }
+            "turn_completed" => {
+                let report = update
+                    .get("prompt_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| id.strip_prefix("subagent-completed-"));
+                self.subagents.retain(|id, entry| !(entry.waking && (Some(id.as_str()) == report || entry.superseded)));
+            }
+            "user_message_chunk" => {
+                for entry in self.subagents.values_mut() {
+                    if entry.waking {
+                        entry.superseded = true;
+                    }
+                }
+            }
+            "background_tasks" => {
+                if let Some(tasks) = update.get("tasks").and_then(Value::as_array) {
+                    self.running_tasks.clear();
+                    for task in tasks {
+                        if task.get("status").and_then(Value::as_str) == Some("running") {
+                            if let Some(id) = valid_id(task.get("task_id")) {
+                                self.running_tasks.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// What a Grok Build process holds and confirms, matching Node's per-thread process model:
+/// which session and mode are resident on this process, the in-flight `session/new` or `session/load`
+/// waiting for its reply, whether Grok announced a mode change on its own, the latest `model_changed`
+/// notification, and whether background work is still running.
+struct GrokProcessState {
+    confirmed: Mutex<Option<(String, grok::Mode)>>,
+    /// The `session/new` (`None` session ID) or `session/load` (`Some(sid)`) request waiting for its reply,
+    /// populated before writing so the reader confirms the session in frame order and catches drift both before
+    /// and immediately after the reply.
+    asking: Mutex<Option<(i64, Option<String>, grok::Mode)>>,
+    running: Mutex<()>,
+    changed_mode: AtomicBool,
+    closed: AtomicBool,
+    model_selections: Mutex<HashMap<String, (String, Option<String>)>>,
+    background: Mutex<GrokBackgroundState>,
+}
+
+enum GrokFrame {
+    Pass,
+    ChangedMode(String),
+}
+
+impl GrokProcessState {
+    fn new() -> Self {
+        Self {
+            confirmed: Mutex::new(None),
+            asking: Mutex::new(None),
+            running: Mutex::new(()),
+            changed_mode: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            model_selections: Mutex::new(HashMap::new()),
+            background: Mutex::new(GrokBackgroundState::default()),
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn stop(&self, changed_mode: bool) {
+        let _running = self.running.lock().unwrap();
+        if changed_mode {
+            self.changed_mode.store(true, Ordering::SeqCst);
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        *self.asking.lock().unwrap() = None;
+        *self.confirmed.lock().unwrap() = None;
+        self.background.lock().unwrap().clear();
+    }
+
+    /// The reader's half of Grok session confirmation: runs in frame order as soon as the reply to `session/new`
+    /// or `session/load` arrives and before the next stdout line is read, so any `current_mode_update` emitted
+    /// right after the reply is checked against the confirmed mode.
+    fn answered(&self, id: i64, result: Option<&Value>) {
+        let asked = self.asking.lock().unwrap().take_if(|(asked, _, _)| *asked == id);
+        let Some((_, expected_sid, mode)) = asked else { return };
+        let Some(result) = result else { return };
+        let confirmed_sid = match expected_sid {
+            None => grok::validate_session_new(result, mode).ok().map(|(sid, _)| sid),
+            Some(sid) => grok::validate_session_load(result, &sid, mode).ok().map(|_| sid),
+        };
+        if let Some(sid) = confirmed_sid {
+            *self.confirmed.lock().unwrap() = Some((sid, mode));
+        }
+    }
+
+    fn clear_confirmed(&self) {
+        *self.asking.lock().unwrap() = None;
+        *self.confirmed.lock().unwrap() = None;
+        self.background.lock().unwrap().clear();
+    }
+
+    fn confirmed_session(&self) -> Option<(String, grok::Mode)> {
+        self.confirmed.lock().unwrap().clone()
+    }
+
+    fn selected_effort(&self, session_id: &str) -> Option<String> {
+        self.model_selections
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .and_then(|(_, effort)| effort.clone())
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.background.lock().unwrap().holds()
+    }
+
+    /// Reads one Grok notification before anything is shown: tracks `model_changed`, background work, and fails closed
+    /// if Grok announces a mode other than the one confirmed (or being opened/loaded) on its session.
+    fn observe(&self, method: &str, params: &Value) -> GrokFrame {
+        let (method, params) = if let Some(stripped) = method.strip_prefix('_') {
+            if let (Some(inner_method), Some(inner_params)) = (
+                params.get("method").and_then(Value::as_str),
+                params.get("params"),
+            ) {
+                (inner_method, inner_params)
+            } else {
+                (stripped, params)
+            }
+        } else {
+            (method, params)
+        };
+        if !matches!(method, "session/update" | "x.ai/session/update" | "x.ai/session_notification") {
+            return GrokFrame::Pass;
+        }
+        let session = params.get("sessionId").and_then(Value::as_str);
+        let Some(update) = params.get("update") else {
+            return GrokFrame::Pass;
+        };
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if kind == Some("model_changed") {
+            if let (Some(session), Some(model_id)) = (session, update.get("model_id").and_then(Value::as_str)) {
+                let effort = update.get("reasoning_effort").and_then(Value::as_str).map(ToString::to_string);
+                self.model_selections
+                    .lock()
+                    .unwrap()
+                    .insert(session.to_string(), (model_id.to_string(), effort));
+            }
+            return GrokFrame::Pass;
+        }
+        if kind == Some("current_mode_update") {
+            let announced = update
+                .get("currentModeId")
+                .or_else(|| update.get("modeId"))
+                .or_else(|| update.get("mode"))
+                .and_then(Value::as_str);
+            let confirmed = self.confirmed.lock().unwrap().clone();
+            if let (Some((own, mode)), Some(session)) = (confirmed, session) {
+                if own == session && announced != Some(mode.native_id()) {
+                    return GrokFrame::ChangedMode(own);
+                }
+            }
+            let asking = self.asking.lock().unwrap().clone();
+            if let Some((_, expected_sid, mode)) = asking {
+                let matches_session = match (&expected_sid, session) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+                if matches_session && announced != Some(mode.native_id()) {
+                    return GrokFrame::ChangedMode(session.unwrap_or_default().to_string());
+                }
+            }
+        }
+        if matches!(
+            kind,
+            Some("subagent_spawned" | "subagent_finished" | "turn_completed" | "user_message_chunk" | "background_tasks")
+        ) {
+            let confirmed = self.confirmed.lock().unwrap().clone();
+            if let (Some((own, _)), Some(session)) = (confirmed, session) {
+                if own == session {
+                    self.background.lock().unwrap().apply(update);
+                }
+            }
+        }
+        GrokFrame::Pass
+    }
+}
+
 struct AcpProcess {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_outbound: PendingAcpMap,
     next_id: AtomicI64,
-    /// Shared with the reader, which stops a Devin process that changed its own mode.
+    /// Shared with the reader, which stops a Devin or Grok process that changed its own mode.
     child: Arc<Mutex<Option<Child>>>,
     /// The model, reasoning effort, and `thought_level` config option ID last seen or applied for each native session
     /// on this process instance, so a model switch saved while idle is still applied when a fresh process loads it.
@@ -387,9 +634,11 @@ struct AcpProcess {
     devin: Option<Arc<DevinProcessState>>,
     /// The mode a Cursor thread's process was started in; none for a catalog process and for the other flavours.
     cursor_mode: Option<cursor::Mode>,
+    /// A Grok Build thread process's confirmed session, mode and background work; none for catalog probes and other flavours.
+    grok: Option<Arc<GrokProcessState>>,
     /// Set once the process's output has ended, or it was stopped: it answers nothing more.
     closed: Arc<AtomicBool>,
-    /// A saved session is loading, and the conversation it streams is its history, not new work. Only Cursor's start sets it.
+    /// A saved session is loading, and the conversation it streams is its history, not new work.
     replaying: Arc<AtomicBool>,
     /// The session a Cursor thread's process has open, once its `session/new` or `session/load` was answered.
     opened: Mutex<Option<String>>,
@@ -407,6 +656,7 @@ impl AcpProcess {
         cwd: &Path,
         devin: Option<Arc<DevinProcessState>>,
         cursor_mode: Option<cursor::Mode>,
+        grok: Option<Arc<GrokProcessState>>,
     ) -> Result<Arc<Self>, String> {
         let cursor_mode = cursor_mode.filter(|_| config.flavor == AcpFlavor::Cursor);
         if (config.flavor == AcpFlavor::Devin) != devin.is_some() {
@@ -476,11 +726,14 @@ impl AcpProcess {
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         let writer_devin = devin.clone();
+        let writer_grok = grok.clone();
         tokio::spawn(async move {
             while let Some(line) = stdin_rx.recv().await {
-                // Nothing more reaches a Devin once the reader has seen it change its own mode: a frame queued after that is
-                // dropped here, and the process's input closes.
-                if writer_devin.as_deref().is_some_and(|state| state.changed_mode.load(Ordering::SeqCst)) {
+                // Nothing more reaches a Devin or Grok process once the reader has seen it change its own mode:
+                // a frame queued after that is dropped here, and the process's input closes.
+                if writer_devin.as_deref().is_some_and(|state| state.changed_mode.load(Ordering::SeqCst))
+                    || writer_grok.as_deref().is_some_and(|state| state.changed_mode.load(Ordering::SeqCst))
+                {
                     break;
                 }
                 // One write per frame, so a frame is written whole after the check or not at all.
@@ -503,6 +756,7 @@ impl AcpProcess {
         // Weak, so the reader never keeps a process alive that its owner let go of: dropping the process still kills it.
         let reader_child = Arc::downgrade(&child);
         let reader_devin = devin.clone();
+        let reader_grok = grok.clone();
         let closed = Arc::new(AtomicBool::new(false));
         let reader_closed = Arc::clone(&closed);
         let replaying = Arc::new(AtomicBool::new(false));
@@ -529,13 +783,18 @@ impl AcpProcess {
                             if let Some(state) = reader_devin.as_deref() {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
                             }
+                            if let Some(state) = reader_grok.as_deref() {
+                                state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
+                            }
                             if let Some(err) = val.get("error") {
-                                // Devin's and Cursor's own error text is never shown (Node's `DevinRejected` and
-                                // `CursorRejected`); the others' is, as before.
+                                // Devin's, Cursor's and Grok's own error text is never shown (Node's `DevinRejected`,
+                                // `CursorRejected` and `GrokRejected`); the others' is, as before.
                                 let msg = if reader_devin.is_some() {
                                     devin::REJECTED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Cursor {
                                     cursor::REFUSED.to_string()
+                                } else if reader_shared.flavor == AcpFlavor::Grok {
+                                    grok::REJECTED.to_string()
                                 } else {
                                     err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
                                 };
@@ -582,9 +841,29 @@ impl AcpProcess {
                             }
                         }
                     }
-                    // A loading Cursor session's history was shown when it was new; the skills it lists are still read.
+                    if let Some(state) = reader_grok.as_deref() {
+                        match state.observe(method, &params) {
+                            GrokFrame::Pass => {}
+                            GrokFrame::ChangedMode(session) => {
+                                // Fail closed if Grok announces a mode other than the confirmed one: kill the process,
+                                // stop any queued frame from being written, withdraw its cards and fail its active turn.
+                                if let Some(child) = reader_child.upgrade() {
+                                    if let Some(child) = child.lock().unwrap().as_mut() {
+                                        let _ = child.start_kill();
+                                    }
+                                }
+                                state.changed_mode.store(true, Ordering::SeqCst);
+                                state.stop(true);
+                                if let Some(thread_id) = reader_shared.resolve_sotto_thread(&session) {
+                                    reader_shared.lose_thread(&thread_id);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    // A loading session's history was shown when it was new; the skills it lists are still read.
                     if reader_replaying.load(Ordering::SeqCst)
-                        && method == "session/update"
+                        && matches!(method, "session/update" | "_x.ai/session/update")
                         && params.pointer("/update/sessionUpdate").and_then(Value::as_str) != Some("available_commands_update")
                     {
                         continue;
@@ -604,6 +883,9 @@ impl AcpProcess {
                 state.stop(false);
                 state.skills_listed.notify_waiters();
             }
+            if let Some(state) = reader_grok.as_deref() {
+                state.stop(false);
+            }
 
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
@@ -620,6 +902,7 @@ impl AcpProcess {
             http_tool_servers,
             devin,
             cursor_mode,
+            grok,
             closed,
             replaying,
             opened: Mutex::new(None),
@@ -765,13 +1048,18 @@ impl AcpProcess {
             .await?;
 
         if flavor == AcpFlavor::Grok {
-            let _ = self
+            grok::validate_initialize(&res)?;
+            let auth = self
                 .call(
                     "authenticate",
                     json!({ "methodId": "cached_token", "_meta": { "headless": true } }),
                     timeout_ms,
                 )
-                .await;
+                .await
+                .map_err(|err| if err == grok::REJECTED { grok::SIGNED_OUT.to_string() } else { err })?;
+            if !auth.is_object() {
+                return Err(grok::INVALID_RESPONSE.into());
+            }
         } else if flavor == AcpFlavor::Antigravity {
             // Headless hosts always sign in to Antigravity via the Google account (ADR-0212); ambient GEMINI_API_KEY
             // is stripped by `antigravity_environment`.
@@ -784,6 +1072,9 @@ impl AcpProcess {
 
     async fn shutdown(&self) {
         if let Some(state) = &self.devin {
+            state.stop(false);
+        }
+        if let Some(state) = &self.grok {
             state.stop(false);
         }
         self.closed.store(true, Ordering::SeqCst);
@@ -806,6 +1097,14 @@ pub(crate) struct AcpThreadRecord {
     /// Cursor's `runtimeMode`: the mode the thread's process was last started in, or chosen for it while idle, always one
     /// Cursor has (`cursor::runtime_mode`), so Node's schema, which allows no other, reads the record. None for the others.
     runtime_mode: Option<cursor::Mode>,
+    /// Grok Build's `runtimeMode`, kept optional when absent on disk so a Node store without one round-trips untouched
+    /// (ADR-0214); an absent mode runs as Ask for approval (`grok::Mode::Ask`).
+    grok_mode: Option<grok::Mode>,
+    /// Grok Build's `pendingRuntimeMode`, persisted before closing/reloading a session and cleared only once `session/load`
+    /// confirms the new mode (matching Node's `grok.ts`). Blocks sends until confirmed.
+    grok_pending_mode: Option<grok::Mode>,
+    /// Grok Build's `settingsConfirmed`, preserved as read and updated when settings are confirmed or a mode change begins.
+    grok_settings_confirmed: Option<bool>,
     /// The whole record as Node wrote it (`projectId`, `title`, `createdAt`, `origins` and the rest), which a save
     /// writes back with the fields above set, so a rollback to Node finds its record whole (ADR-0214).
     extra: Map<String, Value>,
@@ -825,6 +1124,15 @@ impl AcpThreadRecord {
             provider_mode: text("providerMode").filter(|_| flavor == AcpFlavor::Devin),
             // Node's schema reads a missing one as Ask for approval.
             runtime_mode: (flavor == AcpFlavor::Cursor).then(|| cursor::Mode::of(text("runtimeMode").as_deref())),
+            grok_mode: (flavor == AcpFlavor::Grok)
+                .then(|| text("runtimeMode").map(|mode| grok::Mode::of(Some(&mode))))
+                .flatten(),
+            grok_pending_mode: (flavor == AcpFlavor::Grok)
+                .then(|| text("pendingRuntimeMode").map(|mode| grok::Mode::of(Some(&mode))))
+                .flatten(),
+            grok_settings_confirmed: (flavor == AcpFlavor::Grok)
+                .then(|| obj.get("settingsConfirmed").and_then(Value::as_bool))
+                .flatten(),
             extra: obj.clone(),
         })
     }
@@ -863,7 +1171,21 @@ impl AcpThreadRecord {
         let provider_mode = (flavor == AcpFlavor::Devin).then(|| devin::mode_of(req.provider_mode.as_deref()).id.to_string());
         // Cursor's the same: the mode its process starts in, written over an earlier record's.
         let runtime_mode = (flavor == AcpFlavor::Cursor).then(|| cursor::Mode::of(req.runtime_mode.as_deref()));
-        Self { session_id, cwd: req.cwd.clone(), model_id: None, reasoning_effort: None, provider_mode, runtime_mode, extra }
+        // Grok's the same: the mode its session starts in, with settingsConfirmed false until confirmed.
+        let grok_mode = (flavor == AcpFlavor::Grok).then(|| grok::Mode::of(req.runtime_mode.as_deref()));
+        let grok_settings_confirmed = (flavor == AcpFlavor::Grok).then_some(false);
+        Self {
+            session_id,
+            cwd: req.cwd.clone(),
+            model_id: None,
+            reasoning_effort: None,
+            provider_mode,
+            runtime_mode,
+            grok_mode,
+            grok_pending_mode: None,
+            grok_settings_confirmed,
+            extra,
+        }
     }
 
     pub(crate) fn encode(&self, flavor: AcpFlavor) -> Value {
@@ -881,6 +1203,22 @@ impl AcpThreadRecord {
         }
         if let Some(mode) = self.runtime_mode.filter(|_| flavor == AcpFlavor::Cursor) {
             entry.insert("runtimeMode".into(), Value::String(mode.id().into()));
+        }
+        if flavor == AcpFlavor::Grok {
+            if let Some(mode) = self.grok_mode {
+                entry.insert("runtimeMode".into(), Value::String(mode.id().into()));
+            }
+            match self.grok_pending_mode {
+                Some(mode) => {
+                    entry.insert("pendingRuntimeMode".into(), Value::String(mode.id().into()));
+                }
+                None => {
+                    entry.remove("pendingRuntimeMode");
+                }
+            }
+            if let Some(confirmed) = self.grok_settings_confirmed {
+                entry.insert("settingsConfirmed".into(), Value::Bool(confirmed));
+            }
         }
         Value::Object(entry)
     }
@@ -1460,7 +1798,7 @@ impl AcpAdapter {
         if let Some(existing) = map.get(sotto_thread_id).filter(|existing| !existing.closed()) {
             return Ok(Arc::clone(existing));
         }
-        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None)?;
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None, None)?;
         let init = proc
             .initialize(self.config.flavor, self.config.request_timeout_ms)
             .await?;
@@ -1666,7 +2004,7 @@ impl AcpAdapter {
         let profile = devin::prepare_profile(&self.config.data_directory, allows, Some(cwd), &self.devin_native_config())?;
         self.devin_cli(&launch).integrations_allowed(&profile, cwd).await?;
         let state = Arc::new(DevinProcessState::new(profile, mode));
-        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, Some(Arc::clone(&state)), None)?;
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, Some(Arc::clone(&state)), None, None)?;
         let timeout = self.config.request_timeout_ms;
         let checked = async {
             let initialized = proc.initialize(AcpFlavor::Devin, timeout).await.map_err(devin::plain)?;
@@ -2126,13 +2464,23 @@ impl AcpAdapter {
 
     /// Sends the prompt on a session that is ready for it and reports the turn, whose end arrives with the prompt's answer.
     fn dispatch_prompt(&self, proc: &AcpProcess, req: &SendMessageRequest, session_id: &str, started: Instant) -> Result<SendMessageAck, String> {
-        // A Devin prompt is queued only on a running process, judged under the hold its reader takes to mark it stopped:
-        // one stopped after the checks before it passed takes no prompt, and the send says why.
-        let _running = match proc.devin.as_deref() {
+        // A Devin or Grok prompt is queued only on a running process, judged under the hold its reader takes to mark it
+        // stopped: one stopped after the checks before it passed takes no prompt, and the send says why.
+        let _devin_running = match proc.devin.as_deref() {
             Some(state) => {
                 let running = state.running.lock().unwrap();
                 if state.closed() {
                     return Err(if state.changed_mode.load(Ordering::SeqCst) { devin::MODE_CHANGED } else { devin::UNANSWERED }.into());
+                }
+                Some(running)
+            }
+            None => None,
+        };
+        let _grok_running = match proc.grok.as_deref() {
+            Some(state) => {
+                let running = state.running.lock().unwrap();
+                if state.closed() {
+                    return Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED } else { grok::UNANSWERED }.into());
                 }
                 Some(running)
             }
@@ -2197,10 +2545,11 @@ impl AcpAdapter {
             );
         }
 
-        let prompt_rx = match proc.devin.as_deref() {
-            // A Devin prompt is queued before its turn is published, so one that does not go publishes no turn, and is not
-            // queued once the reader has seen Devin change its own mode; the writer drops one queued as it sees it.
-            Some(state) => {
+        let prompt_rx = match (proc.devin.as_deref(), proc.grok.as_deref()) {
+            // A Devin or Grok prompt is queued before its turn is published, so one that does not go publishes no turn,
+            // and is not queued once the reader has seen the provider change its own mode; the writer drops one queued
+            // as it sees it.
+            (Some(state), _) => {
                 if state.changed_mode.load(Ordering::SeqCst) {
                     return Err(devin::MODE_CHANGED.into());
                 }
@@ -2208,9 +2557,17 @@ impl AcpAdapter {
                 publish();
                 prompt_rx
             }
+            (_, Some(state)) => {
+                if state.changed_mode.load(Ordering::SeqCst) {
+                    return Err(grok::MODE_CHANGED.into());
+                }
+                let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                publish();
+                prompt_rx
+            }
             // Every other flavour's the same, so a prompt its process has ended before taking publishes no turn that would
             // never end, and the send says so.
-            None => {
+            (None, None) => {
                 let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
                 publish();
                 prompt_rx
@@ -2320,7 +2677,7 @@ impl AcpAdapter {
         if let Some(stale) = stale {
             stale.shutdown().await;
         }
-        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, Some(mode))?;
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, Some(mode), None)?;
         let initialized = match proc.initialize(AcpFlavor::Cursor, self.config.request_timeout_ms).await {
             Ok(initialized) => initialized,
             Err(words) => {
@@ -2565,17 +2922,657 @@ impl AcpAdapter {
     }
 }
 
+/// What a Grok Build send or change reads of a thread's record, and puts back when it goes no further: the fields they
+/// change and the few they read, never the whole record, which carries the thread's origins and history.
+#[derive(Debug, Clone, PartialEq)]
+struct GrokSettings {
+    session_id: String,
+    cwd: String,
+    personal: bool,
+    runtime_mode: Option<grok::Mode>,
+    pending_runtime_mode: Option<grok::Mode>,
+    settings_confirmed: Option<bool>,
+    model_id: Option<String>,
+    native_model_id: Option<String>,
+    saved_model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl GrokSettings {
+    fn of(record: &AcpThreadRecord) -> Self {
+        Self {
+            session_id: record.session_id.clone(),
+            cwd: record.cwd.clone(),
+            personal: record.extra.get("kind").and_then(Value::as_str) == Some("personal"),
+            runtime_mode: record.grok_mode,
+            pending_runtime_mode: record.grok_pending_mode,
+            settings_confirmed: record.grok_settings_confirmed,
+            model_id: record.model_id.clone(),
+            native_model_id: record.extra.get("nativeModelId").and_then(Value::as_str).map(ToString::to_string),
+            saved_model: record.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string),
+            reasoning_effort: record.reasoning_effort.clone(),
+        }
+    }
+
+    fn effective_mode(&self) -> grok::Mode {
+        self.runtime_mode.unwrap_or(grok::Mode::Ask)
+    }
+
+    fn same(&self, record: &AcpThreadRecord) -> bool {
+        self.runtime_mode == record.grok_mode
+            && self.pending_runtime_mode == record.grok_pending_mode
+            && self.settings_confirmed == record.grok_settings_confirmed
+            && self.model_id == record.model_id
+            && self.native_model_id.as_deref() == record.extra.get("nativeModelId").and_then(Value::as_str)
+            && self.reasoning_effort == record.reasoning_effort
+    }
+
+    fn put_back(&self, record: &mut AcpThreadRecord) {
+        record.grok_mode = self.runtime_mode;
+        record.grok_pending_mode = self.pending_runtime_mode;
+        record.grok_settings_confirmed = self.settings_confirmed;
+        record.model_id = self.model_id.clone();
+        match &self.native_model_id {
+            Some(model) => {
+                record.extra.insert("nativeModelId".into(), Value::String(model.clone()));
+            }
+            None => {
+                record.extra.remove("nativeModelId");
+            }
+        }
+        record.reasoning_effort = self.reasoning_effort.clone();
+    }
+}
+
+impl AcpAdapter {
+    /// Spawns a fresh Grok Build process for `thread_id`, validates its handshake and sign-in, and installs it under
+    /// `thread_procs` unless a disconnect overtook the start. Any existing process for `thread_id` is stopped first.
+    async fn grok_spawn_process(&self, thread_id: &str, cwd: &Path, generation: u64) -> Result<Arc<AcpProcess>, String> {
+        let stale = self.thread_procs.lock().await.remove(thread_id);
+        if let Some(stale) = stale {
+            stale.shutdown().await;
+        }
+        let state = Arc::new(GrokProcessState::new());
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None, Some(state))?;
+        let initialized = match proc.initialize(AcpFlavor::Grok, self.config.request_timeout_ms).await {
+            Ok(initialized) => initialized,
+            Err(words) => {
+                proc.shutdown().await;
+                return Err(words);
+            }
+        };
+        proc.http_tool_servers.store(acp_takes_http_servers(AcpFlavor::Grok, &initialized), Ordering::SeqCst);
+        self.keep_started(thread_id, &proc, generation, grok::CONNECTION_CHANGED).await?;
+        Ok(proc)
+    }
+
+    /// The thread's own Grok Build process, reused only while it is still running, has not changed its mode, and already
+    /// holds `session` resident and confirmed in `mode`. Otherwise any older process is stopped and a fresh one started so
+    /// `session/load` applies `mode`'s `_meta` to a non-resident session.
+    async fn grok_process(
+        &self,
+        thread_id: &str,
+        cwd: &Path,
+        mode: grok::Mode,
+        session: Option<&str>,
+        generation: u64,
+    ) -> Result<Arc<AcpProcess>, String> {
+        {
+            let procs = self.thread_procs.lock().await;
+            let fits = |proc: &Arc<AcpProcess>| {
+                !proc.closed()
+                    && proc.grok.as_deref().is_some_and(|state| {
+                        !state.closed()
+                            && !state.changed_mode.load(Ordering::SeqCst)
+                            && session.is_some_and(|sid| {
+                                state.confirmed_session().as_ref().is_some_and(|(own, own_mode)| own == sid && *own_mode == mode)
+                            })
+                    })
+            };
+            if let Some(proc) = procs.get(thread_id).filter(|proc| fits(proc)) {
+                return Ok(Arc::clone(proc));
+            }
+        }
+        self.grok_spawn_process(thread_id, cwd, generation).await
+    }
+
+    /// Loads `session_id` on `proc` in `mode` while suppressing history replay, confirming the session in the reader
+    /// at reply time so any `current_mode_update` before or after the reply is caught in frame order.
+    #[allow(clippy::too_many_arguments)]
+    async fn grok_load_session(
+        &self,
+        proc: &AcpProcess,
+        state: &GrokProcessState,
+        session_id: &str,
+        cwd: &str,
+        servers: &[Value],
+        mode: grok::Mode,
+        reject_words: &str,
+    ) -> Result<grok::LoadedSession, String> {
+        let timeout = self.config.request_timeout_ms;
+        proc.replaying.store(true, Ordering::SeqCst);
+        let asked_sid = session_id.to_string();
+        let loaded = proc
+            .call_noting(
+                "session/load",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": cwd,
+                    "mcpServers": servers,
+                    "_meta": mode.policy_meta(),
+                }),
+                timeout,
+                |id| *state.asking.lock().unwrap() = Some((id, Some(asked_sid), mode)),
+            )
+            .await;
+        proc.replaying.store(false, Ordering::SeqCst);
+        if state.changed_mode.load(Ordering::SeqCst) {
+            return Err(grok::MODE_CHANGED.into());
+        }
+        let loaded = loaded.map_err(|words| if words == grok::REJECTED { reject_words.to_string() } else { words })?;
+        let catalog = grok::validate_session_load(&loaded, session_id, mode)?;
+        if state.changed_mode.load(Ordering::SeqCst) {
+            return Err(grok::MODE_CHANGED.into());
+        }
+        Ok(catalog)
+    }
+
+    /// Sets and confirms `model_id` and optional `reasoning_effort` on a Grok session, matching Node's `session/set_model`
+    /// check (`_meta.model.Ok`) and `session/load` fallback when `model_changed` has not confirmed the requested effort.
+    #[allow(clippy::too_many_arguments)]
+    async fn grok_set_model(
+        &self,
+        proc: &AcpProcess,
+        state: &GrokProcessState,
+        thread_id: &str,
+        session_id: &str,
+        cwd: &str,
+        servers: &[Value],
+        mode: grok::Mode,
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+    ) -> Result<(), String> {
+        let timeout = self.config.request_timeout_ms;
+        let mut params = json!({
+            "sessionId": session_id,
+            "modelId": model_id,
+        });
+        if let Some(eff) = reasoning_effort {
+            params.as_object_mut().unwrap().insert("_meta".into(), json!({ "reasoningEffort": eff }));
+        }
+        let res = proc.call("session/set_model", params, timeout).await?;
+        if state.changed_mode.load(Ordering::SeqCst) {
+            return Err(grok::MODE_CHANGED.into());
+        }
+        grok::validate_set_model(&res, model_id)?;
+        if let Some(eff) = reasoning_effort {
+            if state.selected_effort(session_id).as_deref() != Some(eff) {
+                let catalog = self
+                    .grok_load_session(proc, state, session_id, cwd, servers, mode, grok::EFFORT_UNCONFIRMED)
+                    .await?;
+                if catalog.current_model_id != model_id || catalog.model_effort(model_id) != Some(eff) {
+                    return Err(grok::EFFORT_UNCONFIRMED.into());
+                }
+            }
+        }
+        {
+            let mut map = proc.session_state.lock().unwrap();
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.model = Some(model_id.to_string());
+            if let Some(eff) = reasoning_effort {
+                entry.effort = Some(eff.to_string());
+            }
+        }
+        if let Some(record) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+            record.model_id = Some(model_id.to_string());
+            record.extra.insert("nativeModelId".into(), Value::String(model_id.to_string()));
+            if let Some(eff) = reasoning_effort {
+                record.reasoning_effort = Some(eff.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates or loads a Grok Build session on a fresh process in `mode`, validates Grok's reply, and confirms the
+    /// requested model and reasoning effort. Nothing is saved to disk here, and nothing is sent.
+    async fn grok_open(
+        &self,
+        proc: &AcpProcess,
+        state: &GrokProcessState,
+        req: &SendMessageRequest,
+        mode: grok::Mode,
+        saved: Option<&GrokSettings>,
+    ) -> Result<String, String> {
+        let timeout = self.config.request_timeout_ms;
+        let raw_model = req.model_id.as_deref().map(raw_model_id);
+        let raw_effort = req
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        match saved {
+            None => {
+                let mut record = AcpThreadRecord::created(AcpFlavor::Grok, &self.shared.data_directory, req, String::new());
+                record.grok_mode = Some(mode);
+                record.grok_pending_mode = None;
+                // ADR-0214: a record Rust creates leaves settingsConfirmed false so Node rechecks model/settings on rollback.
+                record.grok_settings_confirmed = Some(false);
+                let servers = self.tool_servers(proc, &req.thread_id, false).await?;
+                let created = proc
+                    .call_noting(
+                        "session/new",
+                        json!({
+                            "cwd": req.cwd,
+                            "mcpServers": servers,
+                            "_meta": mode.policy_meta(),
+                        }),
+                        timeout,
+                        |id| *state.asking.lock().unwrap() = Some((id, None, mode)),
+                    )
+                    .await?;
+                if state.changed_mode.load(Ordering::SeqCst) {
+                    return Err(grok::MODE_CHANGED.into());
+                }
+                let (sid, catalog) = grok::validate_session_new(&created, mode)?;
+                if state.changed_mode.load(Ordering::SeqCst) {
+                    return Err(grok::MODE_CHANGED.into());
+                }
+                record.session_id = sid.clone();
+                record.extra.insert("nativeModelId".into(), Value::String(catalog.current_model_id.clone()));
+                self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
+                self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+                self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
+                {
+                    let mut map = proc.session_state.lock().unwrap();
+                    let entry = map.entry(sid.clone()).or_default();
+                    entry.model = Some(catalog.current_model_id.clone());
+                    entry.effort = catalog.model_effort(&catalog.current_model_id).map(ToString::to_string);
+                }
+                if raw_model.is_some() || raw_effort.is_some() {
+                    let target_model = raw_model.as_deref().unwrap_or(&catalog.current_model_id);
+                    self.grok_set_model(proc, state, &req.thread_id, &sid, &req.cwd, &servers, mode, target_model, raw_effort.as_deref()).await?;
+                }
+                Ok(sid)
+            }
+            Some(saved) => {
+                let servers = self.tool_servers(proc, &req.thread_id, saved.personal).await?;
+                let catalog = self
+                    .grok_load_session(proc, state, &saved.session_id, &req.cwd, &servers, mode, grok::SESSION_NOT_OPENED)
+                    .await?;
+                {
+                    let mut map = proc.session_state.lock().unwrap();
+                    let entry = map.entry(saved.session_id.clone()).or_default();
+                    entry.model = Some(catalog.current_model_id.clone());
+                    entry.effort = catalog.model_effort(&catalog.current_model_id).map(ToString::to_string);
+                }
+                let model_differs = raw_model.as_deref().is_some_and(|m| m != catalog.current_model_id);
+                let effort_differs = raw_effort
+                    .as_deref()
+                    .is_some_and(|e| catalog.model_effort(raw_model.as_deref().unwrap_or(&catalog.current_model_id)) != Some(e));
+                if model_differs || effort_differs {
+                    let target_model = raw_model.as_deref().unwrap_or(&catalog.current_model_id);
+                    self.grok_set_model(proc, state, &req.thread_id, &saved.session_id, &req.cwd, &servers, mode, target_model, raw_effort.as_deref())
+                        .await?;
+                } else if let Some(record) = self.shared.records.lock().unwrap().get_mut(&req.thread_id) {
+                    record.extra.insert("nativeModelId".into(), Value::String(catalog.current_model_id.clone()));
+                    if let Some(mid) = raw_model {
+                        record.model_id = Some(mid);
+                    }
+                    if let Some(eff) = raw_effort {
+                        record.reasoning_effort = Some(eff);
+                    }
+                }
+                Ok(saved.session_id.clone())
+            }
+        }
+    }
+
+    /// Stops a Grok Build send that went no further: its process stops, and the thread's record says what it did before the
+    /// send, here and on disk, which a session the send made has none of.
+    async fn grok_abandon(&self, thread_id: &str, proc: &Arc<AcpProcess>, saved: Option<&GrokSettings>) {
+        if let Some(saved) = saved {
+            if let Some(record) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+                saved.put_back(record);
+            }
+        }
+        self.abandon_start(thread_id, proc, saved.is_none()).await;
+    }
+
+    /// A Grok Build send, matching Node's `grok.ts` permission guarantees: rejects unsupported modes and unconfirmed
+    /// pending mode changes, runs in `min(shown, saved)` on a process confirmed in that exact mode, fails closed if Grok
+    /// does not confirm or changes its own mode, saves the confirmed record before sending, and dispatches the prompt.
+    async fn send_grok(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
+        let started = Instant::now();
+        let _sending = SendHold::hold(&self.shared, &req.thread_id).ok_or_else(|| grok::RECEIVING.to_string())?;
+        if self.shared.active_turns.lock().unwrap().contains_key(&req.thread_id) {
+            return Err(grok::STILL_WORKING.into());
+        }
+        if self.shared.has_request(&req.thread_id) {
+            return Err(grok::REQUEST_PENDING.into());
+        }
+        if !self.connected() {
+            return Err(grok::CONNECT_FIRST.into());
+        }
+        if !self.shared.store_readable() {
+            return Err(grok::STORE_UNREADABLE.into());
+        }
+        if req.provider_mode.is_some() {
+            return Err(grok::MODE_NOT_SUPPORTED.into());
+        }
+        let shown = match req.runtime_mode.as_deref() {
+            None => grok::Mode::Ask,
+            Some(mode) => grok::Mode::parse(mode).ok_or_else(|| grok::MODE_NOT_SUPPORTED.to_string())?,
+        };
+        let generation = self.generation.load(Ordering::SeqCst);
+        let saved = self.shared.records.lock().unwrap().get(&req.thread_id).map(GrokSettings::of);
+        if saved.as_ref().is_some_and(|saved| saved.pending_runtime_mode.is_some()) {
+            return Err(grok::PENDING_MODE_UNCONFIRMED.into());
+        }
+        // Never run wider than shown or saved: where workspace.json and grok-threads.json disagree after a failed save,
+        // the narrower of the two runs.
+        let mode = saved.as_ref().map_or(shown, |saved| shown.min(saved.effective_mode()));
+        let session = saved.as_ref().map(|saved| saved.session_id.as_str());
+        let proc = self.grok_process(&req.thread_id, Path::new(&req.cwd), mode, session, generation).await?;
+        let Some(state) = proc.grok.clone() else {
+            self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(grok::MODE_UNCONFIRMED.into());
+        };
+        let already_confirmed = state
+            .confirmed_session()
+            .filter(|(own, own_mode)| session == Some(own.as_str()) && *own_mode == mode)
+            .map(|(own, _)| own);
+        let session_id = match already_confirmed {
+            Some(sid) => {
+                // Reused process already confirmed in `(sid, mode)`; only check if model/effort differs from process state.
+                let raw_model = req.model_id.as_deref().map(raw_model_id);
+                let raw_effort = req
+                    .reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let prev = proc.session_state.lock().unwrap().get(&sid).cloned().unwrap_or_default();
+                let model_changed = raw_model.is_some() && raw_model != prev.model;
+                let effort_changed = raw_effort.is_some() && raw_effort != prev.effort;
+                if model_changed || effort_changed {
+                    let target_model = raw_model.as_deref().or(prev.model.as_deref());
+                    if let Some(target_model) = target_model {
+                        let servers = match self.tool_servers(&proc, &req.thread_id, saved.as_ref().is_some_and(|s| s.personal)).await {
+                            Ok(servers) => servers,
+                            Err(words) => {
+                                self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+                                return Err(words);
+                            }
+                        };
+                        if let Err(words) = self
+                            .grok_set_model(&proc, &state, &req.thread_id, &sid, &req.cwd, &servers, mode, target_model, raw_effort.as_deref())
+                            .await
+                        {
+                            self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+                            return Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED.into() } else { words });
+                        }
+                    }
+                }
+                sid
+            }
+            None => match self.grok_open(&proc, &state, &req, mode, saved.as_ref()).await {
+                Ok(sid) => sid,
+                Err(words) => {
+                    self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+                    return Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED.into() } else { words });
+                }
+            },
+        };
+        if state.changed_mode.load(Ordering::SeqCst) {
+            self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(grok::MODE_CHANGED.into());
+        }
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(grok::CONNECTION_CHANGED.into());
+        }
+        // Save the record before dispatching the prompt; a failed save sends nothing and abandons the start.
+        // ADR-0214: Rust-created records keep settingsConfirmed false so Node rechecks model and settings on rollback.
+        let saved_now = {
+            let mut records = self.shared.records.lock().unwrap();
+            let changed = records.get_mut(&req.thread_id).map(|entry| {
+                entry.grok_mode = Some(mode);
+                entry.grok_pending_mode = None;
+                saved.as_ref().is_none_or(|saved| !saved.same(entry))
+            });
+            match changed {
+                None => false,
+                Some(changed) => !changed || self.shared.write_held(&records, Some(&req.thread_id)).is_ok(),
+            }
+        };
+        if !saved_now {
+            self.grok_abandon(&req.thread_id, &proc, saved.as_ref()).await;
+            return Err(grok::THREAD_NOT_SAVED.into());
+        }
+        match self.dispatch_prompt(&proc, &req, &session_id, started) {
+            Ok(ack) => Ok(ack),
+            Err(words) => {
+                self.abandon_start(&req.thread_id, &proc, false).await;
+                Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED.into() } else { words })
+            }
+        }
+    }
+
+    /// Node's `configure-thread` for Grok Build (`grok.ts:1351-1430`): only the permission mode changes on an existing
+    /// thread, never while the thread is working or has background work running. Persists `pendingRuntimeMode` before
+    /// closing the resident session with `_x.ai/session/close` and reloading with the new `_meta` policy, committing the
+    /// mode only after `session/load` confirms it. Fails closed and stops the process on any close/load failure.
+    async fn configure_grok(
+        &self,
+        thread_id: String,
+        model_id: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), String> {
+        if provider_mode.is_some() {
+            return Err(grok::MODE_NOT_SUPPORTED.into());
+        }
+        if !self.shared.store_readable() {
+            return Err(grok::STORE_UNREADABLE.into());
+        }
+        let mode = match runtime_mode.as_deref() {
+            Some(mode) => Some(grok::Mode::parse(mode).ok_or_else(|| grok::MODE_NOT_SUPPORTED.to_string())?),
+            None => None,
+        };
+        let saved = {
+            let records = self.shared.records.lock().unwrap();
+            records
+                .get(&thread_id)
+                .filter(|_| !self.shared.provisional.lock().unwrap().contains(&thread_id))
+                .map(GrokSettings::of)
+        };
+        let Some(saved) = saved else {
+            // An unstarted thread will create its first session in the mode it shows; hold off while a first send runs.
+            let _quiet = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| grok::WORKING_MODE_UNCHANGED.to_string())?;
+            return Ok(());
+        };
+        if !self.connected() {
+            return Err(grok::CONNECT_FIRST.into());
+        }
+        let recorded_model = saved.model_id.as_deref().or(saved.saved_model.as_deref());
+        let changes_model = model_id
+            .as_deref()
+            .map(raw_model_id)
+            .is_some_and(|m| Some(m.as_str()) != recorded_model);
+        let changes_effort = reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .is_some_and(|e| Some(e) != saved.reasoning_effort.as_deref());
+        if changes_model || changes_effort {
+            return Err(grok::ONLY_PERMISSIONS.into());
+        }
+        let Some(mode) = mode else {
+            return Ok(());
+        };
+        let _changing = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| grok::WORKING_MODE_UNCHANGED.to_string())?;
+        if self.shared.turn_or_request(&thread_id) {
+            return Err(grok::WORKING_MODE_UNCHANGED.into());
+        }
+        let live = {
+            let procs = self.thread_procs.lock().await;
+            procs.get(&thread_id).cloned().filter(|proc| {
+                !proc.closed()
+                    && proc
+                        .grok
+                        .as_deref()
+                        .is_some_and(|state| !state.closed() && !state.changed_mode.load(Ordering::SeqCst))
+            })
+        };
+        if live.as_ref().is_some_and(|proc| proc.grok.as_deref().is_some_and(GrokProcessState::has_background_work)) {
+            return Err(grok::BACKGROUND_WORK.into());
+        }
+        let live_matches = live.as_ref().is_none_or(|proc| {
+            proc.grok
+                .as_deref()
+                .and_then(GrokProcessState::confirmed_session)
+                .is_some_and(|(own, own_mode)| own == saved.session_id && own_mode == mode)
+        });
+        if saved.pending_runtime_mode.is_none() && saved.effective_mode() == mode && live_matches {
+            return Ok(());
+        }
+
+        // Persist pendingRuntimeMode before touching the live session: until session/load confirms the new mode,
+        // sends are blocked and a rollback to Node reconciles it on reconnect.
+        {
+            let mut records = self.shared.records.lock().unwrap();
+            let Some(entry) = records.get_mut(&thread_id) else {
+                return Ok(());
+            };
+            let before = GrokSettings::of(entry);
+            entry.grok_pending_mode = Some(mode);
+            entry.grok_settings_confirmed = Some(false);
+            if self.shared.write_held(&records, None).is_err() {
+                if let Some(entry) = records.get_mut(&thread_id) {
+                    before.put_back(entry);
+                }
+                return Err(SETTINGS_NOT_SAVED.into());
+            }
+        }
+
+        let generation = self.generation.load(Ordering::SeqCst);
+        let load_cwd = if saved.cwd.is_empty() {
+            self.config.data_directory.to_string_lossy().into_owned()
+        } else {
+            saved.cwd.clone()
+        };
+        let timeout = self.config.request_timeout_ms;
+
+        // Close the resident session on the thread's live process first (since a resident Grok session can never be
+        // narrowed by session/load alone), or start a fresh process where none is running.
+        let proc = match live {
+            Some(proc) => {
+                let Some(state) = proc.grok.clone() else {
+                    self.abandon_start(&thread_id, &proc, false).await;
+                    return Err(grok::CLOSE_UNCONFIRMED.into());
+                };
+                let closed = proc
+                    .call("_x.ai/session/close", json!({ "sessionId": saved.session_id }), timeout)
+                    .await
+                    .and_then(|value| grok::validate_session_close(&value));
+                if let Err(words) = closed {
+                    self.abandon_start(&thread_id, &proc, false).await;
+                    return Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED.into() } else { words });
+                }
+                state.clear_confirmed();
+                proc
+            }
+            None => self.grok_spawn_process(&thread_id, Path::new(&load_cwd), generation).await?,
+        };
+        let Some(state) = proc.grok.clone() else {
+            self.abandon_start(&thread_id, &proc, false).await;
+            return Err(grok::MODE_UNCONFIRMED.into());
+        };
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            self.abandon_start(&thread_id, &proc, false).await;
+            return Err(grok::CONNECTION_CHANGED.into());
+        }
+        let servers = match self.tool_servers(&proc, &thread_id, saved.personal).await {
+            Ok(servers) => servers,
+            Err(words) => {
+                self.abandon_start(&thread_id, &proc, false).await;
+                return Err(words);
+            }
+        };
+        let catalog = match self
+            .grok_load_session(&proc, &state, &saved.session_id, &load_cwd, &servers, mode, grok::SESSION_NOT_OPENED)
+            .await
+        {
+            Ok(catalog) => catalog,
+            Err(words) => {
+                self.abandon_start(&thread_id, &proc, false).await;
+                return Err(if state.changed_mode.load(Ordering::SeqCst) { grok::MODE_CHANGED.into() } else { words });
+            }
+        };
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            self.abandon_start(&thread_id, &proc, false).await;
+            return Err(grok::CONNECTION_CHANGED.into());
+        }
+        {
+            let mut map = proc.session_state.lock().unwrap();
+            let entry = map.entry(saved.session_id.clone()).or_default();
+            entry.model = Some(catalog.current_model_id.clone());
+            entry.effort = catalog.model_effort(&catalog.current_model_id).map(ToString::to_string);
+        }
+        // Commit the confirmed mode and clear pendingRuntimeMode. Match Node's `confirmLoad` (`grok.ts:856`) and
+        // ADR-0214: never mark `settingsConfirmed` true unless the record was already confirmed and the reload's
+        // reported model and reasoning effort both match.
+        let committed = {
+            let mut records = self.shared.records.lock().unwrap();
+            let Some(entry) = records.get_mut(&thread_id) else {
+                return Ok(());
+            };
+            let before_commit = GrokSettings::of(entry);
+            let recorded_model = entry
+                .model_id
+                .as_deref()
+                .or_else(|| entry.extra.get("modelId").and_then(Value::as_str));
+            let model_matches = recorded_model.is_some_and(|m| m == catalog.current_model_id);
+            let effort_matches = entry
+                .reasoning_effort
+                .as_deref()
+                .is_none_or(|eff| catalog.model_effort(&catalog.current_model_id) == Some(eff));
+            let settings_ok = saved.settings_confirmed.unwrap_or(false) && model_matches && effort_matches;
+            entry.grok_mode = Some(mode);
+            entry.grok_pending_mode = None;
+            entry.grok_settings_confirmed = Some(settings_ok);
+            entry.extra.insert("nativeModelId".into(), Value::String(catalog.current_model_id));
+            if self.shared.write_held(&records, None).is_err() {
+                if let Some(entry) = records.get_mut(&thread_id) {
+                    before_commit.put_back(entry);
+                }
+                false
+            } else {
+                true
+            }
+        };
+        if !committed {
+            self.abandon_start(&thread_id, &proc, false).await;
+            return Err(SETTINGS_NOT_SAVED.into());
+        }
+        Ok(())
+    }
+}
+
 impl AcpAdapter {
     /// What every flavour but Devin connects by: its client started in Sotto's data folder, asked for its version and
     /// models, and stopped.
     async fn probe_catalog(&self) -> Result<(String, Vec<AgentModel>), String> {
         let flavor = self.config.flavor;
         {
-            // Cursor's catalog runs on a process of its own, started in no mode (Node's `readCatalog`).
+            // Cursor's and Grok's catalogs run on a process of their own (Node's `readCatalog` / `probe`).
             let probe = AcpProcess::spawn(
                 &self.config,
                 Arc::clone(&self.shared),
                 &self.config.data_directory,
+                None,
                 None,
                 None,
             )?;
@@ -2722,6 +3719,9 @@ impl ProviderAdapter for AcpAdapter {
             } else if flavor == AcpFlavor::Cursor {
                 // Cursor's own words never reach the provider's row (Node's `connect`).
                 self.probe_catalog().await.map_err(cursor::plain_connect).map_err(record_err)?
+            } else if flavor == AcpFlavor::Grok {
+                // Grok's own wire error text never reaches the provider's row (Node's `connect`).
+                self.probe_catalog().await.map_err(grok::plain_connect).map_err(record_err)?
             } else {
                 self.probe_catalog().await.map_err(record_err)?
             };
@@ -2772,7 +3772,7 @@ impl ProviderAdapter for AcpAdapter {
                 let launch = self.config.launch().ok_or(missing)?;
                 Some(self.devin_cli(&launch).version().await.map_err(|_| silent)?).map(|version| format!("{version} / ACP 1"))
             } else {
-                let probe = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), &self.config.data_directory, None, None).map_err(|_| missing)?;
+                let probe = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), &self.config.data_directory, None, None, None).map_err(|_| missing)?;
                 let init = probe.initialize(flavor, self.config.request_timeout_ms).await;
                 probe.shutdown().await;
                 let init = init.map_err(|_| silent)?;
@@ -2838,23 +3838,19 @@ impl ProviderAdapter for AcpAdapter {
         })
     }
 
-    /// Grok Build is given a mode as its session is made or loaded: the thread's, or Ask for approval where it has none or
-    /// one Grok has not, as a thread begun under another provider may (`grok_policy_meta`). A Devin session's next action
-    /// runs in the setting the thread shows: its process is started on that setting's profile and the mode is set and
-    /// echoed back before any prompt (`send_devin`). A Cursor session's next action runs in the mode the thread shows: a new
-    /// mode stops its process, and the next send starts one in it (`send_cursor`).
-    fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
+    /// A Grok Build session's next action runs in the mode the thread shows: new and resumed sessions apply and confirm
+    /// `_meta` policy flags, and a mode change closes the resident session before reloading (`send_grok`, `configure_grok`).
+    /// A Devin session's next action runs in the setting the thread shows: its process is started on that setting's profile
+    /// and the mode is set and echoed back before any prompt (`send_devin`). A Cursor session's next action runs in the mode
+    /// the thread shows: a new mode stops its process, and the next send starts one in it (`send_cursor`).
+    fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
         }
-        if matches!(self.config.flavor, AcpFlavor::Devin | AcpFlavor::Cursor) {
+        if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor) {
             return SessionMode::Follows;
         }
-        if self.config.flavor != AcpFlavor::Grok {
-            return SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE };
-        }
-        let runs_in = saved.filter(|mode| matches!(*mode, "auto" | "full-access")).unwrap_or("approval-required");
-        SessionMode::Keeps { runs_in: Some(runs_in.into()), instead: MODE_IN_A_NEW_THREAD }
+        SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE }
     }
 
     fn create_thread(
@@ -2875,6 +3871,9 @@ impl ProviderAdapter for AcpAdapter {
             }
             if self.config.flavor == AcpFlavor::Cursor {
                 return self.send_cursor(req).await.map_err(cursor::plain);
+            }
+            if self.config.flavor == AcpFlavor::Grok {
+                return self.send_grok(req).await.map_err(grok::plain);
             }
             let started = Instant::now();
             let flavor = self.config.flavor;
@@ -2901,16 +3900,10 @@ impl ProviderAdapter for AcpAdapter {
                     let servers = self.tool_servers(&proc, &req.thread_id, false).await?;
                     let saved_model = record.extra.get("modelId").and_then(Value::as_str);
                     let attach_after_create = hermes_attaches_after_create(cfg!(windows), flavor, !servers.is_empty(), saved_model);
-                    let mut params = json!({
+                    let params = json!({
                         "cwd": req.cwd,
                         "mcpServers": if attach_after_create { Vec::new() } else { servers.clone() },
                     });
-                    if flavor == AcpFlavor::Grok {
-                        params.as_object_mut().unwrap().insert(
-                            "_meta".into(),
-                            grok_policy_meta(req.runtime_mode.as_deref()),
-                        );
-                    }
                     let created = proc
                         .call("session/new", params, self.config.request_timeout_ms)
                         .await?;
@@ -2945,17 +3938,11 @@ impl ProviderAdapter for AcpAdapter {
                     };
                     let personal = rec.extra.get("kind").and_then(Value::as_str) == Some("personal");
                     let servers = self.tool_servers(&proc, &req.thread_id, personal).await?;
-                    let mut params = json!({
+                    let params = json!({
                         "sessionId": rec.session_id,
                         "cwd": req.cwd,
                         "mcpServers": servers,
                     });
-                    if flavor == AcpFlavor::Grok {
-                        params.as_object_mut().unwrap().insert(
-                            "_meta".into(),
-                            grok_policy_meta(req.runtime_mode.as_deref()),
-                        );
-                    }
                     if let Ok(loaded) = proc
                         .call(load_method, params, self.config.request_timeout_ms)
                         .await
@@ -3141,6 +4128,9 @@ impl ProviderAdapter for AcpAdapter {
             if self.config.flavor == AcpFlavor::Cursor {
                 return self.configure_cursor(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(cursor::plain);
             }
+            if self.config.flavor == AcpFlavor::Grok {
+                return self.configure_grok(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(grok::plain);
+            }
             if !self.shared.store_readable() {
                 return Err(self.config.flavor.store_unreadable().into());
             }
@@ -3281,14 +4271,6 @@ fn acp_capabilities() -> AgentCapabilities {
     }
 }
 
-fn grok_policy_meta(runtime_mode: Option<&str>) -> Value {
-    match runtime_mode.unwrap_or("approval-required") {
-        "full-access" => json!({ "yoloMode": true, "autoMode": false }),
-        "auto" => json!({ "yoloMode": false, "autoMode": true }),
-        _ => json!({ "yoloMode": false, "autoMode": false }),
-    }
-}
-
 fn acp_digest(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
@@ -3343,11 +4325,7 @@ fn extract_grok_models(init: &Value) -> Vec<AgentModel> {
                 ready: true,
                 default_reasoning_effort: default_effort,
                 reasoning_efforts: (!efforts.is_empty()).then_some(efforts),
-                runtime_modes: Some(vec![
-                    "approval-required".into(),
-                    "auto".into(),
-                    "full-access".into(),
-                ]),
+                runtime_modes: Some(grok::Mode::ALL.map(|mode| mode.id().to_string()).to_vec()),
                 provider_modes: None,
                 supports_images: Some(false),
             });
@@ -3806,9 +4784,16 @@ mod tests {
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("script.json"), json!({ "browserHttp": http }).to_string()).unwrap();
             let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+            let (events, _) = mpsc::unbounded_channel();
+            adapter.connect(events).await.unwrap();
             adapter.use_thread_tools(one_thread("t"));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
-            adapter.send_message(send("t", "m-2", dir.path())).await.unwrap();
+            let session = adapter.shared.records.lock().unwrap()["t"].session_id.clone();
+            eventually(|| fs::read_to_string(data.join("requests.jsonl")).unwrap_or_default().contains("\"session/prompt\""), "prompt 1").await;
+            fs::write(data.join("control.json"), json!({ "id": "done-1", "type": "complete", "sessionId": session, "text": "ok" }).to_string()).unwrap();
+            eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t"), "turn 1 did not finish").await;
+            // Reload the session by changing mode while idle so `session/load` runs with the thread's tool servers.
+            adapter.configure_thread("t".into(), None, Some("auto".into()), None, None).await.unwrap();
             adapter.send_message(send("other", "m-3", dir.path())).await.unwrap();
             let given = if http {
                 json!([{ "name": "sotto_watcher", "type": "http", "url": "http://127.0.0.1:4100/mcp", "headers": [{ "name": "Authorization", "value": "Bearer t" }] }])
@@ -3856,6 +4841,8 @@ mod tests {
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("script.json"), json!({ "browserHttp": http }).to_string()).unwrap();
             let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+            let (events, _) = mpsc::unbounded_channel();
+            adapter.connect(events).await.unwrap();
             adapter.use_thread_tools(one_thread("t"));
             adapter.send_message(send("t", "m-1", dir.path())).await.unwrap();
             let session = adapter.shared.records.lock().unwrap()["t"].session_id.clone();
@@ -4061,6 +5048,8 @@ mod tests {
         let store = data.join(AcpFlavor::Grok.threads_file());
         fs::create_dir_all(&store).unwrap();
         let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+        let (events, _) = mpsc::unbounded_channel();
+        adapter.connect(events).await.unwrap();
         let words = AcpFlavor::Grok.store_unreadable();
         let refused = adapter.send_message(send("t", "m-1", dir.path())).await;
         assert!(matches!(&refused, Err(said) if said == words), "the send was not refused");
@@ -4093,6 +5082,8 @@ mod tests {
             return;
         }
         let adapter = AcpAdapter::new(AcpAdapterConfig::fake(AcpFlavor::Grok, data.clone(), FAKE_GROK.into()));
+        // Mark connected without spawning the fake into the read-only data folder; send_message must refuse on store_unreadable first.
+        adapter.shared.status.lock().unwrap().connection = "connected".into();
         let refused = adapter.send_message(send("t", "m-1", dir.path())).await;
         fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(&refused, Err(said) if said == AcpFlavor::Grok.store_unreadable()), "the send was not refused");
@@ -4111,3 +5102,7 @@ mod devin_tests;
 #[cfg(test)]
 #[path = "acp_cursor_tests.rs"]
 mod cursor_tests;
+
+#[cfg(test)]
+#[path = "acp_grok_tests.rs"]
+mod grok_tests;
