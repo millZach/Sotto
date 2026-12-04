@@ -4261,36 +4261,48 @@ impl WatcherMaster {
             return watcher_refusal("HOST_DISCONNECTED", &err, true);
         }
         if let Some(cur) = current {
-            if !coordinator
+            match coordinator
                 .watcher_configure_permission(
                     local_desktop_client(),
                     cur.target.thread_id,
                     runtime_mode.to_string(),
                 )
                 .await
-                .unwrap_or(false)
             {
-                if self
-                    .records
-                    .update(|rec| {
-                        if rec.last_runtime_mode.as_deref() == Some(runtime_mode) {
-                            rec.last_runtime_mode = previous;
-                        }
-                        Ok(())
-                    })
-                    .is_err()
-                {
+                Ok(crate::coordinator::WatcherConfigureResult::Saved) => {}
+                Ok(crate::coordinator::WatcherConfigureResult::AppliedUnsaved) => {
+                    // The provider already changed the started thread's mode and the coordinator kept
+                    // it in memory, so keep `last_runtime_mode` aligned with the running thread
+                    // instead of rolling back to the old mode (`SBB-2986-L2`).
                     return watcher_refusal(
                         "HOST_DISCONNECTED",
-                        "Watcher’s permissions could not be changed, and Sotto could not restore its saved default on disk. Check Watcher’s permissions before reopening it.",
+                        "Watcher’s permissions changed on the running thread, but Sotto could not save its settings to disk. After the host restarts, it may come back with its earlier ones.",
                         true,
                     );
                 }
-                return watcher_refusal(
-                    "PROVIDER_UNAVAILABLE",
-                    "Watcher’s permissions could not be changed. Check its provider and try again.",
-                    true,
-                );
+                Ok(crate::coordinator::WatcherConfigureResult::Refused) | Err(_) => {
+                    if self
+                        .records
+                        .update(|rec| {
+                            if rec.last_runtime_mode.as_deref() == Some(runtime_mode) {
+                                rec.last_runtime_mode = previous;
+                            }
+                            Ok(())
+                        })
+                        .is_err()
+                    {
+                        return watcher_refusal(
+                            "HOST_DISCONNECTED",
+                            "Watcher’s permissions could not be changed, and Sotto could not restore its saved default on disk. Check Watcher’s permissions before reopening it.",
+                            true,
+                        );
+                    }
+                    return watcher_refusal(
+                        "PROVIDER_UNAVAILABLE",
+                        "Watcher’s permissions could not be changed. Check its provider and try again.",
+                        true,
+                    );
+                }
             }
         }
         let state = self.state(coordinator, router).await;

@@ -1117,8 +1117,19 @@ struct PendingCommand {
     /// Internal move origin (`commandFromMove`, #1178): evaluated at lane dispatch right before running.
     move_guard: Option<MoveGuard>,
     /// Typed outcome channel for Watcher's `configure-thread` permission change (avoids string-matching `notice`).
-    configure_saved: Option<oneshot::Sender<bool>>,
+    configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
     reply: oneshot::Sender<Result<Value, CoordinatorError>>,
+}
+
+/// Typed result of Watcher's `configure-thread` permission change (`SBB-2986-L2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatcherConfigureResult {
+    /// Provider accepted and host persisted the new settings.
+    Saved,
+    /// Provider accepted on a started thread (live thread runs the new mode), but host save failed.
+    AppliedUnsaved,
+    /// Provider refused, thread disappeared, or unstarted thread save failed and rolled back.
+    Refused,
 }
 
 /// Lightweight O(1) lookup result for Watcher's model permission check (`watcher.ts:3264-3266`).
@@ -1172,7 +1183,7 @@ enum AsyncCommandOutcome {
         runtime_mode: Option<String>,
         provider_mode: Option<String>,
         result: Result<(), String>,
-        configure_saved: Option<oneshot::Sender<bool>>,
+        configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
     },
     ManualSend {
         thread_id: String,
@@ -1674,7 +1685,7 @@ enum ActorMessage {
         client: ClientContext,
         thread_id: String,
         runtime_mode: String,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<WatcherConfigureResult>,
     },
     GetProjectsForOrigins {
         reply: oneshot::Sender<Vec<(String, String, Option<String>)>>,
@@ -2612,7 +2623,7 @@ impl CoordinatorHandle {
         client: ClientContext,
         thread_id: String,
         runtime_mode: String,
-    ) -> Result<bool, CoordinatorError> {
+    ) -> Result<WatcherConfigureResult, CoordinatorError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorMessage::WatcherConfigurePermission {
@@ -4499,7 +4510,7 @@ impl CoordinatorActor {
             "configure-thread" => {
                 if let Err(err) = configure_shape(&command) {
                     if let Some(tx) = configure_saved {
-                        let _ = tx.send(false);
+                        let _ = tx.send(WatcherConfigureResult::Refused);
                     }
                     return self.finish_sync_command(lane, &client, Err(err), reply);
                 }
@@ -4508,7 +4519,7 @@ impl CoordinatorActor {
                     Ok(()) => self.spawn_cmd_configure_thread(lane, client, &command, configure_saved, reply),
                     Err(words) => {
                         if let Some(tx) = configure_saved {
-                            let _ = tx.send(false);
+                            let _ = tx.send(WatcherConfigureResult::Refused);
                         }
                         self.refuse_sync_command(lane, &client, words, reply);
                     }
@@ -4815,19 +4826,19 @@ impl CoordinatorActor {
         lane: Option<String>,
         client: ClientContext,
         command: &Map<String, Value>,
-        configure_saved: Option<oneshot::Sender<bool>>,
+        configure_saved: Option<oneshot::Sender<WatcherConfigureResult>>,
         reply: oneshot::Sender<Result<Value, CoordinatorError>>,
     ) {
         let Some(tid) = command.get("threadId").and_then(Value::as_str).map(ToString::to_string) else {
             if let Some(tx) = configure_saved {
-                let _ = tx.send(false);
+                let _ = tx.send(WatcherConfigureResult::Refused);
             }
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("threadId is required.")), reply);
             return;
         };
         let Some(thread) = self.threads.iter().find(|t| t.id == tid).cloned() else {
             if let Some(tx) = configure_saved {
-                let _ = tx.send(false);
+                let _ = tx.send(WatcherConfigureResult::Refused);
             }
             self.finish_sync_command(lane, &client, Err(CoordinatorError::invalid("Unknown thread.")), reply);
             return;
@@ -5497,7 +5508,7 @@ impl CoordinatorActor {
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
                     if let Some(tx) = configure_saved {
-                        let _ = tx.send(false);
+                        let _ = tx.send(WatcherConfigureResult::Refused);
                     }
                     self.command_refused(words);
                     return Ok(self.build_shell(client.may_answer));
@@ -5512,7 +5523,7 @@ impl CoordinatorActor {
                 let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
                 let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
                     if let Some(tx) = configure_saved {
-                        let _ = tx.send(false);
+                        let _ = tx.send(WatcherConfigureResult::Refused);
                     }
                     self.command_refused(NO_THREAD.into());
                     return Ok(self.build_shell(client.may_answer));
@@ -5567,13 +5578,18 @@ impl CoordinatorActor {
                         let _ = self.save_workspace_file();
                     }
                     if let Some(tx) = configure_saved {
-                        let _ = tx.send(false);
+                        let outcome = if started {
+                            WatcherConfigureResult::AppliedUnsaved
+                        } else {
+                            WatcherConfigureResult::Refused
+                        };
+                        let _ = tx.send(outcome);
                     }
                     self.command_refused(SETTINGS_NOT_SAVED.into());
                     return Ok(self.build_shell(client.may_answer));
                 }
                 if let Some(tx) = configure_saved {
-                    let _ = tx.send(true);
+                    let _ = tx.send(WatcherConfigureResult::Saved);
                 }
                 self.notice = "Thread settings saved.".into();
             }

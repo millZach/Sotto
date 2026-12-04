@@ -713,9 +713,15 @@ async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) ->
     }
     let initial_pid = state.initial_pid;
     let Some(c) = state.child.as_mut() else {
+        #[cfg(unix)]
         let process_gone = match initial_pid {
             Some(pid) => confirm_tree_gone_after_launcher_exit(pid, deadline).await,
             None => false,
+        };
+        #[cfg(not(unix))]
+        let process_gone = {
+            let _ = (initial_pid, deadline);
+            true
         };
         if process_gone {
             state.confirmed_gone = true;
@@ -725,11 +731,19 @@ async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) ->
     let pid = c.id().or(initial_pid);
     if matches!(c.try_wait(), Ok(Some(_))) {
         state.child.take();
-        // Even if a wrapper launcher exited on its own, its process tree may still hold a running
-        // Claude child; signal and confirm closure before letting a retry launch.
+        // On Unix, even if a wrapper launcher exited on its own, its process group (`-pid`) may
+        // still hold a running Claude child; signal and confirm closure before letting a retry launch.
+        // On Windows, once the launcher is already reaped, do not run `taskkill` on its dead PID
+        // (which fails with exit 128 or can kill an unrelated reused PID; SBB-2986-L3).
+        #[cfg(unix)]
         let process_gone = match pid {
             Some(pid) => confirm_tree_gone_after_launcher_exit(pid, deadline).await,
             None => false,
+        };
+        #[cfg(not(unix))]
+        let process_gone = {
+            let _ = pid;
+            true
         };
         if process_gone {
             state.confirmed_gone = true;
@@ -746,7 +760,10 @@ async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) ->
         }
         return HaltOutcome { tree_confirmed: false, process_gone: waited };
     };
-    let tree_killed = kill_claude_process_tree(pid, deadline).await;
+    #[cfg(unix)]
+    let tree_killed = kill_claude_process_tree(pid);
+    #[cfg(not(unix))]
+    let tree_kill_status = kill_claude_process_tree(pid, deadline).await;
     let _ = c.start_kill();
     let remaining = deadline.saturating_duration_since(Instant::now());
     let waited = matches!(tokio::time::timeout(remaining, c.wait()).await, Ok(Ok(_)));
@@ -766,75 +783,83 @@ async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) ->
     }
     #[cfg(not(unix))]
     {
-        if tree_killed {
+        // Launcher is now reaped. Treat both `Killed` (0) and `NotFound` (128, exited just as
+        // `taskkill` ran) as gone without ever re-signaling a dead/reused PID (SBB-2986-L3).
+        let tree_confirmed = matches!(tree_kill_status, WindowsTreeKill::Killed);
+        let process_gone = matches!(tree_kill_status, WindowsTreeKill::Killed | WindowsTreeKill::NotFound);
+        if process_gone {
             state.confirmed_gone = true;
         }
-        HaltOutcome { tree_confirmed: tree_killed, process_gone: tree_killed }
-    }
-}
-
-async fn confirm_tree_gone_after_launcher_exit(pid: u32, deadline: Instant) -> bool {
-    #[cfg(unix)]
-    {
-        let _ = kill_claude_process_tree(pid, deadline).await;
-        confirm_unix_process_group_gone(pid, deadline).await
-    }
-    #[cfg(not(unix))]
-    {
-        kill_claude_process_tree(pid, deadline).await
+        HaltOutcome { tree_confirmed, process_gone }
     }
 }
 
 #[cfg(unix)]
-async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return false;
+async fn confirm_tree_gone_after_launcher_exit(pid: u32, deadline: Instant) -> bool {
+    let _ = kill_claude_process_tree(pid);
+    confirm_unix_process_group_gone(pid, deadline).await
+}
+
+#[cfg(unix)]
+fn kill_unix_process_group(pid: u32, sig: i32) -> Result<(), Option<i32>> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(None);
     }
-    let mut cmd = tokio::process::Command::new("kill");
-    cmd.args(["-KILL", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    matches!(tokio::time::timeout(remaining, cmd.status()).await, Ok(Ok(s)) if s.success())
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `kill` takes two integers and touches no memory of ours. The child was spawned
+    // with `process_group(0)`, so `-(pid as i32)` targets only that child's process group.
+    let rc = unsafe { kill(-(pid as i32), sig) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn kill_claude_process_tree(pid: u32) -> bool {
+    const SIGKILL: i32 = 9;
+    kill_unix_process_group(pid, SIGKILL).is_ok()
 }
 
 #[cfg(unix)]
 async fn confirm_unix_process_group_gone(pid: u32, deadline: Instant) -> bool {
-    let group = format!("-{pid}");
+    const EPERM: i32 = 1;
+    const ESRCH: i32 = 3;
+    const SIGKILL: i32 = 9;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return false;
-        }
-        let mut probe = tokio::process::Command::new("kill");
-        probe
-            .args(["-0", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        match tokio::time::timeout(remaining, probe.status()).await {
-            // `kill -0 -pid` ran cleanly and exited non-zero (ESRCH): the process group is gone.
-            Ok(Ok(status)) if !status.success() => return true,
-            // Failed to spawn `kill` or timed out: cannot confirm the group is gone.
-            Ok(Err(_)) | Err(_) => return false,
+        match kill_unix_process_group(pid, 0) {
+            // `kill(-pid, 0)` returned ESRCH: the process group is confirmed gone (SBB-2986-B1).
+            Err(Some(ESRCH)) => return true,
             // Group still alive: re-signal and poll until deadline.
-            Ok(Ok(_)) => {}
+            Ok(()) | Err(Some(EPERM)) => {}
+            // Any other unexpected error: cannot confirm the group is gone.
+            Err(_) => return false,
         }
         if Instant::now() >= deadline {
             return false;
         }
-        let _ = kill_claude_process_tree(pid, deadline).await;
+        let _ = kill_unix_process_group(pid, SIGKILL);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 #[cfg(windows)]
-async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> bool {
+enum WindowsTreeKill {
+    Killed,
+    NotFound,
+    Failed,
+}
+
+#[cfg(windows)]
+async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> WindowsTreeKill {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const TASKKILL_NOT_FOUND: i32 = 128;
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return false;
+        return WindowsTreeKill::Failed;
     }
     let mut cmd = tokio::process::Command::new("taskkill");
     cmd.args(["/T", "/F", "/PID", &pid.to_string()])
@@ -843,13 +868,15 @@ async fn kill_claude_process_tree(pid: u32, deadline: Instant) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else {
-        return false;
+        return WindowsTreeKill::Failed;
     };
     match tokio::time::timeout(remaining, child.wait()).await {
-        Ok(Ok(status)) => status.success(),
+        Ok(Ok(status)) if status.success() => WindowsTreeKill::Killed,
+        Ok(Ok(status)) if status.code() == Some(TASKKILL_NOT_FOUND) => WindowsTreeKill::NotFound,
+        Ok(Ok(_)) => WindowsTreeKill::Failed,
         _ => {
             let _ = child.start_kill();
-            false
+            WindowsTreeKill::Failed
         }
     }
 }
@@ -1535,7 +1562,20 @@ impl ClaudeAdapter {
         )?;
         proc.client_revision
             .store(current_rev, std::sync::atomic::Ordering::SeqCst);
-        proc.initialize(self.config.request_timeout_ms).await?;
+        // Halt the newly spawned CLI if initialize fails or times out; the reader task retains
+        // `Arc<Mutex<ClaudeChildState>>` and `stdin_tx`, so dropping `proc` alone would leak it
+        // and let a retry run two CLIs on one session (SBB-2986-L1).
+        if let Err(err) = proc.initialize(self.config.request_timeout_ms).await {
+            let stop_err = if !proc.is_alive() {
+                proc.stop_error().await
+            } else {
+                None
+            };
+            if !proc.shutdown().await {
+                map.insert(req.thread_id.clone(), Arc::clone(&proc));
+            }
+            return Err(stop_err.unwrap_or(err));
+        }
         if !proc.is_alive() {
             let err = proc
                 .stop_error()
@@ -2122,9 +2162,14 @@ impl ProviderAdapter for ClaudeAdapter {
                         existing.owlet_instructions.as_deref(),
                     )
                 {
-                    if let Some(old) = map.remove(&thread_id) {
-                        old.shutdown().await;
+                    let old = Arc::clone(existing);
+                    if !old.shutdown().await {
+                        return Err(old
+                            .stop_error()
+                            .await
+                            .unwrap_or_else(|| "Claude Code has not finished stopping yet. Wait for it to close before changing settings.".into()));
                     }
+                    map.remove(&thread_id);
                 }
             }
             if let Some(rec) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
@@ -3476,17 +3521,10 @@ mod tests {
             let settings_path = dir.path().join(format!("settings-{session_id}.json"));
             let settings: Value = serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
             let cli_pid = settings["pid"].as_u64().expect("fake CLI records its pid") as u32;
-            #[cfg(unix)]
-            {
-                let still_alive = std::process::Command::new("kill")
-                    .args(["-0", &cli_pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
-                assert!(!still_alive, "stopped Claude CLI pid {cli_pid} must be dead (wrapped={wrapped})");
-            }
+            assert!(
+                !crate::lock::process_alive(cli_pid),
+                "stopped Claude CLI pid {cli_pid} must be dead (wrapped={wrapped})"
+            );
             fs::write(dir.path().join("tool-release"), "").unwrap();
             assert!(!dir.path().join("tool-ran").exists(), "stopped CLI must not run tools (wrapped={wrapped})");
 
@@ -3699,6 +3737,66 @@ mod tests {
                 ],
                 "stricter mode should be noted once per CLI process"
             );
+            adapter.disconnect().await.unwrap();
+        }
+
+        // 6. A failed `initialize` halts the newly spawned CLI immediately (no leaked process),
+        // and a subsequent retry starts cleanly without running two CLIs on one session (SBB-2986-L1).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let adapter = fake_claude_adapter(dir.path(), false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            adapter.connect(tx).await.unwrap();
+            fs::write(
+                dir.path().join("initialize-script.json"),
+                json!({ "fail": true }).to_string(),
+            )
+            .unwrap();
+            let err = adapter
+                .send_message(claude_send_req("t-init-fail", "m-1", dir.path(), "auto", "Hi"))
+                .await
+                .unwrap_err();
+            assert!(!err.is_empty(), "failed initialize should error");
+            // Every spawned fake CLI writes `settings-<session>.json` with its pid before answering initialize.
+            let mut leaked_pids = Vec::new();
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("settings-") && n.ends_with(".json"))
+                {
+                    let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                    let pid = val["pid"].as_u64().expect("fake CLI records pid") as u32;
+                    if crate::lock::process_alive(pid) {
+                        leaked_pids.push(pid);
+                    }
+                }
+            }
+            assert!(
+                leaked_pids.is_empty(),
+                "failed initialize must halt spawned CLI instead of leaking pids {leaked_pids:?}"
+            );
+
+            fs::remove_file(dir.path().join("initialize-script.json")).unwrap();
+            fs::write(dir.path().join("script.json"), json!({ "reply": "Recovered." }).to_string()).unwrap();
+            adapter
+                .send_message(claude_send_req("t-init-fail", "m-2", dir.path(), "auto", "Retry"))
+                .await
+                .unwrap();
+            let retry_status = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if let ProviderEvent::TurnCompleted { turn_id, status, .. } = ev {
+                        if turn_id == "m-2" {
+                            return status;
+                        }
+                    }
+                }
+                panic!("channel closed");
+            })
+            .await
+            .expect("retry after initialize failure should complete");
+            assert_eq!(retry_status, "completed");
             adapter.disconnect().await.unwrap();
         }
     }
