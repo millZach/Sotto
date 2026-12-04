@@ -315,6 +315,24 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
     if is_cursor(provider_id, model) {
         return Some(crate::providers::cursor::Mode::of(runtime_mode.as_deref()).id().to_string());
     }
+    if is_antigravity(provider_id, model) {
+        let mode = crate::providers::antigravity::Mode::of(runtime_mode.as_deref());
+        let offers_auto = model
+            .and_then(|m| m.runtime_modes.as_ref())
+            .map(|modes| modes.iter().any(|m| m == "auto"))
+            .unwrap_or_else(|| {
+                models
+                    .iter()
+                    .filter(|m| m.provider_id == "antigravity")
+                    .any(|m| m.runtime_modes.as_ref().is_some_and(|modes| modes.iter().any(|mode| mode == "auto")))
+            });
+        let allowed = if mode == crate::providers::antigravity::Mode::Auto && !offers_auto {
+            crate::providers::antigravity::Mode::Ask
+        } else {
+            mode
+        };
+        return Some(allowed.id().to_string());
+    }
     let resolved_provider = model.map_or(provider_id, |m| m.provider_id.as_str());
     if resolved_provider == "claude" || resolved_provider == "muse" {
         return Some(runtime_mode.unwrap_or_else(|| "approval-required".into()));
@@ -328,6 +346,11 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
 /// Whether a thread is Cursor's, by the provider it was made on or its model's.
 fn is_cursor(provider_id: &str, model: Option<&AgentModel>) -> bool {
     provider_id == "cursor" || model.is_some_and(|model| model.provider_id == "cursor")
+}
+
+/// Whether a thread is Antigravity's, by the provider it was made on or its model's.
+fn is_antigravity(provider_id: &str, model: Option<&AgentModel>) -> bool {
+    provider_id == "antigravity" || model.is_some_and(|model| model.provider_id == "antigravity")
 }
 
 /// Where Node's Cursor adapter keeps the line it says once to a thread that came with Allow edits (`requestNotice`); the
@@ -5601,6 +5624,15 @@ impl CoordinatorActor {
                         crate::providers::grok::Mode::Ask
                     } else {
                         crate::providers::grok::Mode::of(thread.runtime_mode.as_deref())
+                    };
+                    thread.runtime_mode = Some(mode.id().into());
+                    thread.provider_mode = None;
+                }
+                if thread.provider_id == "antigravity" {
+                    let mode = if prev_provider_mode.is_some() && !explicit_runtime_mode {
+                        crate::providers::antigravity::Mode::Ask
+                    } else {
+                        crate::providers::antigravity::Mode::of(thread.runtime_mode.as_deref())
                     };
                     thread.runtime_mode = Some(mode.id().into());
                     thread.provider_mode = None;

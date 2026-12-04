@@ -449,7 +449,7 @@ fn antigravity_session_files_exist(app_data: &Path, session_id: &str) -> bool {
 
 /// Node's `removeScratchSession` (`src/main/agents/antigravity.ts`): removes a side session's `brain/<id>` folder and
 /// `conversations/<id>.db*` files under `<data_directory>/antigravity/gemini/antigravity-acp`.
-fn remove_antigravity_session_files(app_data: &Path, session_id: &str) {
+pub(crate) fn remove_antigravity_session_files(app_data: &Path, session_id: &str) {
     if !safe_antigravity_session_id(session_id) {
         return;
     }

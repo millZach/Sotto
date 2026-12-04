@@ -5,7 +5,28 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect } from 'vitest'
 
-interface Frame { readonly method?: string; readonly process?: number; readonly params?: { readonly args?: unknown; readonly _meta?: { readonly yoloMode?: boolean; readonly autoMode?: boolean } } }
+interface Frame {
+  readonly method?: string
+  readonly process?: number
+  readonly params?: {
+    readonly args?: unknown
+    readonly _meta?: { readonly yoloMode?: boolean; readonly autoMode?: boolean }
+    readonly configId?: unknown
+    readonly value?: unknown
+    readonly modeId?: unknown
+  }
+}
+
+/** Whether Antigravity took the second prompt while keeping its session out of Auto (`default` mode). */
+function antigravityPromptedAsking(frames: readonly Frame[]): boolean {
+  const prompts = frames.filter(frame => frame.method === 'session/prompt')
+  if (prompts.length < 2) return false
+  const lastMode = frames
+    .filter(frame => (frame.method === 'session/set_config_option' && frame.params?.configId === 'mode') || frame.method === 'session/set_mode')
+    .map(frame => frame.params?.value ?? frame.params?.modeId)
+    .at(-1)
+  return lastMode === undefined || lastMode === 'default'
+}
 
 /** Whether the turn after a change ran on a Cursor process started in Ask for approval, which takes no mode flag: Cursor
  *  takes its approval mode when its process starts, so a change stops the old one and the next send starts another. */
@@ -35,6 +56,7 @@ function grokPromptedAsking(frames: readonly Frame[]): boolean {
 
 /** What the fake was asked that shows its session took Ask for approval, for each provider whose Rust adapter applies a change. */
 const APPLIED: Readonly<Record<string, RegExp | ((frames: readonly Frame[]) => boolean)>> = {
+  antigravity: antigravityPromptedAsking,
   claude: /"method":"resume".*"--permission-mode","default"/u,
   codex: /"method":"thread\/resume".*"approvalPolicy":"untrusted".*"sandbox":"read-only"/u,
   cursor: cursorPromptedAsking,
@@ -88,7 +110,7 @@ export async function expectStartedNarrows(thread: PermissionThread): Promise<vo
 }
 
 /** The fakes that record every ACP frame they are sent, prompts included, in `requests.jsonl`. */
-const RECORDS_PROMPTS: ReadonlySet<string> = new Set(['cursor', 'devin', 'grok'])
+const RECORDS_PROMPTS: ReadonlySet<string> = new Set(['antigravity', 'cursor', 'devin', 'grok'])
 
 const recorded = async (dataDir: string): Promise<Frame[]> =>
   (await readFile(join(dataDir, 'requests.jsonl'), 'utf8').catch(() => '')).split('\n').filter(Boolean).map(line => JSON.parse(line) as Frame)
