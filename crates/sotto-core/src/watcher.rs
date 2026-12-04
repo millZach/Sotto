@@ -4250,13 +4250,6 @@ impl WatcherMaster {
                 Ok(crate::coordinator::WatcherThreadModelModes::MissingThread) | Err(_) => {}
             }
         }
-        let previous = self.records.view().last_runtime_mode.clone();
-        if let Err(err) = self.records.update(|rec| {
-            rec.last_runtime_mode = Some(runtime_mode.to_string());
-            Ok(())
-        }) {
-            return watcher_refusal("HOST_DISCONNECTED", &err, true);
-        }
         if let Some(cur) = current {
             if !coordinator
                 .watcher_configure_permission(
@@ -4267,18 +4260,18 @@ impl WatcherMaster {
                 .await
                 .unwrap_or(false)
             {
-                let _ = self.records.update(|rec| {
-                    if rec.last_runtime_mode.as_deref() == Some(runtime_mode) {
-                        rec.last_runtime_mode = previous;
-                    }
-                    Ok(())
-                });
                 return watcher_refusal(
                     "PROVIDER_UNAVAILABLE",
                     "Watcher’s permissions could not be changed. Check its provider and try again.",
                     true,
                 );
             }
+        }
+        if let Err(err) = self.records.update(|rec| {
+            rec.last_runtime_mode = Some(runtime_mode.to_string());
+            Ok(())
+        }) {
+            return watcher_refusal("HOST_DISCONNECTED", &err, true);
         }
         let state = self.state(coordinator, router).await;
         json!({ "status": "ok", "state": state })

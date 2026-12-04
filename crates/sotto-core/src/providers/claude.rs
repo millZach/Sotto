@@ -193,6 +193,7 @@ struct ClaudeSessionProcess {
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_control: PendingControlMap,
     pending_echo: PendingEchoMap,
+    initial_pid: Option<u32>,
     child: Arc<tokio::sync::Mutex<Option<Child>>>,
 }
 
@@ -205,7 +206,7 @@ impl ClaudeSessionProcess {
         if !self.is_alive() {
             let mut rx = self.stop_settled.clone();
             let _ = tokio::time::timeout(
-                CLAUDE_HALT_TIMEOUT + Duration::from_secs(1),
+                CLAUDE_HALT_TIMEOUT + Duration::from_secs(2),
                 rx.wait_for(|done| *done),
             )
             .await;
@@ -251,6 +252,7 @@ impl ClaudeSessionProcess {
             runtime_mode,
             resume,
             metadata_only,
+            council_judge,
             owlet_instructions,
             mcp.as_ref(),
         );
@@ -289,6 +291,7 @@ impl ClaudeSessionProcess {
         let mut child = cmd.spawn().map_err(|_| {
             "Could not start Claude Code. Check its installation and try again.".to_string()
         })?;
+        let initial_pid = child.id();
         let mut stdin = child
             .stdin
             .take()
@@ -336,6 +339,8 @@ impl ClaudeSessionProcess {
             // The launch's tool config goes once its process has ended.
             let _mcp = mcp;
             let mut stricter_noted = false;
+            let mut init_checked = false;
+            let mut deferred_echoes: Vec<String> = Vec::new();
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
@@ -376,7 +381,9 @@ impl ClaudeSessionProcess {
                     }
                     "user" => {
                         if let Some(uuid) = frame.get("uuid").and_then(Value::as_str) {
-                            if let Some(tx) = reader_echo.lock().unwrap().remove(uuid) {
+                            if reader_thread.is_some() && !init_checked {
+                                deferred_echoes.push(uuid.to_string());
+                            } else if let Some(tx) = reader_echo.lock().unwrap().remove(uuid) {
                                 let _ = tx.send(Ok(()));
                             }
                         }
@@ -385,7 +392,9 @@ impl ClaudeSessionProcess {
                         if let Some(cmd_uuid) = frame.get("command_uuid").and_then(Value::as_str) {
                             let state = frame.get("state").and_then(Value::as_str).unwrap_or("");
                             if state == "started" || state == "queued" {
-                                if let Some(tx) = reader_echo.lock().unwrap().remove(cmd_uuid) {
+                                if reader_thread.is_some() && !init_checked {
+                                    deferred_echoes.push(cmd_uuid.to_string());
+                                } else if let Some(tx) = reader_echo.lock().unwrap().remove(cmd_uuid) {
                                     let _ = tx.send(Ok(()));
                                 }
                             }
@@ -404,15 +413,21 @@ impl ClaudeSessionProcess {
                                         .is_some_and(Vec::is_empty);
                                     if !empty_tools {
                                         reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        let _ = halt_claude_child(&reader_child).await;
-                                        let message = "Claude Code started a Climb judge with tools enabled, so Sotto stopped it.".to_string();
-                                        *reader_stop_error.lock().unwrap() = Some(message.clone());
-                                        let _ = stop_settled_tx.send(true);
-                                        let waiters: Vec<_> = reader_echo.lock().unwrap().drain().collect();
-                                        for (_, tx) in waiters {
-                                            let _ = tx.send(Err(message.clone()));
-                                        }
-                                        reader_shared.settle_permission_mode_stop(tid, process_id, message);
+                                        let outcome = halt_claude_child(&reader_child, initial_pid).await;
+                                        let message = if outcome.tree_confirmed {
+                                            "Claude Code started a Climb judge with tools enabled, so Sotto stopped it.".to_string()
+                                        } else {
+                                            "Claude Code started a Climb judge with tools enabled. Sotto tried to stop it, but could not confirm it closed.".to_string()
+                                        };
+                                        finish_reader_stop(
+                                            tid,
+                                            process_id,
+                                            message,
+                                            &reader_stop_error,
+                                            &stop_settled_tx,
+                                            &reader_echo,
+                                            &reader_shared,
+                                        );
                                         break;
                                     }
                                 } else {
@@ -440,22 +455,30 @@ impl ClaudeSessionProcess {
                                                     let _ = tx.send(Ok(()));
                                                 }
                                             }
-                                            let confirmed = halt_claude_child(&reader_child).await;
+                                            let outcome = halt_claude_child(&reader_child, initial_pid).await;
                                             let message = looser_mode_stopped(
                                                 reader_runtime_mode.as_deref(),
                                                 reported,
-                                                confirmed,
+                                                outcome.tree_confirmed,
                                             );
-                                            *reader_stop_error.lock().unwrap() = Some(message.clone());
-                                            let _ = stop_settled_tx.send(true);
-                                            let remaining: Vec<_> = reader_echo.lock().unwrap().drain().collect();
-                                            for (_, tx) in remaining {
-                                                let _ = tx.send(Err(message.clone()));
-                                            }
-                                            reader_shared.settle_permission_mode_stop(tid, process_id, message);
+                                            finish_reader_stop(
+                                                tid,
+                                                process_id,
+                                                message,
+                                                &reader_stop_error,
+                                                &stop_settled_tx,
+                                                &reader_echo,
+                                                &reader_shared,
+                                            );
                                             break;
                                         }
                                         None => {}
+                                    }
+                                }
+                                init_checked = true;
+                                for uuid in deferred_echoes.drain(..) {
+                                    if let Some(tx) = reader_echo.lock().unwrap().remove(&uuid) {
+                                        let _ = tx.send(Ok(()));
                                     }
                                 }
                             }
@@ -500,6 +523,7 @@ impl ClaudeSessionProcess {
             stdin_tx,
             pending_control,
             pending_echo,
+            initial_pid,
             child,
         }))
     }
@@ -609,52 +633,105 @@ impl ClaudeSessionProcess {
         }
     }
 
-    async fn shutdown(&self) {
+    async fn shutdown(&self) -> bool {
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = halt_claude_child(&self.child).await;
+        halt_claude_child(&self.child, self.initial_pid).await.process_gone
     }
 }
 
 const CLAUDE_HALT_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct HaltOutcome {
+    /// True only when the launcher was still alive, the process tree was signaled, and exit was confirmed.
+    tree_confirmed: bool,
+    /// True when the child and (on Unix) its process group are confirmed gone so a retry may launch cleanly.
+    process_gone: bool,
+}
+
+fn finish_reader_stop(
+    tid: &str,
+    process_id: u64,
+    message: String,
+    stop_error: &Arc<Mutex<Option<String>>>,
+    stop_settled_tx: &tokio::sync::watch::Sender<bool>,
+    pending_echo: &PendingEchoMap,
+    shared: &Arc<ClaudeSharedState>,
+) {
+    *stop_error.lock().unwrap() = Some(message.clone());
+    let _ = stop_settled_tx.send(true);
+    let remaining: Vec<_> = pending_echo.lock().unwrap().drain().collect();
+    for (_, tx) in remaining {
+        let _ = tx.send(Err(message.clone()));
+    }
+    shared.settle_permission_mode_stop(tid, process_id, message);
+}
+
 /// Kills a Claude Code child and its process tree (so a wrapper script that does not `exec` Claude
-/// stops with its child), holding the child lock across the wait so a retry's `shutdown` waits for
-/// closure before starting a replacement CLI (ADR-0043). Returns `true` only when the tree kill and
-/// child exit were both confirmed; an already-exited launcher or failed tree kill returns `false`
-/// (matching Node's `ClaudeProtocol.halt`).
-async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<Option<Child>>>) -> bool {
+/// stops with its child), holding the child lock across one bounded deadline so a retry's `shutdown`
+/// waits for actual closure before starting a replacement CLI (ADR-0043).
+async fn halt_claude_child(
+    child: &Arc<tokio::sync::Mutex<Option<Child>>>,
+    initial_pid: Option<u32>,
+) -> HaltOutcome {
+    let deadline = Instant::now() + CLAUDE_HALT_TIMEOUT;
     let mut guard = child.lock().await;
     let Some(c) = guard.as_mut() else {
-        return false;
+        #[cfg(unix)]
+        let process_gone = match initial_pid {
+            Some(pid) => {
+                let _ = kill_claude_process_tree(pid);
+                confirm_unix_process_group_gone(pid, deadline).await
+            }
+            None => true,
+        };
+        #[cfg(not(unix))]
+        let process_gone = true;
+        return HaltOutcome { tree_confirmed: false, process_gone };
     };
+    let pid = c.id().or(initial_pid);
     if matches!(c.try_wait(), Ok(Some(_))) {
         guard.take();
-        return false;
+        // Even if a wrapper launcher exited on its own, its Unix process group may still hold a
+        // running Claude child; signal and confirm the group is gone before letting a retry launch.
+        #[cfg(unix)]
+        let process_gone = match pid {
+            Some(pid) => {
+                let _ = kill_claude_process_tree(pid);
+                confirm_unix_process_group_gone(pid, deadline).await
+            }
+            None => true,
+        };
+        #[cfg(not(unix))]
+        let process_gone = true;
+        return HaltOutcome { tree_confirmed: false, process_gone };
     }
-    let Some(pid) = c.id() else {
+    let Some(pid) = pid else {
         let _ = c.start_kill();
-        let waited = matches!(tokio::time::timeout(CLAUDE_HALT_TIMEOUT, c.wait()).await, Ok(Ok(_)));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let waited = matches!(tokio::time::timeout(remaining, c.wait()).await, Ok(Ok(_)));
         if waited {
             guard.take();
         }
-        return false;
+        return HaltOutcome { tree_confirmed: false, process_gone: waited };
     };
     let tree_killed = kill_claude_process_tree(pid);
     let _ = c.start_kill();
-    let waited = matches!(tokio::time::timeout(CLAUDE_HALT_TIMEOUT, c.wait()).await, Ok(Ok(_)));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let waited = matches!(tokio::time::timeout(remaining, c.wait()).await, Ok(Ok(_)));
     if waited {
         guard.take();
     }
-    if !tree_killed || !waited {
-        return false;
+    if !waited {
+        return HaltOutcome { tree_confirmed: false, process_gone: false };
     }
     #[cfg(unix)]
     {
-        confirm_unix_process_group_gone(pid).await
+        let group_gone = confirm_unix_process_group_gone(pid, deadline).await;
+        HaltOutcome { tree_confirmed: tree_killed && group_gone, process_gone: group_gone }
     }
     #[cfg(not(unix))]
     {
-        true
+        HaltOutcome { tree_confirmed: tree_killed, process_gone: tree_killed }
     }
 }
 
@@ -670,8 +747,7 @@ fn kill_claude_process_tree(pid: u32) -> bool {
 }
 
 #[cfg(unix)]
-async fn confirm_unix_process_group_gone(pid: u32) -> bool {
-    let deadline = Instant::now() + CLAUDE_HALT_TIMEOUT;
+async fn confirm_unix_process_group_gone(pid: u32, deadline: Instant) -> bool {
     let group = format!("-{pid}");
     loop {
         let still_alive = std::process::Command::new("kill")
@@ -1325,9 +1401,14 @@ impl ClaudeAdapter {
             {
                 return Ok((Arc::clone(existing), existing.session_id.clone()));
             }
-            if let Some(old) = map.remove(&req.thread_id) {
-                old.shutdown().await;
+            let old = Arc::clone(existing);
+            if !old.shutdown().await {
+                return Err(old
+                    .stop_error()
+                    .await
+                    .unwrap_or_else(|| "Claude Code has not finished stopping yet. Wait for it to close before sending again.".into()));
             }
+            map.remove(&req.thread_id);
         }
 
         let existing_record = self
@@ -1380,10 +1461,14 @@ impl ClaudeAdapter {
             .store(current_rev, std::sync::atomic::Ordering::SeqCst);
         proc.initialize(self.config.request_timeout_ms).await?;
         if !proc.is_alive() {
-            return Err(proc
+            let err = proc
                 .stop_error()
                 .await
-                .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into()));
+                .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into());
+            if !proc.shutdown().await {
+                map.insert(req.thread_id.clone(), Arc::clone(&proc));
+            }
+            return Err(err);
         }
 
         let record = crate::providers::with_node_fields(
@@ -2167,14 +2252,30 @@ fn build_claude_session_args(
     runtime_mode: Option<&str>,
     resume: bool,
     metadata_only: bool,
+    council_judge: bool,
     owlet_instructions: Option<&str>,
     mcp: Option<&ClaudeMcpConfig>,
 ) -> (Vec<String>, bool) {
     let mut args = config.prefix_args.clone();
-    // Sotto's tools straight after the caller's own arguments, as Node puts them; `--allowedTools` takes a list, so
-    // another option always follows it. A probe gets none.
-    if let Some(mcp) = mcp.filter(|_| !metadata_only) {
-        args.extend(mcp.args());
+    // Match Node `councilJudge.ts` (`COUNCIL_JUDGE_CLAUDE_ARGS`, ADR-0177): a Climb judge runs in
+    // safe mode with no tools, MCP servers, or project settings. A probe gets none either.
+    if !metadata_only {
+        if council_judge {
+            args.extend([
+                "--safe-mode".into(),
+                "--tools".into(),
+                String::new(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                r#"{"mcpServers":{}}"#.into(),
+                "--setting-sources".into(),
+                String::new(),
+            ]);
+        } else if let Some(mcp) = mcp {
+            // Sotto's tools straight after the caller's own arguments, as Node puts them; `--allowedTools` takes a list, so
+            // another option always follows it.
+            args.extend(mcp.args());
+        }
     }
     args.push("--print".into());
     if metadata_only {
@@ -2885,6 +2986,7 @@ mod tests {
             Some("approval-required"),
             false,
             false,
+            false,
             Some(instr),
             None,
         );
@@ -2901,6 +3003,7 @@ mod tests {
             "claude-sonnet",
             None,
             Some("approval-required"),
+            false,
             false,
             false,
             None,
@@ -2947,16 +3050,22 @@ mod tests {
 
         let mut cfg = ClaudeAdapterConfig::native(data.path().to_path_buf());
         cfg.prefix_args = vec!["fake-claude.mjs".into()];
-        let (args, _) = build_claude_session_args(&cfg, "s-1", "/work", "claude-sonnet", None, None, false, false, None, Some(&mcp));
+        let (args, _) = build_claude_session_args(&cfg, "s-1", "/work", "claude-sonnet", None, None, false, false, false, None, Some(&mcp));
         let path = mcp.path.to_string_lossy().into_owned();
         assert_eq!(
             args[..6],
             ["fake-claude.mjs", "--mcp-config", path.as_str(), "--allowedTools", "mcp__sotto_watcher__tell_watcher", "mcp__sotto_watcher__ready_to_merge"]
         );
         assert_eq!(args[6], "--print", "an option follows the tool list");
-        let (probe, _) = build_claude_session_args(&cfg, "metadata", "/work", "", None, None, false, true, None, Some(&mcp));
+        let (probe, _) = build_claude_session_args(&cfg, "metadata", "/work", "", None, None, false, true, false, None, Some(&mcp));
         assert!(!probe.iter().any(|arg| arg == "--mcp-config" || arg == "--allowedTools"), "a probe gets no tools: {probe:?}");
-        let (bare, _) = build_claude_session_args(&cfg, "s-2", "/work", "claude-sonnet", None, None, false, false, None, None);
+        let (judge, _) = build_claude_session_args(&cfg, "s-judge", "/work", "claude-sonnet", None, None, false, false, true, None, Some(&mcp));
+        assert_eq!(
+            judge[..9],
+            ["fake-claude.mjs", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#, "--setting-sources", ""]
+        );
+        assert_eq!(judge[9], "--print");
+        let (bare, _) = build_claude_session_args(&cfg, "s-2", "/work", "claude-sonnet", None, None, false, false, false, None, None);
         assert_eq!(bare[1], "--print");
 
         let kept = mcp.path.clone();
@@ -3215,6 +3324,7 @@ mod tests {
                 dir.path().join("initialize-script.json"),
                 json!({
                     "initAtTurn": true,
+                    "lifecycleBeforeInit": true,
                     "initReport": { "permissionMode": "bypassPermissions" },
                     "holdAfterInit": "tool-release"
                 })
@@ -3371,6 +3481,7 @@ mod tests {
                 dir.path().join("initialize-script.json"),
                 json!({
                     "initAtTurn": true,
+                    "lifecycleBeforeInit": true,
                     "initReport": { "permissionMode": "bypassPermissions" },
                     "holdAfterInit": "tool-release"
                 })
