@@ -517,6 +517,26 @@ impl ClaudeSessionProcess {
                                         let _ = tx.send(Ok(()));
                                     }
                                 }
+                            } else if council_judge && !init_checked && ftype != "system" {
+                                // ADR-0177: a Climb judge must confirm an empty tool list in `system/init`
+                                // before any assistant/result frame can be accepted.
+                                reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let outcome = halt_claude_child(&reader_child).await;
+                                let message = if outcome.tree_confirmed {
+                                    "Claude Code started a Climb judge without confirming its tool list, so Sotto stopped it.".to_string()
+                                } else {
+                                    "Claude Code started a Climb judge without confirming its tool list. Sotto tried to stop it, but could not confirm it closed.".to_string()
+                                };
+                                finish_reader_stop(
+                                    tid,
+                                    process_id,
+                                    message,
+                                    &reader_stop_error,
+                                    &stop_settled_tx,
+                                    &reader_echo,
+                                    &reader_shared,
+                                );
+                                break;
                             }
                             reader_shared.handle_stream_frame(tid, ftype, &frame);
                         }
@@ -713,15 +733,19 @@ async fn halt_claude_child(child: &Arc<tokio::sync::Mutex<ClaudeChildState>>) ->
     }
     let initial_pid = state.initial_pid;
     let Some(c) = state.child.as_mut() else {
+        // Reaching here means `confirmed_gone` is still false while the launcher handle was
+        // already taken. On Unix, probe `kill(-pid, 0)` before signaling so an already-gone group
+        // confirms without sending SIGKILL; on Windows, do not signal a dead/reused PID and do not
+        // falsely claim closure after an earlier failed `taskkill`.
         #[cfg(unix)]
         let process_gone = match initial_pid {
-            Some(pid) => confirm_tree_gone_after_launcher_exit(pid, deadline).await,
+            Some(pid) => confirm_unix_process_group_gone(pid, deadline).await,
             None => false,
         };
         #[cfg(not(unix))]
         let process_gone = {
             let _ = (initial_pid, deadline);
-            true
+            false
         };
         if process_gone {
             state.confirmed_gone = true;
@@ -1562,25 +1586,23 @@ impl ClaudeAdapter {
         )?;
         proc.client_revision
             .store(current_rev, std::sync::atomic::Ordering::SeqCst);
-        // Halt the newly spawned CLI if initialize fails or times out; the reader task retains
-        // `Arc<Mutex<ClaudeChildState>>` and `stdin_tx`, so dropping `proc` alone would leak it
-        // and let a retry run two CLIs on one session (SBB-2986-L1).
-        if let Err(err) = proc.initialize(self.config.request_timeout_ms).await {
-            let stop_err = if !proc.is_alive() {
-                proc.stop_error().await
-            } else {
-                None
-            };
-            if !proc.shutdown().await {
-                map.insert(req.thread_id.clone(), Arc::clone(&proc));
+        // Halt the newly spawned CLI if initialize fails/times out or an early `system/init`
+        // stopped the process; the reader task retains `Arc<Mutex<ClaudeChildState>>` and
+        // `stdin_tx`, so dropping `proc` alone would leak it and let a retry run two CLIs on one
+        // session (SBB-2986-L1).
+        let startup_err = match proc.initialize(self.config.request_timeout_ms).await {
+            Err(err) => {
+                let stop_err = if !proc.is_alive() { proc.stop_error().await } else { None };
+                Some(stop_err.unwrap_or(err))
             }
-            return Err(stop_err.unwrap_or(err));
-        }
-        if !proc.is_alive() {
-            let err = proc
-                .stop_error()
-                .await
-                .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into());
+            Ok(_) if !proc.is_alive() => Some(
+                proc.stop_error()
+                    .await
+                    .unwrap_or_else(|| "Claude Code stopped before starting this thread.".into()),
+            ),
+            Ok(_) => None,
+        };
+        if let Some(err) = startup_err {
             if !proc.shutdown().await {
                 map.insert(req.thread_id.clone(), Arc::clone(&proc));
             }

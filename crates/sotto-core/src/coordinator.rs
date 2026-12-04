@@ -1132,6 +1132,28 @@ pub enum WatcherConfigureResult {
     Refused,
 }
 
+struct SelectionSnapshot {
+    active_thread_id: Option<String>,
+    active_project_id: Option<String>,
+    selection_revision: u64,
+}
+
+impl SelectionSnapshot {
+    fn capture(state: &CoordinatorActor) -> Self {
+        Self {
+            active_thread_id: state.active_thread_id.clone(),
+            active_project_id: state.active_project_id.clone(),
+            selection_revision: state.selection_revision,
+        }
+    }
+
+    fn restore(&self, state: &mut CoordinatorActor) {
+        state.active_thread_id = self.active_thread_id.clone();
+        state.active_project_id = self.active_project_id.clone();
+        state.selection_revision = self.selection_revision;
+    }
+}
+
 /// Lightweight O(1) lookup result for Watcher's model permission check (`watcher.ts:3264-3266`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WatcherThreadModelModes {
@@ -5565,7 +5587,12 @@ impl CoordinatorActor {
                 // workspace.json on save failure (Node `workspace.ts:6503`). For a started thread, the
                 // provider already holds the confirmed settings, so keep memory aligned with the provider
                 // (never showing Ask while e.g. OpenCode runs Full) and report `SETTINGS_NOT_SAVED`.
-                if self.save_workspace_reporting().is_err() {
+                let ws_written = self.save_workspace_file().is_ok();
+                let save_ok = ws_written
+                    && self.save_threads_registry_file().is_ok()
+                    && self.save_agents_file().is_ok();
+                if !save_ok {
+                    let mut disk_dirty = false;
                     if !started {
                         if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                             thread.model_id = prev_model_id;
@@ -5575,17 +5602,24 @@ impl CoordinatorActor {
                             thread.provider_mode = prev_provider_mode;
                             thread.updated_at = prev_updated_at;
                         }
-                        let _ = self.save_workspace_file();
+                        if ws_written {
+                            disk_dirty = self.save_workspace_file().is_err();
+                        }
                     }
                     if let Some(tx) = configure_saved {
-                        let outcome = if started {
+                        let outcome = if started || disk_dirty {
                             WatcherConfigureResult::AppliedUnsaved
                         } else {
                             WatcherConfigureResult::Refused
                         };
                         let _ = tx.send(outcome);
                     }
-                    self.command_refused(SETTINGS_NOT_SAVED.into());
+                    let refusal = if disk_dirty {
+                        "Sotto could not save this thread\u{2019}s settings cleanly, and could not restore the earlier settings on disk. After the host restarts, the new settings may take effect. Check access to Sotto\u{2019}s data folder, then choose the settings you wanted again."
+                    } else {
+                        SETTINGS_NOT_SAVED
+                    };
+                    self.command_refused(refusal.into());
                     return Ok(self.build_shell(client.may_answer));
                 }
                 if let Some(tx) = configure_saved {
@@ -6289,9 +6323,7 @@ impl CoordinatorActor {
                             extra,
                         };
                         let had_binding = self.thread_bindings.contains_key(&new_thread_id);
-                        let prev_active_thread = self.active_thread_id.clone();
-                        let prev_active_project = self.active_project_id.clone();
-                        let prev_selection_revision = self.selection_revision;
+                        let prev_selection = SelectionSnapshot::capture(self);
                         self.thread_bindings
                             .entry(new_thread_id.clone())
                             .or_insert_with(|| ThreadBindingRecord {
@@ -6323,13 +6355,16 @@ impl CoordinatorActor {
                         if let Err(words) = self.persist_new_thread_records(
                             &new_thread_id,
                             had_binding,
-                            prev_active_thread,
-                            prev_active_project,
-                            prev_selection_revision,
+                            prev_selection,
                             Some(&title),
                         ) {
-                            self.command_refused(words);
-                            return Ok(self.build_shell(client.may_answer));
+                            // Keep fork/continue refusals private to the caller's reply shell
+                            // (ADR-0090, matching `control.ts:3925` `answersInPlace`).
+                            let mut shell = self.build_shell(client.may_answer);
+                            if let Some(obj) = shell.as_object_mut() {
+                                obj.insert("error".into(), Value::String(words));
+                            }
+                            return Ok(shell);
                         }
                         self.notice = format!("Opened {title}.");
                         let mut shell = self.build_shell(client.may_answer);
@@ -7039,10 +7074,12 @@ impl CoordinatorActor {
         let resolved_provider = resolved_model.map_or(provider_id.as_str(), |m| m.provider_id.as_str());
         if resolved_provider == "muse" {
             if let Some(ref rm) = runtime_mode {
+                // ADR-0079: wider Muse modes are offered only after the host probe succeeds;
+                // without a probed model entry, allow only Ask for approval.
                 let offered = resolved_model
                     .and_then(|m| m.runtime_modes.as_deref())
                     .map(|modes| modes.iter().any(|m| m == rm))
-                    .unwrap_or_else(|| matches!(rm.as_str(), "approval-required" | "auto" | "full-access"));
+                    .unwrap_or_else(|| rm == "approval-required");
                 if !offered {
                     return Err(CoordinatorError::invalid(
                         "That permission mode is not offered by the selected model.",
@@ -7172,9 +7209,7 @@ impl CoordinatorActor {
             },
         };
         let had_binding = self.thread_bindings.contains_key(&thread_id);
-        let prev_active = self.active_thread_id.clone();
-        let prev_active_project = self.active_project_id.clone();
-        let prev_selection_revision = self.selection_revision;
+        let prev_selection = SelectionSnapshot::capture(self);
         self.thread_bindings
             .entry(thread_id.clone())
             .or_insert_with(|| ThreadBindingRecord {
@@ -7199,9 +7234,7 @@ impl CoordinatorActor {
         self.persist_new_thread_records(
             &thread_id,
             had_binding,
-            prev_active,
-            prev_active_project,
-            prev_selection_revision,
+            prev_selection,
             None,
         )
         .map_err(CoordinatorError::unavailable)
@@ -7213,9 +7246,7 @@ impl CoordinatorActor {
         &mut self,
         thread_id: &str,
         had_binding: bool,
-        prev_active_thread: Option<String>,
-        prev_active_project: Option<String>,
-        prev_selection_revision: u64,
+        prev_selection: SelectionSnapshot,
         opened_title: Option<&str>,
     ) -> Result<(), String> {
         let rollback = |this: &mut Self, workspace_written: bool, threads_written: bool| -> String {
@@ -7225,9 +7256,7 @@ impl CoordinatorActor {
             if !had_binding {
                 this.thread_bindings.remove(thread_id);
             }
-            this.active_thread_id = prev_active_thread.clone();
-            this.active_project_id = prev_active_project.clone();
-            this.selection_revision = prev_selection_revision;
+            prev_selection.restore(this);
             let ws_ok = !workspace_written || this.save_workspace_file().is_ok();
             let reg_ok = !threads_written || this.save_threads_registry_file().is_ok();
             if ws_ok && reg_ok {
@@ -12974,14 +13003,6 @@ impl CoordinatorActor {
         let _ = self.save_workspace_file();
         let _ = self.save_threads_registry_file();
         let _ = self.save_agents_file();
-    }
-
-    /// `save_workspace`, failing if `workspace.json`, `threads.json`, or `agents.json` could not be written.
-    fn save_workspace_reporting(&self) -> Result<(), String> {
-        self.save_workspace_file()?;
-        self.save_threads_registry_file()?;
-        self.save_agents_file()?;
-        Ok(())
     }
 
     fn save_threads_registry_file(&self) -> Result<(), String> {
