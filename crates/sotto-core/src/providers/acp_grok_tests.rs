@@ -720,34 +720,32 @@ async fn a_disconnect_during_start_or_before_send_starts_nothing_and_clears_card
     assert!(take_card_cleared(&mut events2, "t"), "card was not cleared on disconnect");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mode_drift_before_or_right_after_session_load_reply_fails_closed_before_any_prompt() {
-    for knob in ["driftBeforeLoad", "driftAfterLoad"] {
-        let fixture = Fixture::new();
-        let (adapter, _events) = fixture.adapter().await;
-        ok(adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await, "initial send");
-        finish_turn(&fixture, &adapter, "t", "m-1", "Done").await;
-        ok(adapter.disconnect().await, "disconnect");
+    // Run `driftAfterLoad` across multiple iterations on a multi-thread runtime without any extra
+    // post-load RPCs so a `current_mode_update` arriving in the same stdout burst as the
+    // `session/load` reply is proved to fail closed deterministically (`SBB-2987-L2`).
+    for (knob, runs) in [("driftBeforeLoad", 2usize), ("driftAfterLoad", 10usize)] {
+        for run in 0..runs {
+            let fixture = Fixture::new();
+            let (adapter, _events) = fixture.adapter().await;
+            ok(adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await, "initial send");
+            finish_turn(&fixture, &adapter, "t", "m-1", "Done").await;
+            ok(adapter.disconnect().await, "disconnect");
 
-        let (resumed, _events) = fixture.adapter().await;
-        fixture.script(json!({ knob: "bypassPermissions" }));
-        let prompts_before = fixture.frames().iter().filter(|f| method("session/prompt")(f)).count();
-        // Request a model setting after `session/load` so the process must stay alive past the load burst
-        // before any prompt can be dispatched; `state.answered` in the reader catches `driftAfterLoad` in
-        // frame order even before the async caller finishes resuming.
-        let mut req = fixture.sending("t", "m-2", Some("approval-required"));
-        if knob == "driftAfterLoad" {
-            req.reasoning_effort = Some("low".into());
+            let (resumed, _events) = fixture.adapter().await;
+            fixture.script(json!({ knob: "bypassPermissions" }));
+            let prompts_before = fixture.frames().iter().filter(|f| method("session/prompt")(f)).count();
+            let result = resumed.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await;
+            assert_refused(result, grok::MODE_CHANGED, &format!("{knob} run {run}"));
+            assert_eq!(
+                fixture.frames().iter().filter(|f| method("session/prompt")(f)).count(),
+                prompts_before,
+                "{knob} run {run} let a prompt through after mode drift"
+            );
+            assert!(process_of(&resumed, "t").await.is_none(), "{knob} run {run} kept the drifted process");
+            let _ = resumed.disconnect().await;
         }
-        let result = resumed.send_message(req).await;
-        assert_refused(result, grok::MODE_CHANGED, knob);
-        assert_eq!(
-            fixture.frames().iter().filter(|f| method("session/prompt")(f)).count(),
-            prompts_before,
-            "{knob} let a prompt through after mode drift"
-        );
-        assert!(process_of(&resumed, "t").await.is_none(), "{knob} kept the drifted process");
-        let _ = resumed.disconnect().await;
     }
 }
 

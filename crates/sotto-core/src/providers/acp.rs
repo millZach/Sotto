@@ -783,8 +783,27 @@ impl AcpProcess {
         let process = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            type DeferredReply = (oneshot::Sender<Result<Value, String>>, Result<Value, String>);
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let mut deferred_replies: Vec<DeferredReply> = Vec::new();
+            loop {
+                // Deliver buffered RPC replies only once every already-buffered line from the current
+                // stdout burst has been processed, so a `current_mode_update` arriving right behind a
+                // `session/load` or `session/new` reply is always observed (and kills the process) before
+                // the caller resumes (`SBB-2987-L2`).
+                if !deferred_replies.is_empty() && !reader.buffer().contains(&b'\n') {
+                    for (tx, reply) in deferred_replies.drain(..) {
+                        let _ = tx.send(reply);
+                    }
+                }
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -804,7 +823,7 @@ impl AcpProcess {
                             if let Some(state) = reader_grok.as_deref() {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
                             }
-                            if let Some(err) = val.get("error") {
+                            let reply = if let Some(err) = val.get("error") {
                                 // Devin's, Cursor's and Grok's own error text is never shown (Node's `DevinRejected`,
                                 // `CursorRejected` and `GrokRejected`); the others' is, as before.
                                 let msg = if reader_devin.is_some() {
@@ -816,9 +835,14 @@ impl AcpProcess {
                                 } else {
                                     err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
                                 };
-                                let _ = tx.send(Err(msg));
+                                Err(msg)
                             } else {
-                                let _ = tx.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+                                Ok(val.get("result").cloned().unwrap_or(Value::Null))
+                            };
+                            if reader.buffer().contains(&b'\n') {
+                                deferred_replies.push((tx, reply));
+                            } else {
+                                let _ = tx.send(reply);
                             }
                         }
                     }
@@ -902,6 +926,20 @@ impl AcpProcess {
             }
             if let Some(state) = reader_grok.as_deref() {
                 state.stop(false);
+            }
+
+            let mode_drift_err = if reader_grok.as_deref().is_some_and(|s| s.changed_mode.load(Ordering::SeqCst)) {
+                Some(grok::MODE_CHANGED.to_string())
+            } else if reader_devin.as_deref().is_some_and(|s| s.changed_mode.load(Ordering::SeqCst)) {
+                Some(devin::MODE_CHANGED.to_string())
+            } else {
+                None
+            };
+            for (tx, reply) in deferred_replies.drain(..) {
+                let _ = tx.send(match &mode_drift_err {
+                    Some(err) => Err(err.clone()),
+                    None => reply,
+                });
             }
 
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
@@ -2602,8 +2640,18 @@ impl AcpAdapter {
                 prompt_rx
             }
             (_, Some(state)) => {
+                // `_grok_running` is already held above against `GrokProcessState::stop`; re-verify
+                // confirmed session state immediately before queuing `session/prompt` (`SBB-2987-L2`).
                 if state.changed_mode.load(Ordering::SeqCst) {
                     return Err(grok::MODE_CHANGED.into());
+                }
+                if state.closed()
+                    || !state
+                        .confirmed_session()
+                        .as_ref()
+                        .is_some_and(|(own, _)| own == session_id)
+                {
+                    return Err(grok::MODE_UNCONFIRMED.into());
                 }
                 let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
                 publish();
@@ -3427,22 +3475,31 @@ impl AcpAdapter {
         provider_mode: Option<String>,
         reasoning_effort: Option<String>,
     ) -> Result<(), String> {
-        if provider_mode.is_some() {
-            return Err(grok::MODE_NOT_SUPPORTED.into());
-        }
         if !self.shared.store_readable() {
             return Err(grok::STORE_UNREADABLE.into());
         }
-        let mode = match runtime_mode.as_deref() {
-            Some(mode) => Some(grok::Mode::parse(mode).ok_or_else(|| grok::MODE_NOT_SUPPORTED.to_string())?),
-            None => None,
-        };
         let saved = {
             let records = self.shared.records.lock().unwrap();
             records
                 .get(&thread_id)
                 .filter(|_| !self.shared.provisional.lock().unwrap().contains(&thread_id))
                 .map(GrokSettings::of)
+        };
+        let moving_away = saved.is_none()
+            && model_id
+                .as_deref()
+                .and_then(crate::workspace::parse_public_provider_entity_id)
+                .is_some_and(|(provider, _, _)| provider != "grok");
+        if !moving_away && provider_mode.is_some() {
+            return Err(grok::MODE_NOT_SUPPORTED.into());
+        }
+        let mode = if moving_away {
+            None
+        } else {
+            match runtime_mode.as_deref() {
+                Some(mode) => Some(grok::Mode::parse(mode).ok_or_else(|| grok::MODE_NOT_SUPPORTED.to_string())?),
+                None => None,
+            }
         };
         let Some(saved) = saved else {
             // An unstarted thread will create its first session in the mode it shows; hold off while a first send runs.

@@ -319,6 +319,13 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
     if resolved_provider == "claude" || resolved_provider == "muse" {
         return Some(runtime_mode.unwrap_or_else(|| "approval-required".into()));
     }
+    if resolved_provider == "grok" {
+        return Some(
+            runtime_mode
+                .filter(|m| crate::providers::grok::Mode::parse(m).is_some())
+                .unwrap_or_else(|| "approval-required".into()),
+        );
+    }
     provider_mode.and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode)
 }
 
@@ -2986,6 +2993,16 @@ impl CoordinatorActor {
         let mut recovered_git_action = false;
         let recovered_at = now_iso();
         for thread in &mut threads {
+            if thread.provider_id == "grok" {
+                if thread
+                    .runtime_mode
+                    .as_deref()
+                    .is_some_and(|m| crate::providers::grok::Mode::parse(m).is_none())
+                {
+                    thread.runtime_mode = Some("approval-required".into());
+                }
+                thread.provider_mode = None;
+            }
             if let Some(action) = thread.extra.get_mut("gitAction").and_then(Value::as_object_mut) {
                 if action.get("status").and_then(Value::as_str) == Some("running") {
                     action.insert("status".into(), Value::String("failed".into()));
@@ -5581,6 +5598,18 @@ impl CoordinatorActor {
                 // Cursor model before it started may carry another (Node drops it, and Cursor's adapter starts in Ask).
                 if thread.provider_id == "cursor" {
                     thread.runtime_mode = Some(crate::providers::cursor::Mode::of(thread.runtime_mode.as_deref()).id().to_string());
+                }
+                // Similarly, an unstarted thread moved onto a Grok model normalizes missing or non-Grok modes (such
+                // as Allow edits or a providerMode) to Ask for approval so sends are not hard-blocked (`SBB-2987-L1`).
+                if thread.provider_id == "grok" {
+                    if thread
+                        .runtime_mode
+                        .as_deref()
+                        .is_none_or(|m| crate::providers::grok::Mode::parse(m).is_none())
+                    {
+                        thread.runtime_mode = Some("approval-required".into());
+                    }
+                    thread.provider_mode = None;
                 }
                 thread.updated_at = now_iso();
                 // For an unstarted thread, no provider holds these settings yet, so roll back memory and
@@ -16401,6 +16430,122 @@ mod tests {
         let prompted = frames.iter().find(|frame| frame["method"] == "session/prompt").unwrap()["process"].clone();
         let started = frames.iter().find(|frame| frame["method"] == "fixture/process" && frame["process"] == prompted).unwrap();
         assert_eq!(started["params"]["args"], json!(["--force", "acp"]), "the send did not run in the mode the thread shows");
+        coord.shutdown().await;
+    }
+
+    /// An unstarted thread moved from another provider onto a Grok model normalizes unsupported
+    /// modes (such as Allow edits) to Ask for approval instead of refusing every send (`SBB-2987-L1`).
+    #[tokio::test]
+    async fn an_unstarted_thread_moved_to_grok_normalizes_unsupported_mode_and_sends_in_ask() {
+        use crate::providers::acp::{AcpAdapter, AcpAdapterConfig, AcpFlavor};
+        let dir = tempdir().unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeGrokThreadAgent.mjs");
+        let mut config = AcpAdapterConfig::fake(AcpFlavor::Grok, dir.path().to_path_buf(), fake.into());
+        config.request_timeout_ms = 30_000;
+        let grok = Arc::new(AcpAdapter::new(config));
+        let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        providers.insert("claude".into(), Arc::new(MockProviderAdapter::new("claude")));
+        providers.insert("grok".into(), grok as Arc<dyn ProviderAdapter>);
+        let coord = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            true,
+            providers,
+        )
+        .unwrap();
+        let client = ClientContext { client_id: "c1".into(), user: "Test Desktop".into(), may_answer: true };
+        let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        run(json!({ "type": "connect", "provider": "claude" })).await.unwrap();
+        run(json!({ "type": "connect", "provider": "grok" })).await.unwrap();
+        let shell = run(json!({
+            "type": "create-project",
+            "provider": "claude",
+            "title": "Repo",
+            "path": project.to_string_lossy(),
+            "useExisting": true
+        }))
+        .await
+        .unwrap();
+        assert_eq!(shell["error"], Value::Null, "create-project failed: {shell}");
+        let project_id = shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+        let thread_id = "00000000-0000-4000-8000-000000000039";
+        let made = run(json!({
+            "type": "create-thread",
+            "threadId": thread_id,
+            "projectId": project_id,
+            "title": "Moved to Grok",
+            "modelId": public_provider_entity_id("claude", "model", "fixture-model"),
+            "runtimeMode": "auto-accept-edits",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(made["error"], Value::Null, "create-thread failed: {made}");
+        let thread_of = |s: &Value| {
+            s["host"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == thread_id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(thread_of(&made)["runtimeMode"], "auto-accept-edits");
+
+        let moved = run(json!({
+            "type": "configure-thread",
+            "threadId": thread_id,
+            "modelId": public_provider_entity_id("grok", "model", "fixture-model")
+        }))
+        .await
+        .unwrap();
+        assert_eq!(moved["error"], Value::Null, "move onto Grok failed: {moved}");
+        assert_eq!(thread_of(&moved)["providerId"], "grok");
+        assert_eq!(thread_of(&moved)["runtimeMode"], "approval-required");
+
+        let sent = run(json!({
+            "type": "manual-send",
+            "threadId": thread_id,
+            "text": "Hello Grok"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(sent["error"], Value::Null, "send after move onto Grok failed: {sent}");
+        let frames = || -> Vec<Value> {
+            std::fs::read_to_string(dir.path().join("requests.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !frames().iter().any(|frame| frame["method"] == "session/prompt") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no prompt reached Grok after move from Claude");
+        let frames = frames();
+        let created = frames
+            .iter()
+            .find(|frame| frame["method"] == "session/new")
+            .expect("no session/new frame recorded");
+        assert_eq!(created["params"]["_meta"]["yoloMode"], json!(false));
+        assert_eq!(created["params"]["_meta"]["autoMode"], json!(false));
+        let native_sessions: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("native-sessions.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            native_sessions
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|session| session["permissionMode"] == "default"),
+            "moved Grok thread did not record default (Ask) permissionMode: {native_sessions}"
+        );
         coord.shutdown().await;
     }
 
