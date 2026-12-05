@@ -21,6 +21,7 @@ const SETTINGS_NOT_SAVED: &str = "Sotto could not save this thread\u{2019}s sett
 /// What a prompt for a process that has ended or was stopped says: it was never queued, and the next send starts another.
 pub(crate) const PROCESS_ENDED: &str = "The agent stopped before it took this message. Nothing was sent. Your draft is kept. Try again.";
 
+use super::antigravity;
 use super::cursor;
 use super::devin;
 use super::grok;
@@ -66,7 +67,7 @@ impl AcpFlavor {
             Self::Cursor => cursor::STORE_UNREADABLE,
             Self::Devin => devin::STORE_UNREADABLE,
             Self::Grok => grok::STORE_UNREADABLE,
-            Self::Antigravity => "Sotto could not read its saved Antigravity threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
+            Self::Antigravity => antigravity::STORE_UNREADABLE,
             Self::Hermes => "Sotto could not read its saved Hermes threads, so nothing was changed or sent. Your draft is kept. Check access to Sotto\u{2019}s data folder, then try again.",
         }
     }
@@ -230,6 +231,21 @@ struct AcpSessionState {
     model: Option<String>,
     effort: Option<String>,
     effort_option: Option<String>,
+    /// The session mode the provider last reported for this session (e.g. Antigravity's `default` or `auto`).
+    mode: Option<String>,
+    /// Whether this session configures its mode via a `mode` configOption (`session/set_config_option`) rather than
+    /// `session/set_mode`.
+    mode_is_option: bool,
+    /// Whether this session advertised `auto` as an available session mode.
+    offers_auto: bool,
+}
+
+/// What an in-flight Antigravity config/session RPC updates in `AcpProcess::session_state` as soon as the reader
+/// reads its response, before waking the caller and before any subsequent `session/update` notification on the wire.
+enum AntigravityPendingConfig {
+    NewSession,
+    SessionConfig(String),
+    SetMode { session_id: String, mode: String },
 }
 
 /// What a Devin process was started under and has confirmed, as Node's `Connection` keeps it (ADR-0022).
@@ -643,9 +659,11 @@ struct AcpProcess {
     next_id: AtomicI64,
     /// Shared with the reader, which stops a Devin or Grok process that changed its own mode.
     child: Arc<Mutex<Option<Child>>>,
-    /// The model, reasoning effort, and `thought_level` config option ID last seen or applied for each native session
-    /// on this process instance, so a model switch saved while idle is still applied when a fresh process loads it.
-    session_state: Mutex<HashMap<String, AcpSessionState>>,
+    /// The model, reasoning effort, `thought_level` config option ID, and session mode last seen or applied for each
+    /// native session on this process instance, updated in wire order by the reader for Antigravity.
+    session_state: Arc<Mutex<HashMap<String, AcpSessionState>>>,
+    /// In-flight Antigravity session/mode/config RPCs whose responses the reader applies to `session_state` in wire order.
+    antigravity_config_waiters: Arc<Mutex<HashMap<i64, AntigravityPendingConfig>>>,
     /// Whether this client said at `initialize` that it takes HTTP MCP servers (`acp_takes_http_servers`).
     http_tool_servers: Arc<AtomicBool>,
     /// A Devin process's profile, mode and what it has confirmed; none for the other flavours.
@@ -783,6 +801,10 @@ impl AcpProcess {
         let reader_closed = Arc::clone(&closed);
         let replaying = Arc::new(AtomicBool::new(false));
         let reader_replaying = Arc::clone(&replaying);
+        let session_state: Arc<Mutex<HashMap<String, AcpSessionState>>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_session_state = Arc::clone(&session_state);
+        let antigravity_config_waiters: Arc<Mutex<HashMap<i64, AntigravityPendingConfig>>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_agy_waiters = Arc::clone(&antigravity_config_waiters);
         // Which process said what, for what only that process may say again: the subagents it reported.
         let process = NEXT_PROCESS.fetch_add(1, Ordering::Relaxed);
 
@@ -820,6 +842,9 @@ impl AcpProcess {
 
                 if !has_method && has_id {
                     if let Some(id_num) = val.get("id").and_then(Value::as_i64) {
+                        let agy_waiter = (reader_shared.flavor == AcpFlavor::Antigravity)
+                            .then(|| reader_agy_waiters.lock().unwrap().remove(&id_num))
+                            .flatten();
                         if let Some(tx) = reader_pending.lock().unwrap().remove(&id_num) {
                             if let Some(state) = reader_devin.as_deref() {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
@@ -828,20 +853,26 @@ impl AcpProcess {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
                             }
                             let reply = if let Some(err) = val.get("error") {
-                                // Devin's, Cursor's and Grok's own error text is never shown (Node's `DevinRejected`,
-                                // `CursorRejected` and `GrokRejected`); the others' is, as before.
+                                // Devin's, Cursor's, Grok's and Antigravity's own error text is never shown (Node's
+                                // `DevinRejected`, `CursorRejected`, `GrokRejected` and `AntigravityRejected`); the others' is, as before.
                                 let msg = if reader_devin.is_some() {
                                     devin::REJECTED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Cursor {
                                     cursor::REFUSED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Grok {
                                     grok::REJECTED.to_string()
+                                } else if reader_shared.flavor == AcpFlavor::Antigravity {
+                                    antigravity::REFUSED.to_string()
                                 } else {
                                     err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
                                 };
                                 Err(msg)
                             } else {
-                                Ok(val.get("result").cloned().unwrap_or(Value::Null))
+                                let result = val.get("result").cloned().unwrap_or(Value::Null);
+                                if let Some(waiter) = agy_waiter {
+                                    apply_antigravity_response_config(&reader_session_state, waiter, &result);
+                                }
+                                Ok(result)
                             };
                             if reader_grok.is_some() && !reader.buffer().is_empty() {
                                 deferred_replies.push((tx, reply));
@@ -930,6 +961,40 @@ impl AcpProcess {
                             }
                         }
                     }
+                    // Keep Antigravity's live session mode and config in wire order as `agy` announces changes
+                    // (Node's `liveUpdate` for `current_mode_update` and `config_option_update`). If a running
+                    // turn drifts away from the session mode Sotto expects (`effective.session_mode(offers_auto)`),
+                    // stop the process immediately so `agy` cannot act unasked under another mode (ADR-0004, N1).
+                    if reader_shared.flavor == AcpFlavor::Antigravity && method == "session/update" {
+                        if let Some((sid, observed_mode, offers_auto)) =
+                            observe_antigravity_update(&reader_session_state, &params)
+                        {
+                            if let Some(sotto_tid) = reader_shared.own_thread(process, &sid) {
+                                let running = reader_shared.active_turns.lock().unwrap().contains_key(&sotto_tid);
+                                if running {
+                                    let effective = reader_shared.effective_antigravity_mode(&sotto_tid);
+                                    let expected = effective.session_mode(offers_auto);
+                                    if observed_mode != expected {
+                                        let cancel = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/cancel",
+                                            "params": { "sessionId": sid },
+                                        });
+                                        if let Ok(encoded) = serde_json::to_string(&cancel) {
+                                            let _ = reader_stdin.send(encoded);
+                                        }
+                                        if let Some(child_arc) = reader_child.upgrade() {
+                                            if let Some(child) = child_arc.lock().unwrap().as_mut() {
+                                                let _ = child.start_kill();
+                                            }
+                                        }
+                                        reader_shared.lose_process_thread(&sotto_tid, process);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // A loading session's history was shown when it was new; the skills it lists are still read.
                     if reader_replaying.load(Ordering::SeqCst)
                         && matches!(method, "session/update" | "_x.ai/session/update")
@@ -968,6 +1033,7 @@ impl AcpProcess {
                 });
             }
 
+            reader_agy_waiters.lock().unwrap().clear();
             let drained: Vec<_> = reader_pending.lock().unwrap().drain().collect();
             for (_, tx) in drained {
                 let _ = tx.send(Err("ACP process exited before answering.".into()));
@@ -979,7 +1045,8 @@ impl AcpProcess {
             pending_outbound,
             next_id: AtomicI64::new(1),
             child,
-            session_state: Mutex::new(HashMap::new()),
+            session_state,
+            antigravity_config_waiters,
             http_tool_servers,
             devin,
             cursor_mode,
@@ -1002,38 +1069,23 @@ impl AcpProcess {
     }
 
     fn record_session_config(&self, session_id: &str, value: &Value) {
-        let Some(options) = value.get("configOptions").and_then(Value::as_array) else {
-            return;
-        };
-        let mut map = self.session_state.lock().unwrap();
-        let state = map.entry(session_id.to_string()).or_default();
-        let model_opt = options
-            .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("model"));
-        let model_changed = model_opt
-            .and_then(|entry| entry.get("currentValue"))
-            .and_then(Value::as_str)
-            .is_some_and(|model| {
-                let changed = state.model.as_deref() != Some(model);
-                state.model = Some(model.to_string());
-                changed
-            });
-        if let Some((id, _, current)) = super::acp_side::parse_thought_level_option(options) {
-            state.effort_option = Some(id);
-            state.effort = current;
-        } else if let Some(prev_id) = state.effort_option.as_deref() {
-            if let Some(current) = options
-                .iter()
-                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(prev_id))
-                .and_then(|entry| entry.get("currentValue"))
-                .and_then(Value::as_str)
-            {
-                state.effort = Some(current.to_string());
-            } else if model_changed || model_opt.is_some() {
-                state.effort_option = None;
-                state.effort = None;
+        record_session_config_in(&self.session_state, session_id, value);
+    }
+
+    async fn call_antigravity_config(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: u64,
+        waiter: AntigravityPendingConfig,
+    ) -> Result<Value, String> {
+        let mut waiter = Some(waiter);
+        self.call_noting(method, params, timeout_ms, |id| {
+            if let Some(waiter) = waiter.take() {
+                self.antigravity_config_waiters.lock().unwrap().insert(id, waiter);
             }
-        }
+        })
+        .await
     }
 
     async fn call(&self, method: &str, params: Value, timeout_ms: u64) -> Result<Value, String> {
@@ -1055,13 +1107,18 @@ impl AcpProcess {
         sending(id);
         if self.stdin_tx.send(encoded).is_err() {
             self.pending_outbound.lock().unwrap().remove(&id);
+            self.antigravity_config_waiters.lock().unwrap().remove(&id);
             return Err("ACP process is not running.".into());
         }
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ACP process closed before answering.".into()),
+            Ok(Err(_)) => {
+                self.antigravity_config_waiters.lock().unwrap().remove(&id);
+                Err("ACP process closed before answering.".into())
+            }
             Err(_) => {
                 self.pending_outbound.lock().unwrap().remove(&id);
+                self.antigravity_config_waiters.lock().unwrap().remove(&id);
                 Err(format!("timeout:{method}"))
             }
         }
@@ -1097,6 +1154,10 @@ impl AcpProcess {
     }
 
     async fn initialize(&self, flavor: AcpFlavor, timeout_ms: u64) -> Result<Value, String> {
+        self.initialize_with_forms(flavor, timeout_ms, true).await
+    }
+
+    async fn initialize_with_forms(&self, flavor: AcpFlavor, timeout_ms: u64, forms: bool) -> Result<Value, String> {
         let mut caps = json!({
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
@@ -1107,7 +1168,7 @@ impl AcpProcess {
             caps.as_object_mut()
                 .unwrap()
                 .insert("_meta".into(), json!({ "parameterizedModelPicker": true, "subagents": true }));
-        } else if flavor == AcpFlavor::Antigravity {
+        } else if flavor == AcpFlavor::Antigravity && forms {
             caps.as_object_mut()
                 .unwrap()
                 .insert("elicitation".into(), json!({ "form": {} }));
@@ -1142,11 +1203,13 @@ impl AcpProcess {
                 return Err(grok::INVALID_RESPONSE.into());
             }
         } else if flavor == AcpFlavor::Antigravity {
+            if res.get("protocolVersion").and_then(Value::as_i64) != Some(1) {
+                return Err(antigravity::CONNECT_FAILED.into());
+            }
             // Headless hosts always sign in to Antigravity via the Google account (ADR-0212); ambient GEMINI_API_KEY
             // is stripped by `antigravity_environment`.
-            let _ = self
-                .call("authenticate", json!({ "methodId": "oauth-personal" }), timeout_ms)
-                .await;
+            self.call("authenticate", json!({ "methodId": "oauth-personal" }), timeout_ms)
+                .await?;
         }
         Ok(res)
     }
@@ -1217,6 +1280,146 @@ async fn kill_grok_child_tree(child: &mut Child) {
     let _ = child.kill().await;
 }
 
+/// Records `configOptions` and `modes` from a session response or `config_option_update` into `session_state`.
+fn record_session_config_in(
+    session_state: &Mutex<HashMap<String, AcpSessionState>>,
+    session_id: &str,
+    value: &Value,
+) {
+    let options = value.get("configOptions").and_then(Value::as_array);
+    let modes = value.get("modes").and_then(Value::as_object);
+    if options.is_none() && modes.is_none() {
+        return;
+    }
+    let mut map = session_state.lock().unwrap();
+    let state = map.entry(session_id.to_string()).or_default();
+    let mut mode_from_option = false;
+    if let Some(options) = options {
+        let model_opt = options
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("model"));
+        let model_changed = model_opt
+            .and_then(|entry| entry.get("currentValue"))
+            .and_then(Value::as_str)
+            .is_some_and(|model| {
+                let changed = state.model.as_deref() != Some(model);
+                state.model = Some(model.to_string());
+                changed
+            });
+        if let Some((id, _, current)) = super::acp_side::parse_thought_level_option(options) {
+            state.effort_option = Some(id);
+            state.effort = current;
+        } else if let Some(prev_id) = state.effort_option.as_deref() {
+            if let Some(current) = options
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(prev_id))
+                .and_then(|entry| entry.get("currentValue"))
+                .and_then(Value::as_str)
+            {
+                state.effort = Some(current.to_string());
+            } else if model_changed || model_opt.is_some() {
+                state.effort_option = None;
+                state.effort = None;
+            }
+        }
+        if let Some(mode_opt) = options
+            .iter()
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("mode"))
+        {
+            state.mode_is_option = true;
+            if let Some(current) = mode_opt
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|mode| !mode.is_empty())
+            {
+                state.mode = Some(current.to_string());
+                mode_from_option = true;
+            }
+        } else if modes.is_some() {
+            state.mode_is_option = false;
+        }
+    }
+    if antigravity::offers_auto(value) {
+        state.offers_auto = true;
+    }
+    if !mode_from_option {
+        if let Some(current) = modes
+            .and_then(|modes| modes.get("currentModeId"))
+            .and_then(Value::as_str)
+            .filter(|mode| !mode.is_empty())
+        {
+            state.mode = Some(current.to_string());
+        }
+    }
+}
+
+/// Applies the config/mode carried by an Antigravity RPC response inside the reader loop so responses and
+/// subsequent `session/update` notifications are always reflected in `session_state` in wire order.
+fn apply_antigravity_response_config(
+    session_state: &Mutex<HashMap<String, AcpSessionState>>,
+    waiter: AntigravityPendingConfig,
+    result: &Value,
+) {
+    match waiter {
+        AntigravityPendingConfig::NewSession => {
+            if let Some(sid) = result.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                record_session_config_in(session_state, sid, result);
+            }
+        }
+        AntigravityPendingConfig::SessionConfig(session_id) => {
+            record_session_config_in(session_state, &session_id, result);
+        }
+        AntigravityPendingConfig::SetMode { session_id, mode } => {
+            if result.get("configOptions").is_some() || result.get("modes").is_some() {
+                record_session_config_in(session_state, &session_id, result);
+            } else {
+                session_state.lock().unwrap().entry(session_id).or_default().mode = Some(mode);
+            }
+        }
+    }
+}
+
+/// Applies Antigravity's `current_mode_update` and `config_option_update` notifications in wire order,
+/// returning `(session_id, mode, offers_auto)` whenever the notification carries a session mode.
+fn observe_antigravity_update(
+    session_state: &Mutex<HashMap<String, AcpSessionState>>,
+    params: &Value,
+) -> Option<(String, String, bool)> {
+    let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let update = params.get("update")?;
+    match update.get("sessionUpdate").and_then(Value::as_str) {
+        Some("current_mode_update") => {
+            let mode = update.get("currentModeId").and_then(Value::as_str).filter(|m| !m.is_empty())?;
+            let mut map = session_state.lock().unwrap();
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.mode = Some(mode.to_string());
+            Some((session_id.to_string(), mode.to_string(), entry.offers_auto))
+        }
+        Some("config_option_update") => {
+            record_session_config_in(session_state, session_id, update);
+            let map = session_state.lock().unwrap();
+            let entry = map.get(session_id)?;
+            let mode = entry.mode.clone()?;
+            Some((session_id.to_string(), mode, entry.offers_auto))
+        }
+        _ => None,
+    }
+}
+
+/// Sends a one-time `selected` permission outcome to Antigravity; returns `true` if queued on stdin.
+fn send_antigravity_permission_selection(
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    raw_id: &Value,
+    option_id: &str,
+) -> bool {
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "result": { "outcome": { "outcome": "selected", "optionId": option_id } },
+    });
+    serde_json::to_string(&reply).is_ok_and(|encoded| stdin_tx.send(encoded).is_ok())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AcpThreadRecord {
     session_id: String,
@@ -1227,7 +1430,7 @@ pub(crate) struct AcpThreadRecord {
     /// a missing or unknown one as Ask first (`devin::mode_of`).
     provider_mode: Option<String>,
     /// Cursor's `runtimeMode`: the mode the thread's process was last started in, or chosen for it while idle, always one
-    /// Cursor has (`cursor::runtime_mode`), so Node's schema, which allows no other, reads the record. None for the others.
+    /// Cursor has (`cursor::Mode`), so Node's schema, which allows no other, reads the record. None for the others.
     runtime_mode: Option<cursor::Mode>,
     /// Grok Build's `runtimeMode`, kept optional when absent on disk so a Node store without one round-trips untouched
     /// (ADR-0214); an absent mode runs as Ask for approval (`grok::Mode::Ask`).
@@ -1237,6 +1440,9 @@ pub(crate) struct AcpThreadRecord {
     grok_pending_mode: Option<grok::Mode>,
     /// Grok Build's `settingsConfirmed`, preserved as read and updated when settings are confirmed or a mode change begins.
     grok_settings_confirmed: Option<bool>,
+    /// Antigravity's `runtimeMode`: the permission mode the thread runs in, always one Antigravity has
+    /// (`antigravity::Mode`), so Node's schema reads the record. None for the others.
+    antigravity_mode: Option<antigravity::Mode>,
     /// The whole record as Node wrote it (`projectId`, `title`, `createdAt`, `origins` and the rest), which a save
     /// writes back with the fields above set, so a rollback to Node finds its record whole (ADR-0214).
     extra: Map<String, Value>,
@@ -1265,6 +1471,7 @@ impl AcpThreadRecord {
             grok_settings_confirmed: (flavor == AcpFlavor::Grok)
                 .then(|| obj.get("settingsConfirmed").and_then(Value::as_bool))
                 .flatten(),
+            antigravity_mode: (flavor == AcpFlavor::Antigravity).then(|| antigravity::Mode::of(text("runtimeMode").as_deref())),
             extra: obj.clone(),
         })
     }
@@ -1306,6 +1513,8 @@ impl AcpThreadRecord {
         // Grok's the same: the mode its session starts in, with settingsConfirmed false until confirmed.
         let grok_mode = (flavor == AcpFlavor::Grok).then(|| grok::Mode::of(req.runtime_mode.as_deref()));
         let grok_settings_confirmed = (flavor == AcpFlavor::Grok).then_some(false);
+        // Antigravity's the same: the mode its session runs in, written over an earlier record's.
+        let antigravity_mode = (flavor == AcpFlavor::Antigravity).then(|| antigravity::Mode::of(req.runtime_mode.as_deref()));
         Self {
             session_id,
             cwd: req.cwd.clone(),
@@ -1316,6 +1525,7 @@ impl AcpThreadRecord {
             grok_mode,
             grok_pending_mode: None,
             grok_settings_confirmed,
+            antigravity_mode,
             extra,
         }
     }
@@ -1352,6 +1562,9 @@ impl AcpThreadRecord {
                 entry.insert("settingsConfirmed".into(), Value::Bool(confirmed));
             }
         }
+        if let Some(mode) = self.antigravity_mode.filter(|_| flavor == AcpFlavor::Antigravity) {
+            entry.insert("runtimeMode".into(), Value::String(mode.id().into()));
+        }
         Value::Object(entry)
     }
 }
@@ -1386,9 +1599,12 @@ struct AcpSharedState {
     thread_commands: Mutex<HashMap<String, Vec<Value>>>,
     /// The host's scoped tool servers, handed over once before any thread starts.
     thread_tools: Mutex<ThreadTools>,
-    /// Devin and Cursor threads whose send is opening, checking or dispatching, which no permission change may cut under
-    /// (Node's `loading` and `dispatching`), and Cursor threads whose permission mode is changing.
+    /// Devin, Cursor and Antigravity threads whose send is opening, checking or dispatching, which no permission change
+    /// may cut under (Node's `loading` and `dispatching`), and Cursor/Antigravity threads whose permission mode is changing.
     sending: Mutex<HashSet<String>>,
+    /// Narrowed effective Antigravity mode for a thread whose `send_antigravity` is opening/resuming/applying settings,
+    /// so a permission request arriving during `session/resume` of a saved-Full/shown-Ask thread never auto-approves.
+    sending_mode: Mutex<HashMap<String, antigravity::Mode>>,
     /// Devin threads whose first session is made but not yet confirmed in its setting, and Cursor threads whose first
     /// session is made but not yet saved: kept in `records` for this host, never saved by another thread's save, so a start
     /// that fails leaves nothing on disk.
@@ -1455,6 +1671,7 @@ impl AcpSharedState {
             thread_commands: Mutex::new(HashMap::new()),
             thread_tools: Mutex::new(ThreadTools::default()),
             sending: Mutex::new(HashSet::new()),
+            sending_mode: Mutex::new(HashMap::new()),
             provisional: Mutex::new(HashSet::new()),
             put_backs: Mutex::new(HashMap::new()),
             store_unreadable: AtomicBool::new(!readable),
@@ -1821,6 +2038,21 @@ impl AcpSharedState {
         }
     }
 
+    /// Effective Antigravity mode for `sotto_tid`: the narrower of its saved record mode and any in-flight `sending_mode`.
+    fn effective_antigravity_mode(&self, sotto_tid: &str) -> antigravity::Mode {
+        let record_mode = self
+            .records
+            .lock()
+            .unwrap()
+            .get(sotto_tid)
+            .and_then(|record| record.antigravity_mode)
+            .unwrap_or(antigravity::Mode::Ask);
+        match self.sending_mode.lock().unwrap().get(sotto_tid).copied() {
+            Some(narrowed) => record_mode.min(narrowed),
+            None => record_mode,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_server_request(
         &self,
@@ -1881,7 +2113,17 @@ impl AcpSharedState {
         let req_id = format!("{}-request-{}", self.flavor.id(), acp_digest(&asked));
         let card = build_acp_request_card(self.flavor, &req_id, method, &params);
         // Opened under the requests' lock, as a withdrawal clears it, so the two reach the coordinator in the order they happened.
+        // Antigravity also reads the thread's permission mode under this lock so a mid-turn mode widening in
+        // `configure_antigravity` cannot miss a card that was about to be inserted.
         let mut pending = self.pending_requests.lock().unwrap();
+        if self.flavor == AcpFlavor::Antigravity {
+            let mode = self.effective_antigravity_mode(&sotto_tid);
+            if let Some(option_id) = antigravity::auto_answer(mode, method, &params) {
+                if send_antigravity_permission_selection(&stdin_tx, &raw_id, &option_id) {
+                    return;
+                }
+            }
+        }
         pending.insert(
             req_id,
             InboundAcpRequest {
@@ -1958,6 +2200,37 @@ impl AcpAdapter {
         Ok(proc)
     }
 
+    /// Sends `session/set_config_option` and records the returned `configOptions` into `proc.session_state`
+    /// (in wire order inside the reader for Antigravity, or directly after the call for other flavors).
+    async fn call_session_config(
+        &self,
+        proc: &AcpProcess,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Value, String> {
+        let params = json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        if self.config.flavor == AcpFlavor::Antigravity {
+            proc.call_antigravity_config(
+                "session/set_config_option",
+                params,
+                self.config.request_timeout_ms,
+                AntigravityPendingConfig::SessionConfig(session_id.to_string()),
+            )
+            .await
+        } else {
+            let res = proc
+                .call("session/set_config_option", params, self.config.request_timeout_ms)
+                .await?;
+            proc.record_session_config(session_id, &res);
+            Ok(res)
+        }
+    }
+
     async fn apply_session_settings(
         &self,
         proc: &AcpProcess,
@@ -2022,27 +2295,19 @@ impl AcpAdapter {
                 if let Some(ref mid) = raw_model {
                     // ADR-0212: Antigravity runs only Google's Gemini models in Sotto; never switch `agy` to another.
                     if flavor == AcpFlavor::Antigravity && !super::acp_side::is_antigravity_gemini_model(mid) {
-                        return Err(super::acp_side::ANTIGRAVITY_GEMINI_ONLY.into());
+                        return Err(antigravity::GEMINI_ONLY.into());
                     }
                     if model_changed {
-                        let res = proc
-                            .call(
-                                "session/set_config_option",
-                                json!({
-                                    "sessionId": session_id,
-                                    "configId": "model",
-                                    "value": mid,
-                                }),
-                                self.config.request_timeout_ms,
-                            )
-                            .await?;
-                        proc.record_session_config(session_id, &res);
+                        self.call_session_config(proc, session_id, "model", mid).await?;
                         let mut map = proc.session_state.lock().unwrap();
                         let state = map.entry(session_id.to_string()).or_default();
-                        // Cursor's answer says the model its session is on, and a thread runs only on one it confirmed
-                        // (Node's `applySettings`).
+                        // Cursor's and Antigravity's answers say the model their session is on, and a thread runs
+                        // only on one confirmed back (Node's `applySettings`).
                         if flavor == AcpFlavor::Cursor && state.model.as_deref() != Some(mid.as_str()) {
                             return Err(cursor::MODEL_UNCONFIRMED.into());
+                        }
+                        if flavor == AcpFlavor::Antigravity && state.model.as_deref() != Some(mid.as_str()) {
+                            return Err(antigravity::MODEL_UNCONFIRMED.into());
                         }
                         state.model = Some(mid.clone());
                     }
@@ -2074,34 +2339,20 @@ impl AcpAdapter {
                     if cur_state.effort.as_deref() == Some(eff.as_str()) {
                         applied_effort = Some(eff.clone());
                     } else if let Some(config_id) = effort_config_id {
-                        let call_res = proc
-                            .call(
-                                "session/set_config_option",
-                                json!({
-                                    "sessionId": session_id,
-                                    "configId": config_id,
-                                    "value": eff,
-                                }),
-                                self.config.request_timeout_ms,
-                            )
-                            .await;
+                        let call_res = self.call_session_config(proc, session_id, &config_id, eff).await;
                         match (flavor, call_res) {
-                            (_, Ok(res)) => {
-                                proc.record_session_config(session_id, &res);
+                            (_, Ok(_)) => {
                                 let mut map = proc.session_state.lock().unwrap();
                                 let state = map.entry(session_id.to_string()).or_default();
-                                // Cursor's answer must say the effort back, as Node's `applySettings` reads it, so an
-                                // answer that says nothing of it confirms nothing.
+                                // Cursor's and Antigravity's answers must say the effort back, as Node's
+                                // `applySettings` reads them, so an answer that says nothing confirms nothing.
                                 let unconfirmed = state.effort.as_deref() != Some(eff.as_str())
-                                    && (flavor == AcpFlavor::Cursor || (flavor == AcpFlavor::Antigravity && res.get("configOptions").is_some()));
+                                    && matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Antigravity);
                                 if unconfirmed && flavor == AcpFlavor::Cursor {
                                     return Err(cursor::EFFORT_UNCONFIRMED.into());
                                 }
-                                if unconfirmed {
-                                    return Err(format!(
-                                        "{} did not confirm this thread’s effort. Your thread and draft are kept. Choose the effort again, then send.",
-                                        flavor.name()
-                                    ));
+                                if unconfirmed && flavor == AcpFlavor::Antigravity {
+                                    return Err(antigravity::EFFORT_UNCONFIRMED.into());
                                 }
                                 state.effort = Some(eff.clone());
                                 applied_effort = Some(eff.clone());
@@ -2618,6 +2869,17 @@ impl AcpAdapter {
 
     /// Sends the prompt on a session that is ready for it and reports the turn, whose end arrives with the prompt's answer.
     fn dispatch_prompt(&self, proc: &AcpProcess, req: &SendMessageRequest, session_id: &str, started: Instant) -> Result<SendMessageAck, String> {
+        self.dispatch_prompt_checked(proc, req, session_id, started, None)
+    }
+
+    fn dispatch_prompt_checked(
+        &self,
+        proc: &AcpProcess,
+        req: &SendMessageRequest,
+        session_id: &str,
+        started: Instant,
+        antigravity_mode: Option<antigravity::Mode>,
+    ) -> Result<SendMessageAck, String> {
         // A Devin or Grok prompt is queued only on a running process, judged under the hold its reader takes to mark it
         // stopped: one stopped after the checks before it passed takes no prompt, and the send says why.
         let _devin_running = match proc.devin.as_deref() {
@@ -2730,11 +2992,36 @@ impl AcpAdapter {
                 prompt_rx
             }
             // Every other flavour's the same, so a prompt its process has ended before taking publishes no turn that would
-            // never end, and the send says so.
+            // never end, and the send says so. Antigravity verifies its confirmed session mode and publishes the active
+            // turn under `session_state`, so any `current_mode_update` recorded after confirmation is guaranteed to see
+            // `active_turns.contains_key(tid) == true` and fail closed (`SBB-2988-L2`).
             (None, None) => {
-                let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
-                publish();
-                prompt_rx
+                if let Some(mode) = antigravity_mode {
+                    let map = proc.session_state.lock().unwrap();
+                    let state = map.get(session_id);
+                    let still_confirmed = state
+                        .is_some_and(|s| s.mode.as_deref() == Some(mode.session_mode(s.offers_auto)));
+                    if !still_confirmed {
+                        return Err(antigravity::MODE_UNCONFIRMED.into());
+                    }
+                    // Re-verify Gemini-only under the dispatch lock in case the mode RPC returned updated model settings (ADR-0212).
+                    if let Some(model) = state
+                        .and_then(|s| s.model.as_deref())
+                        .filter(|m| !m.trim().is_empty())
+                    {
+                        if !super::acp_side::is_antigravity_gemini_model(model) {
+                            return Err(antigravity::GEMINI_ONLY.into());
+                        }
+                    }
+                    let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                    publish();
+                    drop(map);
+                    prompt_rx
+                } else {
+                    let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                    publish();
+                    prompt_rx
+                }
             }
         };
         let shared_done = Arc::clone(&self.shared);
@@ -3762,6 +4049,575 @@ impl AcpAdapter {
     }
 }
 
+/// What an Antigravity send or settings change reads of a thread's record, and puts back when it goes no further.
+#[derive(Debug, Clone, PartialEq)]
+struct AntigravitySettings {
+    session_id: String,
+    personal: bool,
+    runtime_mode: Option<antigravity::Mode>,
+    /// The mode explicitly written on disk (`extra["runtimeMode"]`), `None` if missing or unknown on a legacy record.
+    disk_mode: Option<antigravity::Mode>,
+    model_id: Option<String>,
+    saved_model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
+impl AntigravitySettings {
+    fn of(record: &AcpThreadRecord) -> Self {
+        let disk_mode = record
+            .extra
+            .get("runtimeMode")
+            .and_then(Value::as_str)
+            .and_then(antigravity::Mode::find);
+        Self {
+            session_id: record.session_id.clone(),
+            personal: record.extra.get("kind").and_then(Value::as_str) == Some("personal"),
+            runtime_mode: record.antigravity_mode,
+            disk_mode,
+            model_id: record.model_id.clone(),
+            saved_model: record.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string),
+            reasoning_effort: record.reasoning_effort.clone(),
+        }
+    }
+
+    fn same(&self, record: &AcpThreadRecord) -> bool {
+        self.runtime_mode == record.antigravity_mode
+            && self.disk_mode == record.antigravity_mode
+            && self.model_id == record.model_id
+            && self.reasoning_effort == record.reasoning_effort
+    }
+
+    fn put_back(&self, record: &mut AcpThreadRecord) {
+        record.antigravity_mode = self.runtime_mode;
+        match self.disk_mode {
+            Some(mode) => {
+                record.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
+            }
+            None => {
+                record.extra.remove("runtimeMode");
+            }
+        }
+        record.model_id = self.model_id.clone();
+        record.reasoning_effort = self.reasoning_effort.clone();
+    }
+}
+
+impl AcpAdapter {
+    /// The thread's own Antigravity process, reusing an open healthy process for `session`, or starting a fresh one.
+    /// Returns the process and whether an already-open process for this session was reused.
+    async fn antigravity_process(
+        &self,
+        thread_id: &str,
+        cwd: &Path,
+        session: Option<&str>,
+        generation: u64,
+    ) -> Result<(Arc<AcpProcess>, bool), String> {
+        let stale = {
+            let mut procs = self.thread_procs.lock().await;
+            let fits = |proc: &Arc<AcpProcess>| {
+                !proc.closed() && session.is_some() && proc.opened_session().as_deref() == session
+            };
+            if let Some(proc) = procs.get(thread_id).filter(|proc| fits(proc)) {
+                return Ok((Arc::clone(proc), true));
+            }
+            procs.remove(thread_id)
+        };
+        if let Some(stale) = stale {
+            stale.shutdown().await;
+        }
+        let proc = AcpProcess::spawn(&self.config, Arc::clone(&self.shared), cwd, None, None, None)?;
+        let initialized = match proc.initialize_with_forms(AcpFlavor::Antigravity, self.config.request_timeout_ms, true).await {
+            Ok(initialized) => initialized,
+            Err(words) => {
+                proc.shutdown().await;
+                return Err(words);
+            }
+        };
+        proc.http_tool_servers
+            .store(acp_takes_http_servers(AcpFlavor::Antigravity, &initialized), Ordering::SeqCst);
+        self.keep_started(thread_id, &proc, generation, antigravity::CONNECTION_CHANGED).await?;
+        Ok((proc, false))
+    }
+
+    /// Opens an Antigravity session on `proc`: `session/new` for a brand new thread (stored provisionally until the
+    /// send confirms settings and saves it), or `session/resume` for an existing one (failing closed if resume fails).
+    async fn antigravity_open(
+        &self,
+        proc: &AcpProcess,
+        req: &SendMessageRequest,
+        mode: antigravity::Mode,
+        saved: Option<&AntigravitySettings>,
+    ) -> Result<String, String> {
+        let timeout = self.config.request_timeout_ms;
+        let session_id = match saved {
+            None => {
+                let mut record = AcpThreadRecord::created(AcpFlavor::Antigravity, &self.shared.data_directory, req, String::new());
+                record.antigravity_mode = Some(mode);
+                let servers = self.tool_servers(proc, &req.thread_id, false).await?;
+                let created = proc
+                    .call_antigravity_config(
+                        "session/new",
+                        json!({ "cwd": req.cwd, "mcpServers": servers }),
+                        timeout,
+                        AntigravityPendingConfig::NewSession,
+                    )
+                    .await?;
+                let sid = created
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .filter(|sid| !sid.is_empty())
+                    .ok_or_else(|| antigravity::SESSION_NOT_MADE.to_string())?
+                    .to_string();
+                if sid.encode_utf16().count() > antigravity::MAX_SESSION_ID {
+                    return Err(antigravity::SESSION_UNKEPT.into());
+                }
+                record.session_id = sid.clone();
+                self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
+                self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+                self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
+                sid
+            }
+            Some(saved) => {
+                let servers = self.tool_servers(proc, &req.thread_id, saved.personal).await?;
+                proc.call_antigravity_config(
+                    "session/resume",
+                    json!({ "sessionId": saved.session_id, "cwd": req.cwd, "mcpServers": servers }),
+                    timeout,
+                    AntigravityPendingConfig::SessionConfig(saved.session_id.clone()),
+                )
+                .await
+                .map_err(|words| if words == antigravity::REFUSED { antigravity::SESSION_NOT_OPENED.to_string() } else { words })?;
+                saved.session_id.clone()
+            }
+        };
+        *proc.opened.lock().unwrap() = Some(session_id.clone());
+        Ok(session_id)
+    }
+
+    /// Puts `proc`'s Antigravity session in the ACP session mode for `mode` and fails closed unless Antigravity
+    /// confirms it (Node's `applyMode`, `antigravity.ts`). On freshly opened/resumed sessions (`force_set`), always
+    /// issue the wire-ordered mode RPC rather than trusting the open reply alone so any trailing `current_mode_update`
+    /// is resolved before dispatch (`SBB-2988-L1`).
+    async fn apply_antigravity_mode(
+        &self,
+        proc: &AcpProcess,
+        session_id: &str,
+        mode: antigravity::Mode,
+        force_set: bool,
+    ) -> Result<(), String> {
+        let state = proc
+            .session_state
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        let wanted = mode.session_mode(state.offers_auto);
+        if !force_set && state.mode.as_deref() == Some(wanted) {
+            return Ok(());
+        }
+        // Clear any prior cached mode before sending the RPC so a reply that omits mode cannot pass
+        // confirmation on a stale open/resume value (`SBB-2988-L1`).
+        if let Some(entry) = proc.session_state.lock().unwrap().get_mut(session_id) {
+            entry.mode = None;
+        }
+        let timeout = self.config.request_timeout_ms;
+        let rpc_res = if state.mode_is_option {
+            proc.call_antigravity_config(
+                "session/set_config_option",
+                json!({ "sessionId": session_id, "configId": "mode", "value": wanted }),
+                timeout,
+                AntigravityPendingConfig::SessionConfig(session_id.to_string()),
+            )
+            .await
+        } else {
+            proc.call_antigravity_config(
+                "session/set_mode",
+                json!({ "sessionId": session_id, "modeId": wanted }),
+                timeout,
+                AntigravityPendingConfig::SetMode {
+                    session_id: session_id.to_string(),
+                    mode: wanted.to_string(),
+                },
+            )
+            .await
+        };
+        if let Err(err) = rpc_res {
+            // Clear cached mode on any RPC failure/timeout so a subsequent send never trusts stale state.
+            if let Some(entry) = proc.session_state.lock().unwrap().get_mut(session_id) {
+                entry.mode = None;
+            }
+            return Err(err);
+        }
+        let confirmed = proc
+            .session_state
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .and_then(|s| s.mode.clone());
+        if confirmed.as_deref() != Some(wanted) {
+            if let Some(entry) = proc.session_state.lock().unwrap().get_mut(session_id) {
+                entry.mode = None;
+            }
+            return Err(antigravity::MODE_UNCONFIRMED.into());
+        }
+        Ok(())
+    }
+
+    /// Reverts a failed Antigravity send before prompt dispatch: restores any pre-existing record fields and stops a
+    /// newly created, newly started, or uncertain process (and drops any provisional session).
+    async fn antigravity_abandon(
+        &self,
+        thread_id: &str,
+        proc: &Arc<AcpProcess>,
+        saved: Option<&AntigravitySettings>,
+        reused: bool,
+        drop_proc: bool,
+    ) {
+        if let Some(saved) = saved {
+            if let Some(record) = self.shared.records.lock().unwrap().get_mut(thread_id) {
+                saved.put_back(record);
+            }
+        }
+        if drop_proc || saved.is_none() || !reused || proc.closed() || !self.connected() {
+            self.abandon_start(thread_id, proc, saved.is_none()).await;
+        }
+    }
+
+    /// An Antigravity send, matching Node's `open` and `send` (ADR-0212): verifies readable state, enforces the
+    /// narrower of shown and saved modes, applies model/effort/mode and fails closed if Antigravity does not confirm
+    /// them, persists the thread record before dispatching, and only then sends `session/prompt`.
+    async fn send_antigravity(&self, req: SendMessageRequest) -> Result<SendMessageAck, String> {
+        let started = Instant::now();
+        let _sending = SendHold::hold(&self.shared, &req.thread_id).ok_or_else(|| antigravity::RECEIVING.to_string())?;
+        if self.shared.active_turns.lock().unwrap().contains_key(&req.thread_id) {
+            return Err(antigravity::STILL_WORKING.into());
+        }
+        if self.shared.has_request(&req.thread_id) {
+            return Err(antigravity::REQUEST_PENDING.into());
+        }
+        if !self.connected() {
+            return Err(antigravity::CONNECT_FIRST.into());
+        }
+        if !self.shared.store_readable() {
+            return Err(antigravity::STORE_UNREADABLE.into());
+        }
+        // Re-check the store and thread bindings on disk directly so a store that became unreadable after startup
+        // fails closed even on an unchanged-mode send, and so a sessionless Node record on disk still narrows the mode.
+        let disk_entry = crate::providers::thread_record_on_disk(&self.shared.records_path(), &req.thread_id)
+            .map_err(|_| antigravity::STORE_UNREADABLE.to_string())?;
+        let generation = self.generation.load(Ordering::SeqCst);
+        let saved = self.shared.records.lock().unwrap().get(&req.thread_id).map(AntigravitySettings::of);
+        if saved.as_ref().is_some_and(|saved| saved.session_id.encode_utf16().count() > antigravity::MAX_SESSION_ID) {
+            return Err(antigravity::SAVED_SESSION_UNKEPT.into());
+        }
+        let disk_model = disk_entry
+            .as_ref()
+            .and_then(|entry| entry.get("modelId"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let effective_model = req
+            .model_id
+            .as_deref()
+            .map(raw_model_id)
+            .or_else(|| saved.as_ref().and_then(|s| s.model_id.clone().or_else(|| s.saved_model.clone())))
+            .or(disk_model);
+        if let Some(model) = effective_model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if !super::acp_side::is_antigravity_gemini_model(model) {
+                return Err(antigravity::GEMINI_ONLY.into());
+            }
+        }
+        // Never wider: run in the narrowest of shown, in-memory saved, and on-disk (including sessionless Node) modes.
+        let shown = antigravity::Mode::of(req.runtime_mode.as_deref());
+        let mut mode = saved
+            .as_ref()
+            .map_or(shown, |saved| shown.min(saved.runtime_mode.unwrap_or(antigravity::Mode::Ask)));
+        if let Some(entry) = disk_entry.as_ref() {
+            let disk_mode = antigravity::Mode::of(entry.get("runtimeMode").and_then(Value::as_str));
+            mode = mode.min(disk_mode);
+        }
+        // Enforce the narrowed mode for inbound permission requests immediately before resuming/opening, so a
+        // permission received during `session/resume` of a saved-Full/shown-Ask thread can never auto-approve.
+        self.shared.sending_mode.lock().unwrap().insert(req.thread_id.clone(), mode);
+        let session = saved.as_ref().map(|saved| saved.session_id.as_str());
+        let (proc, reused) = self
+            .antigravity_process(&req.thread_id, Path::new(&req.cwd), session, generation)
+            .await?;
+        let opened = match proc.opened_session() {
+            Some(session) => Ok(session),
+            None => self.antigravity_open(&proc, &req, mode, saved.as_ref()).await,
+        };
+        let session_id = match opened {
+            Ok(session) => session,
+            Err(words) => {
+                self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, false).await;
+                return Err(words);
+            }
+        };
+        if let Err(words) = self
+            .apply_session_settings(
+                &proc,
+                &req.thread_id,
+                &session_id,
+                req.model_id.as_deref(),
+                req.reasoning_effort.as_deref(),
+                false,
+            )
+            .await
+        {
+            self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, true).await;
+            return Err(words);
+        }
+        // Enforce Gemini-only even on a model-less send whose session defaulted to a partner model (ADR-0212).
+        let active_model = proc
+            .session_state
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .and_then(|state| state.model.clone());
+        if let Some(model) = active_model.as_deref().filter(|m| !m.trim().is_empty()) {
+            if !super::acp_side::is_antigravity_gemini_model(model) {
+                self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, true).await;
+                return Err(antigravity::GEMINI_ONLY.into());
+            }
+        }
+        if let Err(words) = self.apply_antigravity_mode(&proc, &session_id, mode, !reused).await {
+            // Drop even a reused process on mode failure/timeout so a lost reply can never leave stale cached state.
+            self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, true).await;
+            return Err(words);
+        }
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, true).await;
+            return Err(antigravity::CONNECTION_CHANGED.into());
+        }
+        // Persist the session ID and the narrower running mode before dispatching the prompt; fail closed on save error.
+        let store_missing = !self.shared.records_path().exists();
+        let saved_now = {
+            let mut records = self.shared.records.lock().unwrap();
+            let changed = records.get_mut(&req.thread_id).map(|entry| {
+                entry.antigravity_mode = Some(mode);
+                entry.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
+                store_missing || saved.as_ref().is_none_or(|saved| !saved.same(entry))
+            });
+            match changed {
+                None => false,
+                Some(changed) => !changed || self.shared.write_held(&records, Some(&req.thread_id)).is_ok(),
+            }
+        };
+        if !saved_now {
+            self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, false).await;
+            return Err(antigravity::THREAD_NOT_SAVED.into());
+        }
+        match self.dispatch_prompt_checked(&proc, &req, &session_id, started, Some(mode)) {
+            Ok(ack) => Ok(ack),
+            Err(words) => {
+                if words != antigravity::MODE_UNCONFIRMED {
+                    self.abandon_start(&req.thread_id, &proc, false).await;
+                }
+                Err(words)
+            }
+        }
+    }
+
+    /// Node's `configure-thread` for Antigravity: validates options against the Gemini catalog, saves atomically
+    /// (putting back on write failure), delivers permission mode changes to a live session at once (even mid-turn)
+    /// and stops the turn if Antigravity refuses, and auto-answers any waiting permission cards allowed by a widened mode.
+    async fn configure_antigravity(
+        &self,
+        thread_id: String,
+        model_id: Option<String>,
+        runtime_mode: Option<String>,
+        provider_mode: Option<String>,
+        reasoning_effort: Option<String>,
+    ) -> Result<(), String> {
+        if !self.shared.store_readable()
+            || crate::providers::thread_record_on_disk(&self.shared.records_path(), &thread_id).is_err()
+        {
+            return Err(antigravity::STORE_UNREADABLE.into());
+        }
+        // Hold off concurrent send dispatch while changing settings, without blocking mid-turn mode changes
+        // (`SendHold` is only held while `send_antigravity` is dispatching, not while a turn is running).
+        let _changing = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| antigravity::RECEIVING.to_string())?;
+        let saved = {
+            let records = self.shared.records.lock().unwrap();
+            records
+                .get(&thread_id)
+                .filter(|_| !self.shared.provisional.lock().unwrap().contains(&thread_id))
+                .map(AntigravitySettings::of)
+        };
+        let moving_away = saved.is_none()
+            && model_id
+                .as_deref()
+                .and_then(crate::workspace::parse_public_provider_entity_id)
+                .is_some_and(|(provider, _, _)| provider != "antigravity");
+        if !moving_away && provider_mode.is_some() {
+            return Err(antigravity::MODE_NOT_SUPPORTED.into());
+        }
+        let chosen_mode = if moving_away {
+            None
+        } else {
+            match runtime_mode.as_deref() {
+                Some(raw) => {
+                    let mode = antigravity::Mode::find(raw).ok_or_else(|| antigravity::MODE_NOT_SUPPORTED.to_string())?;
+                    if mode == antigravity::Mode::Auto {
+                        let models = self.shared.models.lock().unwrap();
+                        if !models.is_empty()
+                            && !models.iter().any(|m| m.runtime_modes.as_ref().is_some_and(|modes| modes.iter().any(|x| x == "auto")))
+                        {
+                            return Err(antigravity::MODE_NOT_SUPPORTED.into());
+                        }
+                    }
+                    Some(mode)
+                }
+                None => None,
+            }
+        };
+        let Some(saved) = saved else {
+            // Update a sessionless Node record on disk if present so widening before first send is not undone by
+            // `send_antigravity`'s narrowing against the older disk entry. Serialize with `self.shared.records`
+            // so concurrent saves on other threads cannot be overwritten.
+            if let Some(mode) = chosen_mode {
+                let _records_lock = self.shared.records.lock().unwrap();
+                if let Some(mut entry) = crate::providers::thread_record_on_disk(&self.shared.records_path(), &thread_id)
+                    .map_err(|_| antigravity::STORE_UNREADABLE.to_string())?
+                {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("runtimeMode".into(), Value::String(mode.id().into()));
+                        crate::providers::put_back_thread_record(&self.shared.records_path(), &thread_id, Some(&entry))
+                            .map_err(|_| SETTINGS_NOT_SAVED.to_string())?;
+                    }
+                }
+            }
+            return Ok(());
+        };
+        if !self.connected() {
+            return Err(antigravity::CONNECT_FIRST.into());
+        }
+        let (next_model, next_effort) = if model_id.is_none() && reasoning_effort.is_none() {
+            (saved.model_id.clone(), saved.reasoning_effort.clone())
+        } else {
+            if let Some(m) = model_id.as_deref() {
+                if !super::acp_side::is_antigravity_gemini_model(&raw_model_id(m)) {
+                    return Err(antigravity::GEMINI_ONLY.into());
+                }
+            }
+            let named = model_id.is_some();
+            let wanted = model_id
+                .as_deref()
+                .map(raw_model_id)
+                .or_else(|| saved.model_id.clone().or_else(|| saved.saved_model.clone()));
+            let model = wanted
+                .and_then(|raw| self.shared.models.lock().unwrap().iter().find(|m| raw_model_id(&m.id) == raw).cloned())
+                .filter(|m| m.ready)
+                .ok_or_else(|| antigravity::MODEL_UNAVAILABLE.to_string())?;
+            let effort = match reasoning_effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                Some(effort) if model.reasoning_efforts.as_ref().is_some_and(|efforts| efforts.iter().any(|offered| offered == effort)) => {
+                    Some(effort.to_string())
+                }
+                Some(_) => return Err(antigravity::EFFORT_UNOFFERED.into()),
+                None if named => model.default_reasoning_effort.clone(),
+                None => saved.reasoning_effort.clone(),
+            };
+            (Some(raw_model_id(&model.id)), effort)
+        };
+        // Persist atomically under the records lock; put back on write failure.
+        {
+            let mut records = self.shared.records.lock().unwrap();
+            let Some(entry) = records.get_mut(&thread_id) else {
+                return Ok(());
+            };
+            let before = AntigravitySettings::of(entry);
+            entry.model_id = next_model;
+            entry.reasoning_effort = next_effort;
+            if let Some(mode) = chosen_mode {
+                entry.antigravity_mode = Some(mode);
+                entry.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
+            }
+            let changed = !before.same(entry);
+            if changed && self.shared.write_held(&records, None).is_err() {
+                if let Some(entry) = records.get_mut(&thread_id) {
+                    before.put_back(entry);
+                }
+                return Err(SETTINGS_NOT_SAVED.into());
+            }
+        }
+        let Some(mode) = chosen_mode else {
+            return Ok(());
+        };
+        // Deliver the new mode to a running session at once, even mid-turn; if Antigravity refuses or does not confirm
+        // it, stop the turn rather than leaving it running on the wider mode (Node's `configure`, `antigravity.ts`).
+        let live = {
+            let procs = self.thread_procs.lock().await;
+            procs.get(&thread_id).filter(|p| !p.closed()).cloned()
+        };
+        let mut mode_applied = true;
+        if let Some(live) = live {
+            if let Err(err) = self.apply_antigravity_mode(&live, &saved.session_id, mode, false).await {
+                mode_applied = false;
+                let was_running = self.shared.active_turns.lock().unwrap().contains_key(&thread_id);
+                let cancel = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": saved.session_id },
+                });
+                let cancelled = serde_json::to_string(&cancel)
+                    .is_ok_and(|encoded| live.stdin_tx.send(encoded).is_ok());
+                // Give `agy` a brief window to honor `session/cancel` cleanly; if it ignores cancellation (or was
+                // idle, or the mode call went unanswered), shut the live process down so it cannot keep running
+                // in the older wider mode.
+                let mut still_running = was_running;
+                if cancelled && was_running && !antigravity::unanswered(&err) {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < deadline {
+                        if !self.shared.active_turns.lock().unwrap().contains_key(&thread_id) {
+                            still_running = false;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                }
+                if !cancelled || still_running || !was_running || antigravity::unanswered(&err) {
+                    let mut procs = self.thread_procs.lock().await;
+                    if procs.get(&thread_id).is_some_and(|current| Arc::ptr_eq(current, &live)) {
+                        procs.remove(&thread_id);
+                    }
+                    drop(procs);
+                    live.shutdown().await;
+                    self.shared.lose_thread(&thread_id);
+                }
+            }
+        }
+        // If widening succeeded, auto-answer any waiting permission cards on this thread that the new mode allows.
+        if mode_applied {
+            self.auto_answer_pending_antigravity(&thread_id, mode);
+        }
+        Ok(())
+    }
+
+    /// Auto-answers waiting permission requests on `thread_id` that `mode` now allows, matching Node's `configure`
+    /// loop in `antigravity.ts`.
+    fn auto_answer_pending_antigravity(&self, thread_id: &str, mode: antigravity::Mode) {
+        let mut pending = self.shared.pending_requests.lock().unwrap();
+        pending.retain(|request_id, request| {
+            if request.sotto_thread_id != thread_id {
+                return true;
+            }
+            let Some(option_id) = antigravity::auto_answer(mode, &request.method, &request.params) else {
+                return true;
+            };
+            if send_antigravity_permission_selection(&request.stdin_tx, &request.raw_id, &option_id) {
+                self.shared.emit(ProviderEvent::RequestCleared {
+                    thread_id: thread_id.to_string(),
+                    request_id: request_id.clone(),
+                });
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 impl AcpAdapter {
     /// What every flavour but Devin connects by: its client started in Sotto's data folder, asked for its version and
     /// models, and stopped.
@@ -3778,7 +4634,7 @@ impl AcpAdapter {
                 None,
             )?;
             let init = probe
-                .initialize(flavor, self.config.request_timeout_ms)
+                .initialize_with_forms(flavor, self.config.request_timeout_ms, flavor != AcpFlavor::Antigravity)
                 .await;
             let init = match init {
                 Ok(v) => v,
@@ -3796,7 +4652,6 @@ impl AcpAdapter {
                 .unwrap_or("1.0.0")
                 .to_string();
 
-            let mut antigravity_scratch_session: Option<String> = None;
             let models = match flavor {
                 AcpFlavor::Grok => extract_grok_models(&init),
                 AcpFlavor::Cursor => {
@@ -3813,7 +4668,7 @@ impl AcpAdapter {
                     models
                 }
                 AcpFlavor::Antigravity => {
-                    let created = probe
+                    let created = match probe
                         .call(
                             "session/new",
                             json!({
@@ -3823,74 +4678,31 @@ impl AcpAdapter {
                             self.config.request_timeout_ms,
                         )
                         .await
-                        .unwrap_or_default();
-                    let session_id = created.get("sessionId").and_then(Value::as_str);
-                    antigravity_scratch_session = session_id.map(ToString::to_string);
-                    let current_model = created
-                        .get("configOptions")
-                        .and_then(Value::as_array)
-                        .and_then(|opts| opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("model")))
-                        .and_then(|opt| opt.get("currentValue"))
-                        .and_then(Value::as_str);
-                    let offers_auto = antigravity_offers_auto(&created);
-                    let choices = extract_antigravity_model_choices(&created);
-                    let mut effort_options = HashMap::new();
-                    let mut models = Vec::with_capacity(choices.len());
-                    let mut runtime_modes = vec!["approval-required".to_string(), "auto-accept-edits".to_string()];
-                    if offers_auto {
-                        runtime_modes.push("auto".to_string());
-                    }
-                    runtime_modes.push("full-access".to_string());
-                    for (raw_id, name) in choices {
-                        let thought = if current_model == Some(raw_id.as_str()) {
-                            created
-                                .get("configOptions")
-                                .and_then(Value::as_array)
-                                .and_then(|opts| super::acp_side::parse_thought_level_option(opts))
-                        } else if let Some(sid) = session_id {
-                            probe
-                                .call(
-                                    "session/set_config_option",
-                                    json!({
-                                        "sessionId": sid,
-                                        "configId": "model",
-                                        "value": raw_id,
-                                    }),
-                                    self.config.request_timeout_ms,
-                                )
-                                .await
-                                .ok()
-                                .and_then(|res| {
-                                    res.get("configOptions")
-                                        .and_then(Value::as_array)
-                                        .and_then(|opts| super::acp_side::parse_thought_level_option(opts))
-                                })
-                        } else {
-                            None
-                        };
-                        let (reasoning_efforts, default_reasoning_effort) = match thought {
-                            Some((opt_id, levels, current)) => {
-                                effort_options.insert(raw_id.clone(), opt_id);
-                                let efforts = (!levels.is_empty()).then_some(levels);
-                                (efforts, current)
-                            }
-                            None => (None, None),
-                        };
-                        models.push(AgentModel {
-                            id: public_provider_entity_id(flavor.id(), "model", &raw_id),
-                            name,
-                            provider: flavor.name().into(),
-                            provider_id: flavor.id().into(),
-                            ready: true,
-                            default_reasoning_effort,
-                            reasoning_efforts,
-                            runtime_modes: Some(runtime_modes.clone()),
-                            provider_modes: None,
-                            supports_images: Some(flavor.supports_images()),
-                        });
+                    {
+                        Ok(created) => created,
+                        Err(err) => {
+                            probe.shutdown().await;
+                            return Err(err);
+                        }
+                    };
+                    let scratch_sid = created.get("sessionId").and_then(Value::as_str).map(ToString::to_string);
+                    let (models, effort_options) =
+                        extract_antigravity_models(&probe, &created, self.config.request_timeout_ms).await;
+                    let cleanup_scratch = || {
+                        if let Some(sid) = scratch_sid.as_deref() {
+                            let app_data = self.config.data_directory.join("antigravity").join("gemini").join("antigravity-acp");
+                            super::acp_side::remove_antigravity_session_files(&app_data, sid);
+                        }
+                    };
+                    if models.is_empty() {
+                        probe.shutdown().await;
+                        cleanup_scratch();
+                        return Err("Antigravity listed no models for this account. Sign in again, then connect. Your threads are kept.".into());
                     }
                     *self.shared.effort_options.lock().unwrap() = effort_options;
-                    models
+                    probe.shutdown().await;
+                    cleanup_scratch();
+                    return Ok((version, models));
                 }
                 // Devin connects by `devin_catalog`, never on a process without its profile.
                 AcpFlavor::Devin => Vec::new(),
@@ -3912,10 +4724,6 @@ impl AcpAdapter {
                 }],
             };
             probe.shutdown().await;
-            if let Some(sid) = antigravity_scratch_session {
-                let app_data = self.config.data_directory.join("antigravity").join("gemini").join("antigravity-acp");
-                super::acp_side::remove_antigravity_session_files(&app_data, &sid);
-            }
             Ok((version, models))
         }
     }
@@ -3994,6 +4802,9 @@ impl ProviderAdapter for AcpAdapter {
             } else if flavor == AcpFlavor::Grok {
                 // Grok's own wire error text never reaches the provider's row (Node's `connect`).
                 self.probe_catalog().await.map_err(grok::plain_connect).map_err(record_err)?
+            } else if flavor == AcpFlavor::Antigravity {
+                // Antigravity's own words never reach the provider's row (Node's `connect`).
+                self.probe_catalog().await.map_err(antigravity::plain_connect).map_err(record_err)?
             } else {
                 self.probe_catalog().await.map_err(record_err)?
             };
@@ -4123,7 +4934,7 @@ impl ProviderAdapter for AcpAdapter {
         {
             return SessionMode::NoSession;
         }
-        if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor) {
+        if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity) {
             return SessionMode::Follows;
         }
         SessionMode::Keeps { runs_in: None, instead: MODE_ON_NODE }
@@ -4151,6 +4962,9 @@ impl ProviderAdapter for AcpAdapter {
             if self.config.flavor == AcpFlavor::Grok {
                 return self.send_grok(req).await.map_err(grok::plain);
             }
+            if self.config.flavor == AcpFlavor::Antigravity {
+                return self.send_antigravity(req).await.map_err(antigravity::plain);
+            }
             let started = Instant::now();
             let flavor = self.config.flavor;
             // A thread this host could not read has a session it would not know of, and would start another.
@@ -4164,25 +4978,6 @@ impl ProviderAdapter for AcpAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
-            // ADR-0212: refuse sending on a saved or requested non-Gemini Antigravity model before spawning or opening a session.
-            if flavor == AcpFlavor::Antigravity {
-                let effective_model = req
-                    .model_id
-                    .as_deref()
-                    .map(|m| {
-                        crate::workspace::parse_public_provider_entity_id(m)
-                            .map(|(_, _, raw)| raw.to_string())
-                            .unwrap_or_else(|| m.to_string())
-                    })
-                    .or_else(|| {
-                        existing
-                            .as_ref()
-                            .and_then(|rec| rec.model_id.clone().or_else(|| rec.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string)))
-                    });
-                if effective_model.as_deref().is_some_and(|m| !super::acp_side::is_antigravity_gemini_model(m)) {
-                    return Err(super::acp_side::ANTIGRAVITY_GEMINI_ONLY.into());
-                }
-            }
             let cwd_path = PathBuf::from(&req.cwd);
             let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
             let session_id = match existing {
@@ -4263,20 +5058,22 @@ impl ProviderAdapter for AcpAdapter {
 
     fn answer_request(&self, req: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let pending = self
-                .shared
-                .pending_requests
-                .lock()
-                .unwrap()
-                .remove(&req.request_id)
-                .ok_or_else(|| format!("No pending {} request matches that ID.", self.config.flavor.name()))?;
-
-            let result = build_acp_response_payload(
-                self.config.flavor,
-                &pending.method,
-                &pending.params,
-                &req,
-            );
+            let (pending, result) = {
+                let mut map = self.shared.pending_requests.lock().unwrap();
+                let Some(existing) = map.get(&req.request_id) else {
+                    return Err(format!("No pending {} request matches that ID.", self.config.flavor.name()));
+                };
+                // Validate before taking the card off the adapter so a refused approval (such as an Antigravity
+                // always-only permission with no `allow_once` option) leaves the card waiting on the user.
+                let result = try_build_acp_response_payload(
+                    self.config.flavor,
+                    &existing.method,
+                    &existing.params,
+                    &req,
+                )?;
+                let pending = map.remove(&req.request_id).unwrap();
+                (pending, result)
+            };
             let frame = json!({
                 "jsonrpc": "2.0",
                 "id": pending.raw_id,
@@ -4425,6 +5222,12 @@ impl ProviderAdapter for AcpAdapter {
             if self.config.flavor == AcpFlavor::Grok {
                 return self.configure_grok(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort).await.map_err(grok::plain);
             }
+            if self.config.flavor == AcpFlavor::Antigravity {
+                return self
+                    .configure_antigravity(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort)
+                    .await
+                    .map_err(antigravity::plain);
+            }
             if !self.shared.store_readable() {
                 return Err(self.config.flavor.store_unreadable().into());
             }
@@ -4516,6 +5319,7 @@ impl<'a> SendHold<'a> {
 
 impl Drop for SendHold<'_> {
     fn drop(&mut self) {
+        self.shared.sending_mode.lock().unwrap().remove(&self.thread_id);
         self.shared.sending.lock().unwrap().remove(&self.thread_id);
     }
 }
@@ -4667,92 +5471,133 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
     (out, effort_options)
 }
 
-/// Flattens a single ACP config option's `options` array, unwrapping any option groups into flat entries.
-fn flatten_config_option_entries(opt: &Value) -> Vec<&Value> {
-    let mut flat = Vec::new();
-    let Some(entries) = opt.get("options").and_then(Value::as_array) else {
-        return flat;
-    };
-    for item in entries {
-        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
-            flat.extend(group_opts.iter());
-        } else {
-            flat.push(item);
-        }
-    }
-    flat
-}
-
-/// Whether an Antigravity `session/new` answer offers `agy`'s own Auto mode, via `modes.availableModes` or its `mode` config option.
-fn antigravity_offers_auto(created: &Value) -> bool {
-    if created
-        .get("modes")
-        .and_then(|m| m.get("availableModes"))
-        .and_then(Value::as_array)
-        .is_some_and(|modes| modes.iter().any(|m| m.get("id").and_then(Value::as_str) == Some("auto")))
-    {
-        return true;
-    }
-    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
-        return false;
-    };
-    let Some(mode_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("mode")) else {
-        return false;
-    };
-    flatten_config_option_entries(mode_opt)
-        .into_iter()
-        .any(|entry| entry.get("value").and_then(Value::as_str) == Some("auto"))
-}
-
-/// The account's Gemini models in `agy`'s order (with the starting Gemini model leading per ADR-0212),
-/// deduplicated by raw ID, with duplicate display names disambiguated as `Name (id)`.
-fn extract_antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
+/// Extracts Antigravity's Gemini-only model choices in `agy`'s order (with the starting Gemini model leading per
+/// ADR-0212), deduplicated by raw ID and with duplicate display names disambiguated as `Name (id)`.
+fn antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
     let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let Some(model_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("model")) else {
+    let Some(model_opt) = opts
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+    else {
+        return Vec::new();
+    };
+    let Some(entries) = model_opt.get("options").and_then(Value::as_array) else {
         return Vec::new();
     };
     let current_model = model_opt.get("currentValue").and_then(Value::as_str);
     let mut seen = HashSet::new();
-    let mut unique: Vec<(String, String)> = Vec::new();
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for entry in flatten_config_option_entries(model_opt) {
-        let Some(raw_id) = entry.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        if !super::acp_side::is_antigravity_gemini_model(raw_id) || !seen.insert(raw_id.to_string()) {
-            continue;
+    let flat_entries = entries.iter().flat_map(|item| {
+        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
+            group_opts.as_slice()
+        } else {
+            std::slice::from_ref(item)
         }
-        let name = entry
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(raw_id)
-            .to_string();
-        *name_counts.entry(name.clone()).or_insert(0) += 1;
-        unique.push((raw_id.to_string(), name));
-    }
-    if let Some(current) = current_model {
-        if let Some(pos) = unique.iter().position(|(raw_id, _)| raw_id == current) {
-            if pos > 0 {
-                let starting = unique.remove(pos);
-                unique.insert(0, starting);
+    });
+    let mut choices: Vec<(String, String)> = Vec::new();
+    for entry in flat_entries {
+        if let Some(raw_id) = entry.get("value").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            if super::acp_side::is_antigravity_gemini_model(raw_id) && seen.insert(raw_id.to_string()) {
+                let name = entry
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(raw_id);
+                choices.push((raw_id.to_string(), name.to_string()));
             }
         }
     }
-    unique
+    if let Some(current) = current_model {
+        if let Some(pos) = choices.iter().position(|(raw_id, _)| raw_id == current) {
+            if pos > 0 {
+                let starting = choices.remove(pos);
+                choices.insert(0, starting);
+            }
+        }
+    }
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (_, name) in &choices {
+        *name_counts.entry(name.clone()).or_default() += 1;
+    }
+    choices
         .into_iter()
         .map(|(raw_id, name)| {
-            let display = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+            let display_name = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
                 format!("{name} ({raw_id})")
             } else {
                 name
             };
-            (raw_id, display)
+            (raw_id, display_name)
         })
         .collect()
+}
+
+/// Extracts Antigravity's Gemini-only models (with the starting Gemini model leading per ADR-0212),
+/// each model's `thought_level` option, and whether `auto` is offered (matching Node's `readCatalog`,
+/// `antigravityModelChoices`, `antigravityOffersAuto` and `antigravityCatalog`).
+async fn extract_antigravity_models(
+    probe: &AcpProcess,
+    created: &Value,
+    timeout_ms: u64,
+) -> (Vec<AgentModel>, HashMap<String, String>) {
+    let mut out = Vec::new();
+    let mut effort_options = HashMap::new();
+    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
+        return (out, effort_options);
+    };
+    let Some(model_opt) = opts
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+    else {
+        return (out, effort_options);
+    };
+    let current_model = model_opt.get("currentValue").and_then(Value::as_str);
+    let session_id = created.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let runtime_modes = antigravity::Mode::offered(antigravity::offers_auto(created));
+
+    for (raw_id, display_name) in antigravity_model_choices(created) {
+        let parsed_effort = if current_model == Some(raw_id.as_str()) {
+            super::acp_side::parse_thought_level_option(opts)
+        } else if let Some(sid) = session_id {
+            probe
+                .call(
+                    "session/set_config_option",
+                    json!({ "sessionId": sid, "configId": "model", "value": raw_id }),
+                    timeout_ms,
+                )
+                .await
+                .ok()
+                .and_then(|res| {
+                    res.get("configOptions")
+                        .and_then(Value::as_array)
+                        .and_then(|options| super::acp_side::parse_thought_level_option(options))
+                })
+        } else {
+            None
+        };
+        let (default_reasoning_effort, reasoning_efforts) = match parsed_effort {
+            Some((opt_id, levels, current)) => {
+                effort_options.insert(raw_id.clone(), opt_id);
+                (current, (!levels.is_empty()).then_some(levels))
+            }
+            None => (None, None),
+        };
+        out.push(AgentModel {
+            id: public_provider_entity_id("antigravity", "model", &raw_id),
+            name: display_name,
+            provider: "Antigravity".into(),
+            provider_id: "antigravity".into(),
+            ready: true,
+            default_reasoning_effort,
+            reasoning_efforts,
+            runtime_modes: Some(runtime_modes.clone()),
+            provider_modes: None,
+            supports_images: Some(AcpFlavor::Antigravity.supports_images()),
+        });
+    }
+    (out, effort_options)
 }
 
 fn extract_config_option_models(flavor: AcpFlavor, created: &Value) -> Vec<AgentModel> {
@@ -4922,6 +5767,32 @@ fn build_acp_request_card(flavor: AcpFlavor, req_id: &str, method: &str, params:
                     "context": { "toolCallId": call_id, "toolName": method },
                 });
             }
+            if flavor == AcpFlavor::Antigravity {
+                // Allow once and reject only: `agy`'s `allow_always` would save a rule in Sotto's Antigravity folder.
+                let permission_choices: Vec<Value> = params
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| {
+                        let option_id = option.get("optionId").and_then(Value::as_str).filter(|id| !id.trim().is_empty())?;
+                        match option.get("kind").and_then(Value::as_str) {
+                            Some("allow_once") => Some(json!({ "id": option_id, "kind": "allow-once", "label": "Allow once" })),
+                            Some("reject_once") => Some(json!({ "id": option_id, "kind": "deny", "label": "Reject" })),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                return json!({
+                    "id": req_id,
+                    "kind": "permission",
+                    "text": title,
+                    "since": now_iso(),
+                    "options": [],
+                    "permissionChoices": permission_choices,
+                    "context": { "toolCallId": call_id, "toolName": method },
+                });
+            }
             json!({
                 "id": req_id,
                 "kind": "permission",
@@ -4939,6 +5810,63 @@ fn build_acp_request_card(flavor: AcpFlavor, req_id: &str, method: &str, params:
             })
         }
     }
+}
+
+fn try_build_acp_response_payload(
+    flavor: AcpFlavor,
+    method: &str,
+    params: &Value,
+    req: &AnswerRequestInput,
+) -> Result<Value, String> {
+    if flavor == AcpFlavor::Antigravity && method == "session/request_permission" {
+        let call_id = params
+            .get("toolCall")
+            .and_then(|tc| tc.get("toolCallId"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !call_id.starts_with("interaction_") {
+            let options = params
+                .get("options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let find_by_kind = |target_kind: &str| {
+                options
+                    .iter()
+                    .find(|o| {
+                        o.get("kind").and_then(Value::as_str) == Some(target_kind)
+                            && o.get("optionId").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+                    })
+                    .and_then(|o| o.get("optionId").and_then(Value::as_str))
+                    .map(ToString::to_string)
+            };
+            if let Some(choice) = req.permission_choice.as_deref().filter(|c| !c.trim().is_empty()) {
+                // Node's `permissionValue`: an explicit choice must match an offered `allow_once` or `reject_once`
+                // option and must not contradict `approved`; an unoffered or contradictory choice is rejected.
+                let matched = options.iter().find(|o| o.get("optionId").and_then(Value::as_str) == Some(choice));
+                return match matched.and_then(|o| o.get("kind").and_then(Value::as_str)) {
+                    Some("allow_once") if req.approved != Some(false) => {
+                        Ok(json!({ "outcome": { "outcome": "selected", "optionId": choice } }))
+                    }
+                    Some("reject_once") if req.approved != Some(true) => {
+                        Ok(json!({ "outcome": { "outcome": "selected", "optionId": choice } }))
+                    }
+                    _ => Err(antigravity::ALLOW_ONCE_UNOFFERED.into()),
+                };
+            }
+            if req.approved == Some(true) {
+                let Some(option_id) = find_by_kind("allow_once") else {
+                    return Err(antigravity::ALLOW_ONCE_UNOFFERED.into());
+                };
+                return Ok(json!({ "outcome": { "outcome": "selected", "optionId": option_id } }));
+            }
+            return Ok(match find_by_kind("reject_once") {
+                Some(option_id) => json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+                None => json!({ "outcome": { "outcome": "cancelled" } }),
+            });
+        }
+    }
+    Ok(build_acp_response_payload(flavor, method, params, req))
 }
 
 fn build_acp_response_payload(
@@ -5504,15 +6432,15 @@ mod tests {
         });
         // Starting Gemini model (`currentValue`) leads per ADR-0212, and duplicate display names are disambiguated.
         assert_eq!(
-            extract_antigravity_model_choices(&synthetic),
+            antigravity_model_choices(&synthetic),
             vec![
                 ("gemini-4-flash".to_string(), "Gemini Flash (gemini-4-flash)".to_string()),
                 ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),
             ]
         );
-        assert!(antigravity_offers_auto(&synthetic));
-        assert!(!antigravity_offers_auto(&json!({ "configOptions": [{ "id": "mode", "options": [{ "value": "default" }] }] })));
-        assert!(antigravity_offers_auto(&json!({ "modes": { "availableModes": [{ "id": "auto" }] } })));
+        assert!(antigravity::offers_auto(&synthetic));
+        assert!(!antigravity::offers_auto(&json!({ "configOptions": [{ "id": "mode", "options": [{ "value": "default" }] }] })));
+        assert!(antigravity::offers_auto(&json!({ "modes": { "availableModes": [{ "id": "auto" }] } })));
 
         // Connect to the fake Antigravity agent with Auto offered and verify Gemini-only filtering,
         // per-model thinking levels, and runtime modes.
@@ -5562,7 +6490,7 @@ mod tests {
         let refused = adapter2.send_message(non_gemini_req).await;
         assert_eq!(
             refused.err().as_deref(),
-            Some(crate::providers::acp_side::ANTIGRAVITY_GEMINI_ONLY)
+            Some(antigravity::GEMINI_ONLY)
         );
         let _ = adapter2.disconnect().await;
     }
@@ -5579,3 +6507,7 @@ mod cursor_tests;
 #[cfg(test)]
 #[path = "acp_grok_tests.rs"]
 mod grok_tests;
+
+#[cfg(test)]
+#[path = "acp_antigravity_tests.rs"]
+mod antigravity_tests;

@@ -315,6 +315,9 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
     if is_cursor(provider_id, model) {
         return Some(crate::providers::cursor::Mode::of(runtime_mode.as_deref()).id().to_string());
     }
+    if is_antigravity(provider_id, model) {
+        return Some(antigravity_allowed_mode(models, model, runtime_mode.as_deref()).id().to_string());
+    }
     let resolved_provider = model.map_or(provider_id, |m| m.provider_id.as_str());
     if resolved_provider == "claude" || resolved_provider == "muse" {
         return Some(runtime_mode.unwrap_or_else(|| "approval-required".into()));
@@ -328,6 +331,35 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
 /// Whether a thread is Cursor's, by the provider it was made on or its model's.
 fn is_cursor(provider_id: &str, model: Option<&AgentModel>) -> bool {
     provider_id == "cursor" || model.is_some_and(|model| model.provider_id == "cursor")
+}
+
+/// Whether a thread is Antigravity's, by the provider it was made on or its model's.
+fn is_antigravity(provider_id: &str, model: Option<&AgentModel>) -> bool {
+    provider_id == "antigravity" || model.is_some_and(|model| model.provider_id == "antigravity")
+}
+
+/// The Antigravity mode allowed for `model` / `models`: falls back from `Auto` to Ask when the account's
+/// Antigravity catalog does not advertise `auto` (ADR-0212).
+fn antigravity_allowed_mode(
+    models: &[AgentModel],
+    model: Option<&AgentModel>,
+    runtime_mode: Option<&str>,
+) -> crate::providers::antigravity::Mode {
+    let mode = crate::providers::antigravity::Mode::of(runtime_mode);
+    let offers_auto = model
+        .and_then(|m| m.runtime_modes.as_ref())
+        .map(|modes| modes.iter().any(|m| m == "auto"))
+        .unwrap_or_else(|| {
+            models
+                .iter()
+                .filter(|m| m.provider_id == "antigravity")
+                .any(|m| m.runtime_modes.as_ref().is_some_and(|modes| modes.iter().any(|mode| mode == "auto")))
+        });
+    if mode == crate::providers::antigravity::Mode::Auto && !offers_auto {
+        crate::providers::antigravity::Mode::Ask
+    } else {
+        mode
+    }
 }
 
 /// Where Node's Cursor adapter keeps the line it says once to a thread that came with Allow edits (`requestNotice`); the
@@ -5581,6 +5613,8 @@ impl CoordinatorActor {
                             .collect()
                     })
                 });
+                let antigravity_offers_auto = antigravity_allowed_mode(&self.models, model, Some("auto"))
+                    == crate::providers::antigravity::Mode::Auto;
                 let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
                 let prev_binding_provider = self.thread_bindings.get(&thread_id).map(|b| b.provider.clone());
                 let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
@@ -5664,6 +5698,20 @@ impl CoordinatorActor {
                         crate::providers::grok::Mode::Ask
                     } else {
                         crate::providers::grok::Mode::of(thread.runtime_mode.as_deref())
+                    };
+                    thread.runtime_mode = Some(mode.id().into());
+                    thread.provider_mode = None;
+                }
+                if thread.provider_id == "antigravity" {
+                    let mode = if prev_provider_mode.is_some() && !explicit_runtime_mode {
+                        crate::providers::antigravity::Mode::Ask
+                    } else {
+                        let parsed = crate::providers::antigravity::Mode::of(thread.runtime_mode.as_deref());
+                        if parsed == crate::providers::antigravity::Mode::Auto && !antigravity_offers_auto {
+                            crate::providers::antigravity::Mode::Ask
+                        } else {
+                            parsed
+                        }
                     };
                     thread.runtime_mode = Some(mode.id().into());
                     thread.provider_mode = None;
@@ -6952,15 +7000,20 @@ impl CoordinatorActor {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
-            // A Cursor or Grok Build thread made with no model runs on the provider's own default, and a
+            // A Cursor, Grok Build or Antigravity thread made with no model runs on the provider's own default, and a
             // permission mode change alone needs none (#2973).
             let permission_only = ["modelId", "reasoningEffort", "providerMode", "speed", "fastMode"].iter().all(|key| given(key).is_none());
-            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok") && permission_only {
+            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok" | "antigravity") && permission_only {
                 if let Some(mode) = given("runtimeMode").and_then(Value::as_str) {
-                    let supported = if thread.provider_id == "cursor" {
-                        crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode)
-                    } else {
-                        crate::providers::grok::Mode::parse(mode).is_some()
+                    let supported = match thread.provider_id.as_str() {
+                        "cursor" => crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode),
+                        "grok" => crate::providers::grok::Mode::parse(mode).is_some(),
+                        "antigravity" => crate::providers::antigravity::Mode::find(mode).is_some_and(|parsed| {
+                            parsed != crate::providers::antigravity::Mode::Auto
+                                || antigravity_allowed_mode(&self.models, None, Some("auto"))
+                                    == crate::providers::antigravity::Mode::Auto
+                        }),
+                        _ => false,
                     };
                     if !supported {
                         return Err("That permission mode is not supported by this provider.".into());
@@ -17247,7 +17300,7 @@ mod tests {
         let devin_moved = thread_of(&switched_devin, devin_to_agy);
         assert_eq!(devin_moved["providerId"], "antigravity");
         assert_eq!(devin_moved["providerMode"], Value::Null);
-        assert_eq!(devin_moved["runtimeMode"], Value::Null, "Devin's projected full-access must not widen Antigravity");
+        assert_eq!(devin_moved["runtimeMode"], "approval-required", "Devin's projected full-access must normalize to Ask instead of widening Antigravity");
 
         // 5. Save failure rolls back `thread.providerId` cleanly.
         let agents_file = dir.path().join("agents.json");

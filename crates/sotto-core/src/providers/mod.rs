@@ -1,5 +1,6 @@
 pub mod acp;
 pub(crate) mod acp_side;
+pub(crate) mod antigravity;
 pub mod claude;
 mod claude_side;
 pub mod claude_history;
@@ -573,16 +574,16 @@ mod tests {
             // Devin's record keeps the setting its session is opened in, which Node opens it in after a rollback.
             let mode = (flavor == AcpFlavor::Devin).then(|| json!("bypass"));
             assert_eq!(entry.get("providerMode"), mode.as_ref(), "{}", flavor.threads_file());
-            // Cursor's and Grok's keep the mode they started in, which Node opens them in after a rollback.
-            if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Grok) {
+            // Cursor's, Grok's and Antigravity's keep the mode they run in, which Node opens them in after a rollback.
+            if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Grok | AcpFlavor::Antigravity) {
                 assert_eq!(entry["runtimeMode"], "approval-required");
             }
         }
     }
 
-    /// Only Claude Code, Codex, Muse, OpenCode, Devin, Cursor and Grok Build put a session into a newly chosen
-    /// permission mode (#2973). The others keep a session's for good, and count one their own record names though Sotto
-    /// never saw it start, as a first send that failed leaves.
+    /// Only Claude Code, Codex, Muse, OpenCode, Devin, Cursor, Grok Build and Antigravity put a session into a newly
+    /// chosen permission mode (#2973). Hermes keeps a session's for good, and counts one its own record names though
+    /// Sotto never saw it start, as a first send that failed leaves.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
         use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_ON_NODE};
@@ -593,16 +594,16 @@ mod tests {
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        for flavor in [Antigravity, Hermes] {
-            store(flavor.threads_file(), flavor.session_id_field());
-            keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
-        }
+        store(Hermes.threads_file(), Hermes.session_id_field());
+        keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Hermes, data.clone()))));
         store(Grok.threads_file(), Grok.session_id_field());
         let grok = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Grok, data.clone()));
         store(Devin.threads_file(), Devin.session_id_field());
         let devin = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Devin, data.clone()));
         store(Cursor.threads_file(), Cursor.session_id_field());
         let cursor = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Cursor, data.clone()));
+        store(Antigravity.threads_file(), Antigravity.session_id_field());
+        let antigravity = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Antigravity, data.clone()));
         for adapter in keeping {
             let kept = Keeps { runs_in: None, instead: MODE_ON_NODE };
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("begun", false, None)), (NoSession, kept.clone()), "{}", adapter.id());
@@ -621,7 +622,9 @@ mod tests {
         assert_eq!((devin.session_mode("begun", false, None), devin.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         // A Cursor session's next action starts its process in the mode its thread shows.
         assert_eq!((cursor.session_mode("begun", false, None), cursor.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &grok, &devin, &cursor] {
+        // An Antigravity session puts agy into its mode before each prompt and delivers mode changes live.
+        assert_eq!((antigravity.session_mode("begun", false, None), antigravity.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &grok, &devin, &cursor, &antigravity] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }

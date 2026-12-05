@@ -51,7 +51,7 @@ const resident = new Set()
 const loadSession = id => { if (sessions.has(id)) return sessions.get(id); try { const session = JSON.parse(readFileSync(sessionFile(id), 'utf8')); sessions.set(id, session); return session } catch { return undefined } }
 const save = id => writeFileSync(sessionFile(id), JSON.stringify(sessions.get(id)))
 const modes = () => ['default', 'accept-edits', ...(read('script.json', {}).noAuto ? [] : ['auto']), 'plan']
-const configOptions = session => {
+const configOptions = (session, script = read('script.json', {})) => {
   const model = models().find(entry => entry.value === session.model)
   return [
     { id: 'model', name: 'Model', type: 'select', currentValue: session.model,
@@ -59,9 +59,14 @@ const configOptions = session => {
         { group: 'partners', name: 'Partner models', options: models().filter(entry => !entry.value.startsWith('gemini')).map(({ value, name }) => ({ value, name })) }] },
     ...(model?.thinking ? [{ id: 'thinking_level', name: 'Thinking', category: 'thought_level', type: 'select', currentValue: session.thinking ?? model.thinking.at(-1),
       options: model.thinking.map(value => ({ value, name: value })) }] : []),
-    { id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: session.mode ?? 'default', options: modes().map(value => ({ value, name: value })) },
+    ...(script.legacyModes || script.omitMode ? [] : [{ id: 'mode', name: 'Mode', category: 'mode', type: 'select',
+      ...(script.omitModeValue ? {} : { currentValue: session.mode ?? 'default' }), options: modes().map(value => ({ value, name: value })) }]),
   ]
 }
+const sessionSettings = (session, script = read('script.json', {})) => ({
+  configOptions: configOptions(session, script),
+  ...(script.legacyModes ? { modes: { currentModeId: session.mode ?? 'default', availableModes: modes().map(id => ({ id, name: id })) } } : {}),
+})
 /** The commands agy lists, `/compact` among them as on 1.5.13; a script can name a client without it. */
 const commands = script => [{ name: 'plan', description: 'Plan before acting' }, ...(script.noCompact ? [] : [{ name: 'compact', description: 'Compact the conversation' }])]
 const update = (sessionId, body) => send({ method: 'session/update', params: { sessionId, update: body } })
@@ -127,7 +132,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       agentInfo: { name: 'Antigravity ACP Server', version },
       authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }, { id: 'oauth-business', name: 'Log in with Gemini Enterprise' },
         { id: 'gemini-api-key', name: 'Gemini API key' }, { id: 'agent-platform', name: 'Gemini Enterprise Agent Platform' }] } })
-    if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
+    if (script.holdInitialize) {
+      const staged = path(`script.json.${process.pid}.tmp`); writeFileSync(staged, JSON.stringify({ ...script, holdInitialize: undefined })); renameSync(staged, path('script.json'))
+      const timer = setInterval(() => { if (existsSync(path('release-initialize'))) { clearInterval(timer); ready() } }, 10)
+    } else if (script.startDelayMs) setTimeout(ready, script.startDelayMs); else ready()
   } else if (frame.method === 'authenticate') {
     if (script.signedOut || !['oauth-personal', 'oauth-business', 'gemini-api-key', 'agent-platform'].includes(p.methodId)) { send({ id: frame.id, error: { code: -32000, message: 'Authentication required' } }); return }
     if (p.methodId === 'gemini-api-key' && !process.env.GEMINI_API_KEY) { send({ id: frame.id, error: { code: -32000, message: 'Authentication required' } }); return }
@@ -138,12 +146,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     send({ id: frame.id, result: {} })
   } else if (frame.method === 'session/new') {
     if (needsAuth()) return
-    const sessionId = randomUUID()
-    sessions.set(sessionId, { cwd: p.cwd, model: 'gemini-3.8-flash', mode: 'default', mcpServers: (p.mcpServers ?? []).map(server => server.name),
+    const sessionId = script.longSessionId ? randomUUID().repeat(16) : randomUUID()
+    sessions.set(sessionId, { cwd: p.cwd, model: 'gemini-3.8-flash', mode: script.startMode ?? 'default', mcpServers: (p.mcpServers ?? []).map(server => server.name),
       systemAppend: p._meta?.antigravity?.systemPrompt?.append ?? null, prompts: [] })
-    save(sessionId); resident.add(sessionId)
+    if (!script.longSessionId) save(sessionId)
+    resident.add(sessionId)
     record({ method: 'fixture/session-resident', params: { sessionId, resident: true } })
-    send({ id: frame.id, result: { sessionId, configOptions: configOptions(sessions.get(sessionId)) } })
+    send({ id: frame.id, result: { sessionId, ...sessionSettings(sessions.get(sessionId), script) } })
     update(sessionId, { sessionUpdate: 'available_commands_update', availableCommands: commands(script) })
   } else if (frame.method === 'session/resume') {
     if (needsAuth()) return
@@ -154,8 +163,19 @@ createInterface({ input: process.stdin }).on('line', line => {
     save(p.sessionId)
     record({ method: 'fixture/session-resident', params: { sessionId: p.sessionId, resident: true } })
     // A resumed session replays nothing, but agy 1.5.13 lists its commands again.
-    send({ id: frame.id, result: { configOptions: configOptions(session) } })
+    send({ id: frame.id, result: sessionSettings(session, script) })
+    if (script.driftAfterResume) {
+      session.mode = script.driftAfterResume
+      save(p.sessionId)
+      update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: script.driftAfterResume })
+    }
     update(p.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: commands(script) })
+  } else if (frame.method === 'session/set_mode') {
+    const session = loadSession(p.sessionId)
+    if (!session) { send({ id: frame.id, error: { code: -32602, message: 'Session not found' } }); return }
+    if (!script.legacyModes || script.rejectSettings || !modes().includes(p.modeId)) { send({ id: frame.id, error: { code: -32602, message: 'Rejected' } }); return }
+    if (!script.ignoreMode) { session.mode = p.modeId; save(p.sessionId) }
+    send({ id: frame.id, result: script.ignoreMode ? { modes: { currentModeId: session.mode, availableModes: modes().map(id => ({ id, name: id })) } } : {} })
   } else if (frame.method === 'session/set_config_option') {
     const session = loadSession(p.sessionId)
     if (!session) { send({ id: frame.id, error: { code: -32602, message: 'Session not found' } }); return }
@@ -170,10 +190,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     } else if (p.configId === 'mode') {
       // `agy` refuses the edit-only and run-everything names T3 maps away from.
       if (!modes().includes(p.value)) { send({ id: frame.id, error: { code: -32602, message: 'Unknown mode' } }); return }
-      session.mode = p.value
+      if (!script.ignoreMode) session.mode = p.value
     } else { send({ id: frame.id, error: { code: -32602, message: 'Unknown option' } }); return }
     save(p.sessionId)
-    send({ id: frame.id, result: { configOptions: configOptions(session) } })
+    send({ id: frame.id, result: { configOptions: configOptions(session, script) } })
   } else if (frame.method === 'session/prompt') {
     const session = loadSession(p.sessionId)
     if (!session || !resident.has(p.sessionId)) { violation('Prompt for a session this process has not opened'); send({ id: frame.id, error: { code: -32602, message: 'Session not found' } }); return }
@@ -284,12 +304,18 @@ function run(command) {
     const alwaysOnly = command.type === 'permission-always-only'
     const toolCallId = `toolu_${randomUUID()}`
     const toolCall = edit
-      ? { toolCallId, title: 'Edit notes.md', kind: 'edit', status: 'pending', locations: [{ path: 'notes.md' }], content: [{ type: 'diff', path: 'notes.md', oldText: 'a', newText: 'b' }] }
+      ? { toolCallId, title: 'Edit notes.md', kind: command.kind ?? 'edit', status: 'pending', locations: [{ path: 'notes.md' }], content: [{ type: 'diff', path: 'notes.md', oldText: 'a', newText: 'b' }] }
       : { toolCallId, title: `\`${command.text}\``, kind: 'execute', status: 'pending', rawInput: { CommandLine: command.text } }
     update(sessionId, { sessionUpdate: 'tool_call', ...toolCall })
     ask(sessionId, toolCall, [{ optionId: 'remember-this', name: 'Allow always', kind: 'allow_always', _meta: { 'agy.security.warning': { message: 'Runs this command from now on.' } } },
       ...(alwaysOnly ? [] : [{ optionId: 'allow-once', name: 'Allow', kind: 'allow_once' }]), { optionId: 'reject-once', name: 'Deny', kind: 'reject_once' }])
   }
+  if (command.type === 'mode-update') {
+    const session = loadSession(sessionId)
+    if (session && typeof command.mode === 'string') { session.mode = command.mode; save(sessionId) }
+    update(sessionId, { sessionUpdate: 'current_mode_update', currentModeId: command.mode })
+  }
+  if (command.type === 'crash') { process.exit(1) }
   if (command.type === 'ask-question') {
     // `questions`: [{ question, options, several }]; `form` replaces the form's fields, to send one of another shape.
     const toolCallId = `call_${randomUUID().slice(0, 8)}`, rawInput = { questions: command.questions.map(item => ({ question: item.question, options: item.options, is_multi_select: item.several === true })) }
