@@ -4927,11 +4927,12 @@ impl ProviderAdapter for AcpAdapter {
     /// and the mode is set and echoed back before any prompt (`send_devin`). A Cursor session's next action runs in the mode
     /// the thread shows: a new mode stops its process, and the next send starts one in it (`send_cursor`).
     fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
-        // An unreadable provider store may still hold a session for this thread, so never report NoSession until read.
-        if !started
-            && self.shared.store_readable()
-            && !self.shared.records.lock().unwrap().contains_key(thread_id)
-        {
+        // An unreadable provider store may still hold a session for this thread, so report StoreUnreadable first
+        // instead of claiming NoSession or a misleading "Existing sessions cannot move between providers" error.
+        if !self.shared.store_readable() {
+            return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+        }
+        if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
             return SessionMode::NoSession;
         }
         if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity) {

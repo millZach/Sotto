@@ -145,6 +145,8 @@ pub const MODE_ON_NODE: &str = "A host set to Node follows the modes it offers."
 pub enum SessionMode {
     /// The provider has no session for the thread.
     NoSession,
+    /// The provider's saved-threads store cannot be read right now, so Sotto cannot tell whether this thread has a session.
+    StoreUnreadable(&'static str),
     /// The next turn runs in the chosen mode, or its send fails.
     Follows,
     /// The session keeps the mode it has. `runs_in` is the mode its next turn runs in, where this host knows it, whatever the
