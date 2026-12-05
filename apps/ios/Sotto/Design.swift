@@ -152,7 +152,7 @@ final class ResolvedThemeSwatch: @unchecked Sendable {
 }
 
 /// Both halves of a built-in palette with pre-resolved `Color`s.
-final class ResolvedThemePalette: @unchecked Sendable {
+final class ResolvedThemePalette: Equatable, @unchecked Sendable {
     let palette: ThemePalette
     let light: ResolvedThemeSwatch
     let dark: ResolvedThemeSwatch
@@ -161,6 +161,7 @@ final class ResolvedThemePalette: @unchecked Sendable {
         self.light = ResolvedThemeSwatch(palette.light)
         self.dark = ResolvedThemeSwatch(palette.dark)
     }
+    static func == (lhs: ResolvedThemePalette, rhs: ResolvedThemePalette) -> Bool { lhs === rhs }
     func resolved(dark: Bool) -> ResolvedThemeSwatch { dark ? self.dark : self.light }
     func swatch(dark: Bool) -> ThemeSwatch { dark ? palette.dark : palette.light }
 }

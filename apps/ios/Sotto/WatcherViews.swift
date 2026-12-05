@@ -1133,11 +1133,12 @@ private struct WatcherFollowupLine: View {
 /// keeps a reply that wasn't sent. Put back, they go with the draft ID they went with before.
 private struct SetAsideCard: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so Put it back follows what the box holds (including whitespace); only mounted when a message is set aside.
-    @EnvironmentObject var draftStore: DraftStore
+    /// Watched for raw empty/non-empty transitions (including whitespace) so Put it back follows the box without redrawing on intermediate keystrokes.
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let hostID: String
     let words: WatcherSetAside
     var body: some View {
+        let _ = draftPresenceStore.isRawEmpty(forKey: model.watcherDraftKey(hostID))
         VStack(alignment: .leading, spacing: Space.s3) {
             (words.unconfirmed ? Text("Watcher didn’t confirm this message") : Text("Your message to Watcher wasn’t sent"))
                 .font(.sotto(.body, .semibold)).foregroundStyle(Palette.ink)
@@ -1591,8 +1592,8 @@ private struct WatcherRequestCard: View {
 // MARK: - Reply box
 
 /// Asking Watcher: the box floating over the conversation's end, as a thread's reply box does, with the same mic
-/// (ADR-0174). Draft text is watched only by `WatcherTextField` while presence/limit comes from `DraftPresenceStore`
-/// and metadata from `WatcherMetaStore`, so neither typing nor conversation streaming redraws the dock.
+/// (ADR-0174). Active typing stays inside `ComposerTextField`'s local `@State` while presence/limit comes from
+/// `DraftPresenceStore` and metadata from `WatcherMetaStore`, so neither typing nor conversation streaming redraws the dock.
 private struct WatcherDock: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var watcherMetaStore: WatcherMetaStore
@@ -1601,7 +1602,7 @@ private struct WatcherDock: View {
     let willSend: () -> Void
     /// Stop Watcher’s threads, from the settings sheet the pill opens: Watcher's page asks first.
     let stopAll: () -> Void
-    @FocusState private var focused: Bool
+    @State private var composerFocus = ComposerFocus()
     @State private var sent = 0
     @State private var stopped = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1696,21 +1697,37 @@ private struct WatcherDock: View {
         let written = model.watcherBoxHoldsAnything(hostID)
         // Small by a thread's box's rule (ADR-0184): Watcher has a conversation or is working, nothing is being written,
         // and no line over the box speaks of the settings.
-        let small = (meta?.hasMessages == true || working) && !DebugFlags.replyBoxStaysFull && !typeSize.isAccessibilitySize && !focused && !written
+        let small = (meta?.hasMessages == true || working) && !DebugFlags.replyBoxStaysFull && !typeSize.isAccessibilitySize && !composerFocus.focused && !written
             && !listening && !preparing && model.watcherPermissionInForce(hostID) == nil && meta?.nextTurnOptions == nil
         // The card a thread's reply box is (Zach's pick A, November 1, 2026): photos and files above the words, and the
         // row under them with the +, Watcher's settings as one pill, the mic and Send. The trace round it at the top level
         // Watcher's model offers: Max on Claude, where Ultracode is never Watcher's.
-        return ComposerCard(small: small, lit: model.offersWatcherManage(hostID) && model.watcherAtTopEffort(hostID), focus: { focused = true }) {
+        return ComposerCard(small: small, lit: model.offersWatcherManage(hostID) && model.watcherAtTopEffort(hostID), focus: { composerFocus.request() }) {
             DraftAttachments(box: box)
         } words: {
-            WatcherTextField(hostID: hostID, box: box, working: working, preparing: preparing, small: small, listening: listening, focused: $focused)
+            // Locked while the mic writes in it, as a thread's box is.
+            ComposerTextField(title: LocalizedStringKey("Ask Watcher"),
+                              prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder),
+                              accessibilityLabel: LocalizedStringKey("Ask Watcher"),
+                              accessibilityID: "watcher-reply",
+                              draftKey: key, small: small, disabled: preparing || listening,
+                              initialText: model.draftStore.value(forKey: key),
+                              externalChanges: model.draftStore.externalChanges,
+                              focus: $composerFocus)
+                .pasteAttaches(to: box)
         } plus: {
             if listening { ListeningLine() } else { AttachPhotosButton(box: box, small: small) }
         } pill: {
             if !listening, model.offersWatcherManage(hostID), meta != nil { WatcherSettingsPill(hostID: hostID, stopAll: stopAll) }
         } trailing: {
             trailing(key: key, meta: meta, stops: stops, ready: written || preparing, preparing: preparing)
+        }
+        // Words added from a reply put the caret after them, here (ADR-0129).
+        .onReceive(model.draftStore.focusRequests) { focusedKey in
+            if focusedKey == key { composerFocus.request() }
+        }
+        .onChange(of: model.focusRequest, initial: true) {
+            if model.focusRequest == box.id { model.focusRequest = nil; composerFocus.request() }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: written || preparing)
         .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: stops)
@@ -1720,7 +1737,7 @@ private struct WatcherDock: View {
     /// The mic, then Send, which is always there; while Watcher's own turn can be stopped, Stop takes Send's place until
     /// something is written. Sending while the mic listens stops it; the mic waits while a send's photos are made ready.
     private func trailing(key: String, meta: WatcherMetaStore.Meta?, stops: Bool, ready: Bool, preparing: Bool) -> some View {
-        let words = Binding<String>(get: { model.drafts[key] ?? "" }, set: { model.drafts[key] = $0 })
+        let words = Binding<String>(get: { model.draftStore.value(forKey: key) }, set: { model.setExternalDraft($0, forKey: key) })
         return HStack(spacing: ComposerMetrics.gap) {
             DictateButton(key: key, words: words).disabled(preparing)
             if stops { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
@@ -1740,7 +1757,7 @@ private struct WatcherDock: View {
         let label = waitingOnCard ? String(localized: "Queue") : queueing ? String(localized: "Queue for after this turn") : steering ? String(localized: "Steer into Watcher’s turn") : String(localized: "Send to Watcher")
         // Sending puts the keyboard away, as the design does, so Watcher's answer has room on a small phone.
         return Button {
-            SendWatch.press(); sent += 1; willSend(); focused = false
+            SendWatch.press(); sent += 1; willSend(); composerFocus.focused = false
             dictation.cancel(model.watcherDraftKey(hostID))
             Task { await model.sendToWatcher(hostID) }
         } label: {
@@ -1772,38 +1789,6 @@ private struct WatcherDock: View {
         .disabled(model.watcherManaging.contains(AppModel.composerKey(hostID)))
         .accessibilityLabel("Stop Watcher’s turn")
         .accessibilityIdentifier("watcher-stop")
-    }
-}
-
-/// Watcher's reply field, subscribing to `DraftStore` on its own so typing never redraws `WatcherDock` or its composer controls.
-private struct WatcherTextField: View {
-    @EnvironmentObject var model: AppModel
-    @EnvironmentObject var draftStore: DraftStore
-    let hostID: String
-    let box: PhotoBox
-    let working: Bool
-    let preparing: Bool
-    let small: Bool
-    let listening: Bool
-    var focused: FocusState<Bool>.Binding
-    private var draftKey: String { model.watcherDraftKey(hostID) }
-    private var draft: Binding<String> {
-        Binding(get: { draftStore.text[draftKey] ?? "" }, set: { model.drafts[draftKey] = $0 })
-    }
-    var body: some View {
-        TextField("Ask Watcher", text: draft, prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder), axis: .vertical)
-            .font(.sotto(.body))
-            .foregroundStyle(Palette.ink)
-            .lineLimit(small ? 1...1 : 1...6)
-            .focused(focused)
-            // Words added from a reply put the caret after them, here (ADR-0129).
-            .onChange(of: draftStore.focus) { _, focus in if focus?.key == draftKey { focused.wrappedValue = true } }
-            .accessibilityLabel("Ask Watcher")
-            .accessibilityIdentifier("watcher-reply")
-            .pasteAttaches(to: box)
-            .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == box.id { model.focusRequest = nil; focused.wrappedValue = true } }
-            // Locked while the mic writes in it, as a thread's box is.
-            .disabled(preparing || listening)
     }
 }
 

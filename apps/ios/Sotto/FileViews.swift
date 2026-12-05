@@ -267,11 +267,11 @@ extension View {
 /// answers its pastes: words as the field would, and photos and files into the box. The pasteboard's contents are read only
 /// when the user pastes, never on focus, so iOS asks nothing.
 private struct PasteAttacher: UIViewRepresentable {
-    @EnvironmentObject var model: AppModel
+    @Environment(\.unwatchedModel) private var unwatchedModel
     let box: PhotoBox
     func makeUIView(context: Context) -> Marker { Marker(coordinator: context.coordinator) }
-    func updateUIView(_ view: Marker, context: Context) { context.coordinator.box = box; context.coordinator.model = model }
-    func makeCoordinator() -> Coordinator { Coordinator(box: box, model: model) }
+    func updateUIView(_ view: Marker, context: Context) { context.coordinator.box = box; context.coordinator.model = unwatchedModel }
+    func makeCoordinator() -> Coordinator { Coordinator(box: box, model: unwatchedModel) }
 
     /// Sits behind the field, the same size. When a text view begins editing over it, that is the field.
     final class Marker: UIView {
@@ -300,7 +300,7 @@ private struct PasteAttacher: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject {
         var box: PhotoBox
         weak var model: AppModel?
-        init(box: PhotoBox, model: AppModel) { self.box = box; self.model = model }
+        init(box: PhotoBox, model: AppModel?) { self.box = box; self.model = model }
         func take(_ field: UIView) {
             objc_setAssociatedObject(field, &PasteHook.key, self, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             PasteHook.install(on: type(of: field))
@@ -315,8 +315,8 @@ private struct PasteAttacher: UIViewRepresentable {
             // Words copied with a photo, a caption say, go in the field after what is there.
             if let words = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty,
                all.contains(where: { $0.1 == .words }) {
-                let draft = model.drafts[box.id] ?? ""
-                model.drafts[box.id] = draft.isEmpty ? words : draft + " " + words
+                let draft = model.draftStore.value(forKey: box.id)
+                model.setExternalDraft(draft.isEmpty ? words : draft + " " + words, forKey: box.id)
             }
             var photos: [PhotoSource] = [], files: [FileSource] = []
             for (provider, kind) in items {

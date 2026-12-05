@@ -1158,6 +1158,99 @@ final class AppModelTests: XCTestCase {
         model.drafts[ref.id] = "   \n  "
         XCTAssertEqual(onPresence, 2)
         XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id))
+        XCTAssertFalse(model.draftPresenceStore.isRawEmpty(forKey: ref.id))
+        model.drafts[ref.id] = ""
+        XCTAssertEqual(onPresence, 3)
+        XCTAssertTrue(model.draftPresenceStore.isRawEmpty(forKey: ref.id))
+    }
+
+    @MainActor func testTypedDraftWritesSkipDraftStoreAndModelPublishesWhilePreservingPresenceAndExternalSync() throws {
+        let (model, ref) = try fixture()
+        var onDraftStore = 0, onPresence = 0, onModel = 0
+        var externalKeys: [String?] = []
+        var focusKeys: [String] = []
+        let c1 = model.draftStore.objectWillChange.sink { onDraftStore += 1 }
+        let c2 = model.draftPresenceStore.objectWillChange.sink { onPresence += 1 }
+        let c3 = model.objectWillChange.sink { onModel += 1 }
+        let c4 = model.draftStore.externalChanges.sink { externalKeys.append($0) }
+        let c5 = model.draftStore.focusRequests.sink { focusKeys.append($0) }
+        defer { c1.cancel(); c2.cancel(); c3.cancel(); c4.cancel(); c5.cancel() }
+
+        // Seed unrelated drafts on other threads so single-key typing exercises multi-draft storage.
+        model.setTypedDraft("Other thread draft", forKey: ref.hostID + "/other-1")
+        model.setTypedDraft("Another draft with smart quotes “hello”", forKey: ref.hostID + "/other-2")
+        onDraftStore = 0; onPresence = 0; onModel = 0; externalKeys = []
+
+        var typed = ""
+        for ch in "Typing fast on iPhone’s keyboard — no lag! 🚀" {
+            typed.append(ch)
+            model.setTypedDraft(typed, forKey: ref.id)
+        }
+        XCTAssertEqual(onDraftStore, 0, "Active typing must not publish DraftStore.objectWillChange")
+        XCTAssertTrue(externalKeys.isEmpty, "Active typing must not emit externalChanges back into mounted text fields")
+        XCTAssertEqual(onModel, 0, "Active typing must not publish AppModel.objectWillChange")
+        XCTAssertEqual(onPresence, 1, "Active typing must publish DraftPresenceStore only on the empty -> non-empty transition")
+        XCTAssertEqual(model.draftStore.value(forKey: ref.id), typed)
+        XCTAssertEqual(model.drafts[ref.id], typed)
+        XCTAssertTrue(model.draftPresenceStore.hasText(forKey: ref.id))
+        XCTAssertFalse(model.draftPresenceStore.isRawEmpty(forKey: ref.id))
+
+        // Clearing to whitespace-only drops hasText once while keeping isRawEmpty false; further spaces stay silent.
+        model.setTypedDraft(" ", forKey: ref.id)
+        XCTAssertEqual(onPresence, 2)
+        XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id))
+        XCTAssertFalse(model.draftPresenceStore.isRawEmpty(forKey: ref.id))
+        model.setTypedDraft("   ", forKey: ref.id)
+        XCTAssertEqual(onPresence, 2, "Additional whitespace keystrokes must not republish DraftPresenceStore")
+        model.setTypedDraft("", forKey: ref.id)
+        XCTAssertEqual(onPresence, 3)
+        XCTAssertTrue(model.draftPresenceStore.isRawEmpty(forKey: ref.id))
+        XCTAssertEqual(onDraftStore, 0)
+
+        // Watcher's 20,000 UTF-16 limit handles multi-byte UTF-8 accurately when utf8.count > 20,000.
+        let watcherKey = model.watcherDraftKey(ref.hostID)
+        let smartQuotesWithinLimit = String(repeating: "’", count: 10_000) // 30,000 UTF-8 bytes, 10,000 UTF-16 units
+        model.setTypedDraft(smartQuotesWithinLimit, forKey: watcherKey)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        let overLimit = String(repeating: "a", count: 20_001)
+        model.setTypedDraft(overLimit, forKey: watcherKey)
+        XCTAssertFalse(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+
+        // Canonical Unicode equivalence with differing UTF-16 lengths keeps DraftStore and DraftPresenceStore aligned.
+        let composed = String(repeating: "\u{00E9}", count: 10_001)       // 10,001 UTF-16 units (within limit)
+        let decomposed = String(repeating: "e\u{0301}", count: 10_001)    // 20,002 UTF-16 units (over limit)
+        XCTAssertEqual(composed, decomposed, "Swift String equality treats composed and decomposed forms as equal")
+        model.setTypedDraft(composed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 10_001)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        model.setTypedDraft(decomposed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 20_002)
+        XCTAssertFalse(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        model.setExternalDraft(composed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 10_001)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        onDraftStore = 0; externalKeys = []
+
+        // External mutations (quoting a reply, send clearing the draft, bulk replace) emit externalChanges and focusRequests.
+        XCTAssertTrue(model.quoteReply("Ship it", into: ref.id))
+        XCTAssertEqual(externalKeys, [ref.id])
+        XCTAssertEqual(focusKeys, [ref.id])
+        XCTAssertEqual(onDraftStore, 1, "Quoting a reply publishes DraftStore once without an extra focus publish")
+
+        model.setExternalDraft("", forKey: ref.id)
+        XCTAssertEqual(externalKeys, [ref.id, ref.id])
+        XCTAssertEqual(onDraftStore, 2)
+        XCTAssertEqual(model.drafts[ref.id], "")
+
+        // Redundant external write with the same UTF-8 bytes is a silent no-op.
+        model.setExternalDraft("", forKey: ref.id)
+        XCTAssertEqual(externalKeys, [ref.id, ref.id])
+        XCTAssertEqual(onDraftStore, 2)
+
+        model.drafts = [:]
+        XCTAssertEqual(externalKeys.count, 3)
+        XCTAssertEqual(onDraftStore, 3)
+        XCTAssertNil(externalKeys.last ?? "non-nil", "Bulk replacement emits nil so all mounted fields resync")
     }
 
     @MainActor func testLeavingAThreadForAnotherDoesNotRetainEarlierThreadDetail() async throws {

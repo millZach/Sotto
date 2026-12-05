@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Speech
 import SwiftUI
 import SottoCore
@@ -31,6 +32,9 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The words' own height, which sets how far the top edge and the words travel.
     @State private var wordsHeight: CGFloat = 22
+    /// Latest measured height of `words`, kept outside `@State` so multi-line typing never redraws `ComposerCard`
+    /// while the box is expanded (`!shaped`), and applied to `wordsHeight` when the box collapses to small.
+    @State private var measuredWordsHeight = WordsHeightBox()
     /// One line of words at any height it takes: a field held to one line lays out a little shorter (19.3 points to 20),
     /// which would move the dock, and the conversation over it, every time the box changes shape.
     @ScaledMetric(relativeTo: .body) private var oneLine: CGFloat = 20
@@ -61,7 +65,12 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
             attachments
             words
                 .frame(minHeight: oneLine, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { wordsHeight = $0 }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    measuredWordsHeight.value = height
+                    if (small || shownSmall == true), abs(wordsHeight - height) > 0.5 {
+                        wordsHeight = height
+                    }
+                }
                 .padding(.leading, ComposerMetrics.wordsInset)
                 .padding(.trailing, shaped ? ComposerMetrics.smallWordsTrailing + slide : ComposerMetrics.wordsInset)
                 .padding(.top, ComposerMetrics.wordsTop)
@@ -108,10 +117,17 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
         .composerSurface(in: ComposerShape(top: shaped ? lowered : 0))
         .effortTrace(lit, radius: ComposerMetrics.radius, top: shaped ? lowered : 0)
         .onChange(of: small) { _, nowSmall in
+            if nowSmall, abs(wordsHeight - measuredWordsHeight.value) > 0.5 {
+                wordsHeight = measuredWordsHeight.value
+            }
             // Going small, the words set off once the pill has mostly gone, so they never cross it.
             let move = Animation.easeInOut(duration: ComposerMetrics.smallMotion)
             withAnimation(reduceMotion ? nil : nowSmall ? move.delay(0.06) : move) { shownSmall = nowSmall }
         }
+    }
+
+    private final class WordsHeightBox {
+        var value: CGFloat = 22
     }
 
     /// The pill keeps its place in the row, so its sheet stays up and nothing beside it moves. It leaves before the words
@@ -122,6 +138,109 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
             .allowsHitTesting(!small)
             .accessibilityHidden(small)
             .animation(reduceMotion ? nil : small ? .easeOut(duration: 0.1) : .easeIn(duration: 0.12).delay(0.08), value: small)
+    }
+}
+
+/// Focus coordination between a composer dock (`ReplyDock` or `WatcherDock`) and its isolated `ComposerTextField`.
+/// Keeps `FocusState` local to the text field so keystrokes never bounce through a `FocusState<Bool>.Binding` across
+/// parent/child views, while letting the dock read `focused` (for the small reply box) and request focus.
+struct ComposerFocus: Equatable {
+    var focused = false
+    var pending = false
+    var requests = 0
+
+    mutating func request() {
+        pending = true
+        requests &+= 1
+    }
+}
+
+/// Isolated reply text field owning local `@State` text and `@FocusState`, with zero `AppModel` or per-keystroke
+/// `DraftStore` subscriptions so typing never triggers cross-view `ObservableObject` invalidation or `FocusState`
+/// binding churn. Writes typed changes synchronously through `AppModel.setTypedDraft(_:forKey:)` inside the binding
+/// setter so Send or restore immediately after a keystroke always sees the latest text.
+struct ComposerTextField: View {
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    let title: LocalizedStringKey
+    let prompt: Text
+    let accessibilityLabel: LocalizedStringKey
+    let accessibilityID: String
+    let draftKey: String
+    let small: Bool
+    let disabled: Bool
+    let externalChanges: PassthroughSubject<String?, Never>
+    @Binding var focus: ComposerFocus
+    @State private var text: String
+    @FocusState private var fieldFocused: Bool
+
+    init(title: LocalizedStringKey, prompt: Text, accessibilityLabel: LocalizedStringKey, accessibilityID: String,
+         draftKey: String, small: Bool, disabled: Bool, initialText: String,
+         externalChanges: PassthroughSubject<String?, Never>, focus: Binding<ComposerFocus>) {
+        self.title = title
+        self.prompt = prompt
+        self.accessibilityLabel = accessibilityLabel
+        self.accessibilityID = accessibilityID
+        self.draftKey = draftKey
+        self.small = small
+        self.disabled = disabled
+        self.externalChanges = externalChanges
+        self._focus = focus
+        self._text = State(initialValue: initialText)
+    }
+
+    private var boundText: Binding<String> {
+        Binding(
+            get: { text },
+            set: { newValue in
+                text = newValue
+                unwatchedModel?.setTypedDraft(newValue, forKey: draftKey)
+            }
+        )
+    }
+
+    var body: some View {
+        TextField(title, text: boundText, prompt: prompt, axis: .vertical)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(small ? 1...1 : 1...6)
+            .focused($fieldFocused)
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityIdentifier(accessibilityID)
+            .disabled(disabled)
+            .onAppear {
+                syncFromStore()
+                if focus.pending {
+                    focus.pending = false
+                    fieldFocused = true
+                } else if focus.focused != fieldFocused {
+                    focus.focused = fieldFocused
+                }
+            }
+            .onDisappear {
+                if focus.focused { focus.focused = false }
+            }
+            .onChange(of: draftKey) { _, _ in syncFromStore() }
+            .onChange(of: fieldFocused) { _, nowFocused in
+                if focus.focused != nowFocused { focus.focused = nowFocused }
+            }
+            .onChange(of: focus.focused) { _, nowFocused in
+                if fieldFocused != nowFocused { fieldFocused = nowFocused }
+            }
+            .onChange(of: focus.requests) { _, _ in
+                if focus.pending {
+                    focus.pending = false
+                    fieldFocused = true
+                }
+            }
+            .onReceive(externalChanges) { changedKey in
+                if changedKey == nil || changedKey == draftKey { syncFromStore() }
+            }
+    }
+
+    private func syncFromStore() {
+        guard let latest = unwatchedModel?.draftStore.value(forKey: draftKey),
+              !latest.utf8.elementsEqual(text.utf8) else { return }
+        text = latest
     }
 }
 
