@@ -6939,10 +6939,10 @@ impl CoordinatorActor {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
-            // A Cursor, Grok Build or Antigravity thread made with no model runs on the provider's own default, and a
-            // permission mode change alone needs none (#2973).
+            // A Cursor, Grok Build, Antigravity or Hermes thread made with no model (or a legacy model absent from
+            // this catalog) runs on the provider's own default, and a permission mode change alone needs none (#2973).
             let permission_only = ["modelId", "reasoningEffort", "providerMode", "speed", "fastMode"].iter().all(|key| given(key).is_none());
-            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok" | "antigravity") && permission_only {
+            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok" | "antigravity" | "hermes") && permission_only {
                 if let Some(mode) = given("runtimeMode").and_then(Value::as_str) {
                     let supported = match thread.provider_id.as_str() {
                         "cursor" => crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode),
@@ -6952,6 +6952,7 @@ impl CoordinatorActor {
                                 || antigravity_allowed_mode(&self.models, None, Some("auto"))
                                     == crate::providers::antigravity::Mode::Auto
                         }),
+                        "hermes" => crate::providers::hermes::Mode::parse_explicit(mode).is_ok(),
                         _ => false,
                     };
                     if !supported {
@@ -7000,17 +7001,16 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
-        // Moving an unstarted thread onto Hermes must never silently widen a narrower mode, discard another provider's
-        // `providerMode` (such as Devin `bypass`), or grant Full access without permission.
-        if model.provider_id == "hermes" && runtime_mode.is_none() {
-            if thread.provider_mode.is_some()
-                || thread.runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id())
-            {
-                return Err(crate::providers::hermes::MODE_NOT_SUPPORTED.into());
-            }
-            if thread.provider_id != "hermes" && thread.runtime_mode.is_none() && !client.may_answer {
-                return Err(REMOTE_PERMISSION_DENIED.into());
-            }
+        // Moving an unstarted thread onto Hermes must never silently widen a narrower or implicit default mode
+        // (such as Codex/Claude/OpenCode with no saved runtimeMode), discard another provider's `providerMode`
+        // (such as Devin `bypass`), or grant Full access without explicit choice.
+        if model.provider_id == "hermes"
+            && runtime_mode.is_none()
+            && (thread.provider_mode.is_some()
+                || (thread.provider_id != "hermes" && thread.runtime_mode.as_deref() != Some(crate::providers::hermes::Mode::Full.id()))
+                || thread.runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id()))
+        {
+            return Err(crate::providers::hermes::MODE_NOT_SUPPORTED.into());
         }
         // A change of mode its session would not follow is refused whole, whatever else the command changes (#2973). The
         // session is the chosen model's provider's: the thread's own has none by here where the two differ.

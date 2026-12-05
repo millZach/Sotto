@@ -859,9 +859,10 @@ impl AcpProcess {
                             }
                             let reply = if reader_shared.flavor == AcpFlavor::Hermes
                                 && (val.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                                    || val.get("method").is_some()
                                     || (val.get("error").is_some() && val.get("result").is_some()))
                             {
-                                // Node's `frameSchema` requires `jsonrpc: "2.0"` and `result` xor `error`.
+                                // Node's `frameSchema` requires `jsonrpc: "2.0"`, no `method`, and `result` xor `error`.
                                 Err(hermes::UNREADABLE_REPLY.to_string())
                             } else if let Some(err) = val.get("error") {
                                 // Devin's, Cursor's, Grok's, Antigravity's and Hermes's own error text is never shown (Node's
@@ -875,10 +876,21 @@ impl AcpProcess {
                                 } else if reader_shared.flavor == AcpFlavor::Antigravity {
                                     antigravity::REFUSED.to_string()
                                 } else if reader_shared.flavor == AcpFlavor::Hermes {
-                                    if err.get("code").and_then(Value::as_i64) == Some(-32601) {
-                                        hermes::METHOD_NOT_FOUND.to_string()
-                                    } else {
-                                        hermes::REFUSED.to_string()
+                                    // Node's `frameSchema` (`hermesRpc.ts:141`) requires `{ code: number, message: string }`.
+                                    match err.as_object() {
+                                        Some(obj)
+                                            if obj.get("message").and_then(Value::as_str).is_some()
+                                                && obj.get("code").and_then(Value::as_i64) == Some(-32601) =>
+                                        {
+                                            hermes::METHOD_NOT_FOUND.to_string()
+                                        }
+                                        Some(obj)
+                                            if obj.get("message").and_then(Value::as_str).is_some()
+                                                && obj.get("code").and_then(Value::as_i64).is_some() =>
+                                        {
+                                            hermes::REFUSED.to_string()
+                                        }
+                                        _ => hermes::UNREADABLE_REPLY.to_string(),
                                     }
                                 } else {
                                     err.get("message").and_then(Value::as_str).unwrap_or("ACP provider rejected request.").to_string()
@@ -3111,6 +3123,16 @@ impl AcpAdapter {
                     publish();
                     drop(map);
                     prompt_rx
+                } else if flavor == AcpFlavor::Hermes {
+                    // Atomically guard prompt dispatch against any pending permission request (ADR-0007).
+                    let pending = self.shared.pending_requests.lock().unwrap();
+                    if pending.values().any(|request| request.sotto_thread_id == req.thread_id) {
+                        return Err(hermes::REQUEST_PENDING.into());
+                    }
+                    let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                    drop(pending);
+                    publish();
+                    prompt_rx
                 } else {
                     let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
                     publish();
@@ -4719,7 +4741,7 @@ struct HermesSettings {
     session_id: String,
     cwd: String,
     personal: bool,
-    runtime_mode: Option<String>,
+    runtime_mode: Option<Value>,
     model_id: Option<String>,
     reasoning_effort: Option<String>,
 }
@@ -4730,14 +4752,14 @@ impl HermesSettings {
             session_id: record.session_id.clone(),
             cwd: record.cwd.clone(),
             personal: record.extra.get("kind").and_then(Value::as_str) == Some("personal"),
-            runtime_mode: record.extra.get("runtimeMode").and_then(Value::as_str).map(ToString::to_string),
+            runtime_mode: record.extra.get("runtimeMode").cloned(),
             model_id: record.model_id.clone(),
             reasoning_effort: record.reasoning_effort.clone(),
         }
     }
 
     fn same(&self, record: &AcpThreadRecord) -> bool {
-        self.runtime_mode.as_deref() == record.extra.get("runtimeMode").and_then(Value::as_str)
+        self.runtime_mode.as_ref() == record.extra.get("runtimeMode")
             && self.model_id == record.model_id
             && self.reasoning_effort == record.reasoning_effort
     }
@@ -4745,7 +4767,7 @@ impl HermesSettings {
     fn put_back(&self, record: &mut AcpThreadRecord) {
         match &self.runtime_mode {
             Some(mode) => {
-                record.extra.insert("runtimeMode".into(), Value::String(mode.clone()));
+                record.extra.insert("runtimeMode".into(), mode.clone());
             }
             None => {
                 record.extra.remove("runtimeMode");
@@ -4848,16 +4870,18 @@ impl AcpAdapter {
             return Err(hermes::SESSION_UNKEPT.into());
         }
         proc.record_session_config(&sid, &created);
+        // Bind the provisional session before Windows `session/load` so any permission request arriving during
+        // `session/load` is owned by this thread and never dropped.
+        record.session_id = sid.clone();
+        self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
+        self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
+        self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
         if attach_after_create {
             let attached = proc
                 .call("session/load", json!({ "sessionId": sid, "cwd": req.cwd, "mcpServers": servers }), timeout)
                 .await?;
             proc.record_session_config(&sid, &attached);
         }
-        record.session_id = sid.clone();
-        self.shared.provisional.lock().unwrap().insert(req.thread_id.clone());
-        self.shared.records.lock().unwrap().insert(req.thread_id.clone(), record);
-        self.shared.native_to_sotto.lock().unwrap().insert(sid.clone(), req.thread_id.clone());
         *proc.opened.lock().unwrap() = Some(sid.clone());
         Ok(sid)
     }
@@ -4968,9 +4992,17 @@ impl AcpAdapter {
         if saved.as_ref().is_some_and(|saved| saved.session_id.encode_utf16().count() > hermes::MAX_SESSION_ID) {
             return Err(hermes::SAVED_SESSION_UNKEPT.into());
         }
-        // Never run wider than a saved record's mode either (e.g. a thread saved as Ask on an earlier build).
+        let path = self.shared.records_path();
+        // Never run wider than a saved record's mode either (including a sessionless on-disk record or a non-string
+        // `runtimeMode` value, ADR-0004).
         if let Some(saved) = &saved {
-            hermes::Mode::parse(saved.runtime_mode.as_deref())?;
+            hermes::validate_saved_mode(saved.runtime_mode.as_ref())?;
+        } else {
+            let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+            let disk = owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok);
+            if let Ok(Some(entry)) = disk {
+                hermes::validate_saved_mode(entry.get("runtimeMode"))?;
+            }
         }
         let made = saved.is_none();
         let generation = self.generation.load(Ordering::SeqCst);
@@ -4989,6 +5021,10 @@ impl AcpAdapter {
         if let Err(words) = self.apply_hermes_mode(&proc, &session_id, mode, hermes::MODE_UNCONFIRMED).await {
             return Err(self.hermes_fail(&req.thread_id, &proc, saved.as_ref(), generation, words).await);
         }
+        // Snapshot the thread's on-disk entry BEFORE `apply_session_settings` mutates the shared record so a
+        // concurrent save by another thread cannot overwrite the rollback snapshot (ADR-0214).
+        let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
+        let pre_settings_disk = owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok);
         let applied = self
             .apply_session_settings(&proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
             .await;
@@ -4999,11 +5035,6 @@ impl AcpAdapter {
             self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(hermes::CONNECTION_CHANGED.into());
         }
-        // Snapshot the thread's on-disk entry before saving, matching Devin (ADR-0214), so a prompt dispatch failure
-        // restores the exact previous entry (including a sessionless Node record or absence) rather than leaking a new
-        // session binding. Also re-verify disk readability even when in-memory settings look unchanged so a corrupt
-        // or deleted `hermes-threads.json` fails closed instead of running without a safe rollback record.
-        let path = self.shared.records_path();
         let mut store_err: Option<&str> = None;
         let (saved_now, before_disk) = {
             let mut records = self.shared.records.lock().unwrap();
@@ -5025,21 +5056,14 @@ impl AcpAdapter {
                     }
                 },
                 Some(true) => {
-                    let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
-                    let before = owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok);
-                    let ok = before.as_ref().is_ok() && self.shared.write_held(&records, Some(&req.thread_id)).is_ok();
-                    (ok, before.ok())
+                    let ok = pre_settings_disk.as_ref().is_ok() && self.shared.write_held(&records, Some(&req.thread_id)).is_ok();
+                    (ok, pre_settings_disk.ok())
                 }
             }
         };
         if !saved_now {
             self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
             return Err(store_err.unwrap_or(hermes::THREAD_NOT_SAVED).into());
-        }
-        // Re-check pending permission requests immediately before dispatch (ADR-0007), since Hermes may have opened
-        // a card while `session/resume`, `session/set_mode`, or settings were in flight.
-        if self.shared.has_request(&req.thread_id) {
-            return Err(hermes::REQUEST_PENDING.into());
         }
         let mut words = match self.dispatch_prompt(&proc, &req, &session_id, started) {
             Ok(ack) => return Ok(ack),
@@ -5062,7 +5086,11 @@ impl AcpAdapter {
                 words = hermes::RECORD_NOT_PUT_BACK.to_string();
             }
         }
-        self.abandon_start(&req.thread_id, &proc, made).await;
+        // Keep an already-saved process open if dispatch was blocked only by a pending permission card, so the user
+        // can answer that card; otherwise abandon the process cleanly.
+        if made || words != hermes::REQUEST_PENDING {
+            self.abandon_start(&req.thread_id, &proc, made).await;
+        }
         Err(words)
     }
 
@@ -5129,7 +5157,7 @@ impl AcpAdapter {
         let next_model = raw_model.clone().or_else(|| saved.model_id.clone());
         let next_effort = raw_effort.clone().or_else(|| saved.reasoning_effort.clone());
         let settings_change = next_model != saved.model_id || next_effort != saved.reasoning_effort;
-        let mode_changes = mode.is_some_and(|m| saved.runtime_mode.as_deref() != Some(m.id()));
+        let mode_changes = mode.is_some_and(|m| saved.runtime_mode.as_ref().and_then(Value::as_str) != Some(m.id()));
         // Any permission mode configuration waits until the thread is quiet, and holds off sends while applying.
         let _changing = if mode.is_some() {
             let hold = SendHold::hold(&self.shared, &thread_id).ok_or_else(|| hermes::WORKING_MODE_UNCHANGED.to_string())?;
@@ -5187,7 +5215,7 @@ impl AcpAdapter {
         // If a live process is open and idle (and the saved record allows Full access), confirm `session/set_mode`
         // (`dont_ask`) and apply model/effort in place, failing closed if Hermes rejects or fails to confirm.
         let mut live_applied = false;
-        let saved_allows_full = hermes::Mode::parse(saved.runtime_mode.as_deref()).is_ok();
+        let saved_allows_full = hermes::validate_saved_mode(saved.runtime_mode.as_ref()).is_ok();
         if (mode.is_some() || settings_change) && saved_allows_full {
             let _live_hold = if _changing.is_none() {
                 SendHold::hold(&self.shared, &thread_id)

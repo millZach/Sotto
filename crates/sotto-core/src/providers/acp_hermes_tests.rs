@@ -200,6 +200,10 @@ rl.on('line', (line) => {
   }
 
   if (frame.method === 'session/set_config_option') {
+    if (script.malformedEffortError) {
+      send({ id: frame.id, error: { code: -32601 } });
+      return;
+    }
     if (script.effortMethodNotFound) {
       send({ id: frame.id, error: { code: -32601, message: 'Method not found' } });
       return;
@@ -1409,4 +1413,147 @@ async fn changing_hermes_effort_twice_in_one_session_persists_new_effort_on_disk
     assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "default");
 
     adapter.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn sessionless_ask_record_and_malformed_effort_error_and_implicit_default_move_fail_closed() {
+    let fx = Fixture::new();
+    // 1. Sessionless on-disk record carrying `runtimeMode: "approval-required"` fails closed before starting Hermes.
+    fs::write(
+        fx.records(),
+        json!({
+            "t-sessionless-ask": {
+                "cwd": fx.folder().to_string_lossy(),
+                "runtimeMode": "approval-required"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (adapter, _events) = fx.adapter().await;
+    let err = adapter
+        .send_message(fx.sending("t-sessionless-ask", "m-1", Some("full-access")))
+        .await
+        .unwrap_err();
+    assert_eq!(err, hermes::MODE_NOT_SUPPORTED);
+    assert!(
+        !fx.frames().iter().any(method("session/new")),
+        "sessionless Ask record must fail closed before starting a Hermes session"
+    );
+
+    // 2. Malformed `-32601` error missing `message` fails closed instead of taking the older-client fallback.
+    fx.script(json!({ "malformedEffortError": true }));
+    let mut bad_err_req = fx.sending("t-bad-err", "m-2", Some("full-access"));
+    bad_err_req.reasoning_effort = Some("high".into());
+    let err = adapter.send_message(bad_err_req).await.unwrap_err();
+    assert_eq!(err, hermes::UNANSWERED);
+    assert!(!fx.frames().iter().any(method("session/prompt")));
+
+    // 3. Effort reply contradicting `edit_approval_policy` (`"ask"` instead of `"session"`) fails closed.
+    fx.script(json!({
+        "effortResult": {
+            "configOptions": [
+                { "id": "reasoning_effort", "currentValue": "high" },
+                { "id": "edit_approval_policy", "currentValue": "ask" }
+            ]
+        }
+    }));
+    let mut policy_req = fx.sending("t-edit-policy", "m-3", Some("full-access"));
+    policy_req.reasoning_effort = Some("high".into());
+    let err = adapter.send_message(policy_req).await.unwrap_err();
+    assert_eq!(err, hermes::MODE_UNCONFIRMED);
+    assert!(!fx.frames().iter().any(method("session/prompt")));
+    adapter.disconnect().await.unwrap();
+
+    // 4. Moving an unstarted Codex thread with no saved runtimeMode (implicit default Ask) onto Hermes
+    // without explicitly choosing `full-access` is refused even for a host client with `may_answer: true`.
+    let data = fx.dir.path().join("coord-default-move");
+    fs::create_dir_all(&data).unwrap();
+    let codex_data = fx.dir.path().join("codex-default-move");
+    fs::create_dir_all(&codex_data).unwrap();
+
+    let mut adapters: std::collections::BTreeMap<String, Arc<dyn ProviderAdapter>> = std::collections::BTreeMap::new();
+    adapters.insert("hermes".into(), fx.adapter_unconnected());
+    adapters.insert(
+        "codex".into(),
+        Arc::new(crate::providers::CodexAdapter::new(
+            crate::providers::CodexAdapterConfig::fake(
+                codex_data,
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeCodexAppServer.mjs").into(),
+            ),
+        )),
+    );
+    let coordinator = crate::coordinator::CoordinatorHandle::spawn(data, "host-1".into(), true, adapters).unwrap();
+    let host_client = crate::coordinator::ClientContext {
+        client_id: "desktop".into(),
+        user: "Sotto".into(),
+        may_answer: true,
+    };
+    let run = |cmd: Value| {
+        let coordinator = coordinator.clone();
+        let client = host_client.clone();
+        async move {
+            let map = cmd.as_object().unwrap().clone();
+            coordinator.enqueue_command(client, map)?.await.unwrap()
+        }
+    };
+    let _ = run(json!({ "type": "connect", "provider": "codex" })).await.unwrap();
+    let connected = run(json!({ "type": "connect", "provider": "hermes" })).await.unwrap();
+    let hermes_model = connected["host"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["providerId"] == "hermes")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let codex_model = connected["host"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["providerId"] == "codex")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let shell = run(json!({
+        "type": "create-project",
+        "provider": "codex",
+        "title": "P",
+        "path": fx.folder().to_string_lossy(),
+        "useExisting": true
+    }))
+    .await
+    .unwrap();
+    let project_id = shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+    let made = run(json!({
+        "type": "create-thread",
+        "threadId": "implicit-default",
+        "projectId": project_id,
+        "title": "Default Mode",
+        "modelId": codex_model
+    }))
+    .await
+    .unwrap();
+    let created_thread = made["host"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "implicit-default")
+        .unwrap();
+    assert!(
+        created_thread.get("runtimeMode").is_none() || created_thread["runtimeMode"].is_null(),
+        "expected Codex implicit default runtimeMode to be absent"
+    );
+
+    let res = run(json!({ "type": "configure-thread", "threadId": "implicit-default", "modelId": hermes_model }))
+        .await
+        .unwrap();
+    assert_eq!(res["error"].as_str(), Some(hermes::MODE_NOT_SUPPORTED));
+    let thread = res["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == "implicit-default").unwrap();
+    assert_eq!(thread["providerId"], "codex");
+
+    let _ = run(json!({ "type": "disconnect", "provider": "codex" })).await;
+    let _ = run(json!({ "type": "disconnect", "provider": "hermes" })).await;
 }

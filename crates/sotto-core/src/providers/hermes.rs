@@ -45,6 +45,16 @@ impl Mode {
     }
 }
 
+/// Validates a saved record's `runtimeMode` JSON value: absent or `null` means legacy Full access,
+/// `"full-access"` is allowed, and any other string or non-string value fails closed (ADR-0004).
+pub(crate) fn validate_saved_mode(value: Option<&Value>) -> Result<(), &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) => Mode::parse_explicit(s).map(|_| ()),
+        Some(_) => Err(MODE_NOT_SUPPORTED),
+    }
+}
+
 /// Confirms Hermes's JSON-RPC result for `session/set_mode`.
 ///
 /// ACP's `SetSessionModeResponse` is an empty object `{}` (or `null`), which confirms the mode when no error was
@@ -86,6 +96,12 @@ pub(crate) fn confirm_set_mode_result(result: &Value, expected: Mode) -> Result<
                     };
                     if opt.get("id").and_then(Value::as_str) == Some("mode")
                         && opt.get("currentValue").and_then(Value::as_str) != Some(want)
+                    {
+                        return Err(MODE_UNCONFIRMED);
+                    }
+                    // Hermes reports its edit approval policy as `edit_approval_policy` (`"session"` for `dont_ask`).
+                    if opt.get("id").and_then(Value::as_str) == Some("edit_approval_policy")
+                        && opt.get("currentValue").and_then(Value::as_str) != Some("session")
                     {
                         return Err(MODE_UNCONFIRMED);
                     }
@@ -211,6 +227,12 @@ mod tests {
             assert_eq!(Mode::parse(Some(unsupported)), Err(MODE_NOT_SUPPORTED), "{unsupported}");
             assert_eq!(Mode::parse_explicit(unsupported), Err(MODE_NOT_SUPPORTED), "{unsupported}");
         }
+        assert_eq!(validate_saved_mode(None), Ok(()));
+        assert_eq!(validate_saved_mode(Some(&Value::Null)), Ok(()));
+        assert_eq!(validate_saved_mode(Some(&json!("full-access"))), Ok(()));
+        assert_eq!(validate_saved_mode(Some(&json!("approval-required"))), Err(MODE_NOT_SUPPORTED));
+        assert_eq!(validate_saved_mode(Some(&json!(true))), Err(MODE_NOT_SUPPORTED));
+        assert_eq!(validate_saved_mode(Some(&json!(42))), Err(MODE_NOT_SUPPORTED));
     }
 
     #[test]
@@ -235,6 +257,7 @@ mod tests {
             json!({ "configOptions": null }),
             json!({ "configOptions": ["mode"] }),
             json!({ "configOptions": [{ "id": "mode", "currentValue": "ask" }] }),
+            json!({ "configOptions": [{ "id": "edit_approval_policy", "currentValue": "ask" }] }),
             json!("dont_ask"),
             json!(true),
             json!([]),
