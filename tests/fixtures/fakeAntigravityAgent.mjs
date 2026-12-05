@@ -164,6 +164,11 @@ createInterface({ input: process.stdin }).on('line', line => {
     record({ method: 'fixture/session-resident', params: { sessionId: p.sessionId, resident: true } })
     // A resumed session replays nothing, but agy 1.5.13 lists its commands again.
     send({ id: frame.id, result: sessionSettings(session, script) })
+    if (script.driftAfterResume) {
+      session.mode = script.driftAfterResume
+      save(p.sessionId)
+      update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: script.driftAfterResume })
+    }
     update(p.sessionId, { sessionUpdate: 'available_commands_update', availableCommands: commands(script) })
   } else if (frame.method === 'session/set_mode') {
     const session = loadSession(p.sessionId)

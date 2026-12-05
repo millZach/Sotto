@@ -963,21 +963,28 @@ impl AcpProcess {
                     }
                     // Keep Antigravity's live session mode and config in wire order as `agy` announces changes
                     // (Node's `liveUpdate` for `current_mode_update` and `config_option_update`). If a running
-                    // non-Auto turn unexpectedly drifts out of `default`, stop the process immediately so `agy`
-                    // cannot act unasked under a wider mode (ADR-0004).
+                    // turn drifts away from the session mode Sotto expects (`effective.session_mode(offers_auto)`),
+                    // stop the process immediately so `agy` cannot act unasked under another mode (ADR-0004, N1).
                     if reader_shared.flavor == AcpFlavor::Antigravity && method == "session/update" {
-                        if let Some((sid, observed_mode)) = observe_antigravity_update(&reader_session_state, &params) {
-                            if observed_mode != "default" {
-                                if let Some(sotto_tid) = reader_shared.own_thread(process, &sid) {
-                                    let running = reader_shared.active_turns.lock().unwrap().contains_key(&sotto_tid);
-                                    let expects_auto = reader_shared
+                        if let Some((sid, observed_mode, offers_auto)) =
+                            observe_antigravity_update(&reader_session_state, &params)
+                        {
+                            if let Some(sotto_tid) = reader_shared.own_thread(process, &sid) {
+                                let running = reader_shared.active_turns.lock().unwrap().contains_key(&sotto_tid);
+                                if running {
+                                    let record_mode = reader_shared
                                         .records
                                         .lock()
                                         .unwrap()
                                         .get(&sotto_tid)
                                         .and_then(|record| record.antigravity_mode)
-                                        == Some(antigravity::Mode::Auto);
-                                    if running && !expects_auto {
+                                        .unwrap_or(antigravity::Mode::Ask);
+                                    let effective = match reader_shared.sending_mode.lock().unwrap().get(&sotto_tid).copied() {
+                                        Some(narrowed) => record_mode.min(narrowed),
+                                        None => record_mode,
+                                    };
+                                    let expected = effective.session_mode(offers_auto);
+                                    if observed_mode != expected {
                                         let cancel = json!({
                                             "jsonrpc": "2.0",
                                             "method": "session/cancel",
@@ -1383,23 +1390,27 @@ fn apply_antigravity_response_config(
 }
 
 /// Applies Antigravity's `current_mode_update` and `config_option_update` notifications in wire order,
-/// returning `(session_id, mode)` whenever the notification carries a session mode.
+/// returning `(session_id, mode, offers_auto)` whenever the notification carries a session mode.
 fn observe_antigravity_update(
     session_state: &Mutex<HashMap<String, AcpSessionState>>,
     params: &Value,
-) -> Option<(String, String)> {
+) -> Option<(String, String, bool)> {
     let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty())?;
     let update = params.get("update")?;
     match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("current_mode_update") => {
             let mode = update.get("currentModeId").and_then(Value::as_str).filter(|m| !m.is_empty())?;
-            session_state.lock().unwrap().entry(session_id.to_string()).or_default().mode = Some(mode.to_string());
-            Some((session_id.to_string(), mode.to_string()))
+            let mut map = session_state.lock().unwrap();
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.mode = Some(mode.to_string());
+            Some((session_id.to_string(), mode.to_string(), entry.offers_auto))
         }
         Some("config_option_update") => {
             record_session_config_in(session_state, session_id, update);
-            let mode = session_state.lock().unwrap().get(session_id).and_then(|s| s.mode.clone())?;
-            Some((session_id.to_string(), mode))
+            let map = session_state.lock().unwrap();
+            let entry = map.get(session_id)?;
+            let mode = entry.mode.clone()?;
+            Some((session_id.to_string(), mode, entry.offers_auto))
         }
         _ => None,
     }
@@ -2982,11 +2993,11 @@ impl AcpAdapter {
                 prompt_rx
             }
             // Every other flavour's the same, so a prompt its process has ended before taking publishes no turn that would
-            // never end, and the send says so. Antigravity verifies its confirmed session mode under `session_state`
-            // right as it enqueues `session/prompt`, so a concurrent `current_mode_update` cannot widen the turn after
-            // attachment reads.
+            // never end, and the send says so. Antigravity verifies its confirmed session mode and publishes the active
+            // turn under `session_state`, so any `current_mode_update` recorded after confirmation is guaranteed to see
+            // `active_turns.contains_key(tid) == true` and fail closed (`SBB-2988-L2`).
             (None, None) => {
-                let prompt_rx = if let Some(mode) = antigravity_mode {
+                if let Some(mode) = antigravity_mode {
                     let map = proc.session_state.lock().unwrap();
                     let still_confirmed = map
                         .get(session_id)
@@ -2994,12 +3005,15 @@ impl AcpAdapter {
                     if !still_confirmed {
                         return Err(antigravity::MODE_UNCONFIRMED.into());
                     }
-                    proc.send_async_call("session/prompt", prompt_params)?
+                    let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                    publish();
+                    drop(map);
+                    prompt_rx
                 } else {
-                    proc.send_async_call("session/prompt", prompt_params)?
-                };
-                publish();
-                prompt_rx
+                    let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
+                    publish();
+                    prompt_rx
+                }
             }
         };
         let shared_done = Arc::clone(&self.shared);
@@ -4173,12 +4187,15 @@ impl AcpAdapter {
     }
 
     /// Puts `proc`'s Antigravity session in the ACP session mode for `mode` and fails closed unless Antigravity
-    /// confirms it (Node's `applyMode`, `antigravity.ts`).
+    /// confirms it (Node's `applyMode`, `antigravity.ts`). On freshly opened/resumed sessions (`force_set`), always
+    /// issue the wire-ordered mode RPC rather than trusting the open reply alone so any trailing `current_mode_update`
+    /// is resolved before dispatch (`SBB-2988-L1`).
     async fn apply_antigravity_mode(
         &self,
         proc: &AcpProcess,
         session_id: &str,
         mode: antigravity::Mode,
+        force_set: bool,
     ) -> Result<(), String> {
         let state = proc
             .session_state
@@ -4188,7 +4205,7 @@ impl AcpAdapter {
             .cloned()
             .unwrap_or_default();
         let wanted = mode.session_mode(state.offers_auto);
-        if state.mode.as_deref() == Some(wanted) {
+        if !force_set && state.mode.as_deref() == Some(wanted) {
             return Ok(());
         }
         let timeout = self.config.request_timeout_ms;
@@ -4351,7 +4368,7 @@ impl AcpAdapter {
                 return Err(antigravity::GEMINI_ONLY.into());
             }
         }
-        if let Err(words) = self.apply_antigravity_mode(&proc, &session_id, mode).await {
+        if let Err(words) = self.apply_antigravity_mode(&proc, &session_id, mode, !reused).await {
             // Drop even a reused process on mode failure/timeout so a lost reply can never leave stale cached state.
             self.antigravity_abandon(&req.thread_id, &proc, saved.as_ref(), reused, true).await;
             return Err(words);
@@ -4520,7 +4537,7 @@ impl AcpAdapter {
         };
         let mut mode_applied = true;
         if let Some(live) = live {
-            if let Err(err) = self.apply_antigravity_mode(&live, &saved.session_id, mode).await {
+            if let Err(err) = self.apply_antigravity_mode(&live, &saved.session_id, mode, false).await {
                 mode_applied = false;
                 let was_running = self.shared.active_turns.lock().unwrap().contains_key(&thread_id);
                 let cancel = json!({

@@ -506,7 +506,7 @@ async fn ask_and_auto_leave_every_permission_request_to_the_user() {
         let expected_modes: Vec<(String, String)> = if mode == "auto" {
             vec![("set_config_option".into(), "auto".into())]
         } else {
-            Vec::new()
+            vec![("set_config_option".into(), "default".into())]
         };
         assert_eq!(fixture.mode_changes(), expected_modes, "{mode} did not apply expected session mode");
         let session = session_of(&adapter, "t");
@@ -917,6 +917,74 @@ async fn configure_updates_sessionless_node_record_before_first_send() {
     fixture.control(&sid, json!({ "type": "permission", "text": "npm test" }));
     eventually(|| fixture.replies().len() == 1, "first send stayed narrowed to old Ask record").await;
     assert_eq!(pending_count(&adapter, "t"), 0);
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mode_drift_right_after_session_resume_restores_or_fails_closed_without_losing_send() {
+    // 1. `SBB-2988-L1`: when `agy` sends `current_mode_update: auto` right behind the `session/resume`
+    // reply on an Ask thread, the fresh session always sends `session/set_config_option(mode = "default")`
+    // in wire order so `agy` is restored to `default` and the prompt is delivered without losing the send.
+    for run in 0..15 {
+        let fixture = Fixture::new();
+        let (adapter, _events) = fixture.adapter().await;
+        ok(adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await, "initial ask");
+        finish_turn(&fixture, &adapter, "t", "m-1", "One").await;
+        ok(adapter.disconnect().await, "disconnect");
+
+        let (resumed, _events) = fixture.adapter().await;
+        fixture.script(json!({ "driftAfterResume": "auto" }));
+        ok(
+            resumed.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await,
+            &format!("resumed ask run {run}"),
+        );
+        prompt_taken(&fixture, "m-2").await;
+        let sid = session_of(&resumed, "t");
+        // Verify the turn stayed alive and `agy` is back in `default`.
+        assert!(resumed.shared.active_turns.lock().unwrap().contains_key("t"), "run {run} turn killed");
+        fixture.control(&sid, json!({ "type": "permission", "text": "ls" }));
+        eventually(|| pending_count(&resumed, "t") == 1, "resumed Ask permission did not wait for user").await;
+        assert!(fixture.replies().is_empty(), "run {run} auto-answered under Ask");
+        assert_eq!(fixture.violations(), "");
+        let _ = resumed.disconnect().await;
+    }
+
+    // 2. When `agy` both drifts after `session/resume` AND ignores the restoring mode call (`ignoreMode`),
+    // the send fails closed with `MODE_UNCONFIRMED` and zero prompts reach `agy` (draft kept).
+    for run in 0..8 {
+        let fixture = Fixture::new();
+        let (adapter, _events) = fixture.adapter().await;
+        ok(adapter.send_message(fixture.sending("t", "m-1", Some("approval-required"))).await, "initial ask");
+        finish_turn(&fixture, &adapter, "t", "m-1", "One").await;
+        ok(adapter.disconnect().await, "disconnect");
+
+        let (resumed, _events) = fixture.adapter().await;
+        fixture.script(json!({ "driftAfterResume": "auto", "ignoreMode": true }));
+        let prompts_before = fixture.frames().iter().filter(|f| f["method"] == "session/prompt").count();
+        assert_refused(
+            resumed.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await,
+            antigravity::MODE_UNCONFIRMED,
+            &format!("ignoreMode driftAfterResume run {run}"),
+        );
+        let prompts_after = fixture.frames().iter().filter(|f| f["method"] == "session/prompt").count();
+        assert_eq!(prompts_after, prompts_before, "run {run} sent a prompt after unconfirmed drift");
+        assert!(resumed.thread_procs.lock().await.get("t").is_none(), "run {run} kept drifted proc");
+        let _ = resumed.disconnect().await;
+    }
+
+    // 3. `SBB-2988-N1`: an Auto turn that drifts mid-turn to an unexpected mode (`accept-edits`) is also stopped.
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("auto"))).await, "auto send");
+    prompt_taken(&fixture, "m-1").await;
+    let sid = session_of(&adapter, "t");
+    fixture.control(&sid, json!({ "type": "mode-update", "mode": "accept-edits" }));
+    eventually(
+        || !adapter.shared.active_turns.lock().unwrap().contains_key("t"),
+        "Auto turn drifting to accept-edits was not stopped",
+    )
+    .await;
     assert_eq!(fixture.violations(), "");
     let _ = adapter.disconnect().await;
 }
