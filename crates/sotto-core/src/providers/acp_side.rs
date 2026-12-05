@@ -28,7 +28,7 @@ const STOP_GRACE: Duration = Duration::from_secs(1);
 
 const CURSOR_FAILED: &str = "Cursor could not write this text. Nothing else changed.";
 const ANTIGRAVITY_FAILED: &str = "Antigravity could not write this text. Nothing else changed.";
-const ANTIGRAVITY_GEMINI_ONLY: &str = "Antigravity runs only Google\u{2019}s Gemini models in Sotto. Choose a Gemini model for this thread.";
+pub(crate) const ANTIGRAVITY_GEMINI_ONLY: &str = "Antigravity runs only Google\u{2019}s Gemini models in Sotto. Choose a Gemini model for this thread.";
 const ANTIGRAVITY_APP_DATA: &str = "antigravity-acp";
 const ANTIGRAVITY_DB_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
 

@@ -5570,7 +5570,8 @@ impl CoordinatorActor {
                 // A provider's own setting carries what it allows, and the thread's runtime mode says the same, as Node's
                 // Devin adapter projects it.
                 let current_model = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.model_id.as_str()).unwrap_or_default();
-                let model = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model));
+                let model_snapshot = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model)).cloned();
+                let model = model_snapshot.as_ref();
                 let model_runtime_modes = model.and_then(|m| m.runtime_modes.clone());
                 let model_provider_mode_ids: Option<Vec<String>> = model.and_then(|m| {
                     m.provider_modes.as_ref().map(|modes| {
@@ -5596,7 +5597,7 @@ impl CoordinatorActor {
                 let prev_provider_mode = thread.provider_mode.clone();
                 let prev_updated_at = thread.updated_at.clone();
                 let started = session_started(thread);
-                let model_changed = model_id.is_some();
+                let switched_model = model_id.as_deref().is_some_and(|m| m != prev_model_id);
                 let explicit_runtime_mode = runtime_mode.is_some();
                 let explicit_provider_mode = provider_mode.is_some();
                 if let Some(m) = model_id {
@@ -5619,21 +5620,12 @@ impl CoordinatorActor {
                 if let Some(p) = provider_mode {
                     thread.provider_mode = Some(p);
                 }
-                // Match Node `workspace.ts:6487-6488`: when an unstarted thread moves to another model,
-                // drop any runtimeMode or providerMode that the target model does not offer, and never let
-                // a previous providerMode's projected runtimeMode (such as Devin bypass -> full-access)
-                // silently widen another provider.
-                if !started && !has_session && model_changed {
-                    if !explicit_runtime_mode {
-                        let supported = thread.runtime_mode.as_deref().is_some_and(|rm| {
-                            model_runtime_modes
-                                .as_ref()
-                                .is_some_and(|modes| modes.iter().any(|m| m == rm))
-                        });
-                        if prev_provider_mode.is_some() || !supported {
-                            thread.runtime_mode = None;
-                        }
-                    }
+                // Match Node `workspace.ts:6487-6488`: when an unstarted thread switches to another model,
+                // drop any providerMode or runtimeMode that the destination model does not offer. If the
+                // destination still keeps a providerMode (e.g. switching between two Devin models on Bypass),
+                // keep its projected runtimeMode aligned; otherwise never let a dropped providerMode's
+                // projected runtimeMode silently widen another provider.
+                if !started && !has_session && switched_model {
                     if !explicit_provider_mode {
                         let supported = thread.provider_mode.as_deref().is_some_and(|pm| {
                             model_provider_mode_ids
@@ -5642,6 +5634,20 @@ impl CoordinatorActor {
                         });
                         if !supported {
                             thread.provider_mode = None;
+                        }
+                    }
+                    if let Some(ref kept_pm) = thread.provider_mode {
+                        if !explicit_runtime_mode {
+                            thread.runtime_mode = runtime_of_provider_mode(model, kept_pm);
+                        }
+                    } else if !explicit_runtime_mode {
+                        let supported = thread.runtime_mode.as_deref().is_some_and(|rm| {
+                            model_runtime_modes
+                                .as_ref()
+                                .is_some_and(|modes| modes.iter().any(|m| m == rm))
+                        });
+                        if prev_provider_mode.is_some() || !supported {
+                            thread.runtime_mode = None;
                         }
                     }
                 }
@@ -5825,6 +5831,7 @@ impl CoordinatorActor {
                         t.extra.remove(REQUEST_NOTICE);
                     }
                 }
+                self.mark_thread_started(&thread_id);
                 self.refresh_thread_summary(&thread_id);
 
                 self.deliveries.push(AgentDelivery {
@@ -6450,6 +6457,7 @@ impl CoordinatorActor {
                         if let Err(words) = self.persist_new_thread_records(
                             &new_thread_id,
                             had_binding,
+                            true,
                             prev_selection,
                             Some(&title),
                         ) {
@@ -7320,16 +7328,19 @@ impl CoordinatorActor {
             },
         };
         let had_binding = self.thread_bindings.contains_key(&thread_id);
+        let had_creation = self.creations.iter().any(|c| c.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str()));
         let prev_selection = SelectionSnapshot::capture(self);
-        self.thread_bindings
-            .entry(thread_id.clone())
-            .or_insert_with(|| ThreadBindingRecord {
-                thread_id: thread_id.clone(),
-                provider: provider_id,
-                session_id: thread_id.clone(),
-                project_id: project.id,
-                created_at: now,
-            });
+        // Match Node (`workspace.ts:6453`, `threads.ts:520`): unstarted drafts are tracked in `creations`
+        // with `phase: "unstarted"` and are only bound in `threads.json` once a native session starts,
+        // so returning the host to Node lets Node switch and send Rust-created drafts seamlessly.
+        if !had_creation {
+            self.creations.push(json!({
+                "threadId": thread_id,
+                "projectId": project.id,
+                "commandId": Uuid::new_v4().to_string(),
+                "phase": "unstarted",
+            }));
+        }
         self.threads.push(thread);
         let detail = AgentThreadDetail {
             thread_id: thread_id.clone(),
@@ -7345,6 +7356,7 @@ impl CoordinatorActor {
         self.persist_new_thread_records(
             &thread_id,
             had_binding,
+            had_creation,
             prev_selection,
             None,
         )
@@ -7357,6 +7369,7 @@ impl CoordinatorActor {
         &mut self,
         thread_id: &str,
         had_binding: bool,
+        had_creation: bool,
         prev_selection: SelectionSnapshot,
         opened_title: Option<&str>,
     ) -> Result<(), String> {
@@ -7366,6 +7379,9 @@ impl CoordinatorActor {
             this.dirty_details.remove(thread_id);
             if !had_binding {
                 this.thread_bindings.remove(thread_id);
+            }
+            if !had_creation {
+                this.creations.retain(|c| c.get("threadId").and_then(Value::as_str) != Some(thread_id));
             }
             prev_selection.restore(this);
             let ws_ok = !workspace_written || this.save_workspace_file().is_ok();
@@ -9495,6 +9511,7 @@ impl CoordinatorActor {
             eprintln!("[Sotto] thread-clear-kept {}", kept.code());
             return Err(kept.words().into());
         }
+        let thread_provider = thread.provider_id.clone();
         let ids = vec![thread_id.to_string()];
         // A store that did not open cannot erase a word, so nothing is deleted (ADR-0140 decision 4).
         let subagents = SubagentStore::open(&self.data_directory.join("subagents.sqlite"))
@@ -9516,7 +9533,12 @@ impl CoordinatorActor {
         // The thread's own provider forgets its alias record, as Node's `ThreadRegistry.forgetThread` asks the adapter its
         // binding names, while threads.json still binds the thread to the key its record has on disk.
         for id in &ids {
-            if let Some(adapter) = self.thread_bindings.get(id).and_then(|binding| self.providers.get(&binding.provider)) {
+            let provider = self
+                .thread_bindings
+                .get(id)
+                .map(|binding| binding.provider.as_str())
+                .unwrap_or(thread_provider.as_str());
+            if let Some(adapter) = self.providers.get(provider) {
                 adapter.forget_thread(id);
             }
         }
@@ -12775,7 +12797,38 @@ impl CoordinatorActor {
             t.native_session_started = true;
             t.last_user_message_id = Some(message_id.clone());
         }
+        self.mark_thread_started(thread_id);
         Some(message_id)
+    }
+
+    /// Marks a thread as started in both `thread_bindings` (for `threads.json`) and `creations`
+    /// (`phase: "started"` in `workspace.json`), matching Node's post-creation state.
+    fn mark_thread_started(&mut self, thread_id: &str) {
+        let info = self.threads.iter().find(|t| t.id == thread_id).map(|t| {
+            (
+                t.provider_id.clone(),
+                t.project_id.clone(),
+                if t.created_at.is_empty() { now_iso() } else { t.created_at.clone() },
+            )
+        });
+        if let Some((provider, project_id, created_at)) = info {
+            self.thread_bindings
+                .entry(thread_id.to_string())
+                .or_insert_with(|| ThreadBindingRecord {
+                    thread_id: thread_id.to_string(),
+                    provider,
+                    session_id: thread_id.to_string(),
+                    project_id,
+                    created_at,
+                });
+        }
+        for creation in &mut self.creations {
+            if creation.get("threadId").and_then(Value::as_str) == Some(thread_id) {
+                if let Some(obj) = creation.as_object_mut() {
+                    obj.insert("phase".into(), Value::String("started".into()));
+                }
+            }
+        }
     }
 
     fn finish_turn(&mut self, thread_id: &str, status: &str) {
@@ -13121,6 +13174,9 @@ impl CoordinatorActor {
         // preserving all existing bindings (including bindings for other/unloaded providers).
         let mut merged = self.thread_bindings.clone();
         for t in &self.threads {
+            if !session_started(t) {
+                continue;
+            }
             merged.entry(t.id.clone()).or_insert_with(|| ThreadBindingRecord {
                 thread_id: t.id.clone(),
                 provider: t.provider_id.clone(),
@@ -16879,8 +16935,43 @@ mod tests {
         let mut grok_cfg = AcpAdapterConfig::fake(AcpFlavor::Grok, grok_dir.clone(), fake_grok.into());
         grok_cfg.request_timeout_ms = 30_000;
 
+        struct CountingAdapter {
+            inner: Arc<dyn ProviderAdapter>,
+            configure_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl ProviderAdapter for CountingAdapter {
+            fn id(&self) -> &str { self.inner.id() }
+            fn name(&self) -> &str { self.inner.name() }
+            fn status(&self) -> AgentProviderStatus { self.inner.status() }
+            fn models(&self) -> Vec<AgentModel> { self.inner.models() }
+            fn client_update(&self) -> Option<ClientUpdateRow> { self.inner.client_update() }
+            fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
+                self.inner.connect(events)
+            }
+            fn disconnect(&self) -> BoxFuture<'_, Result<(), String>> { self.inner.disconnect() }
+            fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
+                self.inner.session_mode(thread_id, started, saved)
+            }
+            fn create_thread(&self, thread_id: String, cwd: String, model_id: Option<String>, runtime_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                self.inner.create_thread(thread_id, cwd, model_id, runtime_mode, reasoning_effort)
+            }
+            fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
+                self.inner.send_message(req)
+            }
+            fn interrupt(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.interrupt(thread_id) }
+            fn compact(&self, thread_id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.compact(thread_id) }
+            fn answer_request(&self, req: crate::provider::AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> {
+                self.inner.answer_request(req)
+            }
+            fn configure_thread(&self, thread_id: String, model_id: Option<String>, runtime_mode: Option<String>, provider_mode: Option<String>, reasoning_effort: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                self.configure_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.configure_thread(thread_id, model_id, runtime_mode, provider_mode, reasoning_effort)
+            }
+        }
+
         struct CustomCatalogMock {
             inner: MockProviderAdapter,
+            extra_model_id: Option<String>,
             runtime_modes: Option<Vec<String>>,
             provider_modes: Option<Vec<Value>>,
         }
@@ -16889,11 +16980,18 @@ mod tests {
             fn name(&self) -> &str { self.inner.name() }
             fn status(&self) -> AgentProviderStatus { self.inner.status() }
             fn models(&self) -> Vec<AgentModel> {
-                self.inner.models().into_iter().map(|mut m| {
+                let mut out: Vec<AgentModel> = self.inner.models().into_iter().map(|mut m| {
                     m.runtime_modes = self.runtime_modes.clone();
                     m.provider_modes = self.provider_modes.clone();
                     m
-                }).collect()
+                }).collect();
+                if let Some(extra) = &self.extra_model_id {
+                    let mut second = out[0].clone();
+                    second.id = public_provider_entity_id(self.inner.id(), "model", extra);
+                    second.name = format!("{} 2", second.name);
+                    out.push(second);
+                }
+                out
             }
             fn client_update(&self) -> Option<ClientUpdateRow> { self.inner.client_update() }
             fn connect(&self, events: mpsc::UnboundedSender<ProviderEvent>) -> BoxFuture<'_, Result<(), String>> {
@@ -16931,15 +17029,21 @@ mod tests {
             }
         }
 
-        let antigravity = Arc::new(AcpAdapter::new(agy_cfg));
+        let agy_configure_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let antigravity = Arc::new(CountingAdapter {
+            inner: Arc::new(AcpAdapter::new(agy_cfg)),
+            configure_calls: agy_configure_calls.clone(),
+        });
         let grok = Arc::new(AcpAdapter::new(grok_cfg));
         let opencode = Arc::new(CustomCatalogMock {
             inner: MockProviderAdapter::new("opencode"),
+            extra_model_id: None,
             runtime_modes: Some(vec!["approval-required".into(), "auto-accept-edits".into(), "full-access".into()]),
             provider_modes: None,
         });
         let devin = Arc::new(CustomCatalogMock {
             inner: MockProviderAdapter::new("devin"),
+            extra_model_id: Some("fixture-model-2".into()),
             runtime_modes: Some(Vec::new()),
             provider_modes: Some(vec![
                 json!({ "id": "ask-first", "name": "Ask first", "allows": "nothing" }),
@@ -16972,6 +17076,17 @@ mod tests {
                 .and_then(Value::as_str)
                 .map(ToString::to_string)
         };
+        let creation_phase = |tid: &str| -> Option<String> {
+            let text = std::fs::read_to_string(dir.path().join("workspace.json")).ok()?;
+            let json: Value = serde_json::from_str(&text).ok()?;
+            json.get("creations")?
+                .as_array()?
+                .iter()
+                .find(|entry| entry.get("threadId").and_then(Value::as_str) == Some(tid))
+                .and_then(|entry| entry.get("phase"))
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        };
         let thread_of = |shell: &Value, tid: &str| {
             shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == tid).cloned().unwrap()
         };
@@ -16992,8 +17107,9 @@ mod tests {
         let project_id = proj_shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
 
         // 1. Unstarted Antigravity thread on `auto` switches to OpenCode (which offers no `auto`):
-        // succeeds even if Antigravity's threads store is unreadable, drops unsupported `auto`,
-        // updates `threads.json`, and sends on OpenCode.
+        // never invokes Antigravity's `configure_thread`, keeps an `unstarted` creation entry for Node
+        // rollback parity, leaves `threads.json` unbound until send, drops unsupported `auto`, and
+        // binds `threads.json` to OpenCode + transitions creation phase to `started` on first send.
         let agy_to_oc = "00000000-0000-4000-8000-0000000000a1";
         let created = run(json!({
             "type": "create-thread",
@@ -17007,11 +17123,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(created["error"], Value::Null);
-        assert_eq!(binding_provider(agy_to_oc).as_deref(), Some("antigravity"));
+        assert_eq!(creation_phase(agy_to_oc).as_deref(), Some("unstarted"));
+        assert_eq!(binding_provider(agy_to_oc), None, "unstarted drafts stay unbound in threads.json like Node");
 
-        // Make Antigravity's store unreadable to prove configure-thread never touches the old adapter.
-        let agy_store = agy_dir.join("antigravity-threads.json");
-        std::fs::create_dir_all(&agy_store).unwrap();
         let switched = run(json!({
             "type": "configure-thread",
             "threadId": agy_to_oc,
@@ -17019,16 +17133,22 @@ mod tests {
         }))
         .await
         .unwrap();
-        std::fs::remove_dir(&agy_store).unwrap();
         assert_eq!(switched["error"], Value::Null, "unstarted Antigravity -> OpenCode must succeed");
+        assert_eq!(
+            agy_configure_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "switching an unstarted Antigravity thread must never call Antigravity's configure_thread"
+        );
         let moved = thread_of(&switched, agy_to_oc);
         assert_eq!(moved["providerId"], "opencode");
         assert_eq!(moved["modelId"], "native:opencode:model:fixture-model");
         assert_eq!(moved["runtimeMode"], Value::Null, "OpenCode does not offer Antigravity's `auto` mode");
-        assert_eq!(binding_provider(agy_to_oc).as_deref(), Some("opencode"), "threads.json binding must follow the new provider");
+        assert_eq!(creation_phase(agy_to_oc).as_deref(), Some("unstarted"));
 
         let sent = run(json!({ "type": "manual-send", "threadId": agy_to_oc, "text": "Hello OpenCode" })).await.unwrap();
         assert_eq!(sent["error"], Value::Null);
+        assert_eq!(creation_phase(agy_to_oc).as_deref(), Some("started"));
+        assert_eq!(binding_provider(agy_to_oc).as_deref(), Some("opencode"), "threads.json binds to the new provider on send");
 
         // 2. Unstarted Antigravity thread on `full-access` switches to OpenCode and preserves supported `full-access`.
         let agy_keep = "00000000-0000-4000-8000-0000000000a2";
@@ -17052,7 +17172,6 @@ mod tests {
         .unwrap();
         assert_eq!(switched_keep["error"], Value::Null);
         assert_eq!(thread_of(&switched_keep, agy_keep)["runtimeMode"], "full-access");
-        assert_eq!(binding_provider(agy_keep).as_deref(), Some("opencode"));
 
         // 3. Symmetry: unstarted Grok thread (real AcpAdapter whose configure_grok rejects foreign models)
         // switches cleanly to Antigravity.
@@ -17089,10 +17208,9 @@ mod tests {
         let grok_moved = thread_of(&switched_grok, grok_to_agy);
         assert_eq!(grok_moved["providerId"], "antigravity");
         assert_eq!(grok_moved["reasoningEffort"], "high");
-        assert_eq!(binding_provider(grok_to_agy).as_deref(), Some("antigravity"));
 
-        // 4. Symmetry: unstarted Devin thread on `bypass` (projected `full-access`) moving to Antigravity
-        // drops both `providerMode` and the projected `runtimeMode` so it never silently widens Antigravity.
+        // 4. Same-provider Devin model switch retains `providerMode: "bypass"` and projected `runtimeMode: "full-access"`,
+        // while switching from Devin to Antigravity drops both `providerMode` and the projected `runtimeMode`.
         let devin_to_agy = "00000000-0000-4000-8000-0000000000a4";
         let created_devin = run(json!({
             "type": "create-thread",
@@ -17106,6 +17224,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(created_devin["error"], Value::Null);
+        let devin_same = run(json!({
+            "type": "configure-thread",
+            "threadId": devin_to_agy,
+            "modelId": "native:devin:model:fixture-model-2"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(devin_same["error"], Value::Null);
+        let devin_same_t = thread_of(&devin_same, devin_to_agy);
+        assert_eq!(devin_same_t["providerMode"], "bypass");
+        assert_eq!(devin_same_t["runtimeMode"], "full-access", "same-provider Devin switch must keep projected runtimeMode");
+
         let switched_devin = run(json!({
             "type": "configure-thread",
             "threadId": devin_to_agy,
@@ -17118,9 +17248,8 @@ mod tests {
         assert_eq!(devin_moved["providerId"], "antigravity");
         assert_eq!(devin_moved["providerMode"], Value::Null);
         assert_eq!(devin_moved["runtimeMode"], Value::Null, "Devin's projected full-access must not widen Antigravity");
-        assert_eq!(binding_provider(devin_to_agy).as_deref(), Some("antigravity"));
 
-        // 5. Save failure rolls back both `thread.providerId` and `threads.json` binding.
+        // 5. Save failure rolls back `thread.providerId` cleanly.
         let agents_file = dir.path().join("agents.json");
         let saved_agents = std::fs::read(&agents_file).ok();
         let _ = std::fs::remove_file(&agents_file);
@@ -17138,9 +17267,60 @@ mod tests {
         }
         assert!(failed["error"].is_string(), "save failure must report error");
         assert_eq!(thread_of(&failed, devin_to_agy)["providerId"], "antigravity");
-        assert_eq!(binding_provider(devin_to_agy).as_deref(), Some("antigravity"));
-
         coord.shutdown().await;
+
+        // 6. Unreadable Antigravity store at startup refuses switching away (protects any unrecorded session).
+        let unreadable_dir = tempdir().unwrap();
+        let bad_agy_dir = unreadable_dir.path().join("agy");
+        std::fs::create_dir_all(bad_agy_dir.join("antigravity-threads.json")).unwrap();
+        let mut bad_cfg = AcpAdapterConfig::fake(AcpFlavor::Antigravity, bad_agy_dir, fake_agy.into());
+        bad_cfg.request_timeout_ms = 30_000;
+        let bad_agy = Arc::new(AcpAdapter::new(bad_cfg));
+        let mut bad_providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        bad_providers.insert("antigravity".into(), bad_agy as Arc<dyn ProviderAdapter>);
+        bad_providers.insert("claude".into(), Arc::new(MockProviderAdapter::new("claude")));
+        let bad_coord = CoordinatorHandle::spawn(
+            unreadable_dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000002".into(),
+            true,
+            bad_providers,
+        )
+        .unwrap();
+        let run_bad = |command: Value| bad_coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        assert_eq!(run_bad(json!({ "type": "connect", "provider": "antigravity" })).await.unwrap()["error"], Value::Null);
+        assert_eq!(run_bad(json!({ "type": "connect", "provider": "claude" })).await.unwrap()["error"], Value::Null);
+        let bad_proj = run_bad(json!({
+            "type": "create-project",
+            "provider": "antigravity",
+            "title": "BadStore",
+            "path": work_dir.to_string_lossy(),
+            "useExisting": true
+        }))
+        .await
+        .unwrap();
+        let bad_tid = "00000000-0000-4000-8000-0000000000a9";
+        run_bad(json!({
+            "type": "create-thread",
+            "threadId": bad_tid,
+            "projectId": bad_proj["host"]["projects"][0]["id"],
+            "title": "Unreadable Store",
+            "modelId": "native:antigravity:model:gemini-3.8-flash",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        let refused = run_bad(json!({
+            "type": "configure-thread",
+            "threadId": bad_tid,
+            "modelId": "native:claude:model:fixture-model"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            refused["error"],
+            "Choose a model from this thread provider. Existing sessions cannot move between providers."
+        );
+        bad_coord.shutdown().await;
     }
 
     /// Thread drafts as Node keeps them: a socket client's save is kept in `agents.json` and shown to every client, a

@@ -2020,6 +2020,10 @@ impl AcpAdapter {
             }
             AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity | AcpFlavor::Hermes => {
                 if let Some(ref mid) = raw_model {
+                    // ADR-0212: Antigravity runs only Google's Gemini models in Sotto; never switch `agy` to another.
+                    if flavor == AcpFlavor::Antigravity && !super::acp_side::is_antigravity_gemini_model(mid) {
+                        return Err(super::acp_side::ANTIGRAVITY_GEMINI_ONLY.into());
+                    }
                     if model_changed {
                         let res = proc
                             .call(
@@ -2058,6 +2062,7 @@ impl AcpAdapter {
                     AcpFlavor::Antigravity => cur_state
                         .effort_option
                         .clone()
+                        .or_else(|| active_model.and_then(|m| self.shared.effort_options.lock().unwrap().get(m).cloned()))
                         .or_else(|| Some("thinking_level".into())),
                     AcpFlavor::Devin | AcpFlavor::Hermes => cur_state
                         .effort_option
@@ -4111,7 +4116,11 @@ impl ProviderAdapter for AcpAdapter {
     /// and the mode is set and echoed back before any prompt (`send_devin`). A Cursor session's next action runs in the mode
     /// the thread shows: a new mode stops its process, and the next send starts one in it (`send_cursor`).
     fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
-        if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+        // An unreadable provider store may still hold a session for this thread, so never report NoSession until read.
+        if !started
+            && self.shared.store_readable()
+            && !self.shared.records.lock().unwrap().contains_key(thread_id)
+        {
             return SessionMode::NoSession;
         }
         if matches!(self.config.flavor, AcpFlavor::Grok | AcpFlavor::Devin | AcpFlavor::Cursor) {
@@ -4148,9 +4157,6 @@ impl ProviderAdapter for AcpAdapter {
             if !self.shared.store_readable() {
                 return Err(flavor.store_unreadable().into());
             }
-            let cwd_path = PathBuf::from(&req.cwd);
-            let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
-
             let existing = self
                 .shared
                 .records
@@ -4158,6 +4164,27 @@ impl ProviderAdapter for AcpAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            // ADR-0212: refuse sending on a saved or requested non-Gemini Antigravity model before spawning or opening a session.
+            if flavor == AcpFlavor::Antigravity {
+                let effective_model = req
+                    .model_id
+                    .as_deref()
+                    .map(|m| {
+                        crate::workspace::parse_public_provider_entity_id(m)
+                            .map(|(_, _, raw)| raw.to_string())
+                            .unwrap_or_else(|| m.to_string())
+                    })
+                    .or_else(|| {
+                        existing
+                            .as_ref()
+                            .and_then(|rec| rec.model_id.clone().or_else(|| rec.extra.get("modelId").and_then(Value::as_str).map(ToString::to_string)))
+                    });
+                if effective_model.as_deref().is_some_and(|m| !super::acp_side::is_antigravity_gemini_model(m)) {
+                    return Err(super::acp_side::ANTIGRAVITY_GEMINI_ONLY.into());
+                }
+            }
+            let cwd_path = PathBuf::from(&req.cwd);
+            let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
             let session_id = match existing {
                 None => {
                     // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
@@ -4640,6 +4667,22 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
     (out, effort_options)
 }
 
+/// Flattens a single ACP config option's `options` array, unwrapping any option groups into flat entries.
+fn flatten_config_option_entries(opt: &Value) -> Vec<&Value> {
+    let mut flat = Vec::new();
+    let Some(entries) = opt.get("options").and_then(Value::as_array) else {
+        return flat;
+    };
+    for item in entries {
+        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
+            flat.extend(group_opts.iter());
+        } else {
+            flat.push(item);
+        }
+    }
+    flat
+}
+
 /// Whether an Antigravity `session/new` answer offers `agy`'s own Auto mode, via `modes.availableModes` or its `mode` config option.
 fn antigravity_offers_auto(created: &Value) -> bool {
     if created
@@ -4656,22 +4699,13 @@ fn antigravity_offers_auto(created: &Value) -> bool {
     let Some(mode_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("mode")) else {
         return false;
     };
-    let Some(entries) = mode_opt.get("options").and_then(Value::as_array) else {
-        return false;
-    };
-    for item in entries {
-        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
-            if group_opts.iter().any(|e| e.get("value").and_then(Value::as_str) == Some("auto")) {
-                return true;
-            }
-        } else if item.get("value").and_then(Value::as_str) == Some("auto") {
-            return true;
-        }
-    }
-    false
+    flatten_config_option_entries(mode_opt)
+        .into_iter()
+        .any(|entry| entry.get("value").and_then(Value::as_str) == Some("auto"))
 }
 
-/// The account's Gemini models in `agy`'s order, deduplicated by raw ID, with duplicate display names disambiguated as `Name (id)`.
+/// The account's Gemini models in `agy`'s order (with the starting Gemini model leading per ADR-0212),
+/// deduplicated by raw ID, with duplicate display names disambiguated as `Name (id)`.
 fn extract_antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
     let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
         return Vec::new();
@@ -4679,21 +4713,11 @@ fn extract_antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
     let Some(model_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("model")) else {
         return Vec::new();
     };
-    let Some(entries) = model_opt.get("options").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut flat = Vec::new();
-    for item in entries {
-        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
-            flat.extend(group_opts.iter());
-        } else {
-            flat.push(item);
-        }
-    }
+    let current_model = model_opt.get("currentValue").and_then(Value::as_str);
     let mut seen = HashSet::new();
     let mut unique: Vec<(String, String)> = Vec::new();
     let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for entry in flat {
+    for entry in flatten_config_option_entries(model_opt) {
         let Some(raw_id) = entry.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -4709,6 +4733,14 @@ fn extract_antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
             .to_string();
         *name_counts.entry(name.clone()).or_insert(0) += 1;
         unique.push((raw_id.to_string(), name));
+    }
+    if let Some(current) = current_model {
+        if let Some(pos) = unique.iter().position(|(raw_id, _)| raw_id == current) {
+            if pos > 0 {
+                let starting = unique.remove(pos);
+                unique.insert(0, starting);
+            }
+        }
     }
     unique
         .into_iter()
@@ -5450,6 +5482,7 @@ mod tests {
             "configOptions": [
                 {
                     "id": "model",
+                    "currentValue": "gemini-4-flash",
                     "options": [
                         {
                             "group": "gemini",
@@ -5469,11 +5502,12 @@ mod tests {
                 }
             ]
         });
+        // Starting Gemini model (`currentValue`) leads per ADR-0212, and duplicate display names are disambiguated.
         assert_eq!(
             extract_antigravity_model_choices(&synthetic),
             vec![
-                ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),
                 ("gemini-4-flash".to_string(), "Gemini Flash (gemini-4-flash)".to_string()),
+                ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),
             ]
         );
         assert!(antigravity_offers_auto(&synthetic));
@@ -5521,6 +5555,14 @@ mod tests {
         assert_eq!(
             models2[0].runtime_modes,
             Some(vec!["approval-required".into(), "auto-accept-edits".into(), "full-access".into()])
+        );
+        // ADR-0212: sending on a saved or requested non-Gemini model is refused without starting a session.
+        let mut non_gemini_req = send("t-non-gemini", "m-1", dir_no_auto.path());
+        non_gemini_req.model_id = Some("native:antigravity:model:claude-sonnet-5-5".into());
+        let refused = adapter2.send_message(non_gemini_req).await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some(crate::providers::acp_side::ANTIGRAVITY_GEMINI_ONLY)
         );
         let _ = adapter2.disconnect().await;
     }

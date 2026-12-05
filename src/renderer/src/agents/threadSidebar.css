@@ -243,7 +243,6 @@
 /* OpenCode's and Cursor's light tokens are already the darkened mark, so they are drawn as they are in both modes. */
 .thread-nav__mark[data-provider='opencode'] { color: var(--tt-provider-opencode); }
 .thread-nav__mark[data-provider='cursor'] { color: var(--tt-provider-cursor); }
-.thread-nav__mark[data-provider='antigravity'] { color: var(--tt-provider-antigravity); }
 .thread-nav__item--renaming { display: flex; padding: 6px 8px; cursor: default; }
 .thread-nav__rename, .thread-workspace__rename { min-width: 0; flex: 1; padding: 4px 6px; border: 1px solid var(--tt-border); border-radius: var(--tt-radius-control); background: var(--tt-surface-2, transparent); color: var(--tt-text); font: inherit; }
 .thread-nav__rename { font-size: var(--tt-type-body); font-weight: 500; }
