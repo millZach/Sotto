@@ -2,6 +2,7 @@ import type { BigIntStats } from 'node:fs'
 import { lstat, realpath } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { ANTIGRAVITY_USAGE_LIMIT_SENTENCE } from '../../shared/limitStops'
 
 /**
  * Tells a genuine Antigravity turn completion apart from an upstream error `agy` reported as chat text and `end_turn`
@@ -126,7 +127,7 @@ export function classifyAntigravityTurnOutcome(stopReason: string, step?: Antigr
   const statusName = apiMatch?.[3] ?? statusMatch?.[1]
 
   if (stopReason === 'refusal' || QUOTA_EXHAUSTED.test(text) || httpStatus === '429' || statusName === 'RESOURCE_EXHAUSTED') {
-    return { status: 'failed', error: 'Antigravity reached its usage limit for this period. Your thread is kept. Try again later.' }
+    return { status: 'failed', error: ANTIGRAVITY_USAGE_LIMIT_SENTENCE }
   }
   if (INVALID_THINKING_SIGNATURE.test(text)) {
     return { status: 'failed', error: 'Antigravity could not continue this saved conversation. Your thread is kept. Fork from here to carry on in a fresh session.' }

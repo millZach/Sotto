@@ -40,7 +40,7 @@ function narrowedWords(mode: AgentRuntimeMode, narrowed: NonNullable<ContinueCho
 }
 
 /** Whose limit a stop was, as the line under the composer says it. */
-const LIMIT_OWNER: Partial<Record<ProviderId, string>> = { claude: 'Claude' }
+const LIMIT_OWNER: Partial<Record<ProviderId, string>> = { claude: 'Claude', antigravity: 'Antigravity' }
 
 /**
  * Under a turn that stopped at a usage or spending limit: the other providers this thread can continue on now, each on

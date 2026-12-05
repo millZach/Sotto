@@ -8,7 +8,7 @@ import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentCommand, AgentProviderStatus, AgentRuntimeMode, AgentState, AgentThread, HandoverCounts } from '../../../src/shared/agents'
 import type { ContinueBridge, ContinueRead, ContinueStart, ContinueStartRequest } from '../../../src/shared/continueThread'
 import { E2E_THREADS_NOW } from '../../../src/shared/e2e'
-import { claudeUsageLimitSentence } from '../../../src/shared/limitStops'
+import { ANTIGRAVITY_USAGE_LIMIT_SENTENCE, claudeUsageLimitSentence } from '../../../src/shared/limitStops'
 import { DEFAULT_SETTINGS } from '../../../src/shared/settings'
 import type { AppContextValue } from '../../../src/renderer/src/state/AppContext'
 import { useOptionalApp } from '../../../src/renderer/src/state/AppContext'
@@ -432,5 +432,75 @@ describe('the links between the two threads', () => {
     mount([stopped({ continuedIn: [{ threadId: CONTINUED, provider: 'codex', at: at(10) }] }), continued()], { owl: false })
     expect(screen.queryByText(/Continued in/u)).toBeNull()
     expect(screen.queryByText(/You can still send here/u)).toBeNull()
+  })
+})
+
+describe('continuing an Antigravity thread on another provider', () => {
+  const antigravityModels = [
+    { id: 'antigravity:gemini-3.8-flash', provider: 'Antigravity', providerId: 'antigravity' as const, name: 'Gemini 3.8 Flash', ready: true, reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high', runtimeModes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'] as AgentRuntimeMode[] },
+    { id: 'claude:sonnet', provider: 'Claude Code', providerId: 'claude' as const, name: 'Sonnet 4.5', ready: true, runtimeModes: ['approval-required', 'full-access'] as AgentRuntimeMode[] },
+    { id: 'codex:gpt', provider: 'Codex', providerId: 'codex' as const, name: 'GPT-5.4', ready: true, reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'high', runtimeModes: ['approval-required', 'auto-accept-edits'] as AgentRuntimeMode[] },
+  ]
+  const antigravityThread = (patch: Partial<AgentThread> = {}): AgentThread => stopped({
+    providerId: 'antigravity',
+    modelId: 'antigravity:gemini-3.8-flash',
+    runtimeMode: 'auto',
+    activities: [{ id: 'turn-limit', turnId: 'ask', sequence: 1, afterMessageId: 'ask', kind: 'turn', status: 'failed', title: 'Turn',
+      error: ANTIGRAVITY_USAGE_LIMIT_SENTENCE, startedAt: at(20), completedAt: at(19) }],
+    ...patch,
+  })
+  function mountAntigravity(thread: AgentThread = antigravityThread()) {
+    vi.mocked(useOptionalApp).mockReturnValue({ navigation: 'threads', platform: 'win32', windowMaximized: false, settings: DEFAULT_SETTINGS,
+      update: { owlFeatures: { 'continue-on-provider': true, 'reply-quote': true } },
+      actions: { navigate: vi.fn(), minimizeApp: vi.fn(), toggleMaximizeApp: vi.fn(), hideApp: vi.fn(), updateSettings: vi.fn(), dismissPastePermissionNotices: vi.fn() } } as unknown as AppContextValue)
+    const bridge = fakeBridge()
+    Object.assign(window, { sotto: { continueThread: bridge } })
+    const state = threadsStateFixture()
+    state.configuration = { ...state.configuration, enabledProviders: ['antigravity', 'claude', 'codex'], newThreadRuntimeMode: 'full-access' }
+    state.host.capabilities = capabilities
+    state.host.models = antigravityModels
+    state.host.providers = [status('antigravity', 'Antigravity'), status('claude', 'Claude Code'), status('codex', 'Codex')]
+    state.host.threads = [thread, ...state.host.threads]
+    state.activeThreadId = thread.id
+    state.activeProjectId = 'workshop'
+    const live = liveAgentState(state)
+    vi.mocked(useAgents).mockImplementation(live.useLive)
+    render(<ThreadsView now={E2E_THREADS_NOW} />)
+    return { live, bridge, prompt: () => screen.getByRole('textbox', { name: 'Prompt' }) as HTMLElement }
+  }
+
+  it('offers continuing on Claude Code or Codex under an Antigravity usage-limit stop and sends through continueThread', async () => {
+    const { bridge, prompt } = mountAntigravity()
+    const group = chips()!
+    expect(group).toHaveTextContent('Or continue now on')
+    expect(within(group).queryByRole('button', { name: /Antigravity/ })).toBeNull()
+    const claudeChip = within(group).getByRole('button', { name: 'Continue on Claude Code, Sonnet 4.5' })
+    fireEvent.click(claudeChip)
+    const region = strip()!
+    expect(region).toHaveAccessibleName('Continue on Claude Code')
+    expect(region).toHaveTextContent('Sending starts a new Claude Code thread with a handover of this one.')
+    setPromptText(prompt(), 'Finish the remaining tests.')
+    fireEvent.click(screen.getByRole('button', { name: 'Continue on Claude Code' }))
+    await waitFor(() => expect(bridge.start).toHaveBeenCalledWith(expect.objectContaining({
+      threadId: SOURCE,
+      modelId: 'claude:sonnet',
+      text: 'Finish the remaining tests.',
+    })))
+  })
+
+  it('offers Continue on another provider from an idle Antigravity thread’s model picker and pane menu', async () => {
+    mountAntigravity(antigravityThread({ status: 'idle', activities: [] }))
+    expect(chips()).toBeNull()
+    fireEvent.click(screen.getByRole('combobox', { name: 'Thread model' }))
+    const menu = screen.getByRole('dialog', { name: 'Choose model' })
+    fireEvent.click(within(menu).getByRole('tab', { name: 'Codex' }))
+    expect(within(menu).getByText('Continue in a new thread on Codex')).toBeVisible()
+    fireEvent.click(within(menu).getByRole('option', { name: 'GPT-5.4' }))
+    expect(strip()).toHaveAccessibleName('Continue on Codex')
+    // Dismissing puts the composer back on Antigravity, and the pane menu offers Continue on another provider too.
+    fireEvent.click(screen.getByRole('button', { name: 'Don’t continue: keep writing to this thread' }))
+    expect(strip()).toBeNull()
+    const paneMenu = openPaneMenu(document.querySelector('.thread-workspace__head')!)
+    expect(paneMenuItems(paneMenu)).toContain('Continue on another provider…')
   })
 })

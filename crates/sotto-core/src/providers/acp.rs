@@ -3791,6 +3791,7 @@ impl AcpAdapter {
                 .unwrap_or("1.0.0")
                 .to_string();
 
+            let mut antigravity_scratch_session: Option<String> = None;
             let models = match flavor {
                 AcpFlavor::Grok => extract_grok_models(&init),
                 AcpFlavor::Cursor => {
@@ -3818,7 +3819,73 @@ impl AcpAdapter {
                         )
                         .await
                         .unwrap_or_default();
-                    extract_config_option_models(flavor, &created)
+                    let session_id = created.get("sessionId").and_then(Value::as_str);
+                    antigravity_scratch_session = session_id.map(ToString::to_string);
+                    let current_model = created
+                        .get("configOptions")
+                        .and_then(Value::as_array)
+                        .and_then(|opts| opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("model")))
+                        .and_then(|opt| opt.get("currentValue"))
+                        .and_then(Value::as_str);
+                    let offers_auto = antigravity_offers_auto(&created);
+                    let choices = extract_antigravity_model_choices(&created);
+                    let mut effort_options = HashMap::new();
+                    let mut models = Vec::with_capacity(choices.len());
+                    let mut runtime_modes = vec!["approval-required".to_string(), "auto-accept-edits".to_string()];
+                    if offers_auto {
+                        runtime_modes.push("auto".to_string());
+                    }
+                    runtime_modes.push("full-access".to_string());
+                    for (raw_id, name) in choices {
+                        let thought = if current_model == Some(raw_id.as_str()) {
+                            created
+                                .get("configOptions")
+                                .and_then(Value::as_array)
+                                .and_then(|opts| super::acp_side::parse_thought_level_option(opts))
+                        } else if let Some(sid) = session_id {
+                            probe
+                                .call(
+                                    "session/set_config_option",
+                                    json!({
+                                        "sessionId": sid,
+                                        "configId": "model",
+                                        "value": raw_id,
+                                    }),
+                                    self.config.request_timeout_ms,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|res| {
+                                    res.get("configOptions")
+                                        .and_then(Value::as_array)
+                                        .and_then(|opts| super::acp_side::parse_thought_level_option(opts))
+                                })
+                        } else {
+                            None
+                        };
+                        let (reasoning_efforts, default_reasoning_effort) = match thought {
+                            Some((opt_id, levels, current)) => {
+                                effort_options.insert(raw_id.clone(), opt_id);
+                                let efforts = (!levels.is_empty()).then_some(levels);
+                                (efforts, current)
+                            }
+                            None => (None, None),
+                        };
+                        models.push(AgentModel {
+                            id: public_provider_entity_id(flavor.id(), "model", &raw_id),
+                            name,
+                            provider: flavor.name().into(),
+                            provider_id: flavor.id().into(),
+                            ready: true,
+                            default_reasoning_effort,
+                            reasoning_efforts,
+                            runtime_modes: Some(runtime_modes.clone()),
+                            provider_modes: None,
+                            supports_images: Some(flavor.supports_images()),
+                        });
+                    }
+                    *self.shared.effort_options.lock().unwrap() = effort_options;
+                    models
                 }
                 // Devin connects by `devin_catalog`, never on a process without its profile.
                 AcpFlavor::Devin => Vec::new(),
@@ -3840,6 +3907,10 @@ impl AcpAdapter {
                 }],
             };
             probe.shutdown().await;
+            if let Some(sid) = antigravity_scratch_session {
+                let app_data = self.config.data_directory.join("antigravity").join("gemini").join("antigravity-acp");
+                super::acp_side::remove_antigravity_session_files(&app_data, &sid);
+            }
             Ok((version, models))
         }
     }
@@ -4569,6 +4640,89 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
     (out, effort_options)
 }
 
+/// Whether an Antigravity `session/new` answer offers `agy`'s own Auto mode, via `modes.availableModes` or its `mode` config option.
+fn antigravity_offers_auto(created: &Value) -> bool {
+    if created
+        .get("modes")
+        .and_then(|m| m.get("availableModes"))
+        .and_then(Value::as_array)
+        .is_some_and(|modes| modes.iter().any(|m| m.get("id").and_then(Value::as_str) == Some("auto")))
+    {
+        return true;
+    }
+    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(mode_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("mode")) else {
+        return false;
+    };
+    let Some(entries) = mode_opt.get("options").and_then(Value::as_array) else {
+        return false;
+    };
+    for item in entries {
+        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
+            if group_opts.iter().any(|e| e.get("value").and_then(Value::as_str) == Some("auto")) {
+                return true;
+            }
+        } else if item.get("value").and_then(Value::as_str) == Some("auto") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The account's Gemini models in `agy`'s order, deduplicated by raw ID, with duplicate display names disambiguated as `Name (id)`.
+fn extract_antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
+    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let Some(model_opt) = opts.iter().find(|o| o.get("id").and_then(Value::as_str) == Some("model")) else {
+        return Vec::new();
+    };
+    let Some(entries) = model_opt.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut flat = Vec::new();
+    for item in entries {
+        if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
+            flat.extend(group_opts.iter());
+        } else {
+            flat.push(item);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut unique: Vec<(String, String)> = Vec::new();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for entry in flat {
+        let Some(raw_id) = entry.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if !super::acp_side::is_antigravity_gemini_model(raw_id) || !seen.insert(raw_id.to_string()) {
+            continue;
+        }
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_id)
+            .to_string();
+        *name_counts.entry(name.clone()).or_insert(0) += 1;
+        unique.push((raw_id.to_string(), name));
+    }
+    unique
+        .into_iter()
+        .map(|(raw_id, name)| {
+            let display = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                format!("{name} ({raw_id})")
+            } else {
+                name
+            };
+            (raw_id, display)
+        })
+        .collect()
+}
+
 fn extract_config_option_models(flavor: AcpFlavor, created: &Value) -> Vec<AgentModel> {
     let mut out = Vec::new();
     let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
@@ -5288,6 +5442,87 @@ mod tests {
         let moved = fs::read_dir(&data).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".corrupt-"));
         assert!(moved, "the store was not moved aside");
         let _ = adapter.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_catalog_filters_gemini_models_and_reads_efforts_and_auto() {
+        let synthetic = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "options": [
+                        {
+                            "group": "gemini",
+                            "options": [
+                                { "value": "gemini-3.8-flash", "name": "Gemini Flash" },
+                                { "value": "gemini-3.8-flash", "name": "Gemini Flash" },
+                                { "value": "gemini-4-flash", "name": "Gemini Flash" },
+                                { "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" },
+                                { "value": "gpt-5.5", "name": "GPT-5.5" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "options": [{ "value": "default" }, { "value": "auto" }]
+                }
+            ]
+        });
+        assert_eq!(
+            extract_antigravity_model_choices(&synthetic),
+            vec![
+                ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),
+                ("gemini-4-flash".to_string(), "Gemini Flash (gemini-4-flash)".to_string()),
+            ]
+        );
+        assert!(antigravity_offers_auto(&synthetic));
+        assert!(!antigravity_offers_auto(&json!({ "configOptions": [{ "id": "mode", "options": [{ "value": "default" }] }] })));
+        assert!(antigravity_offers_auto(&json!({ "modes": { "availableModes": [{ "id": "auto" }] } })));
+
+        // Connect to the fake Antigravity agent with Auto offered and verify Gemini-only filtering,
+        // per-model thinking levels, and runtime modes.
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeAntigravityAgent.mjs");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AcpAdapterConfig::fake(AcpFlavor::Antigravity, dir.path().to_path_buf(), fake.into());
+        cfg.request_timeout_ms = 30_000;
+        let adapter = AcpAdapter::new(cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        adapter.connect(tx).await.expect("antigravity connect");
+        let models = adapter.models();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "native:antigravity:model:gemini-3.8-flash",
+                "native:antigravity:model:gemini-4-carbon",
+            ],
+            "non-Gemini models must be filtered out of Antigravity catalog"
+        );
+        assert_eq!(models[0].reasoning_efforts, Some(vec!["low".into(), "medium".into(), "high".into()]));
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(models[1].reasoning_efforts, Some(vec!["low".into(), "high".into()]));
+        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            models[0].runtime_modes,
+            Some(vec!["approval-required".into(), "auto-accept-edits".into(), "auto".into(), "full-access".into()])
+        );
+        let _ = adapter.disconnect().await;
+
+        // With noAuto, Antigravity omits "auto" from runtime_modes.
+        let dir_no_auto = tempfile::tempdir().unwrap();
+        fs::write(dir_no_auto.path().join("script.json"), r#"{"noAuto":true}"#).unwrap();
+        let mut cfg2 = AcpAdapterConfig::fake(AcpFlavor::Antigravity, dir_no_auto.path().to_path_buf(), fake.into());
+        cfg2.request_timeout_ms = 30_000;
+        let adapter2 = AcpAdapter::new(cfg2);
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        adapter2.connect(tx2).await.expect("antigravity connect noAuto");
+        let models2 = adapter2.models();
+        assert_eq!(
+            models2[0].runtime_modes,
+            Some(vec!["approval-required".into(), "auto-accept-edits".into(), "full-access".into()])
+        );
+        let _ = adapter2.disconnect().await;
     }
 }
 

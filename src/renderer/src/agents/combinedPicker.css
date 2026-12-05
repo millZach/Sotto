@@ -34,6 +34,7 @@
 .model-picker__dialog--combined .provider-mark[data-provider='devin'] { color: var(--tt-provider-devin); }
 .model-picker__dialog--combined .provider-mark[data-provider='opencode'] { color: var(--tt-provider-opencode); }
 .model-picker__dialog--combined .provider-mark[data-provider='cursor'] { color: var(--tt-provider-cursor); }
+.model-picker__dialog--combined .provider-mark[data-provider='antigravity'] { color: var(--tt-provider-antigravity); }
 .model-picker__providers > button:hover { background: var(--tt-hover); color: var(--tt-text); }
 .model-picker__providers > button:active:not(:disabled):not([aria-selected='true']) { background: var(--tt-hover-strong); }
 .model-picker__providers > button:hover .provider-mark,
