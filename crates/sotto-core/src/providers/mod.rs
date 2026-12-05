@@ -7,6 +7,7 @@ pub mod codex;
 mod codex_side;
 pub(crate) mod cursor;
 pub(crate) mod devin;
+pub(crate) mod grok;
 pub(crate) mod grok_side;
 pub(crate) mod side_process;
 pub mod muse;
@@ -319,6 +320,27 @@ pub(crate) async fn launch_servers(
     tools.scoped_servers(thread_id).await
 }
 
+/// Reads one thread's raw JSON entry from a Node/Rust thread store (including entries with no native session ID yet).
+/// Returns `Ok(None)` when the store file does not exist or has no entry for `thread_id`, and `Err(())` when an existing
+/// store file cannot be read or parsed as a JSON object.
+pub(crate) fn read_thread_entry(
+    path: &std::path::Path,
+    thread_id: &str,
+) -> Result<Option<serde_json::Value>, ()> {
+    use serde_json::Value;
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let mut store: Value = serde_json::from_str(&raw).map_err(|_| ())?;
+    let Some(map) = store.as_object_mut() else {
+        return Err(());
+    };
+    let keys = StoreKeys::of(path);
+    Ok(map.remove(keys.disk(thread_id)))
+}
+
 /// The fields a record this host creates for `thread_id` starts from, so Node reads it after a rollback (ADR-0214). An
 /// entry already on disk for the thread is kept whole: a Node record with no session yet, which this host cannot read.
 /// What Node's schema requires and the entry lacks comes from the thread (`projectId`, `title`, `createdAt`, no
@@ -329,12 +351,7 @@ pub(crate) fn node_record_fields(
     seed: &crate::provider::ThreadRecordSeed,
     defaults: &[(&str, serde_json::Value)],
 ) -> serde_json::Map<String, serde_json::Value> {
-    use serde_json::Value;
-    let keys = StoreKeys::of(path);
-    let entry = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|mut store| store.get_mut(keys.disk(thread_id)).map(Value::take));
+    let entry = read_thread_entry(path, thread_id).ok().flatten();
     node_record_fields_over(entry.as_ref(), seed, defaults)
 }
 
@@ -556,19 +573,19 @@ mod tests {
             // Devin's record keeps the setting its session is opened in, which Node opens it in after a rollback.
             let mode = (flavor == AcpFlavor::Devin).then(|| json!("bypass"));
             assert_eq!(entry.get("providerMode"), mode.as_ref(), "{}", flavor.threads_file());
-            // Cursor's keeps the mode its process is started in, which Node starts it in after a rollback.
-            if flavor == AcpFlavor::Cursor {
+            // Cursor's and Grok's keep the mode they started in, which Node opens them in after a rollback.
+            if matches!(flavor, AcpFlavor::Cursor | AcpFlavor::Grok) {
                 assert_eq!(entry["runtimeMode"], "approval-required");
             }
         }
     }
 
-    /// Only Claude Code, Codex, Muse, OpenCode, Devin and Cursor put a session into a newly chosen permission mode (#2973). The others
-    /// keep a session's for good, and count one their own record names though Sotto never saw it start, as a first send that
-    /// failed leaves. A new thread is offered only on Grok Build, whose first start uses the mode.
+    /// Only Claude Code, Codex, Muse, OpenCode, Devin, Cursor and Grok Build put a session into a newly chosen
+    /// permission mode (#2973). The others keep a session's for good, and count one their own record names though Sotto
+    /// never saw it start, as a first send that failed leaves.
     #[test]
     fn each_provider_says_whether_a_session_keeps_its_permission_mode() {
-        use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_IN_A_NEW_THREAD, MODE_ON_NODE};
+        use crate::provider::{ProviderAdapter, SessionMode::{Follows, Keeps, NoSession}, MODE_ON_NODE};
         use acp::AcpFlavor::{Antigravity, Cursor, Devin, Grok, Hermes};
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_path_buf();
@@ -576,30 +593,21 @@ mod tests {
         store("codex-threads.json", "codexThreadId");
         store("opencode-threads.json", "sessionId");
         let mut keeping: Vec<Box<dyn ProviderAdapter>> = Vec::new();
-        for flavor in [Grok, Antigravity, Hermes] {
+        for flavor in [Antigravity, Hermes] {
             store(flavor.threads_file(), flavor.session_id_field());
             keeping.push(Box::new(acp::AcpAdapter::new(acp::AcpAdapterConfig::native(flavor, data.clone()))));
         }
+        store(Grok.threads_file(), Grok.session_id_field());
+        let grok = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Grok, data.clone()));
         store(Devin.threads_file(), Devin.session_id_field());
         let devin = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Devin, data.clone()));
         store(Cursor.threads_file(), Cursor.session_id_field());
         let cursor = acp::AcpAdapter::new(acp::AcpAdapterConfig::native(Cursor, data.clone()));
         for adapter in keeping {
-            // A session made in no chosen mode runs in what its adapter asks for then; the rest are never given one.
-            let (runs_in, instead) = match adapter.id() {
-                "grok" => (Some("approval-required".to_string()), MODE_IN_A_NEW_THREAD),
-                _ => (None, MODE_ON_NODE),
-            };
-            let kept = Keeps { runs_in, instead };
-            assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("begun", false, None)), (NoSession, kept), "{}", adapter.id());
+            let kept = Keeps { runs_in: None, instead: MODE_ON_NODE };
+            assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("begun", false, None)), (NoSession, kept.clone()), "{}", adapter.id());
             assert!(matches!(adapter.session_mode("new", true, None), Keeps { .. }), "{}", adapter.id());
-            if adapter.id() == "grok" {
-                let asks = Keeps { runs_in: Some("approval-required".into()), instead };
-                assert_eq!(adapter.session_mode("begun", true, Some("auto-accept-edits")), asks, "Grok has no Allow edits");
-            }
-            // Grok's session is loaded in the mode its thread shows.
-            let shown = (adapter.id() == "grok").then(|| "full-access".to_string());
-            assert_eq!(adapter.session_mode("begun", true, Some("full-access")), Keeps { runs_in: shown, instead }, "{}", adapter.id());
+            assert_eq!(adapter.session_mode("begun", true, Some("full-access")), kept, "{}", adapter.id());
         }
         let claude = claude::ClaudeAdapter::new(claude::ClaudeAdapterConfig::native(data.clone()));
         let muse = muse::MuseAdapter::new(muse::MuseAdapterConfig::native(data.clone()));
@@ -607,11 +615,13 @@ mod tests {
         assert_eq!((codex.session_mode("begun", false, None), codex.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         let opencode = opencode::OpenCodeAdapter::new(opencode::OpenCodeAdapterConfig::native(data.clone()));
         assert_eq!(opencode.session_mode("begun", false, None), Follows);
+        // Grok Build closes and reloads its session in the mode its thread shows.
+        assert_eq!((grok.session_mode("begun", false, None), grok.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         // A Devin session's next action opens it on the profile and in the mode its thread shows.
         assert_eq!((devin.session_mode("begun", false, None), devin.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
         // A Cursor session's next action starts its process in the mode its thread shows.
         assert_eq!((cursor.session_mode("begun", false, None), cursor.session_mode("begun", true, Some("full-access"))), (Follows, Follows));
-        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &devin, &cursor] {
+        for adapter in [&claude as &dyn ProviderAdapter, &codex, &muse, &opencode, &grok, &devin, &cursor] {
             assert_eq!((adapter.session_mode("new", false, None), adapter.session_mode("new", true, None)), (NoSession, Follows), "{}", adapter.id());
         }
     }

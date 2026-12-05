@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect } from 'vitest'
 
-interface Frame { readonly method?: string; readonly process?: number; readonly params?: { readonly args?: unknown } }
+interface Frame { readonly method?: string; readonly process?: number; readonly params?: { readonly args?: unknown; readonly _meta?: { readonly yoloMode?: boolean; readonly autoMode?: boolean } } }
 
 /** Whether the turn after a change ran on a Cursor process started in Ask for approval, which takes no mode flag: Cursor
  *  takes its approval mode when its process starts, so a change stops the old one and the next send starts another. */
@@ -16,6 +16,23 @@ function cursorPromptedAsking(frames: readonly Frame[]): boolean {
   return JSON.stringify(started?.params?.args) === JSON.stringify(['acp'])
 }
 
+/** Whether Grok closed the resident session and loaded it in Ask for approval (`yoloMode: false, autoMode: false`), or
+ *  loaded it on a fresh process, before taking the second prompt. */
+function grokPromptedAsking(frames: readonly Frame[]): boolean {
+  const firstPrompt = frames.findIndex(frame => frame.method === 'session/prompt')
+  const lastPrompt = frames.findLastIndex(frame => frame.method === 'session/prompt')
+  if (firstPrompt < 0 || lastPrompt <= firstPrompt) return false
+  const firstProc = frames[firstPrompt]!.process
+  const lastProc = frames[lastPrompt]!.process
+  const between = frames.slice(firstPrompt + 1, lastPrompt).filter(frame => frame.process === lastProc)
+  const loadIdx = between.findLastIndex(frame => frame.method === 'session/load'
+    && frame.params?._meta?.yoloMode === false && frame.params?._meta?.autoMode === false)
+  if (loadIdx < 0) return false
+  if (lastProc !== firstProc) return true
+  const closeIdx = between.slice(0, loadIdx).findLastIndex(frame => frame.method === '_x.ai/session/close')
+  return closeIdx >= 0
+}
+
 /** What the fake was asked that shows its session took Ask for approval, for each provider whose Rust adapter applies a change. */
 const APPLIED: Readonly<Record<string, RegExp | ((frames: readonly Frame[]) => boolean)>> = {
   claude: /"method":"resume".*"--permission-mode","default"/u,
@@ -23,6 +40,7 @@ const APPLIED: Readonly<Record<string, RegExp | ((frames: readonly Frame[]) => b
   cursor: cursorPromptedAsking,
   // Ask first runs on Devin's Accept edits mode under the profile that allows nothing, as Node runs it.
   devin: /"method":"session\/set_config_option".*"configId":"mode".*"value":"accept-edits"/u,
+  grok: grokPromptedAsking,
   muse: /"method":"session\/setApprovalMode".*"mode":"promptUnmatched"/u,
   opencode: /"method":"session\.update".*"action":"shell","effect":"ask"/u,
 }

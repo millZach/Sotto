@@ -566,7 +566,7 @@ async fn letting_go_of_an_acp_process_stops_it() {
     fs::write(&script, "require('fs').writeFileSync(require('path').join(process.argv[2], 'started'), ''); setInterval(() => {}, 1000)\n").unwrap();
     let config = AcpAdapterConfig::fake(AcpFlavor::Hermes, fixture.data(), script);
     let adapter = AcpAdapter::new(config.clone());
-    let proc = AcpProcess::spawn(&config, Arc::clone(&adapter.shared), &fixture.folder(), None, None).unwrap();
+    let proc = AcpProcess::spawn(&config, Arc::clone(&adapter.shared), &fixture.folder(), None, None, None).unwrap();
     eventually(|| fixture.data().join("started").exists(), "the process never ran").await;
     // A request left waiting is answered only once the reader reaches the end of the process's output, which comes only
     // when the process ends.

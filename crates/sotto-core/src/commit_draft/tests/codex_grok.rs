@@ -263,6 +263,9 @@ fn grok_on(fixture: &Fixture, runtime: &tokio::runtime::Runtime, script: serde_j
         "t": { "grokSessionId": "3d6f4ac1-4b9e-43f3-aa5e-2238e5f6c649", "cwd": fixture.repo, "modelId": "fixture-model" },
         "personal": { "grokSessionId": "4e7a5bd2-5caf-4404-bb6f-3349f6a7d75a", "cwd": fixture.repo, "modelId": "fixture-model", "kind": "personal" },
     }).to_string()).unwrap();
+    fs::write(data.join("native-sessions.json"), json!({
+        "3d6f4ac1-4b9e-43f3-aa5e-2238e5f6c649": { "cwd": fixture.repo, "updates": [], "permissionMode": "default" },
+    }).to_string()).unwrap();
     fs::write(data.join("oneshot.json"), script.to_string()).unwrap();
     let adapter = Arc::new(AcpAdapter::new(config));
     let (events, _) = tokio::sync::mpsc::unbounded_channel();
