@@ -1273,6 +1273,7 @@ export class WatcherService implements WatcherControlHooks {
     this.endingSettled = true
     try {
       const record = this.view(), delegated: WatcherStandingWatch[] = [], missingWatchCandidates: WatcherStandingWatch[] = []
+      const settledAt = new Map<string, { thread: AgentThread; at: number }>()
       const localId = this.options.control.hostId()
       const localSnapshot = localId ? this.options.control.watcherSnapshot() : undefined
       const localThreads = localSnapshot ? this.options.control.hostThreadsOf(localSnapshot) : undefined
@@ -1291,7 +1292,9 @@ export class WatcherService implements WatcherControlHooks {
         if (thread.delegatedBy !== undefined) { delegated.push(watch); return false }
         const project = thread.workspaceSettledAt ? undefined : this.owningSnapshot(watch.target.hostId)?.projects.find(item => item.id === thread.projectId)
         const at = Date.parse(thread.workspaceSettledAt ?? project?.workspaceSettledAt ?? '')
-        return at > Date.parse(watch.createdAt)
+        if (!(at > Date.parse(watch.createdAt))) return false
+        settledAt.set(watch.id, { thread, at })
+        return true
       })
       const missingParticipantCandidates: WatcherThreadTarget[] = []
       if (localReady) {
@@ -1329,7 +1332,18 @@ export class WatcherService implements WatcherControlHooks {
       // when a watched thread is settled, so a look with none reads none of Watcher's operations.
       const settling = settled.length ? new Set(record.operations.flatMap(operation => operation.action === 'settle'
         && (operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain') ? [key(operation.target)] : [])) : undefined
-      for (const watch of settled) if (!this.closed && !settling?.has(key(watch.target))) await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
+      for (const watch of settled) {
+        if (this.closed || settling?.has(key(watch.target))) continue
+        // Watcher is told of a settle it did not make, and of the open pull requests that leave its merge train with the
+        // watch (ADR-0073, amendment of December 5, 2026). Ended without a word, a thread the user settled with a pull
+        // request still open lost its READY TO MERGE and refused Watcher's next action as unwatched (December 5, 2026).
+        const { thread, at } = settledAt.get(watch.id)!
+        const own = record.operations.some(operation => operation.action === 'settle' && operation.deliveryState === 'accepted' && key(operation.target) === key(watch.target)
+          && Date.parse(operation.createdAt) >= Date.parse(watch.createdAt) && Date.parse(operation.createdAt) <= at)
+        const open = own ? [] : watcherOpenPullRequests(watcherThreadPullRequests(thread), this.wakes.evidence.read(watch.target)).map(({ pr }) => pr.number)
+        await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
+        if (!own && !this.closed && !this.view().watches?.some(item => item.id === watch.id)) this.wakes.watchEnded(watch.id, watch.target, open)
+      }
       for (const watch of delegated) if (!this.closed) await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
       for (const watch of missingLocalWatches) if (!this.closed) await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
       if (missingLocalParticipantIds?.size && !this.closed) {
@@ -3428,6 +3442,16 @@ export class WatcherService implements WatcherControlHooks {
     } catch (error) { this.scheduleRemote(input.target?.hostId); this.publish(); return error instanceof Refusal ? error.result : watcherRefusal('HOST_DISCONNECTED', 'The host has not confirmed it stopped watching. Reconnect and stop watching again.', true) }
   }
   /**
+   * Why Watcher may not act on a thread whose watch ended: a settle ends a watch too (ADR-0073), and that refusal says so
+   * and how to take the thread back, rather than leave Watcher to guess who unwatched it (December 5, 2026).
+   */
+  private fencedWords(target: WatcherThreadTarget): string {
+    const thread = this.owningThread(target.hostId, target.threadId)
+    const settled = thread && (thread.workspaceSettledAt || this.owningSnapshot(target.hostId)?.projects.find(item => item.id === thread.projectId)?.workspaceSettledAt)
+    return settled ? 'This thread was settled, so its watch ended: a settled thread is not watched. Ask the user if it is still yours, then watch it again with watch_thread, and unsettle_thread if it must work, before using another automatic action.'
+      : 'This thread was unwatched. Watch it again before using another automatic action.'
+  }
+  /**
    * A thread the user stopped watching is Watcher's again only when the user hands it back: with Watch, or in a message
    * to Watcher sent after Stop watching, which the Watcher turn calling watch_thread must be answering.
    */
@@ -5364,7 +5388,7 @@ export class WatcherService implements WatcherControlHooks {
       if (remote && request.standingWatchId && !this.remote?.hosts().find(host => host.hostId === owner)?.standingWatch) refuse('HOST_FEATURE_UNAVAILABLE', 'Update this host before Watcher manages a standing watch.')
       const target = imported?.target ?? (start ? { hostId: owner, threadId: randomUUID() } : (input as WatcherToolInput<'send_to_thread'>).target)
       if (!imported && isToldRequest(request) && (!start && !send || !this.toldRequestLive(request.id) && (start || !record.operations.some(operation => operation.requestId === request.id && operation.action === 'start' && key(operation.target) === key(target))))) refuse('REQUEST_NOT_ACTIVE', toldLimits(request))
-      if (!imported && !record.watches?.some(watch => key(watch.target) === key(target)) && record.watchFences?.some(fence => !fence.remoteOrigin && fence.target && key(fence.target) === key(target))) refuse('REQUEST_NOT_ACTIVE', 'This thread was unwatched. Watch it again before using another automatic action.')
+      if (!imported && !record.watches?.some(watch => key(watch.target) === key(target)) && record.watchFences?.some(fence => !fence.remoteOrigin && fence.target && key(fence.target) === key(target))) refuse('REQUEST_NOT_ACTIVE', this.fencedWords(target))
       if (start && this.options.control.watcherSnapshot().threads.some(item => item.id === target.threadId) && target.hostId === this.hostId()) refuse('TARGET_CHANGED', 'That thread identity already exists. Nothing was started.')
       // A stop for a check still waiting its turn has no thread to find yet (#1637): it takes the check out of its queue. Nor
       // does it carry the check's standing watch, which a paired host is sent only once it has the thread.

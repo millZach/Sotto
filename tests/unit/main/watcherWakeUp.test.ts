@@ -2741,6 +2741,28 @@ it('tells Watcher of each move the user made as it ends, watched or not, settled
   expect(f.wakes.due(told[0]!)).toBe(true)
 })
 
+it('tells Watcher once of a watch the user’s settle ended: by itself with an open pull request, riding without (December 5, 2026)', async () => {
+  const f = fixture()
+  const quiet = { hostId: centerTarget.hostId, threadId: 'settled-quiet' }
+  f.wakes.watchEnded('watch-quiet', quiet, [])
+  await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
+  expect(f.delivered).toEqual([])
+  f.wakes.watchEnded('watch-open', centerTarget, [7, 9])
+  f.wakes.watchEnded('watch-open', centerTarget, [7, 9])
+  await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
+  const told = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'watch-ended')
+  expect(told).toHaveLength(2)
+  expect(told.every(event => event.requestId === WATCHER_UNWATCHED_REQUEST_ID)).toBe(true)
+  const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: told, omitted: 0 })
+  expect(text).toContain('Its pull requests #7, #9 were still open, and they left the merge train with the watch.')
+  expect(text).toContain('watch_thread takes the thread back')
+  expect(text.split('\n').find(line => line.includes('"settled-quiet"'))).toContain('The user settled this thread, so Sotto ended your watch on it')
+  expect(text).not.toContain('Use requestId')
+  // Due while Watcher is there, whatever became of the thread.
+  f.snapshot.threads = []
+  expect(f.wakes.due(told[0]!)).toBe(true)
+})
+
 it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {
   const f = fixture()
   // Watcher was replaced: the request that thread belongs to was made by the last conversation, which is history now.

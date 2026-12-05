@@ -666,6 +666,8 @@ export class WatcherWakeUp {
     if (event.kind === 'evidence-changed') return this.waking.has(event.id) && (this.attentionUntold(event.target) || this.restoredNews(event))
     // A card that closed, a swarm's progress, a restart and a finished move only ride with news that does (#2226).
     if (WATCHER_RIDING_KINDS.has(event.kind)) return false
+    // A watch a settle ended wakes Watcher only for the open pull requests that left its merge train.
+    if (event.kind === 'watch-ended') return !!event.openPullRequests?.length
     return !busyFinish(event) || (this.ripe(event) && !this.movedOn(event))
   }
   private ripe(event: WatcherEvent): boolean { return this.now() - Date.parse(event.observedAt) >= WATCHER_QUIET_MS }
@@ -970,6 +972,16 @@ export class WatcherWakeUp {
     this.tell([event])
   }
   /**
+   * The user settled a watched thread, or its project, and so ended Watcher's watch on it (ADR-0073, amendment of December
+   * 5, 2026). Told once per watch, under no request, since none watches the thread now. It wakes Watcher by itself only when
+   * `openPullRequests` names a pull request that left the merge train with the watch; otherwise it rides with the next news.
+   */
+  watchEnded(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): void {
+    if (!this.started || this.closed) return
+    this.tell([{ kind: 'watch-ended', target, requestId: WATCHER_UNWATCHED_REQUEST_ID, generation: 0, observedAt: new Date(this.now()).toISOString(),
+      ...openPullRequests.length ? { openPullRequests: openPullRequests.slice(0, 20) } : {}, id: observationDigest(['watch-ended', watchId]) }])
+  }
+  /**
    * A thread sent Watcher a message with `tell_watcher` (ADR-0073, amendment of November 2, 2026): news whether or not a
    * request watches the thread, under the request Sotto opened for it, else the one that watches it, else none. Undefined
    * when Watcher's news is not running, so the thread is told nothing got through.
@@ -1147,7 +1159,7 @@ export class WatcherWakeUp {
    */
   private newsWithRoom(watcher: WatcherThreadTarget, events: readonly WatcherEvent[]): WatcherNews {
     const folded = foldWatcherEvents([], events)
-    const rides = (event: WatcherEvent): boolean => WATCHER_RIDING_KINDS.has(event.kind) || event.kind === 'evidence-changed' && !this.attends(event)
+    const rides = (event: WatcherEvent): boolean => WATCHER_RIDING_KINDS.has(event.kind) || (event.kind === 'evidence-changed' || event.kind === 'watch-ended') && !this.attends(event)
     const all = [...folded.filter(event => !rides(event)), ...folded.filter(rides)]
     let news = foldWatcherNews(undefined, { source: 'watcher', watcher, events: all, omitted: 0 })
     if (news.events.length === all.length) return news
@@ -1890,7 +1902,7 @@ export class WatcherWakeUp {
     if (!this.started || this.closed) return false
     // A move is news while Watcher is there, whether or not a request watched the thread; a settled one is news too (#1178).
     // So is a thread's own message: the thread was told it got through, watched or not, delegated or not.
-    if (event.kind === 'thread-moved' || carriesWords(event)) return !!this.record().current
+    if (event.kind === 'thread-moved' || event.kind === 'watch-ended' || carriesWords(event)) return !!this.record().current
     // A restart is news while Watcher is there and its thread still is, whether or not a request watches it (ADR-0144).
     if (event.kind === 'threads-restarted') {
       if (!this.record().current) return false

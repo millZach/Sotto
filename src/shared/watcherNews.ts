@@ -58,10 +58,15 @@ export const WATCHER_NEWS_TARGETS_MAX = 50
  * of November 5, 2026): `answered` carries the question and the user's choice, which are theirs, under the thread a settle
  * question names, or Watcher's own thread; or `skipped` and no choice, when the user pressed Skip and gave no answer
  * (#2477). It is saved with the told words, since nothing else holds the choice for Watcher.
+ * `watch-ended` comes once when the user settled a watched thread, or its project, and so ended Watcher's watch on it
+ * (ADR-0073, amendment of December 5, 2026). `openPullRequests` names the thread's pull requests still open then, which
+ * left the merge train with the watch. A settle Watcher made itself is not news. It wakes Watcher by itself only when a
+ * pull request was open, and otherwise rides with the next news; it carries `WATCHER_UNWATCHED_REQUEST_ID`, since no
+ * request watches the thread now. It approves nothing.
  */
 export const watcherEventSchema = z.object({
   id: z.string().max(512), kind: z.enum(['turn-finished', 'needs-user', 'turn-failed', 'quiet', 'taken-over', 'delivery-changed', 'evidence-changed', 'work-settled',
-    'request-closed', 'threads-restarted', 'thread-moved', 'swarm-progress', 'thread-told', 'thread-ready', 'user-answered', 'at-rest']),
+    'request-closed', 'threads-restarted', 'thread-moved', 'swarm-progress', 'thread-told', 'thread-ready', 'user-answered', 'at-rest', 'watch-ended']),
   requestId: z.uuid(), target: watcherThreadTargetSchema, generation: z.number().int().nonnegative(),
   observedAt: z.iso.datetime(), turnId: z.string().max(512).optional(),
   requestCardId: z.string().max(512).optional(), requestCardKind: z.enum(['question', 'permission']).optional(),
@@ -79,6 +84,7 @@ export const watcherEventSchema = z.object({
   told: z.object({ words: z.string().min(1).max(TELL_WATCHER_WORDS_BYTES_MAX), userWords: z.string().min(1).max(TELL_WATCHER_WORDS_BYTES_MAX).optional(),
     userWordsCut: z.literal(true).optional(), opened: z.boolean() }).strict().optional(),
   ready: readyToMergeSchema.optional(),
+  openPullRequests: z.array(z.number().int().positive()).max(20).optional(),
   answered: z.object({ questionId: z.uuid(), question: z.string().min(1).max(WATCHER_QUESTION_WORDS_MAX), choice: z.string().min(1).max(WATCHER_QUESTION_LABEL_MAX).optional(),
     skipped: z.literal(true).optional(), settle: z.literal(true).optional(), opened: z.literal(true).optional() }).strict()
     .refine(answered => (answered.choice === undefined) === (answered.skipped === true), 'An answer names a choice or says it was skipped.').optional(),

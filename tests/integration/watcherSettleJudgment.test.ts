@@ -305,6 +305,38 @@ it('stops watching a thread the user settles, and restoring it does not watch it
   expect(f.watching(target.threadId)).toBe(false)
 })
 
+// December 5, 2026: the user settled two watched threads, one with its pull request still open. Their watches ended without
+// a word, the READY TO MERGE left the merge train, and Watcher's next send was refused as if someone had unwatched them.
+it('tells Watcher when the user’s settle ends a watch, naming the open pull request that left the merge train', async () => {
+  const f = await fixture(false), target = await f.watched()
+  f.links.linkPullRequestRecord(target.threadId, { url: 'https://github.com/example/synthetic/pull/7', number: 7, title: 'Synthetic change', state: 'open' }, 'agent')
+  await f.endTurn(target.threadId)
+  await f.watcherHears()
+  const told = vi.spyOn(f.control, 'deliverWakeUp')
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false), { timeout: 15_000 })
+  // The open pull request wakes Watcher by itself.
+  await vi.waitFor(() => expect(told.mock.calls.flatMap(([, news]) => 'events' in news ? news.events : []).find(event => event.kind === 'watch-ended'))
+    .toMatchObject({ target, openPullRequests: [7], requestId: '00000000-0000-0000-0000-000000000000' }), { timeout: 15_000 })
+  await f.watcherHears()
+  // Its next automatic action says the thread was settled and how to take it back.
+  const requestId = await f.request()
+  const refused = (await f.tools.call(f.watcherId, 'send_to_thread', { requestId, retryKey: randomUUID(), target, delivery: 'now', text: 'Synthetic next step' })).structuredContent as { status: string; message?: string }
+  expect(refused).toMatchObject({ status: 'refused' })
+  expect(refused.message).toContain('This thread was settled, so its watch ended')
+  expect(refused.message).toContain('watch_thread')
+})
+
+it('says nothing more of a watch Watcher’s own settle ended', async () => {
+  const f = await fixture(), target = await f.watched()
+  const requestId = await f.request()
+  await f.endTurn(target.threadId)
+  expect(await f.settle(requestId, target)).toMatchObject({ status: 'ok' })
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false))
+  await new Promise(resolve => setTimeout(resolve, 300))
+  expect(f.service.wakes.news().some(event => event.kind === 'watch-ended')).toBe(false)
+})
+
 it('keeps the watch the user gives a thread that is already settled', async () => {
   const f = await fixture(false), threadId = randomUUID()
   const model = f.control.watcherSnapshot().models.find(item => item.providerId === 'codex')!, project = f.control.watcherSnapshot().projects.find(item => item.providerId === 'codex')!
