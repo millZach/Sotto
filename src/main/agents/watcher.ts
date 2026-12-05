@@ -1371,6 +1371,15 @@ export class WatcherService implements WatcherControlHooks {
     for (const listener of this.listeners) listener()
   }
   /**
+   * The threads whose sessions stay live for Watcher: those it watches on this computer, and its own thread there, which
+   * Sotto sends wake-ups unasked. Reaped after an idle half hour, an Antigravity Watcher was started again by the next
+   * send, and its provider stopped every background task Watcher had running (December 5, 2026).
+   */
+  liveThreadIds(): string[] {
+    const own = this.view().current?.target, watched = this.watchedThreadIds()
+    return own && own.hostId === this.options.control.hostId() ? [own.threadId, ...watched] : watched
+  }
+  /**
    * This computer's threads Watcher needs observed, which the coordinator asks whenever it observes. Without a host ID none
    * can be named, so none are asked for; the coordinator asks again on Watcher's publish once the ID is back.
    */
