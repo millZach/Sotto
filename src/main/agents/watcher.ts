@@ -1466,7 +1466,37 @@ export class WatcherService implements WatcherControlHooks {
       if (told.size) void this.toldSaved.forget(told).catch(() => undefined)
     }
   }
-  pullRequestObserved(read: PullRequestObservation): void { this.wakes.pullRequest(read) }
+  pullRequestObserved(read: PullRequestObservation): void {
+    this.wakes.pullRequest(read)
+    if (read.availability === 'available' && (read.state === 'merged' || read.state === 'closed')) this.dropEndedReady(new Set([pullRequestKey(read.url) ?? read.url]))
+  }
+  /**
+   * A READY TO MERGE kept for a pull request Sotto has read merged or closed is done with (#2229), whichever thread said
+   * it: kept, it sat in the record for good, as 49 of the 76 on the user's computer did on December 5, 2026. `ended`
+   * holds pull request keys. Writes only when one goes.
+   */
+  private dropEndedReady(ended: ReadonlySet<string>): void {
+    const gone = (item: { readonly url: string }) => ended.has(pullRequestKey(item.url) ?? item.url)
+    if (this.closed || !ended.size || !this.view().readyPullRequests?.some(gone)) return
+    void this.options.control.watcherRecords.update(record => {
+      const kept = (record.readyPullRequests ?? []).filter(item => !gone(item))
+      if (kept.length) record.readyPullRequests = kept
+      else delete record.readyPullRequests
+    }).then(() => this.publish(), () => undefined)
+  }
+  /** At start, the READY TO MERGE of a pull request this computer's threads link as merged or closed (`dropEndedReady`). */
+  private dropReadyEndedHere(): void {
+    const hostId = this.options.control.hostId(), saved = this.view().readyPullRequests
+    if (!hostId || !saved?.length) return
+    const ended = new Set<string>()
+    for (const item of saved) {
+      if (item.target.hostId !== hostId) continue
+      const thread = this.localThread(item.target.threadId), link = pullRequestKey(item.url) ?? item.url
+      const pr = thread && watcherThreadPullRequests(thread).find(candidate => (pullRequestKey(candidate.url) ?? candidate.url) === link)
+      if (pr && (pr.state === 'merged' || pr.state === 'closed')) ended.add(link)
+    }
+    this.dropEndedReady(ended)
+  }
   restoreCheckpoint(read: CheckpointObservation): void { this.wakes.restoreCheckpoint(read) }
   checkpointObserved(read: CheckpointObservation): void { this.wakes.checkpoint(read) }
   /**
@@ -1810,6 +1840,7 @@ export class WatcherService implements WatcherControlHooks {
     const queued = this.options.control.restoredWatcherEvents().filter(carriesWords), saved = await this.toldSaved.load()
     const told = new Set(this.view().wakeEventIds ?? []), queuedIds = new Set(queued.map(event => event.id))
     this.toldToRetell = saved.filter(event => !queuedIds.has(event.id) && !told.has(event.id))
+    this.dropReadyEndedHere()
     // Persisted READY TO MERGE entries and queued/untold signals keep their PRs in the train across restarts (#2229, #2826).
     for (const item of this.view().readyPullRequests ?? []) this.wakes.evidence.noteReady(item.target, item.url, item.head, item.at)
     for (const event of [...queued, ...this.toldToRetell]) if (event.kind === 'thread-ready' && event.ready) this.wakes.evidence.noteReady(event.target, event.ready.pullRequest, event.ready.head, event.observedAt)
@@ -3096,6 +3127,19 @@ export class WatcherService implements WatcherControlHooks {
       if (!threads) hosts.set(target.hostId, threads = new Map((this.owningSnapshot(target.hostId)?.threads ?? []).map(thread => [thread.id, thread])))
       return threads.get(target.threadId)
     }
+    // The train is held in memory by thread, and a thread that leaves its host's list, as a paired host's all do while it
+    // reconnects, takes its place with it. The record keeps each READY TO MERGE, so a place gone is taken again from it, as
+    // a restart does: #2988 kept its entry and had no place, so GO MERGE was held (December 5, 2026).
+    let saved: Map<string, { target: WatcherThreadTarget; url: string; head: string; at: string }> | undefined
+    const placeOf = (target: WatcherThreadTarget, url: string) => {
+      const place = this.wakes.evidence.trainOf(target, url)
+      if (place) return place
+      saved ??= new Map((this.view().readyPullRequests ?? []).map(item => [JSON.stringify([key(item.target), pullRequestKey(item.url) ?? item.url]), item]))
+      const ready = saved.get(JSON.stringify([key(target), pullRequestKey(url) ?? url]))
+      if (!ready) return undefined
+      this.wakes.evidence.noteReady(ready.target, ready.url, ready.head, ready.at)
+      return this.wakes.evidence.trainOf(target, url)
+    }
     return rows.map(row => {
       const thread = threadOf(row.target), evidence = this.wakes.evidence.read(row.target, Boolean(thread && this.connected(thread)))
       const since = (url: string | undefined) => url === undefined ? undefined : this.wakes.evidence.checksPassedSince(row.target, url)
@@ -3103,7 +3147,7 @@ export class WatcherService implements WatcherControlHooks {
       let pending: Map<string, { required: number; optional: number }> | undefined
       const train = (url: string | undefined): Pick<WatcherOpenPullRequest, 'url' | 'head' | 'pending' | 'previouslyPassed' | 'train'> => {
         if (url === undefined) return {}
-        const head = this.wakes.evidence.headOf(row.target, url), place = this.wakes.evidence.trainOf(row.target, url)
+        const head = this.wakes.evidence.headOf(row.target, url), place = placeOf(row.target, url)
         const counts = (pending ??= this.wakes.evidence.pendingChecks(row.target)).get(pullRequestKey(url) ?? url)
         const previouslyPassed = this.wakes.evidence.hasChecksEverPassed(row.target, url)
         return { url, ...head ? { head } : {}, ...counts ? { pending: counts } : {}, ...previouslyPassed ? { previouslyPassed: true } : {}, ...place ? { train: place } : {} }
@@ -6484,6 +6528,8 @@ ${operation.draftId}`)
         }
         while (this.remoteProgress.size > 1_000) this.remoteProgress.delete(this.remoteProgress.keys().next().value!)
         this.wakes.pairedEvidence(host.hostId, projection.evidence)
+        this.dropEndedReady(new Set(projection.evidence.flatMap(fact => fact.source === 'github' && fact.url && fact.availability === 'available'
+          && (fact.pullRequestState === 'merged' || fact.pullRequestState === 'closed') ? [pullRequestKey(fact.url) ?? fact.url] : [])))
         await this.releaseLostStartMoves(host.hostId)
         await this.releaseStoppedAwayMoves(host.hostId, projection.operations)
         if (receiptFailed) this.retryRemote(host.hostId)

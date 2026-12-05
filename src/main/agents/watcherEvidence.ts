@@ -212,7 +212,10 @@ export class WatcherEvidenceStore {
     const items = [...entries].slice(-EVIDENCE_PROJECTION_MAX).map(([slot, item]) => {
       const prefix = slot.startsWith('host:github:') ? 'host:github:' : 'pr:'
       const unread = item.source === 'github' && item.url ? entries.get(prefix + pullRequestKey(item.url)) : undefined
-      const turns = connected && (item.source === 'github' || item.source === 'working-copy') ? Date.parse(item.observedAt) + FRESH_MS : NaN
+      // Checks carried forward on a head are as fresh as the newest read of that head, whose fingerprint said they had not moved.
+      const base = slot.endsWith(':checks') ? entries.get(slot.slice(0, -':checks'.length)) : undefined
+      const seen = base && base.availability === 'available' && base.headId === item.headId ? Math.max(Date.parse(item.observedAt), Date.parse(base.observedAt)) : Date.parse(item.observedAt)
+      const turns = connected && (item.source === 'github' || item.source === 'working-copy') ? seen + FRESH_MS : NaN
       const stale = now > turns
       if (stale) from = Math.max(from, turns); else if (!Number.isNaN(turns)) until = Math.min(until, turns)
       return Object.freeze({ ...item,

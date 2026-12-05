@@ -3209,6 +3209,39 @@ it('persists delivered READY TO MERGE in readyPullRequests across Watcher restar
   expect(read.mergeQueue.map(item => item.pullRequest.number)).toContain(812)
 })
 
+// December 5, 2026: a paired host's threads leave the list while it reconnects, and their merge train went with them, so a
+// READY TO MERGE the record still held had no place and GO MERGE was held; and READY TO MERGE for merged pull requests
+// stayed in the record for good.
+it('takes a lost merge-train place again from the saved READY TO MERGE, and lets it go once its pull request merges', async () => {
+  const f = await fixture()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  await f.finish(started.target.threadId)
+  const prUrl = 'https://github.com/synthetic/project/pull/813', head = '8'.repeat(40)
+  const links = [{ url: prUrl, number: 813, title: 'Train PR', state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }]
+  const host = f.workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: unknown[] }[] } }; touch(id: string): void }
+  host.state.snapshot.threads.find(thread => thread.id === started.target.threadId)!.pullRequests = structuredClone(links)
+  host.touch(started.target.threadId)
+  showLinks(f, started.target.threadId, links)
+  const observed = (state: 'open' | 'merged') => f.service.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state })
+  observed('open')
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  const queue = async () => {
+    const read = watcherToolSchemas.read_state.output.parse((await f.tools.call(f.id, 'read_state', {})).structuredContent)
+    if (read.status !== 'ok') throw new Error('read refused')
+    return read.mergeQueue.map(item => item.pullRequest.number)
+  }
+  expect(await queue()).toContain(813)
+  // The thread leaves the list for a moment and comes back: its place in memory is gone, the record's READY TO MERGE is not.
+  f.service.wakes.evidence.removeMissingOf([JSON.stringify([started.target.hostId, started.target.threadId])], () => false)
+  observed('open')
+  expect(f.service.wakes.evidence.trainOf(started.target, prUrl)).toBeUndefined()
+  expect(await queue()).toContain(813)
+  // Merged: its READY TO MERGE is done with.
+  observed('merged')
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().readyPullRequests ?? []).toEqual([]))
+})
+
 it('unparks on user re-watch, ignores Watcher’s own in-flight send when parking, and supports parking request-only watches', async () => {
   const f = await fixture()
   const started = await f.call('start_thread', f.start())
