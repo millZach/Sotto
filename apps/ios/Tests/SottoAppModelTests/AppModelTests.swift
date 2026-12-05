@@ -1160,6 +1160,29 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id))
     }
 
+    @MainActor func testTypingIntoOneBoxLeavesEveryOtherDraftAsItWas() throws {
+        let (model, ref) = try fixture()
+        let watcherKey = model.watcherDraftKey(ref.hostID)
+        model.drafts = ["other/kept": "Words kept for later", watcherKey: String(repeating: "w", count: 20_001)]
+        var onPresence = 0
+        let c1 = model.draftPresenceStore.objectWillChange.sink { onPresence += 1 }
+        defer { c1.cancel() }
+
+        var text = ""
+        for ch in "Hello" { text.append(ch); model.setDraft(text, forKey: ref.id) }
+        XCTAssertEqual(model.drafts[ref.id], "Hello")
+        XCTAssertEqual(onPresence, 1, "Only the box going from empty to words republishes")
+        XCTAssertTrue(model.draftPresenceStore.hasText(forKey: ref.id))
+        XCTAssertTrue(model.draftPresenceStore.hasText(forKey: "other/kept"), "Another box's draft stays")
+        XCTAssertFalse(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey), "and so does Watcher's over its limit")
+
+        model.setDraft("  ", forKey: ref.id)
+        XCTAssertFalse(model.draftPresenceStore.hasText(forKey: ref.id), "White space alone is nothing to send")
+        model.setDraft(String(repeating: "w", count: 20_000), forKey: watcherKey)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey), "Back within the limit")
+        XCTAssertEqual(model.drafts["other/kept"], "Words kept for later")
+    }
+
     @MainActor func testLeavingAThreadForAnotherDoesNotRetainEarlierThreadDetail() async throws {
         let (_, refA) = try fixture()
         let host = refA.hostID
@@ -1284,6 +1307,77 @@ final class AppModelTests: XCTestCase {
         defer { c.cancel(); model.phase(.background) }
         for _ in 0..<50 { connection.push(.shell(repeatShell)) }
         XCTAssertEqual(published, 0)
+    }
+
+    /// Another thread's push, as each working thread sends several a second, leaves the open thread's page watch where it
+    /// was, so its page and reply box run nothing while the user types; the open thread's own push and any change past the
+    /// records move it.
+    @MainActor func testAnotherThreadsPushLeavesTheOpenThreadsWatchWhereItWas() async throws {
+        // A host that offers `model-catalog-revision` names its catalog's revision; an older one sends the catalog whole
+        // with every shell. Either way another thread's record alone leaves the open pages where they were.
+        for named in [true, false] {
+            try await anotherThreadsPush(catalogRevisionNamed: named)
+        }
+    }
+    @MainActor private func anotherThreadsPush(catalogRevisionNamed named: Bool) async throws {
+        let (_, ref) = try fixture()
+        let host = ref.hostID
+        func raw(open: String, other: String, project: String, model: String = "Model") -> String {
+            let catalog = #""models":[{"id":"m","name":"\#(model)","provider":"Claude","ready":true}]"# + (named ? #","modelsRevision":1"# : "")
+            return #"{"hostId":"\#(host)","host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"Thread","status":"\#(open)","requests":[]},{"id":"u","projectId":"p","title":"Other","status":"\#(other)","requests":[]}],"projects":[{"id":"p","title":"\#(project)"}],\#(catalog),"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#
+        }
+        func shell(open: String, other: String, project: String, model: String = "Model") throws -> Shell {
+            try JSONDecoder().decode(Shell.self, from: Data(raw(open: open, other: other, project: project, model: model).utf8))
+        }
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(raw(open: "idle", other: "idle", project: "Sotto").utf8))
+        let model = AppModel(keychain: TestKeychain.store)
+        model.phase(.active); await model.waitForActivation()
+        defer { model.phase(.background) }
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        let other = ThreadRef(hostID: host, threadID: "u")
+        let form = named ? "named revision" : "catalog whole"
+
+        let page = model.pageRevision, watch = OpenThreadWatch(model, ref)
+        connection.push(.shell(try shell(open: "idle", other: "running", project: "Sotto")))
+        XCTAssertEqual(model.thread(other)?.status, "running", "The other thread's push is applied (\(form))")
+        XCTAssertEqual(model.pageRevision, page, "Another thread's record alone leaves the pages' revision (\(form))")
+        XCTAssertEqual(OpenThreadWatch(model, ref), watch, "The open thread's page sees nothing new (\(form))")
+
+        connection.push(.shell(try shell(open: "running", other: "running", project: "Sotto")))
+        XCTAssertEqual(model.pageRevision, page, "The open thread's own record is a record too (\(form))")
+        XCTAssertNotEqual(OpenThreadWatch(model, ref), watch, "but its page watches that record (\(form))")
+
+        let beforeRename = model.pageRevision
+        connection.push(.shell(try shell(open: "running", other: "idle", project: "Renamed")))
+        XCTAssertGreaterThan(model.pageRevision, beforeRename, "A change past the records moves the pages' revision (\(form))")
+
+        if !named {
+            let beforeCatalog = model.pageRevision
+            connection.push(.shell(try shell(open: "running", other: "running", project: "Renamed", model: "Renamed model")))
+            XCTAssertGreaterThan(model.pageRevision, beforeCatalog, "A catalog sent whole that moved is not a record alone")
+        }
+    }
+
+    @MainActor func testTheDocksQueueLetsGoOfADispatchedCardOnceTheConversationShowsIt() async throws {
+        let (model, ref) = try fixture()
+        let host = ref.hostID
+        func raw(other: String) -> String {
+            #"{"hostId":"\#(host)","followups":[{"id":"f1","threadId":"t","draftId":"d1","text":"Next","status":"dispatching","messageId":"m9"}],"host":{"hostId":"\#(host)","name":"Laptop","threads":[{"id":"t","projectId":"p","title":"Thread","status":"running","requests":[]},{"id":"u","projectId":"p","title":"Other","status":"\#(other)","requests":[]}],"projects":[{"id":"p","title":"Sotto"}],"models":[],"modelsRevision":1,"capabilities":{"submit":true,"interrupt":true,"questions":true,"permissions":true}}}"#
+        }
+        HostConnection.shell = try JSONDecoder().decode(JSONValue.self, from: Data(raw(other: "idle").utf8))
+        HostConnection.detail = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"threadId":"t","revision":1,"messages":[{"id":"m0","role":"user","text":"Hi"}],"activities":[]}"#.utf8))
+        model.phase(.active); await model.waitForActivation(); await model.select(ref)
+        defer { model.phase(.background) }
+        let connection = try XCTUnwrap(HostConnection.instances.last)
+        let before = ReplyDockWatch(model, ref)
+        XCTAssertEqual(before.followups.map(\.id), ["f1"], "The card shows while its message is on its way")
+
+        let delta = try JSONDecoder().decode(ThreadDetailDelta.self, from: Data(#"{"threadId":"t","baseRevision":1,"revision":2,"messageDeltas":[{"message":{"id":"m9","role":"user","text":"Next"}}],"activityDeltas":[]}"#.utf8))
+        connection.push(.delta(threadID: "t", value: delta))
+        connection.push(.shell(try JSONDecoder().decode(Shell.self, from: Data(raw(other: "running").utf8))))
+        XCTAssertEqual(model.pageRevision, before.page.page, "Another thread's record alone leaves the page's revision")
+        XCTAssertEqual(ReplyDockWatch(model, ref).followups, [], "but the dock sees its card's message in the conversation")
+        XCTAssertNotEqual(ReplyDockWatch(model, ref), before)
     }
 
     @MainActor func testIndexedThreadAndProjectLookupsStayInSyncAcrossLiveAndSettledUpdates() async throws {

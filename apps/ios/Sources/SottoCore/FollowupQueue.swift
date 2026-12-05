@@ -13,10 +13,11 @@ public enum FollowupQueue {
         guard !mine.isEmpty else { return [] }
         guard mine.contains(where: { $0.status == "dispatching" && $0.messageId != nil }),
               let messages, !messages.isEmpty else { return mine }
-        let said = Set(messages.map(\.id))
+        // A dispatched message lands at the end of the conversation, so each is looked for from there: no set of every
+        // message is made each time the dock reads its queue.
         return mine.filter { item in
             guard item.status == "dispatching", let message = item.messageId else { return true }
-            return !said.contains(message)
+            return !messages.reversed().contains { $0.id == message }
         }
     }
 

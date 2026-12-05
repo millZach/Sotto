@@ -16,7 +16,11 @@ struct ReviewedCard: Identifiable {
 }
 
 struct WatcherView: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this reads of it, none of it thread records: a push that moved only
+    /// threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     let hostID: String
     /// Counts presses on the Watcher tab while Watcher's page shows, each of which takes the conversation to its top, where
     /// Watcher's hero is (`MainTabs.reselect`).
@@ -29,6 +33,7 @@ struct WatcherView: View {
     @State private var reviewing: ReviewedCard?
 
     var body: some View {
+        let _ = revision
         // Watcher opens straight on its conversation, full screen, as any thread does (Zach, November 1, 2026): no bar
         // over it and no Watched pane beside it.
         WatcherConversationPane(hostID: hostID, toTop: toTop, stopAll: prepareStop) { reviewing = $0 }
@@ -57,6 +62,7 @@ struct WatcherView: View {
             }
             .sensoryFeedback(.impact(weight: .medium), trigger: stopPresses)
             .sensoryFeedback(.warning, trigger: stopsConfirmed)
+            .modifier(ModelWatch(read: { $0.pageRevision }, revision: $revision))
     }
 
     /// What stays, then each thread the stop would stop and where it runs: "Fix login test, Claude Code on Laptop".
@@ -87,13 +93,18 @@ struct WatcherView: View {
 /// they scroll away with the page as a thread's title does (#1275, #1276, pick A). A press on the Watcher tab while
 /// Watcher shows brings them back.
 private struct WatcherHero: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this reads of it, none of it thread records: a push that moved only
+    /// threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     @Environment(\.dynamicTypeSize) private var typeSize
     let hostID: String
     /// Where a press on the Watcher tab scrolls the conversation to.
     static let id = "watcher-hero"
     var body: some View {
         let _ = BenchProbe.body("WatcherHero")
+        let _ = revision
         VStack(alignment: .leading, spacing: Space.s2) {
             // The state sits beside the name, as the design draws it. At accessibility sizes it goes under the name.
             if typeSize.isAccessibilitySize {
@@ -117,6 +128,7 @@ private struct WatcherHero: View {
         // fade under the status bar, not the hero up against it.
         .padding(.top, Space.s4)
         .id(Self.id)
+        .modifier(ModelWatch(read: { $0.pageRevision }, revision: $revision))
     }
     private var title: some View {
         HStack(spacing: Space.s3) {
@@ -481,7 +493,9 @@ private struct OlderWatcherItemsInputs: Equatable {
     let ref: ThreadRef?
     let showsVideos: Bool
     let lastMessage: String?
-    let threadListRevision: UInt64
+    /// The page's watch on the model (`WatcherPageWatch`), which moves when what the older rows show of it does: their
+    /// threads' states and places, and which are watched. Another thread's push leaves it.
+    let modelRevision: Int
     let spacing: CGFloat
 }
 
@@ -500,7 +514,11 @@ private struct OlderWatcherItems<Row: View>: View, Equatable {
 }
 
 private struct WatcherConversationPane: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what the page shows of it (`WatcherPageWatch`) rather than as a whole: a
+    /// push that moved only the records of threads its receipts and cards don't name runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     /// Watched for Watcher's page, which publishes on its own store, not on the model.
     @EnvironmentObject var watcherStore: WatcherStore
     @Environment(\.duoLayout) private var duo
@@ -538,6 +556,7 @@ private struct WatcherConversationPane: View {
 
     var body: some View {
         let _ = BenchProbe.body("WatcherConversationPane")
+        let _ = revision
         let page = model.watcherPage(hostID)
         let sending = model.watcherSendingShown(hostID)?.text
         let sendingPhotos = model.watcherSendingPhotos[hostID] ?? [], sendingFiles = model.watcherSendingFiles[hostID] ?? []
@@ -572,7 +591,7 @@ private struct WatcherConversationPane: View {
                                     if split > 0 {
                                         let olderInputs = OlderWatcherItemsInputs(hostID: hostID, ref: ref, showsVideos: showsVideos,
                                                                                   lastMessage: olderLastMessage,
-                                                                                  threadListRevision: model.threadListRevision,
+                                                                                  modelRevision: revision,
                                                                                   spacing: spacing)
                                         OlderWatcherItems(items: items[..<split], inputs: olderInputs) { item in
                                             itemRow(item, ref: ref, showsVideos: showsVideos, lastMessage: olderLastMessage,
@@ -694,6 +713,7 @@ private struct WatcherConversationPane: View {
         // Where the page meets the status bar, its own ground fades in once it moves, as on a tab's page: no band.
         .overlay(alignment: .top) { TopFadeView(fade: topFade) }
         .fullScreenCover(item: $viewing) { PhotoViewer(opened: $0, box: .watcher(hostID: hostID)) }
+        .modifier(ModelWatch(read: { [hostID] in WatcherPageWatch($0, hostID) }, revision: $revision))
     }
 
     /// Folded or sideways, the working line under a card waiting on the user starts where the card's glow ends, so the
@@ -1597,7 +1617,11 @@ private struct WatcherRequestCard: View {
 /// (ADR-0174). Draft text is watched only by `WatcherTextField` while presence/limit comes from `DraftPresenceStore`
 /// and metadata from `WatcherMetaStore`, so neither typing nor conversation streaming redraws the dock.
 private struct WatcherDock: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this reads of it, none of it thread records: a push that moved only
+    /// threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     @EnvironmentObject var watcherMetaStore: WatcherMetaStore
     @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let hostID: String
@@ -1614,6 +1638,7 @@ private struct WatcherDock: View {
 
     var body: some View {
         let _ = BenchProbe.body("WatcherDock")
+        let _ = revision
         let meta = watcherMetaStore.meta(for: hostID)
         let key = model.watcherDraftKey(hostID)
         let _ = draftPresenceStore.hasText(forKey: key)
@@ -1656,6 +1681,7 @@ private struct WatcherDock: View {
         .padding(.horizontal, Space.s3)
         .padding(.top, Space.s2)
         .padding(.bottom, Space.s2)
+        .modifier(ModelWatch(read: { $0.pageRevision }, revision: $revision))
     }
 
     @ViewBuilder private var banner: some View {
@@ -1724,7 +1750,7 @@ private struct WatcherDock: View {
     /// The mic, then Send, which is always there; while Watcher's own turn can be stopped, Stop takes Send's place until
     /// something is written. Sending while the mic listens stops it; the mic waits while a send's photos are made ready.
     private func trailing(key: String, meta: WatcherMetaStore.Meta?, stops: Bool, ready: Bool, preparing: Bool) -> some View {
-        let words = Binding<String>(get: { model.drafts[key] ?? "" }, set: { model.drafts[key] = $0 })
+        let words = Binding<String>(get: { model.drafts[key] ?? "" }, set: { model.setDraft($0, forKey: key) })
         return HStack(spacing: ComposerMetrics.gap) {
             DictateButton(key: key, words: words).disabled(preparing)
             if stops { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
@@ -1781,7 +1807,11 @@ private struct WatcherDock: View {
 
 /// Watcher's reply field, subscribing to `DraftStore` on its own so typing never redraws `WatcherDock` or its composer controls.
 private struct WatcherTextField: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this reads of it, none of it thread records: a push that moved only
+    /// threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     @EnvironmentObject var draftStore: DraftStore
     let hostID: String
     let box: PhotoBox
@@ -1792,10 +1822,11 @@ private struct WatcherTextField: View {
     var focused: FocusState<Bool>.Binding
     private var draftKey: String { model.watcherDraftKey(hostID) }
     private var draft: Binding<String> {
-        Binding(get: { draftStore.text[draftKey] ?? "" }, set: { model.drafts[draftKey] = $0 })
+        Binding(get: { draftStore.text[draftKey] ?? "" }, set: { model.setDraft($0, forKey: draftKey) })
     }
     var body: some View {
         let _ = BenchProbe.body("WatcherTextField")
+        let _ = revision
         TextField("Ask Watcher", text: draft, prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder), axis: .vertical)
             .font(.sotto(.body))
             .foregroundStyle(Palette.ink)
@@ -1809,6 +1840,7 @@ private struct WatcherTextField: View {
             .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == box.id { model.focusRequest = nil; focused.wrappedValue = true } }
             // Locked while the mic writes in it, as a thread's box is.
             .disabled(preparing || listening)
+            .modifier(ModelWatch(read: { $0.pageRevision }, revision: $revision))
     }
 }
 
