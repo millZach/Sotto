@@ -316,22 +316,7 @@ fn created_runtime_mode(models: &[AgentModel], provider_id: &str, model_id: &str
         return Some(crate::providers::cursor::Mode::of(runtime_mode.as_deref()).id().to_string());
     }
     if is_antigravity(provider_id, model) {
-        let mode = crate::providers::antigravity::Mode::of(runtime_mode.as_deref());
-        let offers_auto = model
-            .and_then(|m| m.runtime_modes.as_ref())
-            .map(|modes| modes.iter().any(|m| m == "auto"))
-            .unwrap_or_else(|| {
-                models
-                    .iter()
-                    .filter(|m| m.provider_id == "antigravity")
-                    .any(|m| m.runtime_modes.as_ref().is_some_and(|modes| modes.iter().any(|mode| mode == "auto")))
-            });
-        let allowed = if mode == crate::providers::antigravity::Mode::Auto && !offers_auto {
-            crate::providers::antigravity::Mode::Ask
-        } else {
-            mode
-        };
-        return Some(allowed.id().to_string());
+        return Some(antigravity_allowed_mode(models, model, runtime_mode.as_deref()).id().to_string());
     }
     let resolved_provider = model.map_or(provider_id, |m| m.provider_id.as_str());
     if resolved_provider == "claude" || resolved_provider == "muse" {
@@ -351,6 +336,30 @@ fn is_cursor(provider_id: &str, model: Option<&AgentModel>) -> bool {
 /// Whether a thread is Antigravity's, by the provider it was made on or its model's.
 fn is_antigravity(provider_id: &str, model: Option<&AgentModel>) -> bool {
     provider_id == "antigravity" || model.is_some_and(|model| model.provider_id == "antigravity")
+}
+
+/// The Antigravity mode allowed for `model` / `models`: falls back from `Auto` to Ask when the account's
+/// Antigravity catalog does not advertise `auto` (ADR-0212).
+fn antigravity_allowed_mode(
+    models: &[AgentModel],
+    model: Option<&AgentModel>,
+    runtime_mode: Option<&str>,
+) -> crate::providers::antigravity::Mode {
+    let mode = crate::providers::antigravity::Mode::of(runtime_mode);
+    let offers_auto = model
+        .and_then(|m| m.runtime_modes.as_ref())
+        .map(|modes| modes.iter().any(|m| m == "auto"))
+        .unwrap_or_else(|| {
+            models
+                .iter()
+                .filter(|m| m.provider_id == "antigravity")
+                .any(|m| m.runtime_modes.as_ref().is_some_and(|modes| modes.iter().any(|mode| mode == "auto")))
+        });
+    if mode == crate::providers::antigravity::Mode::Auto && !offers_auto {
+        crate::providers::antigravity::Mode::Ask
+    } else {
+        mode
+    }
 }
 
 /// Where Node's Cursor adapter keeps the line it says once to a thread that came with Allow edits (`requestNotice`); the
@@ -5575,6 +5584,8 @@ impl CoordinatorActor {
                 // Devin adapter projects it.
                 let current_model = self.threads.iter().find(|t| t.id == thread_id).map(|t| t.model_id.as_str()).unwrap_or_default();
                 let model = resolve_model(&self.models, model_id.as_deref().unwrap_or(current_model));
+                let antigravity_offers_auto = antigravity_allowed_mode(&self.models, model, Some("auto"))
+                    == crate::providers::antigravity::Mode::Auto;
                 let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
                 let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
                     if let Some(tx) = configure_saved {
@@ -5632,7 +5643,12 @@ impl CoordinatorActor {
                     let mode = if prev_provider_mode.is_some() && !explicit_runtime_mode {
                         crate::providers::antigravity::Mode::Ask
                     } else {
-                        crate::providers::antigravity::Mode::of(thread.runtime_mode.as_deref())
+                        let parsed = crate::providers::antigravity::Mode::of(thread.runtime_mode.as_deref());
+                        if parsed == crate::providers::antigravity::Mode::Auto && !antigravity_offers_auto {
+                            crate::providers::antigravity::Mode::Ask
+                        } else {
+                            parsed
+                        }
                     };
                     thread.runtime_mode = Some(mode.id().into());
                     thread.provider_mode = None;

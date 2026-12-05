@@ -44,11 +44,15 @@ impl Fixture {
     }
 
     fn frames(&self) -> Vec<Value> {
-        fs::read_to_string(self.data().join("requests.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect()
+        match fs::read_to_string(self.data().join("requests.jsonl")) {
+            Ok(raw) => raw
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).expect("malformed JSON in requests.jsonl"))
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => panic!("failed to read requests.jsonl: {err}"),
+        }
     }
 
     fn mode_changes(&self) -> Vec<(String, String)> {
@@ -82,7 +86,11 @@ impl Fixture {
     }
 
     fn violations(&self) -> String {
-        fs::read_to_string(self.data().join("violations.jsonl")).unwrap_or_default()
+        match fs::read_to_string(self.data().join("violations.jsonl")) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => panic!("failed to read violations.jsonl: {err}"),
+        }
     }
 
     fn control(&self, session: &str, command: Value) {
@@ -834,4 +842,81 @@ async fn pending_permission_cards_are_withdrawn_on_process_exit_and_host_disconn
     let result = send_task.await.unwrap();
     assert_refused(result, antigravity::CONNECTION_CHANGED, "antigravity::CONNECTION_CHANGED");
     assert!(race.frames().iter().all(|f| f["method"] != "session/prompt"));
+}
+
+#[tokio::test]
+async fn failed_mode_switch_on_reused_process_drops_process_and_mid_turn_drift_stops_ask_turn() {
+    // 1. A failed/unconfirmed mode switch on a reused process drops the process so the next send cannot
+    // trust stale cached mode state.
+    let fixture = Fixture::new();
+    let (adapter, _events) = fixture.adapter().await;
+    ok(adapter.send_message(fixture.sending("t", "m-1", Some("auto"))).await, "initial auto send");
+    finish_turn(&fixture, &adapter, "t", "m-1", "One").await;
+    assert!(adapter.thread_procs.lock().await.get("t").is_some(), "reused proc missing");
+
+    // Send with shown = Ask while `agy` is in `auto` and ignores mode changes -> fails closed AND drops the reused proc.
+    fixture.script(json!({ "ignoreMode": true }));
+    assert_refused(
+        adapter.send_message(fixture.sending("t", "m-2", Some("approval-required"))).await,
+        antigravity::MODE_UNCONFIRMED,
+        "reused proc mode switch unconfirmed",
+    );
+    assert!(
+        adapter.thread_procs.lock().await.get("t").is_none(),
+        "failed mode switch kept reused process with uncertain wire state"
+    );
+
+    // 2. If `agy` spontaneously emits `current_mode_update: auto` mid-turn while an Ask turn is running,
+    // the reader fails closed immediately and ends the turn.
+    fixture.script(json!({}));
+    ok(adapter.configure_thread("t".into(), None, Some("approval-required".into()), None, None).await, "back to ask");
+    ok(adapter.send_message(fixture.sending("t", "m-3", Some("approval-required"))).await, "ask send");
+    prompt_taken(&fixture, "m-3").await;
+    let sid = session_of(&adapter, "t");
+    fixture.control(&sid, json!({ "type": "mode-update", "mode": "auto" }));
+    eventually(
+        || !adapter.shared.active_turns.lock().unwrap().contains_key("t"),
+        "mid-turn drift to auto did not stop running Ask turn",
+    )
+    .await;
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
+}
+
+#[tokio::test]
+async fn configure_updates_sessionless_node_record_before_first_send() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.records(),
+        json!({
+            "t": {
+                "projectId": "project-1",
+                "cwd": fixture.folder(),
+                "title": "Sessionless Node",
+                "modelId": "gemini-3.8-flash",
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "origins": [],
+                "runtimeMode": "approval-required"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (adapter, _events) = fixture.adapter().await;
+    ok(
+        adapter.configure_thread("t".into(), None, Some("full-access".into()), None, None).await,
+        "widen sessionless Node record",
+    );
+    assert_eq!(fixture.saved()["t"]["runtimeMode"], "full-access");
+    ok(
+        adapter.send_message(fixture.sending("t", "m-1", Some("full-access"))).await,
+        "first send after widening sessionless record",
+    );
+    prompt_taken(&fixture, "m-1").await;
+    let sid = session_of(&adapter, "t");
+    fixture.control(&sid, json!({ "type": "permission", "text": "npm test" }));
+    eventually(|| fixture.replies().len() == 1, "first send stayed narrowed to old Ask record").await;
+    assert_eq!(pending_count(&adapter, "t"), 0);
+    assert_eq!(fixture.violations(), "");
+    let _ = adapter.disconnect().await;
 }

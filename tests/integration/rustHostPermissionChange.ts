@@ -136,4 +136,10 @@ export async function expectNextTurnFollows(thread: PermissionThread): Promise<v
   }
   await promptTaken(thread.dataDir, thread.provider, 2)
   expect(applied(await recorded(thread.dataDir)), `${thread.provider} never took the mode`).toBe(true)
+  // Ask and Full access both run `agy` in `default`, so also assert Antigravity persisted `approval-required`
+  // (the subsequent turn's permission request in `rustHostAllProviders` separately proves it waits for the user).
+  if (thread.provider === 'antigravity') {
+    const store = JSON.parse(await readFile(join(thread.dataDir, 'antigravity-threads.json'), 'utf8')) as Record<string, { runtimeMode?: string }>
+    expect(Object.values(store).some(entry => entry.runtimeMode === 'approval-required')).toBe(true)
+  }
 }
