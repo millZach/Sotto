@@ -811,19 +811,11 @@ private struct CardTitle: View {
 
 private struct ShortAge: View {
     let iso: String?
-    @Environment(\.threadsListActive) private var active
     var body: some View {
-        if active {
-            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 30)) { _ in
-                label
+        ThreadsPeriodicText(interval: 30) {
+            if let ago = Words.agoShort(iso) {
+                Text(ago).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
             }
-        } else {
-            label
-        }
-    }
-    @ViewBuilder private var label: some View {
-        if let ago = Words.agoShort(iso) {
-            Text(ago).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
         }
     }
 }
@@ -1355,20 +1347,11 @@ private struct WorkingElapsedText: View, Equatable {
 /// Relative age ("4 min. ago") that advances every minute while `ThreadsView` is visible without redrawing its parent card.
 private struct AgoText: View, Equatable {
     let iso: String
-    @Environment(\.threadsListActive) private var active
-    static func == (a: Self, b: Self) -> Bool { a.iso == b.iso }
     var body: some View {
-        if active {
-            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 60)) { _ in
-                label
+        ThreadsPeriodicText(interval: 60) {
+            if let ago = Words.ago(iso) {
+                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
             }
-        } else {
-            label
-        }
-    }
-    @ViewBuilder private var label: some View {
-        if let ago = Words.ago(iso) {
-            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
         }
     }
 }
@@ -1538,20 +1521,28 @@ private struct ThreadRow: View, Equatable {
 /// Short relative age ("2m", "3h") that advances every minute while `ThreadsView` is visible without redrawing its parent `Equatable` row.
 private struct ShortAgoText: View, Equatable {
     let iso: String
-    @Environment(\.threadsListActive) private var active
-    static func == (a: Self, b: Self) -> Bool { a.iso == b.iso }
     var body: some View {
-        if active {
-            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 60)) { _ in
-                label
+        ThreadsPeriodicText(interval: 60) {
+            if let ago = Words.agoShort(iso) {
+                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
             }
-        } else {
-            label
         }
     }
-    @ViewBuilder private var label: some View {
-        if let ago = Words.agoShort(iso) {
-            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+}
+
+/// Runs a periodic `TimelineView` anchored to `ThreadsClockAnchor.minute` while `ThreadsView` is visible, and renders
+/// static content with zero active timer schedules while a pushed thread covers the list.
+private struct ThreadsPeriodicText<Content: View>: View {
+    let interval: TimeInterval
+    @ViewBuilder let content: () -> Content
+    @Environment(\.threadsListActive) private var active
+    var body: some View {
+        if active {
+            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: interval)) { _ in
+                content()
+            }
+        } else {
+            content()
         }
     }
 }

@@ -388,7 +388,7 @@ extension AppModel {
         // The host holds a draft ID to one packet, its photos' and files' handles included: staged again, they go as another message.
         let draftID = watcherDrafts[hostID, default: WatcherDrafts()].id(for: text, photos: images.map(\.id) + stagedFiles.map(\.id))
         watcherSending[hostID] = WatcherSending(text: text, draftID: draftID, before: Set(watcherPage(hostID)?.conversation.messages.map(\.id) ?? []))
-        drafts[key] = ""
+        setExternalDraft("", forKey: key)
         if !photos.isEmpty { watcherSendingPhotos[hostID] = photos; draftPhotos[key] = nil; photoNotices[key] = nil }
         if !files.isEmpty { watcherSendingFiles[hostID] = files; draftFiles[key] = nil; photoNotices[key] = nil }
         defer {
@@ -478,8 +478,8 @@ extension AppModel {
         if !returned.isEmpty { draftPhotos[key] = (draftPhotos[key] ?? []) + returned }
         let returnedFiles = restage ? files.map { $0.unstaged() } : files
         if !returnedFiles.isEmpty { draftFiles[key] = (draftFiles[key] ?? []) + returnedFiles; carryOnVideos(hostID) }
-        let box = drafts[key] ?? ""
-        if box.isEmpty || box == text { drafts[key] = text; return true }
+        let box = draftStore.value(forKey: key)
+        if box.isEmpty || box == text { setExternalDraft(text, forKey: key); return true }
         var kept = watcherSetAside[hostID] ?? []
         kept.removeAll { $0.text == text }
         kept.append(WatcherSetAside(text: text, unconfirmed: unconfirmed))
@@ -496,7 +496,7 @@ extension AppModel {
     func restoreWatcherWords(_ words: WatcherSetAside, on hostID: String) {
         let key = watcherDraftKey(hostID)
         guard canRestoreWatcherWords(on: hostID), var kept = watcherSetAside[hostID], let index = kept.firstIndex(of: words) else { return }
-        drafts[key] = words.text
+        setExternalDraft(words.text, forKey: key)
         kept.remove(at: index)
         watcherSetAside[hostID] = kept.isEmpty ? nil : kept
     }
@@ -511,8 +511,8 @@ extension AppModel {
         let key = watcherDraftKey(hostID)
         for sent in taken {
             // Only the whole message leaves the box, its words and photos together: one the user has changed since stays.
-            if drafts[key] == sent.text && (draftPhotos[key] ?? []).map(\.staged?.id) == sent.photos.map(Optional.some) {
-                drafts[key] = ""; draftPhotos[key] = nil
+            if draftStore.value(forKey: key) == sent.text && (draftPhotos[key] ?? []).map(\.staged?.id) == sent.photos.map(Optional.some) {
+                setExternalDraft("", forKey: key); draftPhotos[key] = nil
             }
             if let kept = watcherSetAside[hostID] {
                 let left = kept.filter { $0.text != sent.text }
@@ -1472,27 +1472,37 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
 @MainActor final class DraftStore: ObservableObject {
     private var _text: [String: String] = [:]
     /// Emits the affected draft key (or `nil` on bulk replacement) whenever code outside active keyboard typing
-    /// modifies a draft, so `ReplyTextField` and `WatcherTextField` stay synced without observing every keystroke.
+    /// modifies a draft, so `ComposerTextField` stays synced without observing every keystroke.
     let externalChanges = PassthroughSubject<String?, Never>()
 
     var text: [String: String] {
         get { _text }
         set {
-            guard newValue != _text else { return }
-            let changedKey = Self.singleChangedKey(from: _text, to: newValue)
+            guard !Self.dictionariesMatchUTF8(_text, newValue) else { return }
             objectWillChange.send()
             _text = newValue
-            externalChanges.send(changedKey)
+            externalChanges.send(nil)
         }
     }
 
     func value(forKey key: String) -> String { _text[key] ?? "" }
 
     /// Writes active keyboard input in place in O(1) without copying the dictionary or firing `objectWillChange`.
-    /// Returns `true` when the stored value changed.
+    /// Uses UTF-8 byte equality so canonically equivalent strings with different UTF-16 lengths never desync from
+    /// `DraftPresenceStore`. Returns `true` when the stored value changed.
     @discardableResult func writeTyped(_ value: String, forKey key: String) -> Bool {
-        if (_text[key] ?? "") == value { return false }
+        if Self.sameUTF8(_text[key] ?? "", value) { return false }
         _text[key] = value
+        return true
+    }
+
+    /// Writes an external single-key draft update (send clear, reply quote, dictation, restore, share, paste) in O(1)
+    /// without copying or scanning the drafts dictionary, publishing `objectWillChange` and `externalChanges` for `key`.
+    @discardableResult func setExternal(_ value: String, forKey key: String) -> Bool {
+        if let existing = _text[key], Self.sameUTF8(existing, value) { return false }
+        objectWillChange.send()
+        _text[key] = value
+        externalChanges.send(key)
         return true
     }
 
@@ -1500,7 +1510,8 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     /// stale focus requests on later view appearances.
     let focusRequests = PassthroughSubject<String, Never>()
     /// The reply box that should take focus, by its draft key: asked for each time words from a reply are added to it.
-    @Published var focus: Focus? {
+    /// Kept non-`@Published` so requesting focus emits on `focusRequests` without triggering an extra `objectWillChange`.
+    var focus: Focus? {
         didSet { if let key = focus?.key { focusRequests.send(key) } }
     }
     struct Focus: Equatable {
@@ -1508,17 +1519,16 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
         let id = UUID()
     }
 
-    private static func singleChangedKey(from old: [String: String], to new: [String: String]) -> String? {
-        var found: String?
-        for (key, value) in new where old[key] != value {
-            if let existing = found, existing != key { return nil }
-            found = key
+    private static func sameUTF8(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    private static func dictionariesMatchUTF8(_ lhs: [String: String], _ rhs: [String: String]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (key, value) in lhs {
+            guard let other = rhs[key], sameUTF8(value, other) else { return false }
         }
-        for key in old.keys where new[key] == nil {
-            if let existing = found, existing != key { return nil }
-            found = key
-        }
-        return found
+        return true
     }
 }
 
@@ -1540,22 +1550,23 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     func isRawEmpty(forKey key: String) -> Bool { !nonEmptyKeys.contains(key) }
     func withinWatcherLimit(forKey key: String) -> Bool { states[key]?.withinWatcherLimit ?? true }
 
-    /// Updates presence for one draft key in O(1) without allocating a replacement dictionary or scanning other drafts.
+    /// Classifies a non-empty draft for sendability and Watcher's 20,000 UTF-16 limit. Non-whitespace drafts short-circuit
+    /// on the first visible character; whitespace-only drafts scan to the end. Because `utf16.count <= utf8.count` for every
+    /// UTF-8 string, drafts up to 20,000 UTF-8 bytes skip the O(N) `utf16.count` scan on non-ASCII text.
+    private static func classify(_ value: String) -> State? {
+        guard !value.isEmpty else { return nil }
+        let hasNonWhitespace = value.contains { !$0.isWhitespace && !$0.isNewline }
+        let withinLimit = value.utf8.count <= 20_000 || value.utf16.count <= 20_000
+        return (hasNonWhitespace || !withinLimit)
+            ? State(hasText: hasNonWhitespace, withinWatcherLimit: withinLimit)
+            : nil
+    }
+
+    /// Updates presence for one draft key without allocating a replacement dictionary or scanning other drafts.
     /// Returns `true` only when `states` changed (which affects `AppModel.holdingThreads`).
     @discardableResult func sync(key: String, value: String) -> Bool {
         let rawNonEmpty = !value.isEmpty
-        let nextState: State?
-        if value.isEmpty {
-            nextState = nil
-        } else {
-            let hasNonWhitespace = value.contains { !$0.isWhitespace && !$0.isNewline }
-            // For every UTF-8 string, `utf16.count <= utf8.count`, so strings up to 20,000 UTF-8 bytes are guaranteed
-            // within Watcher's 20,000 UTF-16 limit in O(1) without scanning non-ASCII characters (smart punctuation, emoji).
-            let withinLimit = value.utf8.count <= 20_000 || value.utf16.count <= 20_000
-            nextState = (hasNonWhitespace || !withinLimit)
-                ? State(hasText: hasNonWhitespace, withinWatcherLimit: withinLimit)
-                : nil
-        }
+        let nextState = Self.classify(value)
         let stateChanged = states[key] != nextState
         let rawChanged = nonEmptyKeys.contains(key) != rawNonEmpty
         guard stateChanged || rawChanged else { return false }
@@ -1576,10 +1587,8 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
         nextNonEmpty.reserveCapacity(text.count)
         for (key, value) in text where !value.isEmpty {
             nextNonEmpty.insert(key)
-            let hasNonWhitespace = value.contains { !$0.isWhitespace && !$0.isNewline }
-            let withinLimit = value.utf8.count <= 20_000 || value.utf16.count <= 20_000
-            if hasNonWhitespace || !withinLimit {
-                nextStates[key] = State(hasText: hasNonWhitespace, withinWatcherLimit: withinLimit)
+            if let state = Self.classify(value) {
+                nextStates[key] = state
             }
         }
         let stateChanged = nextStates != states
@@ -1977,7 +1986,7 @@ struct RailAsk: Equatable {
         get { draftStore.text }
         set {
             draftStore.text = newValue
-            if draftPresenceStore.sync(newValue) { holdingVersion += 1 }
+            if draftPresenceStore.sync(draftStore.text) { holdingVersion += 1 }
             publishOnModelIfComparing()
         }
     }
@@ -1988,11 +1997,18 @@ struct RailAsk: Equatable {
         if draftPresenceStore.sync(key: key, value: value) { holdingVersion += 1 }
         publishOnModelIfComparing()
     }
+    /// Updates one reply box's draft from outside keyboard typing (send clear, reply quote, dictation, restore, share,
+    /// paste) in O(1) without copying or scanning the drafts dictionary, notifying mounted fields for `key`.
+    func setExternalDraft(_ value: String, forKey key: String) {
+        guard draftStore.setExternal(value, forKey: key) else { return }
+        if draftPresenceStore.sync(key: key, value: value) { holdingVersion += 1 }
+        publishOnModelIfComparing()
+    }
     /// Words selected in a reply, added to the end of the draft under `key` as a reply quote, the box then focused
     /// (ADR-0129). False when the words are only white space, which adds nothing.
     @discardableResult func quoteReply(_ words: String, into key: String) -> Bool {
-        guard let draft = ReplyQuote.appending(words, to: drafts[key] ?? "") else { return false }
-        drafts[key] = draft
+        guard let draft = ReplyQuote.appending(words, to: draftStore.value(forKey: key)) else { return false }
+        setExternalDraft(draft, forKey: key)
         draftStore.focus = DraftStore.Focus(key: key)
         return true
     }
@@ -4516,7 +4532,7 @@ struct RailAsk: Equatable {
                 : Commands.prompt(threadID: ref.threadID, text: text, draftID: draft, images: images, files: stagedFiles)
             let operation = PendingOperation(hostID: ref.hostID, clientID: computer.pairing.clientId, threadID: ref.threadID,
                                              draftID: draft, kind: queuing ? "queue" : "reply")
-            try remember(operation); submitted[operation.id] = text; drafts[ref.id] = ""
+            try remember(operation); submitted[operation.id] = text; setExternalDraft("", forKey: ref.id)
             if !queuing { sentFrom[operation.id] = replySentFrom(ref) }
             if !images.isEmpty { submittedPhotos[operation.id] = photos(ref); photosSent?(photos(ref), ref); draftPhotos[ref.id] = nil }
             if !stagedFiles.isEmpty { submittedFiles[operation.id] = files(ref); draftFiles[ref.id] = nil }
@@ -4603,8 +4619,8 @@ struct RailAsk: Equatable {
         heldShare == nil ? nil : String(localized: "Watcher can’t take messages on this iPhone now, so what you shared goes in a new thread.")
     }
     private func put(_ arrival: SharedArrival, in box: PhotoBox) {
-        let words = arrival.words.joined(separator: "\n"), draft = drafts[box.id] ?? ""
-        if !words.isEmpty { drafts[box.id] = draft.isEmpty ? words : draft + "\n" + words }
+        let words = arrival.words.joined(separator: "\n"), draft = draftStore.value(forKey: box.id)
+        if !words.isEmpty { setExternalDraft(draft.isEmpty ? words : draft + "\n" + words, forKey: box.id) }
         // Any image goes as a photo, made ready as one from the library is, HEIC included; the rest go as files.
         let photos = arrival.files.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
         attach(box, photos: photos.map { url in
@@ -5636,8 +5652,8 @@ struct RailAsk: Equatable {
         try forgetMarker(operation.id)
     }
     func restoreReply(_ ref: ThreadRef) {
-        guard (drafts[ref.id] ?? "").isEmpty, photos(ref).isEmpty, files(ref).isEmpty, let text = failedReplies[ref.id] else { return }
-        drafts[ref.id] = text; failedReplies.removeValue(forKey: ref.id)
+        guard draftStore.value(forKey: ref.id).isEmpty, photos(ref).isEmpty, files(ref).isEmpty, let text = failedReplies[ref.id] else { return }
+        setExternalDraft(text, forKey: ref.id); failedReplies.removeValue(forKey: ref.id)
         // Its photos come back too; any the computer may have let go are staged again when it is sent.
         // Staged again when sent: the computer may have refused it because it no longer kept a photo.
         if let photos = failedPhotos.removeValue(forKey: ref.id), !photos.isEmpty {

@@ -1216,18 +1216,40 @@ final class AppModelTests: XCTestCase {
         model.setTypedDraft(overLimit, forKey: watcherKey)
         XCTAssertFalse(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
 
+        // Canonical Unicode equivalence with differing UTF-16 lengths keeps DraftStore and DraftPresenceStore aligned.
+        let composed = String(repeating: "\u{00E9}", count: 10_001)       // 10,001 UTF-16 units (within limit)
+        let decomposed = String(repeating: "e\u{0301}", count: 10_001)    // 20,002 UTF-16 units (over limit)
+        XCTAssertEqual(composed, decomposed, "Swift String equality treats composed and decomposed forms as equal")
+        model.setTypedDraft(composed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 10_001)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        model.setTypedDraft(decomposed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 20_002)
+        XCTAssertFalse(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        model.setExternalDraft(composed, forKey: watcherKey)
+        XCTAssertEqual(model.draftStore.value(forKey: watcherKey).utf16.count, 10_001)
+        XCTAssertTrue(model.draftPresenceStore.withinWatcherLimit(forKey: watcherKey))
+        onDraftStore = 0; externalKeys = []
+
         // External mutations (quoting a reply, send clearing the draft, bulk replace) emit externalChanges and focusRequests.
         XCTAssertTrue(model.quoteReply("Ship it", into: ref.id))
         XCTAssertEqual(externalKeys, [ref.id])
         XCTAssertEqual(focusKeys, [ref.id])
-        XCTAssertEqual(onDraftStore, 1)
+        XCTAssertEqual(onDraftStore, 1, "Quoting a reply publishes DraftStore once without an extra focus publish")
 
-        model.drafts[ref.id] = ""
+        model.setExternalDraft("", forKey: ref.id)
         XCTAssertEqual(externalKeys, [ref.id, ref.id])
+        XCTAssertEqual(onDraftStore, 2)
         XCTAssertEqual(model.drafts[ref.id], "")
+
+        // Redundant external write with the same UTF-8 bytes is a silent no-op.
+        model.setExternalDraft("", forKey: ref.id)
+        XCTAssertEqual(externalKeys, [ref.id, ref.id])
+        XCTAssertEqual(onDraftStore, 2)
 
         model.drafts = [:]
         XCTAssertEqual(externalKeys.count, 3)
+        XCTAssertEqual(onDraftStore, 3)
         XCTAssertNil(externalKeys.last ?? "non-nil", "Bulk replacement emits nil so all mounted fields resync")
     }
 

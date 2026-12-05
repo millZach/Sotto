@@ -315,8 +315,8 @@ private struct PasteAttacher: UIViewRepresentable {
             // Words copied with a photo, a caption say, go in the field after what is there.
             if let words = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !words.isEmpty,
                all.contains(where: { $0.1 == .words }) {
-                let draft = model.drafts[box.id] ?? ""
-                model.drafts[box.id] = draft.isEmpty ? words : draft + " " + words
+                let draft = model.draftStore.value(forKey: box.id)
+                model.setExternalDraft(draft.isEmpty ? words : draft + " " + words, forKey: box.id)
             }
             var photos: [PhotoSource] = [], files: [FileSource] = []
             for (provider, kind) in items {

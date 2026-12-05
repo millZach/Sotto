@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import Speech
 import SwiftUI
 import SottoCore
@@ -137,6 +138,109 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
             .allowsHitTesting(!small)
             .accessibilityHidden(small)
             .animation(reduceMotion ? nil : small ? .easeOut(duration: 0.1) : .easeIn(duration: 0.12).delay(0.08), value: small)
+    }
+}
+
+/// Focus coordination between a composer dock (`ReplyDock` or `WatcherDock`) and its isolated `ComposerTextField`.
+/// Keeps `FocusState` local to the text field so keystrokes never bounce through a `FocusState<Bool>.Binding` across
+/// parent/child views, while letting the dock read `focused` (for the small reply box) and request focus.
+struct ComposerFocus: Equatable {
+    var focused = false
+    var pending = false
+    var requests = 0
+
+    mutating func request() {
+        pending = true
+        requests &+= 1
+    }
+}
+
+/// Isolated reply text field owning local `@State` text and `@FocusState`, with zero `AppModel` or per-keystroke
+/// `DraftStore` subscriptions so typing never triggers cross-view `ObservableObject` invalidation or `FocusState`
+/// binding churn. Writes typed changes synchronously through `AppModel.setTypedDraft(_:forKey:)` inside the binding
+/// setter so Send or restore immediately after a keystroke always sees the latest text.
+struct ComposerTextField: View {
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    let title: LocalizedStringKey
+    let prompt: Text
+    let accessibilityLabel: LocalizedStringKey
+    let accessibilityID: String
+    let draftKey: String
+    let small: Bool
+    let disabled: Bool
+    let externalChanges: PassthroughSubject<String?, Never>
+    @Binding var focus: ComposerFocus
+    @State private var text: String
+    @FocusState private var fieldFocused: Bool
+
+    init(title: LocalizedStringKey, prompt: Text, accessibilityLabel: LocalizedStringKey, accessibilityID: String,
+         draftKey: String, small: Bool, disabled: Bool, initialText: String,
+         externalChanges: PassthroughSubject<String?, Never>, focus: Binding<ComposerFocus>) {
+        self.title = title
+        self.prompt = prompt
+        self.accessibilityLabel = accessibilityLabel
+        self.accessibilityID = accessibilityID
+        self.draftKey = draftKey
+        self.small = small
+        self.disabled = disabled
+        self.externalChanges = externalChanges
+        self._focus = focus
+        self._text = State(initialValue: initialText)
+    }
+
+    private var boundText: Binding<String> {
+        Binding(
+            get: { text },
+            set: { newValue in
+                text = newValue
+                unwatchedModel?.setTypedDraft(newValue, forKey: draftKey)
+            }
+        )
+    }
+
+    var body: some View {
+        TextField(title, text: boundText, prompt: prompt, axis: .vertical)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .lineLimit(small ? 1...1 : 1...6)
+            .focused($fieldFocused)
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityIdentifier(accessibilityID)
+            .disabled(disabled)
+            .onAppear {
+                syncFromStore()
+                if focus.pending {
+                    focus.pending = false
+                    fieldFocused = true
+                } else if focus.focused != fieldFocused {
+                    focus.focused = fieldFocused
+                }
+            }
+            .onDisappear {
+                if focus.focused { focus.focused = false }
+            }
+            .onChange(of: draftKey) { _, _ in syncFromStore() }
+            .onChange(of: fieldFocused) { _, nowFocused in
+                if focus.focused != nowFocused { focus.focused = nowFocused }
+            }
+            .onChange(of: focus.focused) { _, nowFocused in
+                if fieldFocused != nowFocused { fieldFocused = nowFocused }
+            }
+            .onChange(of: focus.requests) { _, _ in
+                if focus.pending {
+                    focus.pending = false
+                    fieldFocused = true
+                }
+            }
+            .onReceive(externalChanges) { changedKey in
+                if changedKey == nil || changedKey == draftKey { syncFromStore() }
+            }
+    }
+
+    private func syncFromStore() {
+        guard let latest = unwatchedModel?.draftStore.value(forKey: draftKey),
+              !latest.utf8.elementsEqual(text.utf8) else { return }
+        text = latest
     }
 }
 
