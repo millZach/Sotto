@@ -6920,15 +6920,20 @@ impl CoordinatorActor {
             return Err("Choose a model from this thread provider. Existing sessions cannot move between providers.".into());
         }
         let Some(model) = model.filter(|m| m.ready) else {
-            // A Cursor or Grok Build thread made with no model runs on the provider's own default, and a
+            // A Cursor, Grok Build or Antigravity thread made with no model runs on the provider's own default, and a
             // permission mode change alone needs none (#2973).
             let permission_only = ["modelId", "reasoningEffort", "providerMode", "speed", "fastMode"].iter().all(|key| given(key).is_none());
-            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok") && permission_only {
+            if model.is_none() && matches!(thread.provider_id.as_str(), "cursor" | "grok" | "antigravity") && permission_only {
                 if let Some(mode) = given("runtimeMode").and_then(Value::as_str) {
-                    let supported = if thread.provider_id == "cursor" {
-                        crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode)
-                    } else {
-                        crate::providers::grok::Mode::parse(mode).is_some()
+                    let supported = match thread.provider_id.as_str() {
+                        "cursor" => crate::providers::cursor::Mode::ALL.iter().any(|own| own.id() == mode),
+                        "grok" => crate::providers::grok::Mode::parse(mode).is_some(),
+                        "antigravity" => crate::providers::antigravity::Mode::find(mode).is_some_and(|parsed| {
+                            parsed != crate::providers::antigravity::Mode::Auto
+                                || antigravity_allowed_mode(&self.models, None, Some("auto"))
+                                    == crate::providers::antigravity::Mode::Auto
+                        }),
+                        _ => false,
                     };
                     if !supported {
                         return Err("That permission mode is not supported by this provider.".into());

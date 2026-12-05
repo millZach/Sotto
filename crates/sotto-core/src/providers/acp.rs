@@ -972,17 +972,7 @@ impl AcpProcess {
                             if let Some(sotto_tid) = reader_shared.own_thread(process, &sid) {
                                 let running = reader_shared.active_turns.lock().unwrap().contains_key(&sotto_tid);
                                 if running {
-                                    let record_mode = reader_shared
-                                        .records
-                                        .lock()
-                                        .unwrap()
-                                        .get(&sotto_tid)
-                                        .and_then(|record| record.antigravity_mode)
-                                        .unwrap_or(antigravity::Mode::Ask);
-                                    let effective = match reader_shared.sending_mode.lock().unwrap().get(&sotto_tid).copied() {
-                                        Some(narrowed) => record_mode.min(narrowed),
-                                        None => record_mode,
-                                    };
+                                    let effective = reader_shared.effective_antigravity_mode(&sotto_tid);
                                     let expected = effective.session_mode(offers_auto);
                                     if observed_mode != expected {
                                         let cancel = json!({
@@ -2048,6 +2038,21 @@ impl AcpSharedState {
         }
     }
 
+    /// Effective Antigravity mode for `sotto_tid`: the narrower of its saved record mode and any in-flight `sending_mode`.
+    fn effective_antigravity_mode(&self, sotto_tid: &str) -> antigravity::Mode {
+        let record_mode = self
+            .records
+            .lock()
+            .unwrap()
+            .get(sotto_tid)
+            .and_then(|record| record.antigravity_mode)
+            .unwrap_or(antigravity::Mode::Ask);
+        match self.sending_mode.lock().unwrap().get(sotto_tid).copied() {
+            Some(narrowed) => record_mode.min(narrowed),
+            None => record_mode,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_server_request(
         &self,
@@ -2112,17 +2117,7 @@ impl AcpSharedState {
         // `configure_antigravity` cannot miss a card that was about to be inserted.
         let mut pending = self.pending_requests.lock().unwrap();
         if self.flavor == AcpFlavor::Antigravity {
-            let record_mode = self
-                .records
-                .lock()
-                .unwrap()
-                .get(&sotto_tid)
-                .and_then(|record| record.antigravity_mode)
-                .unwrap_or(antigravity::Mode::Ask);
-            let mode = match self.sending_mode.lock().unwrap().get(&sotto_tid).copied() {
-                Some(narrowed) => record_mode.min(narrowed),
-                None => record_mode,
-            };
+            let mode = self.effective_antigravity_mode(&sotto_tid);
             if let Some(option_id) = antigravity::auto_answer(mode, method, &params) {
                 if send_antigravity_permission_selection(&stdin_tx, &raw_id, &option_id) {
                     return;
@@ -2999,11 +2994,20 @@ impl AcpAdapter {
             (None, None) => {
                 if let Some(mode) = antigravity_mode {
                     let map = proc.session_state.lock().unwrap();
-                    let still_confirmed = map
-                        .get(session_id)
-                        .is_some_and(|state| state.mode.as_deref() == Some(mode.session_mode(state.offers_auto)));
+                    let state = map.get(session_id);
+                    let still_confirmed = state
+                        .is_some_and(|s| s.mode.as_deref() == Some(mode.session_mode(s.offers_auto)));
                     if !still_confirmed {
                         return Err(antigravity::MODE_UNCONFIRMED.into());
+                    }
+                    // Re-verify Gemini-only under the dispatch lock in case the mode RPC returned updated model settings (ADR-0212).
+                    if let Some(model) = state
+                        .and_then(|s| s.model.as_deref())
+                        .filter(|m| !m.trim().is_empty())
+                    {
+                        if !super::acp_side::is_antigravity_gemini_model(model) {
+                            return Err(antigravity::GEMINI_ONLY.into());
+                        }
                     }
                     let prompt_rx = proc.send_async_call("session/prompt", prompt_params)?;
                     publish();
@@ -4208,6 +4212,11 @@ impl AcpAdapter {
         if !force_set && state.mode.as_deref() == Some(wanted) {
             return Ok(());
         }
+        // Clear any prior cached mode before sending the RPC so a reply that omits mode cannot pass
+        // confirmation on a stale open/resume value (`SBB-2988-L1`).
+        if let Some(entry) = proc.session_state.lock().unwrap().get_mut(session_id) {
+            entry.mode = None;
+        }
         let timeout = self.config.request_timeout_ms;
         let rpc_res = if state.mode_is_option {
             proc.call_antigravity_config(
@@ -4461,8 +4470,10 @@ impl AcpAdapter {
         };
         let Some(saved) = saved else {
             // Update a sessionless Node record on disk if present so widening before first send is not undone by
-            // `send_antigravity`'s narrowing against the older disk entry.
+            // `send_antigravity`'s narrowing against the older disk entry. Serialize with `self.shared.records`
+            // so concurrent saves on other threads cannot be overwritten.
             if let Some(mode) = chosen_mode {
+                let _records_lock = self.shared.records.lock().unwrap();
                 if let Some(mut entry) = crate::providers::thread_record_on_disk(&self.shared.records_path(), &thread_id)
                     .map_err(|_| antigravity::STORE_UNREADABLE.to_string())?
                 {
