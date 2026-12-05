@@ -3223,7 +3223,7 @@ it('takes a lost merge-train place again from the saved READY TO MERGE, and lets
   host.state.snapshot.threads.find(thread => thread.id === started.target.threadId)!.pullRequests = structuredClone(links)
   host.touch(started.target.threadId)
   showLinks(f, started.target.threadId, links)
-  const observed = (state: 'open' | 'merged') => f.service.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state })
+  const observed = (state: 'open' | 'closed' | 'merged', observedAt = new Date().toISOString()) => f.service.pullRequestObserved({ url: prUrl, head, observedAt, availability: 'available', checks: 'passed', checkCount: 1, state })
   observed('open')
   await f.service.threadReady(started.target, { pullRequest: prUrl, head })
   const queue = async () => {
@@ -3237,6 +3237,10 @@ it('takes a lost merge-train place again from the saved READY TO MERGE, and lets
   observed('open')
   expect(f.service.wakes.evidence.trainOf(started.target, prUrl)).toBeUndefined()
   expect(await queue()).toContain(813)
+  // A late read of a close from before the READY TO MERGE, as of one since reopened, takes nothing.
+  observed('closed', new Date(Date.now() - 60_000).toISOString())
+  await new Promise(resolve => setImmediate(resolve))
+  expect(f.control.watcherRecords.copy().readyPullRequests).toHaveLength(1)
   // Merged: its READY TO MERGE is done with.
   observed('merged')
   await vi.waitFor(() => expect(f.control.watcherRecords.copy().readyPullRequests ?? []).toEqual([]))

@@ -30,7 +30,7 @@ import { WATCHER_PARTICIPATION_HISTORY_MAX, WATCHER_PROMPTS_PER_THREAD, WATCHER_
   type WatcherIdentity, type WatcherOperation, type WatcherOutcome, type WatcherPromptTurn, type WatcherRecord, type WatcherRefusal, type WatcherRequest, type WatcherThreadTarget, type WatcherStandingWatch,
   type WatcherToolInput, type WatcherToolName, type WatcherToolOutput, WATCHER_MACHINES_MAX, type WatcherKeptState,
   MACHINE_FACTS_OLDER, MACHINE_FACTS_UNREAD, MACHINE_NOT_CONNECTED, type WatcherEvidence, type WatcherMergeQueueItem, type WatcherPullRequestSummary, type WatcherStaleNote, type WatcherStateThread,
-  type WatcherStateWaiting, type WatcherWaitingOnUser, type WatcherGoMerge, type WatcherGoMergeReceipt } from '../../shared/watcher'
+  type WatcherStateWaiting, type WatcherWaitingOnUser, type WatcherGoMerge, type WatcherGoMergeReceipt, type WatcherReadyPullRequest } from '../../shared/watcher'
 import { MACHINE_START_SETTLES_MS, machineHeadroom, machineLoadStates, placedNotStartedWith, type HostMachineReport } from '../../shared/hostFacts'
 import type { WatcherMergeTurnOverride, WatcherNextTurnOptions } from '../../shared/watcherRoom'
 import { takesPartInActiveRequest, watcherContinueHandoverRequestSchema, watcherOpenRequestSchema, watcherSetPermissionRequestSchema, watcherWatchThreadRequestSchema, WATCHER_STOP_ALL_PREVIEW_LIMIT, type WatcherOpenRequest, type WatcherRoomResult, type WatcherRoomState,
@@ -82,6 +82,8 @@ const now = () => new Date().toISOString()
 const DEFAULT_TRANSIENT_READY_WAIT_MS = 2_500
 const FIRST_REMOTE_RECONNECT_DELAY_MS = 3_000
 const key = (target: WatcherThreadTarget) => JSON.stringify([target.hostId, target.threadId])
+/** A saved READY TO MERGE's pull request, by the key its address spellings share. */
+const readyKey = (url: string): string => pullRequestKey(url) ?? url
 /** A read leaves room for the unchanged mark (#1552), so a read at the bound can still be marked. */
 const WATCHER_READ_BOUND = WATCHER_READ_BYTES_MAX - 64
 /** Whether two targets name the same thread: what equal keys say, without building either key. */
@@ -1332,14 +1334,18 @@ export class WatcherService implements WatcherControlHooks {
       // when a watched thread is settled, so a look with none reads none of Watcher's operations.
       const settling = settled.length ? new Set(record.operations.flatMap(operation => operation.action === 'settle'
         && (operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain') ? [key(operation.target)] : [])) : undefined
+      let ownSettles: Map<string, WatcherOperation[]> | undefined
       for (const watch of settled) {
         if (this.closed || settling?.has(key(watch.target))) continue
         // Watcher is told of a settle it did not make, and of the open pull requests that leave its merge train with the
         // watch (ADR-0073, amendment of December 5, 2026). Ended without a word, a thread the user settled with a pull
         // request still open lost its READY TO MERGE and refused Watcher's next action as unwatched (December 5, 2026).
         const { thread, at } = settledAt.get(watch.id)!
-        const own = record.operations.some(operation => operation.action === 'settle' && operation.deliveryState === 'accepted' && key(operation.target) === key(watch.target)
-          && Date.parse(operation.createdAt) >= Date.parse(watch.createdAt) && Date.parse(operation.createdAt) <= at)
+        if (!ownSettles) {
+          ownSettles = new Map()
+          for (const operation of record.operations) if (operation.action === 'settle' && operation.deliveryState === 'accepted') ownSettles.set(key(operation.target), [...ownSettles.get(key(operation.target)) ?? [], operation])
+        }
+        const own = ownSettles.get(key(watch.target))?.some(operation => Date.parse(operation.createdAt) >= Date.parse(watch.createdAt) && Date.parse(operation.createdAt) <= at) === true
         const open = own ? [] : watcherOpenPullRequests(watcherThreadPullRequests(thread), this.wakes.evidence.read(watch.target)).map(({ pr }) => pr.number)
         await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
         if (!own && !this.closed && !this.view().watches?.some(item => item.id === watch.id)) this.wakes.watchEnded(watch.id, watch.target, open)
@@ -1468,15 +1474,16 @@ export class WatcherService implements WatcherControlHooks {
   }
   pullRequestObserved(read: PullRequestObservation): void {
     this.wakes.pullRequest(read)
-    if (read.availability === 'available' && (read.state === 'merged' || read.state === 'closed')) this.dropEndedReady(new Set([pullRequestKey(read.url) ?? read.url]))
+    if (read.availability === 'available' && (read.state === 'merged' || read.state === 'closed')) this.dropEndedReady(new Map([[readyKey(read.url), Date.parse(read.observedAt)]]))
   }
   /**
    * A READY TO MERGE kept for a pull request Sotto has read merged or closed is done with (#2229), whichever thread said
    * it: kept, it sat in the record for good, as 49 of the 76 on the user's computer did on December 5, 2026. `ended`
-   * holds pull request keys. Writes only when one goes.
+   * gives each pull request's key and when Sotto read it ended: a READY TO MERGE sent after that, as for one reopened, stays,
+   * so a late read of an old close takes nothing. Writes only when one goes.
    */
-  private dropEndedReady(ended: ReadonlySet<string>): void {
-    const gone = (item: { readonly url: string }) => ended.has(pullRequestKey(item.url) ?? item.url)
+  private dropEndedReady(ended: ReadonlyMap<string, number>): void {
+    const gone = (item: WatcherReadyPullRequest) => (ended.get(readyKey(item.url)) ?? -Infinity) >= Date.parse(item.at)
     if (this.closed || !ended.size || !this.view().readyPullRequests?.some(gone)) return
     void this.options.control.watcherRecords.update(record => {
       const kept = (record.readyPullRequests ?? []).filter(item => !gone(item))
@@ -1484,16 +1491,18 @@ export class WatcherService implements WatcherControlHooks {
       else delete record.readyPullRequests
     }).then(() => this.publish(), () => undefined)
   }
-  /** At start, the READY TO MERGE of a pull request this computer's threads link as merged or closed (`dropEndedReady`). */
+  /**
+   * At start, the READY TO MERGE of a pull request this computer's threads link as merged (`dropEndedReady`). Merged is
+   * final; a link's closed may be older than a reopen, so it waits for a read.
+   */
   private dropReadyEndedHere(): void {
     const hostId = this.options.control.hostId(), saved = this.view().readyPullRequests
     if (!hostId || !saved?.length) return
-    const ended = new Set<string>()
+    const ended = new Map<string, number>()
     for (const item of saved) {
       if (item.target.hostId !== hostId) continue
-      const thread = this.localThread(item.target.threadId), link = pullRequestKey(item.url) ?? item.url
-      const pr = thread && watcherThreadPullRequests(thread).find(candidate => (pullRequestKey(candidate.url) ?? candidate.url) === link)
-      if (pr && (pr.state === 'merged' || pr.state === 'closed')) ended.add(link)
+      const thread = this.localThread(item.target.threadId), link = readyKey(item.url)
+      if (thread && watcherThreadPullRequests(thread).some(pr => readyKey(pr.url) === link && pr.state === 'merged')) ended.set(link, Infinity)
     }
     this.dropEndedReady(ended)
   }
@@ -3130,12 +3139,13 @@ export class WatcherService implements WatcherControlHooks {
     // The train is held in memory by thread, and a thread that leaves its host's list, as a paired host's all do while it
     // reconnects, takes its place with it. The record keeps each READY TO MERGE, so a place gone is taken again from it, as
     // a restart does: #2988 kept its entry and had no place, so GO MERGE was held (December 5, 2026).
-    let saved: Map<string, { target: WatcherThreadTarget; url: string; head: string; at: string }> | undefined
+    const savedKey = (target: WatcherThreadTarget, url: string) => `${key(target)}\n${readyKey(url)}`
+    let saved: Map<string, WatcherReadyPullRequest> | undefined
     const placeOf = (target: WatcherThreadTarget, url: string) => {
       const place = this.wakes.evidence.trainOf(target, url)
       if (place) return place
-      saved ??= new Map((this.view().readyPullRequests ?? []).map(item => [JSON.stringify([key(item.target), pullRequestKey(item.url) ?? item.url]), item]))
-      const ready = saved.get(JSON.stringify([key(target), pullRequestKey(url) ?? url]))
+      saved ??= new Map((this.view().readyPullRequests ?? []).map(item => [savedKey(item.target, item.url), item]))
+      const ready = saved.get(savedKey(target, url))
       if (!ready) return undefined
       this.wakes.evidence.noteReady(ready.target, ready.url, ready.head, ready.at)
       return this.wakes.evidence.trainOf(target, url)
@@ -3491,7 +3501,8 @@ export class WatcherService implements WatcherControlHooks {
    */
   private fencedWords(target: WatcherThreadTarget): string {
     const thread = this.owningThread(target.hostId, target.threadId)
-    const settled = thread && (thread.workspaceSettledAt || this.owningSnapshot(target.hostId)?.projects.find(item => item.id === thread.projectId)?.workspaceSettledAt)
+    const settled = thread && !this.view().userUnwatches?.some(item => key(item.target) === key(target))
+      && (thread.workspaceSettledAt || this.owningSnapshot(target.hostId)?.projects.find(item => item.id === thread.projectId)?.workspaceSettledAt)
     return settled ? 'This thread was settled, so its watch ended: a settled thread is not watched. Ask the user if it is still yours, then watch it again with watch_thread, and unsettle_thread if it must work, before using another automatic action.'
       : 'This thread was unwatched. Watch it again before using another automatic action.'
   }
@@ -6528,8 +6539,8 @@ ${operation.draftId}`)
         }
         while (this.remoteProgress.size > 1_000) this.remoteProgress.delete(this.remoteProgress.keys().next().value!)
         this.wakes.pairedEvidence(host.hostId, projection.evidence)
-        this.dropEndedReady(new Set(projection.evidence.flatMap(fact => fact.source === 'github' && fact.url && fact.availability === 'available'
-          && (fact.pullRequestState === 'merged' || fact.pullRequestState === 'closed') ? [pullRequestKey(fact.url) ?? fact.url] : [])))
+        this.dropEndedReady(new Map(projection.evidence.flatMap(fact => fact.source === 'github' && fact.url && fact.availability === 'available'
+          && (fact.pullRequestState === 'merged' || fact.pullRequestState === 'closed') ? [[readyKey(fact.url), Date.parse(fact.observedAt)] as const] : [])))
         await this.releaseLostStartMoves(host.hostId)
         await this.releaseStoppedAwayMoves(host.hostId, projection.operations)
         if (receiptFailed) this.retryRemote(host.hostId)

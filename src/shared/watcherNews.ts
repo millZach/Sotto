@@ -59,8 +59,8 @@ export const WATCHER_NEWS_TARGETS_MAX = 50
  * question names, or Watcher's own thread; or `skipped` and no choice, when the user pressed Skip and gave no answer
  * (#2477). It is saved with the told words, since nothing else holds the choice for Watcher.
  * `watch-ended` comes once when the user settled a watched thread, or its project, and so ended Watcher's watch on it
- * (ADR-0073, amendment of December 5, 2026). `openPullRequests` names the thread's pull requests still open then, which
- * left the merge train with the watch. A settle Watcher made itself is not news. It wakes Watcher by itself only when a
+ * (ADR-0073, amendment of December 5, 2026). `openPullRequests` names the thread's pull requests still open then, none of
+ * them in the merge train without the watch. A settle Watcher made itself is not news. It wakes Watcher by itself only when a
  * pull request was open, and otherwise rides with the next news; it carries `WATCHER_UNWATCHED_REQUEST_ID`, since no
  * request watches the thread now. It approves nothing.
  */

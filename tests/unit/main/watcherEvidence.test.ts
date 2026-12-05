@@ -125,6 +125,11 @@ it('keeps carried-forward checks at their own time, fresh only while a read of t
   expect(checks(Date.parse(later))).toMatchObject({ observedAt: centerTime })
   expect(checks(Date.parse(later))!.freshness).toBe('fresh')
   expect(checks(Date.parse(later) + 5 * 60_000 + 1)).toMatchObject({ freshness: 'stale' })
+  // A read that names no head does not keep them fresh either: it does not say the commit is the same.
+  const headless = new WatcherEvidenceStore()
+  headless.pullRequest(centerTarget, { url, head: null, observedAt: centerTime, availability: 'available', state: 'open', checks: 'passed', checkCount: 1 })
+  headless.pullRequest(centerTarget, { url, head: null, observedAt: later, checksObservedAt: centerTime, availability: 'available', state: 'open', checks: 'passed', checkCount: 1 })
+  expect(headless.read(centerTarget, true, Date.parse(later)).some(item => item.checksState === 'passed' && item.freshness === 'fresh')).toBe(false)
   // A read of another head does not keep them fresh.
   const other = new WatcherEvidenceStore()
   other.pullRequest(centerTarget, initial); other.pullRequest(centerTarget, { url, head: 'head-b', observedAt: later, availability: 'available', state: 'open' })

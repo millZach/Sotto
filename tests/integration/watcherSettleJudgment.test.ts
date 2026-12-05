@@ -331,9 +331,12 @@ it('says nothing more of a watch Watcher’s own settle ended', async () => {
   const f = await fixture(), target = await f.watched()
   const requestId = await f.request()
   await f.endTurn(target.threadId)
+  const ended = vi.spyOn(f.service.wakes, 'watchEnded')
   expect(await f.settle(requestId, target)).toMatchObject({ status: 'ok' })
+  // The look that ended the watch has finished: whatever it would tell, it has.
   await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false))
-  await new Promise(resolve => setTimeout(resolve, 300))
+  await vi.waitFor(() => expect((f.service as unknown as { endingSettled: boolean }).endingSettled).toBe(false))
+  expect(ended).not.toHaveBeenCalled()
   expect(f.service.wakes.news().some(event => event.kind === 'watch-ended')).toBe(false)
 })
 

@@ -92,15 +92,15 @@ const providerName = (provider: string | undefined): string => provider === unde
 const unwatched = (event: WatcherEvent): boolean => event.kind === 'watch-ended'
   || (event.kind === 'threads-restarted' || event.kind === 'thread-moved' || carriesWords(event)) && event.requestId === WATCHER_UNWATCHED_REQUEST_ID
 /**
- * A watch the user's settle ended (ADR-0073, amendment of December 5, 2026): what ended, which open pull requests left the
- * merge train with it, and how Watcher takes it back if the user still wants it merged.
+ * A watch the user's settle ended (ADR-0073, amendment of December 5, 2026): what ended, which of the thread's pull
+ * requests are still open, none of them in the merge train now, and how Watcher takes it back if the user wants one merged.
  */
 function watchEndedWords(event: WatcherEvent): string {
   const open = event.openPullRequests ?? []
   const said = 'The user settled this thread, so Sotto ended your watch on it: a settled thread is not watched. No news of it follows, and your automatic actions on it are refused.'
   if (!open.length) return `${said} This approves nothing.`
   const prs = open.map(number => `#${number}`).join(', ')
-  return `${said} ${open.length === 1 ? `Its pull request ${prs} was still open, and it left` : `Its pull requests ${prs} were still open, and they left`} the merge train with the watch. If the user still wants ${open.length === 1 ? 'it' : 'them'} merged, ask them, then watch_thread takes the thread back; unsettle_thread too if it must work again. This approves nothing.`
+  return `${said} ${open.length === 1 ? `Its pull request ${prs} is still open, and without the watch it is not` : `Its pull requests ${prs} are still open, and without the watch none of them is`} in the merge train. If the user still wants ${open.length === 1 ? 'it' : 'them'} merged, ask them, then watch_thread takes the thread back; unsettle_thread too if it must work again. This approves nothing.`
 }
 /** A restarted thread's line (ADR-0144), in Sotto's words: which limit had stopped it, and whether Watcher watches it. */
 /**

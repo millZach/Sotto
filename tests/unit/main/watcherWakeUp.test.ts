@@ -2754,7 +2754,7 @@ it('tells Watcher once of a watch the user’s settle ended: by itself with an o
   expect(told).toHaveLength(2)
   expect(told.every(event => event.requestId === WATCHER_UNWATCHED_REQUEST_ID)).toBe(true)
   const text = watcherNewsText({ source: 'watcher', watcher: centerTarget, events: told, omitted: 0 })
-  expect(text).toContain('Its pull requests #7, #9 were still open, and they left the merge train with the watch.')
+  expect(text).toContain('Its pull requests #7, #9 are still open, and without the watch none of them is in the merge train.')
   expect(text).toContain('watch_thread takes the thread back')
   expect(text.split('\n').find(line => line.includes('"settled-quiet"'))).toContain('The user settled this thread, so Sotto ended your watch on it')
   expect(text).not.toContain('Use requestId')

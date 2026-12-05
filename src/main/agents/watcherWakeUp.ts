@@ -922,7 +922,8 @@ export class WatcherWakeUp {
       if (event.kind === 'request-closed' && this.due(event)) this.event('request-closed', event.target, [requestCardId, delegatedThreadId ?? null], fields)
     }
     // A restart is news of a change too: one whose send may not have gone is told again while its thread is still there.
-    const restarted = events.filter(event => (event.kind === 'threads-restarted' || event.kind === 'thread-moved') && this.due(event))
+    // So is a move, or a watch a settle ended, which nothing observes again.
+    const restarted = events.filter(event => (event.kind === 'threads-restarted' || event.kind === 'thread-moved' || event.kind === 'watch-ended') && this.due(event))
     if (restarted.length) this.tell(restarted)
   }
   /**
@@ -974,7 +975,7 @@ export class WatcherWakeUp {
   /**
    * The user settled a watched thread, or its project, and so ended Watcher's watch on it (ADR-0073, amendment of December
    * 5, 2026). Told once per watch, under no request, since none watches the thread now. It wakes Watcher by itself only when
-   * `openPullRequests` names a pull request that left the merge train with the watch; otherwise it rides with the next news.
+   * `openPullRequests` names a pull request still open, which is out of the merge train now; otherwise it rides with the next news.
    */
   watchEnded(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): void {
     if (!this.started || this.closed) return
