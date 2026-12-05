@@ -2265,6 +2265,7 @@ struct RailAsk: Equatable {
     private var benchPictureArm: String?
     private var benchWorkSequence = 0
     private var benchWorkStopped = false
+    private var benchBackgroundStopped = false
     private func loadUIFixture() {
         isUIFixture = true
         if ProcessInfo.processInfo.arguments.contains("--reset-ui-preferences"), let bundle = Bundle.main.bundleIdentifier {
@@ -2638,6 +2639,19 @@ struct RailAsk: Equatable {
                           long: ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID))
         let now = Date()
         benchThreads = threads; benchNow = now
+        // With --bench-watcher-turns (and --ui-watcher), Watcher's conversation holds that many earlier turns before the
+        // fixture's own, as a Watcher that has run all day does (the typing journey).
+        if let watcherTurns = number("--bench-watcher-turns"), watcherTurns > 0 {
+            changeFixtureWatcher(on: laptop) { page in
+                guard var conversation = page["conversation"] as? [String: Any] else { return }
+                let earlier: [[String: Any]] = BenchWire.watcherTurns(count: watcherTurns).map {
+                    ["id": $0.id, "role": $0.role, "text": $0.text, "createdAt": BenchWire.stamp(now, $0.secondsAgo)]
+                }
+                conversation["messages"] = earlier + (conversation["messages"] as? [[String: Any]] ?? [])
+                conversation["revision"] = (conversation["revision"] as? Int ?? 0) + 1
+                page["conversation"] = conversation
+            }
+        }
         benchLongFrame = Task.detached(priority: .userInitiated) { BenchWire.longDetailFrame(turns: turns, now: now) }
         // With --bench-pictures, the picture thread's shape in place of the long thread, as one `detail` push.
         if let arm = arguments.firstIndex(of: "--bench-pictures").flatMap({ arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }) {
@@ -2767,6 +2781,64 @@ struct RailAsk: Equatable {
         await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: "shell")
         benchShellRevision += 1
     }
+    /// The typing journey's background (`--bench-journey typing`): until `benchStopBackground`, a list push every `interval`
+    /// seconds that moves one of the other threads the list shows working, as a computer with several threads at work
+    /// sends them while the user types somewhere else.
+    func benchOthersWorking(every interval: Double) {
+        guard let laptop = benchLaptop, let state = benchState else { return }
+        let working = BenchWire.othersWorking(count: benchThreads)
+        guard !working.isEmpty else { return }
+        benchBackgroundStopped = false
+        Task { [weak self] in
+            var turn = 0
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard let self, !benchBackgroundStopped else { return }
+                let record = BenchWire.workingRecord(index: working[turn % working.count], hostID: laptop, now: Date())
+                turn += 1
+                await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: "shell")
+                benchShellRevision += 1
+            }
+        }
+    }
+    /// The typing journey's Watcher at work: until `benchStopBackground`, every `interval` seconds Watcher's newest answer
+    /// grows by a sentence, and its page comes as a computer that runs Watcher sends it, in a shell push listing no thread
+    /// records, made off the main actor and read by `benchDeliver` as every other frame is.
+    func benchWatcherWriting(every interval: Double) {
+        guard let laptop = benchLaptop, let state = benchState, fixtureWatcher != nil else { return }
+        benchBackgroundStopped = false
+        let id = "bench-watcher-writing-" + UUID().uuidString
+        appendFixtureWatcherMessage(["id": id, "role": "assistant", "createdAt": BenchWire.stamp(Date(), 0), "text": "Checking the threads I watch."], on: laptop)
+        Task { [weak self] in
+            var tick = 0
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard let self, !benchBackgroundStopped, var page = fixtureWatcher,
+                      var conversation = page["conversation"] as? [String: Any],
+                      var messages = conversation["messages"] as? [[String: Any]],
+                      let index = messages.lastIndex(where: { $0["id"] as? String == id }) else { return }
+                tick += 1
+                messages[index]["text"] = (messages[index]["text"] as? String ?? "") + " Still waiting on #\(845 + tick % 7)’s checks."
+                conversation["messages"] = messages
+                conversation["revision"] = (conversation["revision"] as? Int ?? 0) + 1
+                page["conversation"] = conversation
+                page["observedAt"] = BenchWire.stamp(Date(), 0)
+                fixtureWatcher = page
+                let sent = BenchPage(value: page)
+                let withWatcher = await Task.detached(priority: .userInitiated) { () -> Data? in
+                    guard var shell = (try? JSONSerialization.jsonObject(with: state)) as? [String: Any] else { return nil }
+                    shell["watcher"] = sent.value
+                    return try? JSONSerialization.data(withJSONObject: shell)
+                }.value
+                guard let withWatcher, !benchBackgroundStopped else { return }
+                await benchDeliver(BenchWire.shellFrame(state: withWatcher, revision: benchShellRevision + 1, base: benchShellRevision, changed: []), kind: "shell-watcher")
+                benchShellRevision += 1
+            }
+        }
+    }
+    func benchStopBackground() { benchBackgroundStopped = true }
+    /// The fixture's Watcher page, handed to the task that writes it as a shell push; nothing changes it there.
+    private struct BenchPage: @unchecked Sendable { let value: [String: Any] }
     /// Twelve turns of a question and a long Markdown reply, a command between each, and a last step after the final reply.
     /// With `pictures`, the last fourteen turns' commands each hand back two screenshots, so pictures sit both in the latest
     /// turns and in the turns before them, and three questions carry a photo the user sent.

@@ -25,6 +25,25 @@ public enum BenchWire {
     public static func othersSettled(count: Int, hostID: String, now: Date) -> [String] {
         (1..<max(1, count)).filter(startsWorking).map { record(id: "bench-\($0)", index: $0, hostID: hostID, now: now, running: false, title: threadTitle($0)) }
     }
+    /// The threads other than the long one that `threadRecords` lists as working, by index.
+    public static func othersWorking(count: Int) -> [Int] { (1..<max(1, count)).filter(startsWorking) }
+    /// One of `othersWorking`'s records as its computer sends it again while it works: its latest message moved to `now`
+    /// (the typing journey, `--bench-journey typing`).
+    public static func workingRecord(index: Int, hostID: String, now: Date) -> String {
+        record(id: "bench-\(index)", index: index, hostID: hostID, now: now, running: true, title: threadTitle(index))
+    }
+    /// `count` earlier turns of Watcher's conversation, oldest first, as `(id, role, text, secondsAgo)`: the user's ask and
+    /// Watcher's Markdown answer in the shapes a thread's replies take, so a long Watcher conversation can be measured.
+    public static func watcherTurns(count: Int) -> [(id: String, role: String, text: String, secondsAgo: Double)] {
+        var turns: [(id: String, role: String, text: String, secondsAgo: Double)] = []
+        turns.reserveCapacity(count * 2)
+        for turn in 0..<max(0, count) {
+            let base = Double(count - turn) * 600 + 3_600
+            turns.append(("bench-watcher-ask-\(turn)", "user", ask(turn), base))
+            turns.append(("bench-watcher-reply-\(turn)", "assistant", reply(turn), base - 120))
+        }
+        return turns
+    }
     private static func startsWorking(_ index: Int) -> Bool { index % 40 == 0 }
     private static func threadTitle(_ index: Int) -> String { titles[index % titles.count] + " \(index)" }
 

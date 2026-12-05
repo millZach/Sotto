@@ -3737,6 +3737,7 @@ private struct ReplyTextField: View {
         Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
     }
     var body: some View {
+        let _ = BenchProbe.body("ReplyTextField")
         TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
             .font(.sotto(.body))
             .foregroundStyle(Palette.ink)

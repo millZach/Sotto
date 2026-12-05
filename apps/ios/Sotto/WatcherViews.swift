@@ -93,6 +93,7 @@ private struct WatcherHero: View {
     /// Where a press on the Watcher tab scrolls the conversation to.
     static let id = "watcher-hero"
     var body: some View {
+        let _ = BenchProbe.body("WatcherHero")
         VStack(alignment: .leading, spacing: Space.s2) {
             // The state sits beside the name, as the design draws it. At accessibility sizes it goes under the name.
             if typeSize.isAccessibilitySize {
@@ -536,6 +537,7 @@ private struct WatcherConversationPane: View {
     private static func cardID(_ key: String) -> String { "watcher-needs-you-" + key }
 
     var body: some View {
+        let _ = BenchProbe.body("WatcherConversationPane")
         let page = model.watcherPage(hostID)
         let sending = model.watcherSendingShown(hostID)?.text
         let sendingPhotos = model.watcherSendingPhotos[hostID] ?? [], sendingFiles = model.watcherSendingFiles[hostID] ?? []
@@ -995,6 +997,7 @@ private struct WatcherMessage: View, Equatable {
     /// Opening a photo is the same action for every message.
     static func == (a: Self, b: Self) -> Bool { a.message == b.message && a.ref == b.ref && a.showsVideos == b.showsVideos }
     var body: some View {
+        let _ = BenchProbe.body("WatcherMessage")
         if message.role == "user" {
             // The user's photos stand on their own above their words, as in a thread and in Messages, and so do their videos.
             let photos: [Attachment] = ref == nil ? [] : (message.attachments ?? []).filter(\.hasPreview)
@@ -1610,6 +1613,7 @@ private struct WatcherDock: View {
     @ObservedObject private var dictation = Dictation.shared
 
     var body: some View {
+        let _ = BenchProbe.body("WatcherDock")
         let meta = watcherMetaStore.meta(for: hostID)
         let key = model.watcherDraftKey(hostID)
         let _ = draftPresenceStore.hasText(forKey: key)
@@ -1791,6 +1795,7 @@ private struct WatcherTextField: View {
         Binding(get: { draftStore.text[draftKey] ?? "" }, set: { model.drafts[draftKey] = $0 })
     }
     var body: some View {
+        let _ = BenchProbe.body("WatcherTextField")
         TextField("Ask Watcher", text: draft, prompt: (working ? Text("Ask Watcher while it works") : Text("Ask Watcher")).foregroundStyle(Palette.placeholder), axis: .vertical)
             .font(.sotto(.body))
             .foregroundStyle(Palette.ink)

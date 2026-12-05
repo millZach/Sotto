@@ -51,6 +51,7 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
     }
 
     var body: some View {
+        let _ = BenchProbe.body("ComposerCard")
         let shaped = shownSmall ?? small
         // From the words' place at the card's top to the row beside the +.
         let slide = ComposerMetrics.smallWordsLeading - ComposerMetrics.wordsInset
