@@ -155,6 +155,8 @@ struct ThreadsView: View, Equatable {
             // A Max held sideways reads the list at the reading width, as a thread does; the unfolded Duo's columns
             // take the whole width.
             .readingWidth(on: !unfolded)
+            // Pause background relative-time TimelineViews while a thread covers ThreadsView in NavigationStack.
+            .environment(\.threadsListActive, held == nil)
         }
         // A tap anywhere outside the search field closes its keyboard; so does scrolling.
         .simultaneousGesture(SpatialTapGesture(coordinateSpace: .global).onEnded { tap in
@@ -809,11 +811,19 @@ private struct CardTitle: View {
 
 private struct ShortAge: View {
     let iso: String?
+    @Environment(\.threadsListActive) private var active
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 30)) { _ in
-            if let ago = Words.agoShort(iso) {
-                Text(ago).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+        if active {
+            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 30)) { _ in
+                label
             }
+        } else {
+            label
+        }
+    }
+    @ViewBuilder private var label: some View {
+        if let ago = Words.agoShort(iso) {
+            Text(ago).font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
         }
     }
 }
@@ -1274,7 +1284,7 @@ private struct WorkingCard: View, Equatable {
                         if duo != .none {
                             ShortAge(iso: startedISO)
                         } else if let since = Words.date(runningSince) {
-                            ElapsedText(since: since).equatable().font(.sotto(.caption, .semibold).monospacedDigit()).foregroundStyle(Palette.muted)
+                            WorkingElapsedText(since: since).equatable()
                         } else if let iso = row.thread.summary?.lastMessageAt {
                             AgoText(iso: iso).equatable()
                         }
@@ -1324,14 +1334,41 @@ private struct WorkingCard: View, Equatable {
     }
 }
 
-/// Relative age ("4 min. ago") that advances every minute on its own without redrawing its parent card.
+/// Elapsed run time on a Working card; pauses its 1 Hz `TimelineView` while a pushed thread covers `ThreadsView`.
+private struct WorkingElapsedText: View, Equatable {
+    let since: Date
+    @Environment(\.threadsListActive) private var active
+    static func == (a: Self, b: Self) -> Bool { a.since == b.since }
+    var body: some View {
+        Group {
+            if active {
+                ElapsedText(since: since).equatable()
+            } else {
+                Text(Elapsed.words(Date().timeIntervalSince(since)))
+            }
+        }
+        .font(.sotto(.caption, .semibold).monospacedDigit())
+        .foregroundStyle(Palette.muted)
+    }
+}
+
+/// Relative age ("4 min. ago") that advances every minute while `ThreadsView` is visible without redrawing its parent card.
 private struct AgoText: View, Equatable {
     let iso: String
+    @Environment(\.threadsListActive) private var active
+    static func == (a: Self, b: Self) -> Bool { a.iso == b.iso }
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 60)) { _ in
-            if let ago = Words.ago(iso) {
-                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
+        if active {
+            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 60)) { _ in
+                label
             }
+        } else {
+            label
+        }
+    }
+    @ViewBuilder private var label: some View {
+        if let ago = Words.ago(iso) {
+            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1)
         }
     }
 }
@@ -1498,14 +1535,39 @@ private struct ThreadRow: View, Equatable {
     }
 }
 
-/// Short relative age ("2m", "3h") that advances every minute on its own without redrawing its parent `Equatable` row.
+/// Short relative age ("2m", "3h") that advances every minute while `ThreadsView` is visible without redrawing its parent `Equatable` row.
 private struct ShortAgoText: View, Equatable {
     let iso: String
+    @Environment(\.threadsListActive) private var active
+    static func == (a: Self, b: Self) -> Bool { a.iso == b.iso }
     var body: some View {
-        TimelineView(.periodic(from: Date(), by: 60)) { _ in
-            if let ago = Words.agoShort(iso) {
-                Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+        if active {
+            TimelineView(.periodic(from: ThreadsClockAnchor.minute, by: 60)) { _ in
+                label
             }
+        } else {
+            label
         }
+    }
+    @ViewBuilder private var label: some View {
+        if let ago = Words.agoShort(iso) {
+            Text(ago).font(.sotto(.caption)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
+        }
+    }
+}
+
+private enum ThreadsClockAnchor {
+    /// Shared minute boundary established at process launch so every row's periodic `TimelineView` aligns cleanly.
+    static let minute = Date(timeIntervalSinceReferenceDate: floor(Date().timeIntervalSinceReferenceDate / 60) * 60)
+}
+
+private struct ThreadsListActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+private extension EnvironmentValues {
+    var threadsListActive: Bool {
+        get { self[ThreadsListActiveKey.self] }
+        set { self[ThreadsListActiveKey.self] = newValue }
     }
 }

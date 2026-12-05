@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 import SafariServices
@@ -3517,8 +3518,8 @@ private struct UnconfirmedRow: View {
 /// A reply the computer refused, with a way to put it back in the reply box.
 private struct FailedReplyCard: View {
     @EnvironmentObject var model: AppModel
-    /// Watched so Put it back follows what the reply box holds (including whitespace); only mounted when a reply failed.
-    @EnvironmentObject var draftStore: DraftStore
+    /// Watched for raw empty/non-empty transitions (including whitespace) so Put it back follows the box without redrawing on intermediate keystrokes.
+    @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let ref: ThreadRef
     let text: String
     var body: some View {
@@ -3533,7 +3534,7 @@ private struct FailedReplyCard: View {
             }
             Button("Put it back in the reply box") { model.restoreReply(ref) }
                 .buttonStyle(PillButtonStyle(kind: .soft, compact: true))
-                .disabled(!(model.drafts[ref.id] ?? "").isEmpty || !model.photos(ref).isEmpty || !model.files(ref).isEmpty)
+                .disabled(!draftPresenceStore.isRawEmpty(forKey: ref.id) || !model.photos(ref).isEmpty || !model.files(ref).isEmpty)
         }
         .card()
     }
@@ -3551,8 +3552,9 @@ private struct FailedReplyCard: View {
 // MARK: - Reply box
 
 /// The reply box floating over the bottom of the page, with what the computer or the thread needs said above it.
-/// While a request waits, the box offers it instead of the field. Draft text is watched only by `ReplyTextField` and
-/// empty/non-empty presence by `DraftPresenceStore`, so typing never redraws the dock, card or attachment controls.
+/// While a request waits, the box offers it instead of the field. Active typing stays inside `ReplyTextField`'s local
+/// `@State` and only empty/non-empty transitions publish on `DraftPresenceStore`, so typing never redraws the dock,
+/// card, paste marker or attachment controls.
 private struct ReplyDock: View, Equatable {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var draftPresenceStore: DraftPresenceStore
@@ -3563,7 +3565,9 @@ private struct ReplyDock: View, Equatable {
     /// Drawn again for what it watches itself, not for each new revision of the conversation above it; a request it
     /// offers opens the same way every time.
     static func == (a: Self, b: Self) -> Bool { a.ref == b.ref && a.goesSmall == b.goesSmall }
-    @FocusState private var focused: Bool
+    @State private var focused = false
+    @State private var focusPending = false
+    @State private var focusRequests = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var sent = 0
@@ -3641,10 +3645,11 @@ private struct ReplyDock: View, Equatable {
         let placeholder = model.thread(ref)?.status == "running" ? String(localized: "Reply while it works") : String(localized: "Reply to this thread")
         let settings = model.threadSettings(ref)
         let listening = dictation.key == ref.id
+        let preparing = model.preparingSends.contains(ref.id)
         // Small unless the user is writing here, or the settings have something to say over the box. The accessibility
         // text sizes stay full: one row can't hold the prompt at those sizes.
         let small = goesSmall && !DebugFlags.replyBoxStaysFull && !typeSize.isAccessibilitySize && !focused && !written && !listening
-            && !model.preparingSends.contains(ref.id) && settings?.caption == nil && settings?.notices.isEmpty != false
+            && !preparing && settings?.caption == nil && settings?.notices.isEmpty != false
         // As in Claude's iPhone app (Zach's pick A, November 1, 2026): photos and files wait inside the card above the
         // words, and the row under them holds the +, the thread's settings as one pill (ADR-0166), the mic and Send.
         // What the settings still wait on sits above the card.
@@ -3652,10 +3657,15 @@ private struct ReplyDock: View, Equatable {
             if let settings { ThreadSettingsLines(ref: ref, panel: settings) }
             // The trace round the card at the top level of the thread's model, and at Max on Claude under Ultracode
             // (ADR-0019).
-            ComposerCard(small: small, lit: settings?.atTopEffort == true, focus: { focused = true }) {
+            ComposerCard(small: small, lit: settings?.atTopEffort == true, focus: { requestFocus() }) {
                 DraftAttachments(box: .thread(ref))
             } words: {
-                ReplyTextField(ref: ref, placeholder: placeholder, small: small, listening: listening, focused: $focused)
+                ReplyTextField(draftKey: ref.id, placeholder: placeholder, small: small,
+                               disabled: preparing || listening,
+                               initialText: model.draftStore.value(forKey: ref.id),
+                               externalChanges: model.draftStore.externalChanges,
+                               isFocused: $focused, focusPending: $focusPending, focusRequests: focusRequests)
+                    .pasteAttaches(to: .thread(ref))
             } plus: {
                 if listening { ListeningLine() } else { AttachPhotosButton(box: .thread(ref), small: small) }
             } pill: {
@@ -3664,9 +3674,21 @@ private struct ReplyDock: View, Equatable {
                 trailingButtons()
             }
         }
+        // Words added from a reply put the caret after them, here (ADR-0129).
+        .onReceive(model.draftStore.focusRequests) { key in
+            if key == ref.id { requestFocus() }
+        }
+        .onChange(of: model.focusRequest, initial: true) {
+            if model.focusRequest == ref.id { model.focusRequest = nil; requestFocus() }
+        }
         .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: model.canInterrupt(ref))
         .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85), value: written)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: listening)
+    }
+
+    private func requestFocus() {
+        focusPending = true
+        focusRequests &+= 1
     }
 
     /// Whether the box holds something to send: words, photos or files.
@@ -3680,7 +3702,7 @@ private struct ReplyDock: View, Equatable {
         let interrupts = model.canInterrupt(ref)
         let preparing = model.preparingSends.contains(ref.id)
         let ready = written || preparing
-        let words = Binding<String>(get: { model.drafts[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+        let words = Binding<String>(get: { model.draftStore.value(forKey: ref.id) }, set: { model.drafts[ref.id] = $0 })
         HStack(spacing: ComposerMetrics.gap) {
             DictateButton(key: ref.id, words: words).disabled(preparing)
             if interrupts { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
@@ -3724,32 +3746,70 @@ private struct ReplyDock: View, Equatable {
     }
 }
 
-/// Only the reply box's `TextField` subscribes to `DraftStore`, so each keystroke redraws the field alone.
+/// Isolated reply field owning local `@State` text and `@FocusState`, with zero `AppModel` or per-keystroke
+/// `DraftStore` subscriptions so typing never triggers cross-view `ObservableObject` invalidation or `FocusState` binding churn.
 private struct ReplyTextField: View {
-    @EnvironmentObject var model: AppModel
-    @EnvironmentObject var draftStore: DraftStore
-    let ref: ThreadRef
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    let draftKey: String
     let placeholder: String
     let small: Bool
-    let listening: Bool
-    var focused: FocusState<Bool>.Binding
-    private var draft: Binding<String> {
-        Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+    let disabled: Bool
+    let externalChanges: PassthroughSubject<String?, Never>
+    @Binding var isFocused: Bool
+    @Binding var focusPending: Bool
+    let focusRequests: Int
+    @State private var text: String
+    @FocusState private var fieldFocused: Bool
+
+    init(draftKey: String, placeholder: String, small: Bool, disabled: Bool, initialText: String,
+         externalChanges: PassthroughSubject<String?, Never>,
+         isFocused: Binding<Bool>, focusPending: Binding<Bool>, focusRequests: Int) {
+        self.draftKey = draftKey
+        self.placeholder = placeholder
+        self.small = small
+        self.disabled = disabled
+        self.externalChanges = externalChanges
+        self._isFocused = isFocused
+        self._focusPending = focusPending
+        self.focusRequests = focusRequests
+        self._text = State(initialValue: initialText)
     }
+
     var body: some View {
-        TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
+        TextField("Reply", text: $text, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
             .font(.sotto(.body))
             .foregroundStyle(Palette.ink)
             .lineLimit(small ? 1...1 : 1...6)
-            .focused(focused)
-            // Words added from a reply put the caret after them, here (ADR-0129).
-            .onChange(of: draftStore.focus) { _, focus in if focus?.key == ref.id { focused.wrappedValue = true } }
+            .focused($fieldFocused)
             .accessibilityLabel("Reply to this thread")
             .accessibilityIdentifier("thread-reply")
-            .pasteAttaches(to: .thread(ref))
-            .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == ref.id { model.focusRequest = nil; focused.wrappedValue = true } }
             // Locked while the reply's photos are staged, so nothing typed now joins it, and while the mic writes in it.
-            .disabled(model.preparingSends.contains(ref.id) || listening)
+            .disabled(disabled)
+            .onAppear {
+                syncFromStore()
+                if focusPending { focusPending = false; fieldFocused = true }
+            }
+            .onChange(of: draftKey) { _, _ in syncFromStore() }
+            .onChange(of: text) { _, newValue in
+                unwatchedModel?.setTypedDraft(newValue, forKey: draftKey)
+            }
+            .onChange(of: fieldFocused) { _, nowFocused in
+                if isFocused != nowFocused { isFocused = nowFocused }
+            }
+            .onChange(of: isFocused) { _, nowFocused in
+                if fieldFocused != nowFocused { fieldFocused = nowFocused }
+            }
+            .onChange(of: focusRequests) { _, _ in
+                if focusPending { focusPending = false; fieldFocused = true }
+            }
+            .onReceive(externalChanges) { changedKey in
+                if changedKey == nil || changedKey == draftKey { syncFromStore() }
+            }
+    }
+
+    private func syncFromStore() {
+        guard let latest = unwatchedModel?.draftStore.value(forKey: draftKey), latest != text else { return }
+        text = latest
     }
 }
 

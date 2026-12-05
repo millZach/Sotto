@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import CoreGraphics
 import SwiftUI
@@ -489,7 +490,7 @@ extension AppModel {
     /// with photos is on its way, whose words and photos come back to the box together if it doesn't go.
     func canRestoreWatcherWords(on hostID: String) -> Bool {
         let box = PhotoBox.watcher(hostID: hostID)
-        return (drafts[box.id] ?? "").isEmpty && !preparingSends.contains(box.id)
+        return draftPresenceStore.isRawEmpty(forKey: box.id) && !preparingSends.contains(box.id)
     }
     /// Puts words kept under the conversation back in Watcher's box, once it is empty.
     func restoreWatcherWords(_ words: WatcherSetAside, on hostID: String) {
@@ -1464,44 +1465,130 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     func post(_ alert: ThreadAlert, sound: Bool)
 }
 
-/// The reply boxes' words, by `ThreadRef.id`. A store of its own so that typing publishes here and not on `AppModel`,
-/// which nearly every view watches: with the words on the model, each keystroke made the thread page, its conversation
-/// and the Threads list underneath it evaluate their bodies again.
+/// The reply boxes' words, by `ThreadRef.id`. A store of its own so that typing never publishes on `AppModel`,
+/// which nearly every view watches. Active keyboard input writes in place through `writeTyped(_:forKey:)` without
+/// firing `objectWillChange`; external mutations (send clearing the box, quoting a reply, dictation, restore, share)
+/// publish `externalChanges` so mounted text fields mirror them immediately.
 @MainActor final class DraftStore: ObservableObject {
-    @Published var text: [String: String] = [:]
+    private var _text: [String: String] = [:]
+    /// Emits the affected draft key (or `nil` on bulk replacement) whenever code outside active keyboard typing
+    /// modifies a draft, so `ReplyTextField` and `WatcherTextField` stay synced without observing every keystroke.
+    let externalChanges = PassthroughSubject<String?, Never>()
+
+    var text: [String: String] {
+        get { _text }
+        set {
+            guard newValue != _text else { return }
+            let changedKey = Self.singleChangedKey(from: _text, to: newValue)
+            objectWillChange.send()
+            _text = newValue
+            externalChanges.send(changedKey)
+        }
+    }
+
+    func value(forKey key: String) -> String { _text[key] ?? "" }
+
+    /// Writes active keyboard input in place in O(1) without copying the dictionary or firing `objectWillChange`.
+    /// Returns `true` when the stored value changed.
+    @discardableResult func writeTyped(_ value: String, forKey key: String) -> Bool {
+        if (_text[key] ?? "") == value { return false }
+        _text[key] = value
+        return true
+    }
+
+    /// Emits the draft key whenever code requests focus on a reply box (such as quoting a reply), without replaying
+    /// stale focus requests on later view appearances.
+    let focusRequests = PassthroughSubject<String, Never>()
     /// The reply box that should take focus, by its draft key: asked for each time words from a reply are added to it.
-    @Published var focus: Focus?
+    @Published var focus: Focus? {
+        didSet { if let key = focus?.key { focusRequests.send(key) } }
+    }
     struct Focus: Equatable {
         let key: String
         let id = UUID()
     }
+
+    private static func singleChangedKey(from old: [String: String], to new: [String: String]) -> String? {
+        var found: String?
+        for (key, value) in new where old[key] != value {
+            if let existing = found, existing != key { return nil }
+            found = key
+        }
+        for key in old.keys where new[key] == nil {
+            if let existing = found, existing != key { return nil }
+            found = key
+        }
+        return found
+    }
 }
 
-/// Empty vs non-empty (and Watcher's 20,000 UTF-16 limit) per reply box, by key. Publishes only when a box transitions
-/// between those states, so send buttons, docks and failed-reply cards never redraw on every keystroke.
+/// Empty vs non-empty (both raw and trimmed) and Watcher's 20,000 UTF-16 limit per reply box, by key. Publishes once
+/// only when a box transitions between those states, so send buttons, docks and failed-reply cards never redraw on
+/// intermediate keystrokes.
 @MainActor final class DraftPresenceStore: ObservableObject {
     struct State: Equatable {
         let hasText: Bool
         let withinWatcherLimit: Bool
     }
-    @Published private(set) var states: [String: State] = [:]
+    private(set) var states: [String: State] = [:]
+    /// Keys whose raw draft string is non-empty (including whitespace-only drafts), so `FailedReplyCard` and
+    /// `SetAsideCard` disable "Put it back" on the first character without watching `DraftStore`.
+    private(set) var nonEmptyKeys: Set<String> = []
+
     func hasText(forKey key: String) -> Bool { states[key]?.hasText == true }
     func isEmpty(forKey key: String) -> Bool { !hasText(forKey: key) }
+    func isRawEmpty(forKey key: String) -> Bool { !nonEmptyKeys.contains(key) }
     func withinWatcherLimit(forKey key: String) -> Bool { states[key]?.withinWatcherLimit ?? true }
 
+    /// Updates presence for one draft key in O(1) without allocating a replacement dictionary or scanning other drafts.
+    /// Returns `true` only when `states` changed (which affects `AppModel.holdingThreads`).
+    @discardableResult func sync(key: String, value: String) -> Bool {
+        let rawNonEmpty = !value.isEmpty
+        let nextState: State?
+        if value.isEmpty {
+            nextState = nil
+        } else {
+            let hasNonWhitespace = value.contains { !$0.isWhitespace && !$0.isNewline }
+            // For every UTF-8 string, `utf16.count <= utf8.count`, so strings up to 20,000 UTF-8 bytes are guaranteed
+            // within Watcher's 20,000 UTF-16 limit in O(1) without scanning non-ASCII characters (smart punctuation, emoji).
+            let withinLimit = value.utf8.count <= 20_000 || value.utf16.count <= 20_000
+            nextState = (hasNonWhitespace || !withinLimit)
+                ? State(hasText: hasNonWhitespace, withinWatcherLimit: withinLimit)
+                : nil
+        }
+        let stateChanged = states[key] != nextState
+        let rawChanged = nonEmptyKeys.contains(key) != rawNonEmpty
+        guard stateChanged || rawChanged else { return false }
+        objectWillChange.send()
+        if stateChanged {
+            if let nextState { states[key] = nextState } else { states.removeValue(forKey: key) }
+        }
+        if rawChanged {
+            if rawNonEmpty { nonEmptyKeys.insert(key) } else { nonEmptyKeys.remove(key) }
+        }
+        return stateChanged
+    }
+
     @discardableResult func sync(_ text: [String: String]) -> Bool {
-        var next: [String: State] = [:]
-        next.reserveCapacity(text.count)
+        var nextStates: [String: State] = [:]
+        var nextNonEmpty: Set<String> = []
+        nextStates.reserveCapacity(text.count)
+        nextNonEmpty.reserveCapacity(text.count)
         for (key, value) in text where !value.isEmpty {
-            let trimmedEmpty = value.allSatisfy { $0.isWhitespace || $0.isNewline }
-            let withinLimit = value.utf16.count <= 20_000
-            if !trimmedEmpty || !withinLimit {
-                next[key] = State(hasText: !trimmedEmpty, withinWatcherLimit: withinLimit)
+            nextNonEmpty.insert(key)
+            let hasNonWhitespace = value.contains { !$0.isWhitespace && !$0.isNewline }
+            let withinLimit = value.utf8.count <= 20_000 || value.utf16.count <= 20_000
+            if hasNonWhitespace || !withinLimit {
+                nextStates[key] = State(hasText: hasNonWhitespace, withinWatcherLimit: withinLimit)
             }
         }
-        guard next != states else { return false }
-        states = next
-        return true
+        let stateChanged = nextStates != states
+        let rawChanged = nextNonEmpty != nonEmptyKeys
+        guard stateChanged || rawChanged else { return false }
+        objectWillChange.send()
+        if stateChanged { states = nextStates }
+        if rawChanged { nonEmptyKeys = nextNonEmpty }
+        return stateChanged
     }
 }
 
@@ -1893,6 +1980,13 @@ struct RailAsk: Equatable {
             if draftPresenceStore.sync(newValue) { holdingVersion += 1 }
             publishOnModelIfComparing()
         }
+    }
+    /// Updates a reply box's draft from active keyboard typing in O(1) without copying the drafts dictionary or
+    /// publishing `DraftStore.objectWillChange`. `DraftPresenceStore` still publishes on empty/non-empty/limit transitions.
+    func setTypedDraft(_ value: String, forKey key: String) {
+        guard draftStore.writeTyped(value, forKey: key) else { return }
+        if draftPresenceStore.sync(key: key, value: value) { holdingVersion += 1 }
+        publishOnModelIfComparing()
     }
     /// Words selected in a reply, added to the end of the draft under `key` as a reply quote, the box then focused
     /// (ADR-0129). False when the words are only white space, which adds nothing.

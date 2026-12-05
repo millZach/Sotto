@@ -31,6 +31,9 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The words' own height, which sets how far the top edge and the words travel.
     @State private var wordsHeight: CGFloat = 22
+    /// Latest measured height of `words`, kept outside `@State` so multi-line typing never redraws `ComposerCard`
+    /// while the box is expanded (`!shaped`), and applied to `wordsHeight` when the box collapses to small.
+    @State private var measuredWordsHeight = WordsHeightBox()
     /// One line of words at any height it takes: a field held to one line lays out a little shorter (19.3 points to 20),
     /// which would move the dock, and the conversation over it, every time the box changes shape.
     @ScaledMetric(relativeTo: .body) private var oneLine: CGFloat = 20
@@ -61,7 +64,12 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
             attachments
             words
                 .frame(minHeight: oneLine, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { wordsHeight = $0 }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    measuredWordsHeight.value = height
+                    if (small || shownSmall == true), abs(wordsHeight - height) > 0.5 {
+                        wordsHeight = height
+                    }
+                }
                 .padding(.leading, ComposerMetrics.wordsInset)
                 .padding(.trailing, shaped ? ComposerMetrics.smallWordsTrailing + slide : ComposerMetrics.wordsInset)
                 .padding(.top, ComposerMetrics.wordsTop)
@@ -108,10 +116,17 @@ struct ComposerCard<Attachments: View, Words: View, Plus: View, Pill: View, Trai
         .composerSurface(in: ComposerShape(top: shaped ? lowered : 0))
         .effortTrace(lit, radius: ComposerMetrics.radius, top: shaped ? lowered : 0)
         .onChange(of: small) { _, nowSmall in
+            if nowSmall, abs(wordsHeight - measuredWordsHeight.value) > 0.5 {
+                wordsHeight = measuredWordsHeight.value
+            }
             // Going small, the words set off once the pill has mostly gone, so they never cross it.
             let move = Animation.easeInOut(duration: ComposerMetrics.smallMotion)
             withAnimation(reduceMotion ? nil : nowSmall ? move.delay(0.06) : move) { shownSmall = nowSmall }
         }
+    }
+
+    private final class WordsHeightBox {
+        var value: CGFloat = 22
     }
 
     /// The pill keeps its place in the row, so its sheet stays up and nothing beside it moves. It leaves before the words
