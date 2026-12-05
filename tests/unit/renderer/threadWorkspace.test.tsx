@@ -13,7 +13,7 @@ import { sendThreadRevision } from '../../../src/renderer/src/agents/threadSubmi
 import { ThreadDraftStore, submissionStatus } from '../../../src/renderer/src/agents/threadDraftStore'
 import { ThreadsView } from '../../../src/renderer/src/agents/ThreadsView'
 import { MessageRows } from '../../../src/renderer/src/agents/readingPlace'
-import { WatcherConversationContext, type WatcherConversation } from '../../../src/renderer/src/watcher/WatcherReceipts'
+import { WatcherConversationContext, WatcherKeptRepliesContext, type WatcherConversation } from '../../../src/renderer/src/watcher/WatcherReceipts'
 import { describeThreads, organizeWorkspace } from '../../../src/renderer/src/agents/threadFacts'
 import { liveAgentState, threadsStateFixture } from '../../fixtures/renderer/liveAgentState'
 import { openPaneMenu, paneMenuItem } from '../../fixtures/renderer/paneMenu'
@@ -798,7 +798,11 @@ describe('Thread transcript scrolling', () => {
       const live = liveAgentState(state)
       vi.mocked(useAgents).mockImplementation(() => ({ ...live.useLive(), responseStreaming }))
       const conversation = { receipts: new Map(keptInView.map(id => [id, []])), takeovers: new Map() } as unknown as WatcherConversation
-      const page = keptInView.length ? <WatcherConversationContext.Provider value={conversation}><ThreadsView now={NOW} /></WatcherConversationContext.Provider> : <ThreadsView now={NOW} />
+      // As Watcher's own pane provides them: the conversation, and the replies its transcript keeps in view.
+      const kept = new Set(keptInView)
+      const page = keptInView.length
+        ? <WatcherConversationContext.Provider value={conversation}><WatcherKeptRepliesContext.Provider value={kept}><ThreadsView now={NOW} /></WatcherKeptRepliesContext.Provider></WatcherConversationContext.Provider>
+        : <ThreadsView now={NOW} />
       render(<ResponseStreamingProvider value={responseStreaming}>{page}</ResponseStreamingProvider>)
       const transcript = screen.getByRole('log', { name: 'Thread transcript' })
       const update = (change: (thread: Thread) => Partial<Thread>): void => act(() => {

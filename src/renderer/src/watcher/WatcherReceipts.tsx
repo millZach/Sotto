@@ -1,6 +1,6 @@
 import type { TeammateMessage } from '../../../shared/teams'
 import { TeammateMessages } from './TeammateMessages'
-import React, { createContext, useContext, useId, useMemo, type ReactNode } from 'react'
+import React, { createContext, useContext, useId, type ReactNode } from 'react'
 import { CheckCheck, Laptop, Play, Send, Server, Square, type LucideIcon } from 'lucide-react'
 import { i18n, type MessageDescriptor } from '@lingui/core'
 import { msg } from '@lingui/core/macro'
@@ -72,14 +72,18 @@ export interface WatcherConversation {
 export const WatcherConversationContext = createContext<WatcherConversation | null>(null)
 
 /**
- * The replies that carry receipt cards, which the transcript keeps in view rather than fold with the turn's work. Null
- * outside Watcher's own pane.
+ * The replies that carry receipt cards, Watcher's own questions or a waiting request's card, which the transcript keeps in
+ * view rather than fold with the turn's work: a look-up rather than a set of every reply, as a conversation shown far
+ * back holds the read back's cards too (#1759). A context of its own, apart from `WatcherConversationContext`, because
+ * every turn of the transcript reads it: the conversation is made anew with each update of the agents' state, a streamed
+ * chunk included, and each turn read it, so every turn drawn ran again for each chunk of Watcher's reply. This changes
+ * only when the cards it looks up do.
  */
+export const WatcherKeptRepliesContext = createContext<Pick<ReadonlySet<string>, 'has'> | null>(null)
+
+/** The replies the transcript keeps in view in Watcher's own pane (`WatcherKeptRepliesContext`). Null outside it. */
 export function useRepliesKeptInView(): Pick<ReadonlySet<string>, 'has'> | null {
-  const conversation = useContext(WatcherConversationContext)
-  const receipts = conversation?.receipts, asks = conversation?.asks, questions = conversation?.questions
-  // A look-up rather than a set of every reply: a conversation shown far back holds the read back's cards too (#1759).
-  return useMemo(() => receipts === undefined ? null : { has: (id: string) => receipts.has(id) || asks?.has(id) === true || questions?.has(id) === true }, [receipts, asks, questions])
+  return useContext(WatcherKeptRepliesContext)
 }
 
 // Each lead comes before the thread's name on a receipt card, in its own place: "Sent to", then the name.

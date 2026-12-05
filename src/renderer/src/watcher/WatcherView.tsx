@@ -49,7 +49,7 @@ import { watcherTakeovers, type WatcherRoomState } from '../../../shared/watcher
 import { joinedPlacements, joinedReceipts, joinedTakeovers, liveReceipts, placeAfterTurns, placeTakeovers, recalledConversation, recalledTakeovers } from './watcherConversationWork'
 import { rowStatus } from '../agents/threadFacts'
 import { threadAddressIndex, threadForTarget, useWatcherRoom, watchedRows, type WatcherRoom } from './watcherRoom'
-import { WatcherConversationContext, type ConversationThread, type WatcherConversation } from './WatcherReceipts'
+import { WatcherConversationContext, WatcherKeptRepliesContext, type ConversationThread, type WatcherConversation } from './WatcherReceipts'
 import { WatcherStopAll } from './WatcherStopAll'
 import { WatcherHoldBand } from './WatcherHoldBand'
 import { TurnFailureWordsContext } from '../agents/OwnServerTurn'
@@ -431,7 +431,10 @@ function WatcherPane({ state, row, header, error, focused, now, describe, press,
   const overridesById = useMemo(() => receiptOverrides?.length ? new Map(receiptOverrides.map(({ operationId, ...override }) => [operationId, override] as const)) : undefined, [receiptOverrides])
   // Watcher's own questions (#2228), where Watcher asked: the room hands the same list until one changes.
   const ownQuestions = room?.state?.questions
-  const questionsPlaced = useMemo(() => ownQuestions?.length ? placeQuestions(messages, ownQuestions) : undefined, [messages, ownQuestions])
+  // Placed again with each change of the messages, a streamed chunk included, and shared so the same places keep one map.
+  const questionsPlaced = useShared(useMemo(() => ownQuestions?.length ? placeQuestions(messages, ownQuestions) : undefined, [messages, ownQuestions]))
+  // What every turn of the transcript reads, apart from the conversation, which changes with every update.
+  const keptReplies = useMemo(() => ({ has: (id: string) => byMessage.has(id) || asks.has(id) || questionsPlaced?.has(id) === true }), [byMessage, asks, questionsPlaced])
   const conversation = useMemo<WatcherConversation>(() => ({ receipts: byMessage, takeovers: lines, describe, press, asks, placements: placementsById, overrides: overridesById, moves: movesPlaced, proposals: proposalsPlaced, teammates, questions: questionsPlaced }),
     [byMessage, lines, describe, press, asks, placementsById, overridesById, movesPlaced, proposalsPlaced, teammates, questionsPlaced])
   // A turn of Watcher's that fails posts no reply while Restart stopped threads is on: the room's band is the one notice,
@@ -440,11 +443,11 @@ function WatcherPane({ state, row, header, error, focused, now, describe, press,
   // Watcher is not on the Threads page, so a page in its own browser could never be seen: its links open in the
   // system browser.
   return <TurnFailureWordsContext.Provider value={failureWords}><BrowserPageRouteContext.Provider value={null}><WatcherOwnChangesContext.Provider value={changes}><WatcherSendGateContext.Provider value={gate}>
-    <WatcherConversationContext.Provider value={conversation}><WatcherAskAnsweringContext.Provider value={answering}>
+    <WatcherConversationContext.Provider value={conversation}><WatcherKeptRepliesContext.Provider value={keptReplies}><WatcherAskAnsweringContext.Provider value={answering}>
       <ThreadPane row={row} state={state} command={agents.command} store={agents.threadDrafts} focused={focused} promptId={WATCHER_PROMPT_ID}
         error={error} now={now} watcherHeader={header} watcherEmpty={empty}
         notice={offered && room !== null && offer !== null ? <WatcherHandoverOffer key={offer.source.threadId} room={room} offer={offer} composerId={WATCHER_PROMPT_ID} /> : undefined} />
-    </WatcherAskAnsweringContext.Provider></WatcherConversationContext.Provider>
+    </WatcherAskAnsweringContext.Provider></WatcherKeptRepliesContext.Provider></WatcherConversationContext.Provider>
   </WatcherSendGateContext.Provider></WatcherOwnChangesContext.Provider></BrowserPageRouteContext.Provider></TurnFailureWordsContext.Provider>
 }
 
