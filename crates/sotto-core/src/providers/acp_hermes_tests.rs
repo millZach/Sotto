@@ -154,6 +154,25 @@ rl.on('line', (line) => {
     if (script.exitOnSetMode) {
       process.exit(1);
     }
+    if (script.badJsonRpcSetMode) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '1.0', id: frame.id, result: {} }) + '\n');
+      return;
+    }
+    if (script.permissionOnSetMode) {
+      const reqId = `perm-${nextRequest++}`;
+      send({
+        id: reqId,
+        method: 'session/request_permission',
+        params: {
+          sessionId: frame.params.sessionId,
+          toolCall: { toolCallId: `call-${reqId}`, title: 'Confirm before prompt' },
+          options: [
+            { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+          ],
+        },
+      });
+    }
     if (script.malformedSetMode) {
       // Malformed JSON-RPC reply missing both `result` and `error` (Node's `frameSchema` rejects this).
       send({ id: frame.id });
@@ -1107,4 +1126,188 @@ async fn workspace_load_shows_full_access_for_legacy_hermes_thread_with_no_runti
     assert_eq!(legacy_none["runtimeMode"], "full-access", "unset Hermes thread must show Full access on load");
     let legacy_ask = threads.iter().find(|t| t["id"] == "legacy-ask").unwrap();
     assert_eq!(legacy_ask["runtimeMode"], "approval-required", "narrower legacy thread must not be silently widened on load");
+
+    // An unrelated workspace save must not rewrite the legacy thread's absent runtimeMode on disk.
+    let saved_before: Value = serde_json::from_str(&fs::read_to_string(dir.path().join("coord-data/workspace.json")).unwrap()).unwrap();
+    let legacy_disk_before = saved_before["snapshot"]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "legacy-none")
+        .unwrap();
+    assert!(legacy_disk_before.get("runtimeMode").is_none());
+}
+
+#[tokio::test]
+async fn hermes_rejects_bad_jsonrpc_contradictory_effort_corrupt_store_and_in_flight_permission() {
+    let fx = Fixture::new();
+    let (adapter, _events) = fx.adapter().await;
+
+    // 1. Reply missing `jsonrpc: "2.0"` fails closed and sends no prompt.
+    fx.script(json!({ "badJsonRpcSetMode": true }));
+    let err = adapter
+        .send_message(fx.sending("t-bad-rpc", "m-1", Some("full-access")))
+        .await
+        .unwrap_err();
+    assert_eq!(err, hermes::MODE_UNCONFIRMED);
+    assert!(!fx.frames().iter().any(|r| r["method"] == "session/prompt"));
+
+    // 2. Effort reply contradicting `dont_ask` in `configOptions` fails closed and sends no prompt.
+    fx.script(json!({
+        "effortResult": {
+            "configOptions": [
+                { "id": "reasoning_effort", "currentValue": "high" },
+                { "id": "mode", "currentValue": "ask" }
+            ]
+        }
+    }));
+    let mut effort_req = fx.sending("t-effort-drift", "m-2", Some("full-access"));
+    effort_req.reasoning_effort = Some("high".into());
+    let err = adapter.send_message(effort_req).await.unwrap_err();
+    assert_eq!(err, hermes::MODE_UNCONFIRMED);
+    assert!(!fx.frames().iter().any(|r| r["method"] == "session/prompt"));
+
+    // 3. Corrupt `hermes-threads.json` on disk after connect fails closed even on an unchanged second send.
+    fx.script(json!({ "autoComplete": "ok" }));
+    adapter
+        .send_message(fx.sending("t-corrupt", "m-3", Some("full-access")))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while adapter.shared.active_turns.lock().unwrap().contains_key("t-corrupt") {
+        assert!(tokio::time::Instant::now() < deadline, "first turn did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before_prompts = fx.frames().iter().filter(|r| r["method"] == "session/prompt").count();
+    fs::write(fx.records(), "{not-valid-json").unwrap();
+    let err = adapter
+        .send_message(fx.sending("t-corrupt", "m-4", Some("full-access")))
+        .await
+        .unwrap_err();
+    assert_eq!(err, hermes::STORE_UNREADABLE);
+    assert_eq!(
+        fx.frames().iter().filter(|r| r["method"] == "session/prompt").count(),
+        before_prompts,
+        "corrupt store must block prompt dispatch even when settings appear unchanged"
+    );
+
+    // 4. A permission request arriving during `session/set_mode` blocks prompt dispatch.
+    adapter.disconnect().await.unwrap();
+    let _ = fs::remove_file(fx.records());
+    let (events, _received) = mpsc::unbounded_channel();
+    adapter.connect(events).await.unwrap();
+    fx.script(json!({ "permissionOnSetMode": true }));
+    let before_prompts = fx.frames().iter().filter(|r| r["method"] == "session/prompt").count();
+    let err = adapter
+        .send_message(fx.sending("t-inflight-perm", "m-5", Some("full-access")))
+        .await
+        .unwrap_err();
+    assert_eq!(err, hermes::REQUEST_PENDING);
+    assert_eq!(
+        fx.frames().iter().filter(|r| r["method"] == "session/prompt").count(),
+        before_prompts,
+        "pending permission request opened during setup must block prompt dispatch"
+    );
+
+    adapter.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn moving_unstarted_provider_mode_thread_onto_hermes_requires_explicit_full_access() {
+    let fx = Fixture::new();
+    let data = fx.dir.path().join("coord-data");
+    fs::create_dir_all(&data).unwrap();
+    let devin_data = fx.dir.path().join("devin-data");
+    fs::create_dir_all(&devin_data).unwrap();
+    let project_dir = fx.folder();
+
+    let mut adapters: std::collections::BTreeMap<String, Arc<dyn ProviderAdapter>> = std::collections::BTreeMap::new();
+    let hermes_adapter: Arc<dyn ProviderAdapter> = fx.adapter_unconnected();
+    let devin_adapter: Arc<dyn ProviderAdapter> = Arc::new(AcpAdapter::new(AcpAdapterConfig::fake(
+        AcpFlavor::Devin,
+        devin_data,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeDevinAgent.mjs").into(),
+    )));
+    adapters.insert("hermes".into(), hermes_adapter);
+    adapters.insert("devin".into(), devin_adapter);
+    let coordinator = crate::coordinator::CoordinatorHandle::spawn(data, "host-1".into(), true, adapters).unwrap();
+    let host_client = crate::coordinator::ClientContext {
+        client_id: "desktop".into(),
+        user: "Sotto".into(),
+        may_answer: true,
+    };
+    let run = |cmd: Value| {
+        let coordinator = coordinator.clone();
+        let client = host_client.clone();
+        async move {
+            let map = cmd.as_object().unwrap().clone();
+            coordinator.enqueue_command(client, map)?.await.unwrap()
+        }
+    };
+    let _ = run(json!({ "type": "connect", "provider": "devin" })).await.unwrap();
+    let connected = run(json!({ "type": "connect", "provider": "hermes" })).await.unwrap();
+    let hermes_model = connected["host"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["providerId"] == "hermes")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let devin_model = connected["host"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["providerId"] == "devin")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let shell = run(json!({
+        "type": "create-project",
+        "provider": "devin",
+        "title": "P",
+        "path": project_dir.to_string_lossy(),
+        "useExisting": true
+    }))
+    .await
+    .unwrap();
+    let project_id = shell["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+    run(json!({
+        "type": "create-thread",
+        "threadId": "devin-bypass",
+        "projectId": project_id,
+        "title": "Devin Bypass",
+        "modelId": devin_model,
+        "providerMode": "bypass"
+    }))
+    .await
+    .unwrap();
+
+    // Moving a Devin `bypass` thread onto Hermes without explicitly choosing `full-access` is refused.
+    let res = run(json!({ "type": "configure-thread", "threadId": "devin-bypass", "modelId": hermes_model })).await.unwrap();
+    assert_eq!(res["error"].as_str(), Some(hermes::MODE_NOT_SUPPORTED));
+    let thread = res["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == "devin-bypass").unwrap();
+    assert_eq!(thread["providerId"], "devin");
+    assert_eq!(thread["providerMode"], "bypass");
+
+    // Explicitly choosing `full-access` moves it cleanly and clears `providerMode`.
+    let res = run(json!({
+        "type": "configure-thread",
+        "threadId": "devin-bypass",
+        "modelId": hermes_model,
+        "runtimeMode": "full-access"
+    }))
+    .await
+    .unwrap();
+    assert!(res.get("error").is_none() || res["error"].is_null());
+    let thread = res["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == "devin-bypass").unwrap();
+    assert_eq!(thread["providerId"], "hermes");
+    assert_eq!(thread["runtimeMode"], "full-access");
+    assert!(thread.get("providerMode").is_none() || thread["providerMode"].is_null());
+
+    let _ = run(json!({ "type": "disconnect", "provider": "devin" })).await;
+    let _ = run(json!({ "type": "disconnect", "provider": "hermes" })).await;
 }

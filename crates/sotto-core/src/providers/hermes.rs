@@ -76,8 +76,14 @@ pub(crate) fn confirm_set_mode_result(result: &Value, expected: Mode) -> Result<
                     }
                 }
             }
-            if let Some(options) = map.get("configOptions").and_then(Value::as_array) {
+            if let Some(config_options) = map.get("configOptions") {
+                let Some(options) = config_options.as_array() else {
+                    return Err(MODE_UNCONFIRMED);
+                };
                 for opt in options {
+                    let Some(opt) = opt.as_object() else {
+                        return Err(MODE_UNCONFIRMED);
+                    };
                     if opt.get("id").and_then(Value::as_str) == Some("mode")
                         && opt.get("currentValue").and_then(Value::as_str) != Some(want)
                     {
@@ -211,6 +217,9 @@ mod tests {
             json!({ "currentModeId": "default" }),
             json!({ "modes": { "currentModeId": "ask" } }),
             json!({ "modes": "dont_ask" }),
+            json!({ "configOptions": "dont_ask" }),
+            json!({ "configOptions": null }),
+            json!({ "configOptions": ["mode"] }),
             json!({ "configOptions": [{ "id": "mode", "currentValue": "ask" }] }),
             json!("dont_ask"),
             json!(true),

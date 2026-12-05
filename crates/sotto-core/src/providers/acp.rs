@@ -857,7 +857,13 @@ impl AcpProcess {
                             if let Some(state) = reader_grok.as_deref() {
                                 state.answered(id_num, val.get("result").filter(|_| val.get("error").is_none()));
                             }
-                            let reply = if let Some(err) = val.get("error") {
+                            let reply = if reader_shared.flavor == AcpFlavor::Hermes
+                                && (val.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+                                    || (val.get("error").is_some() && val.get("result").is_some()))
+                            {
+                                // Node's `frameSchema` requires `jsonrpc: "2.0"` and `result` xor `error`.
+                                Err(hermes::UNREADABLE_REPLY.to_string())
+                            } else if let Some(err) = val.get("error") {
                                 // Devin's, Cursor's, Grok's, Antigravity's and Hermes's own error text is never shown (Node's
                                 // `DevinRejected`, `CursorRejected`, `GrokRejected`, `AntigravityRejected` and `HermesRejected`).
                                 let msg = if reader_devin.is_some() {
@@ -2318,19 +2324,21 @@ impl AcpAdapter {
                 if let Some(ref mid) = raw_model {
                     if model_changed {
                         if let Some(wire_model) = hermes::model_value(mid) {
-                            proc.call(
-                                "session/set_model",
-                                json!({
-                                    "sessionId": session_id,
-                                    "modelId": wire_model,
-                                }),
-                                self.config.request_timeout_ms,
-                            )
-                            .await?;
+                            let res = proc
+                                .call(
+                                    "session/set_model",
+                                    json!({
+                                        "sessionId": session_id,
+                                        "modelId": wire_model,
+                                    }),
+                                    self.config.request_timeout_ms,
+                                )
+                                .await?;
+                            hermes::confirm_set_mode_result(&res, hermes::Mode::Full)?;
+                            let mut map = proc.session_state.lock().unwrap();
+                            let state = map.entry(session_id.to_string()).or_default();
+                            state.model = Some(mid.clone());
                         }
-                        let mut map = proc.session_state.lock().unwrap();
-                        let state = map.entry(session_id.to_string()).or_default();
-                        state.model = Some(mid.clone());
                     }
                 }
                 let cur_state = proc
@@ -2358,6 +2366,7 @@ impl AcpAdapter {
                             .await
                         {
                             Ok(res) => {
+                                hermes::confirm_set_mode_result(&res, hermes::Mode::Full)?;
                                 proc.record_session_config(session_id, &res);
                                 let mut map = proc.session_state.lock().unwrap();
                                 let state = map.entry(session_id.to_string()).or_default();
@@ -4872,6 +4881,23 @@ impl AcpAdapter {
         self.abandon_start(thread_id, proc, saved.is_none()).await;
     }
 
+    /// Abandons a failed Hermes setup/configure step and reports `CONNECTION_CHANGED` if a disconnect raced it.
+    async fn hermes_fail(
+        &self,
+        thread_id: &str,
+        proc: &Arc<AcpProcess>,
+        saved: Option<&HermesSettings>,
+        generation: u64,
+        words: String,
+    ) -> String {
+        self.hermes_abandon(thread_id, proc, saved).await;
+        if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
+            hermes::CONNECTION_CHANGED.into()
+        } else {
+            words
+        }
+    }
+
     /// Persists Hermes settings under one hold of `records`, comparing against `before` (taken prior to any live
     /// mutation so changes applied in place are always written to disk) and rolling back to `before` on write failure.
     fn save_hermes_settings(
@@ -4883,6 +4909,7 @@ impl AcpAdapter {
         mode: Option<hermes::Mode>,
         live_applied: bool,
     ) -> Result<(), String> {
+        let path = self.shared.records_path();
         let mut records = self.shared.records.lock().unwrap();
         let Some(entry) = records.get_mut(thread_id) else {
             return Ok(());
@@ -4894,7 +4921,12 @@ impl AcpAdapter {
         if let Some(mode) = mode {
             entry.extra.insert("runtimeMode".into(), Value::String(mode.id().into()));
         }
-        if !before.same(entry) && self.shared.write_held(&records, None).is_err() {
+        let disk_entry = crate::providers::thread_record_on_disk(&path, thread_id);
+        let Ok(disk_entry) = disk_entry else {
+            before.put_back(entry);
+            return Err(hermes::STORE_UNREADABLE.into());
+        };
+        if (!before.same(entry) || disk_entry.is_none()) && self.shared.write_held(&records, None).is_err() {
             if let Some(entry) = records.get_mut(thread_id) {
                 before.put_back(entry);
             }
@@ -4945,28 +4977,17 @@ impl AcpAdapter {
         let session_id = match opened {
             Ok(session) => session,
             Err(words) => {
-                self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
-                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                    hermes::CONNECTION_CHANGED.into()
-                } else {
-                    words
-                });
+                return Err(self.hermes_fail(&req.thread_id, &proc, saved.as_ref(), generation, words).await);
             }
         };
         if let Err(words) = self.apply_hermes_mode(&proc, &session_id, mode, hermes::MODE_UNCONFIRMED).await {
-            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
-            return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                hermes::CONNECTION_CHANGED.into()
-            } else {
-                words
-            });
+            return Err(self.hermes_fail(&req.thread_id, &proc, saved.as_ref(), generation, words).await);
         }
         let applied = self
             .apply_session_settings(&proc, &req.thread_id, &session_id, req.model_id.as_deref(), req.reasoning_effort.as_deref(), false)
             .await;
         if let Err(words) = applied {
-            self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
-            return Err(words);
+            return Err(self.hermes_fail(&req.thread_id, &proc, saved.as_ref(), generation, words).await);
         }
         if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
             self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
@@ -4974,8 +4995,10 @@ impl AcpAdapter {
         }
         // Snapshot the thread's on-disk entry before saving, matching Devin (ADR-0214), so a prompt dispatch failure
         // restores the exact previous entry (including a sessionless Node record or absence) rather than leaking a new
-        // session binding.
+        // session binding. Also re-verify disk readability even when in-memory settings look unchanged so a corrupt
+        // or deleted `hermes-threads.json` fails closed instead of running without a safe rollback record.
         let path = self.shared.records_path();
+        let mut store_err: Option<&str> = None;
         let (saved_now, before_disk) = {
             let mut records = self.shared.records.lock().unwrap();
             let changed = records.get_mut(&req.thread_id).map(|entry| {
@@ -4984,7 +5007,17 @@ impl AcpAdapter {
             });
             match changed {
                 None => (false, None),
-                Some(false) => (true, None),
+                Some(false) => match crate::providers::thread_record_on_disk(&path, &req.thread_id) {
+                    Ok(Some(_)) => (true, None),
+                    Ok(None) => {
+                        let ok = self.shared.write_held(&records, Some(&req.thread_id)).is_ok();
+                        (ok, Some(None))
+                    }
+                    Err(_) => {
+                        store_err = Some(hermes::STORE_UNREADABLE);
+                        (false, None)
+                    }
+                },
                 Some(true) => {
                     let owed = self.shared.put_backs.lock().unwrap().get(&req.thread_id).cloned();
                     let before = owed.map_or_else(|| crate::providers::thread_record_on_disk(&path, &req.thread_id), Ok);
@@ -4995,7 +5028,12 @@ impl AcpAdapter {
         };
         if !saved_now {
             self.hermes_abandon(&req.thread_id, &proc, saved.as_ref()).await;
-            return Err(hermes::THREAD_NOT_SAVED.into());
+            return Err(store_err.unwrap_or(hermes::THREAD_NOT_SAVED).into());
+        }
+        // Re-check pending permission requests immediately before dispatch (ADR-0007), since Hermes may have opened
+        // a card while `session/resume`, `session/set_mode`, or settings were in flight.
+        if self.shared.has_request(&req.thread_id) {
+            return Err(hermes::REQUEST_PENDING.into());
         }
         let mut words = match self.dispatch_prompt(&proc, &req, &session_id, started) {
             Ok(ack) => return Ok(ack),
@@ -5110,20 +5148,10 @@ impl AcpAdapter {
             };
             let proc = self.hermes_process(&thread_id, Path::new(&cwd), None, generation).await?;
             if let Err(words) = self.hermes_open_saved(&proc, &thread_id, &saved, &cwd).await {
-                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
-                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                    hermes::CONNECTION_CHANGED.into()
-                } else {
-                    words
-                });
+                return Err(self.hermes_fail(&thread_id, &proc, Some(&saved), generation, words).await);
             }
             if let Err(words) = self.apply_hermes_mode(&proc, &saved.session_id, hermes::Mode::Full, hermes::MODE_CHANGE_UNCONFIRMED).await {
-                self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
-                return Err(if generation != self.generation.load(Ordering::SeqCst) || !self.connected() {
-                    hermes::CONNECTION_CHANGED.into()
-                } else {
-                    words
-                });
+                return Err(self.hermes_fail(&thread_id, &proc, Some(&saved), generation, words).await);
             }
             let mut live_applied = false;
             if settings_change {
@@ -5131,8 +5159,12 @@ impl AcpAdapter {
                     .apply_session_settings(&proc, &thread_id, &saved.session_id, model_id.as_deref(), reasoning_effort.as_deref(), false)
                     .await
                 {
-                    self.hermes_abandon(&thread_id, &proc, Some(&saved)).await;
-                    return Err(words);
+                    let words = if words == hermes::MODE_UNCONFIRMED {
+                        hermes::MODE_CHANGE_UNCONFIRMED.into()
+                    } else {
+                        words
+                    };
+                    return Err(self.hermes_fail(&thread_id, &proc, Some(&saved), generation, words).await);
                 }
                 live_applied = true;
             }
@@ -5174,6 +5206,10 @@ impl AcpAdapter {
                         {
                             if let Some(record) = self.shared.records.lock().unwrap().get_mut(&thread_id) {
                                 saved.put_back(record);
+                            }
+                            if words == hermes::MODE_UNCONFIRMED {
+                                self.abandon_start(&thread_id, &proc, false).await;
+                                return Err(hermes::MODE_CHANGE_UNCONFIRMED.into());
                             }
                             return Err(words);
                         }

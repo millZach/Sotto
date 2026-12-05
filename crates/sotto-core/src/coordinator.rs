@@ -7000,12 +7000,15 @@ impl CoordinatorActor {
         if grants && !client.may_answer {
             return Err(REMOTE_PERMISSION_DENIED.into());
         }
-        // Moving an unstarted thread onto Hermes must never silently widen a narrower mode or grant Full access without permission.
+        // Moving an unstarted thread onto Hermes must never silently widen a narrower mode, discard another provider's
+        // `providerMode` (such as Devin `bypass`), or grant Full access without permission.
         if model.provider_id == "hermes" && runtime_mode.is_none() {
-            if thread.runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id()) {
+            if thread.provider_mode.is_some()
+                || thread.runtime_mode.as_deref().is_some_and(|mode| mode != crate::providers::hermes::Mode::Full.id())
+            {
                 return Err(crate::providers::hermes::MODE_NOT_SUPPORTED.into());
             }
-            if thread.runtime_mode.is_none() && !client.may_answer {
+            if thread.provider_id != "hermes" && thread.runtime_mode.is_none() && !client.may_answer {
                 return Err(REMOTE_PERMISSION_DENIED.into());
             }
         }
@@ -13061,6 +13064,11 @@ impl CoordinatorActor {
             .map(|t| {
                 let mut val = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = val.as_object_mut() {
+                    // Older Hermes threads with no saved runtimeMode run in Full access (Node's `aliasSchema` default);
+                    // project it into the shell without rewriting the persisted thread record on unrelated saves.
+                    if t.provider_id == "hermes" && t.runtime_mode.is_none() {
+                        obj.insert("runtimeMode".into(), Value::String(crate::providers::hermes::Mode::Full.id().into()));
+                    }
                     obj.insert("snoozedUntil".into(), self.thread_snoozes.published(&t.id));
                     self.failures_seen.publish(&t.id, obj);
                 }
@@ -13665,13 +13673,6 @@ fn load_persisted_workspace(dir: &Path) -> Result<LoadedWorkspace, String> {
         let cleared: HashSet<&str> = cleared_thread_ids.iter().map(String::as_str).collect();
         threads.retain(|thread| !cleared.contains(thread.id.as_str()));
         forget_unlinked_pull_requests(&mut root, |id| cleared.contains(id));
-    }
-    // Older Hermes threads with no saved runtimeMode run in Full access (Node's `aliasSchema` default); normalize on
-    // load so the chip always shows Full access before the user decides to send rather than "Provider default".
-    for thread in &mut threads {
-        if thread.provider_id == "hermes" && thread.runtime_mode.is_none() {
-            thread.runtime_mode = Some(crate::providers::hermes::Mode::Full.id().to_string());
-        }
     }
     let workspace_configuration = root
         .remove("configuration")
