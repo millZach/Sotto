@@ -2370,8 +2370,14 @@ impl AcpAdapter {
                                 proc.record_session_config(session_id, &res);
                                 let mut map = proc.session_state.lock().unwrap();
                                 let state = map.entry(session_id.to_string()).or_default();
-                                // Preserve Hermes's reported effort when present (Node's `applySettings`, ADR-0124).
-                                let observed = state.effort.as_deref().map(|v| if v == "none" { "off".to_string() } else { v.to_string() });
+                                // Preserve Hermes's reported effort from this reply (Node's `hermesSettingsOf` /
+                                // `applySettings`, ADR-0124); a `"default"` reset keeps `"default"` even if Hermes
+                                // reports the profile's resolved level so later sends do not resend it.
+                                let observed = if wire_effort == "default" {
+                                    None
+                                } else {
+                                    hermes::reported_effort(&res)
+                                };
                                 let effective = observed.unwrap_or_else(|| eff.clone());
                                 state.effort = Some(effective.clone());
                                 applied_effort = Some(effective);

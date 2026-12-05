@@ -1311,3 +1311,102 @@ async fn moving_unstarted_provider_mode_thread_onto_hermes_requires_explicit_ful
     let _ = run(json!({ "type": "disconnect", "provider": "devin" })).await;
     let _ = run(json!({ "type": "disconnect", "provider": "hermes" })).await;
 }
+
+#[tokio::test]
+async fn changing_hermes_effort_twice_in_one_session_persists_new_effort_on_disk_and_in_memory() {
+    // Regression test for SBB-2990-L1: changing effort twice in one live session must save the new effort
+    // (both on `{}` replies and on `{ configOptions: [{ id: "reasoning_effort", currentValue }] }` replies)
+    // and update the session cache so a follow-up send at that effort does not re-send `set_config_option`.
+    let fx = Fixture::new();
+    let (adapter, _events) = fx.adapter().await;
+
+    // Start the session with effort "high" and an empty `{}` effort reply.
+    fx.script(json!({ "autoComplete": "turn-1" }));
+    let mut first = fx.sending("t-effort", "m-1", Some("full-access"));
+    first.reasoning_effort = Some("high".into());
+    adapter.send_message(first).await.unwrap();
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t-effort"), "turn 1 did not finish").await;
+    assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "high");
+
+    // 1. Live configure_thread to "low" with an empty `{}` reply must persist "low", not stale "high".
+    adapter
+        .configure_thread("t-effort".into(), None, None, None, Some("low".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter.shared.records.lock().unwrap().get("t-effort").and_then(|r| r.reasoning_effort.as_deref()),
+        Some("low")
+    );
+    assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "low");
+
+    // A send at "low" must see the updated cache and skip redundant `session/set_config_option`.
+    let config_calls_before = fx.frames().iter().filter(|r| r["method"] == "session/set_config_option").count();
+    let mut same_effort = fx.sending("t-effort", "m-2", Some("full-access"));
+    same_effort.reasoning_effort = Some("low".into());
+    adapter.send_message(same_effort).await.unwrap();
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t-effort"), "turn 2 did not finish").await;
+    assert_eq!(
+        fx.frames().iter().filter(|r| r["method"] == "session/set_config_option").count(),
+        config_calls_before,
+        "matching cached effort should not re-send session/set_config_option"
+    );
+
+    // 2. Send with effort "off" while Hermes replies with `{ configOptions: [{ id: "reasoning_effort", currentValue: "none" }] }`
+    // must persist "off" (mapped from "none") on disk and in memory.
+    fx.script(json!({
+        "autoComplete": "turn-3",
+        "effortResult": {
+            "configOptions": [
+                { "id": "reasoning_effort", "currentValue": "none" },
+                { "id": "mode", "currentValue": "dont_ask" }
+            ]
+        }
+    }));
+    let mut third = fx.sending("t-effort", "m-3", Some("full-access"));
+    third.reasoning_effort = Some("off".into());
+    adapter.send_message(third).await.unwrap();
+    eventually(|| !adapter.shared.active_turns.lock().unwrap().contains_key("t-effort"), "turn 3 did not finish").await;
+    assert_eq!(
+        adapter.shared.records.lock().unwrap().get("t-effort").and_then(|r| r.reasoning_effort.as_deref()),
+        Some("off")
+    );
+    assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "off");
+
+    // 3. Live configure_thread to "medium" with Hermes-shaped reply reporting "medium" persists "medium".
+    fx.script(json!({
+        "effortResult": {
+            "configOptions": [
+                { "id": "reasoning_effort", "currentValue": "medium" }
+            ]
+        }
+    }));
+    adapter
+        .configure_thread("t-effort".into(), None, None, None, Some("medium".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter.shared.records.lock().unwrap().get("t-effort").and_then(|r| r.reasoning_effort.as_deref()),
+        Some("medium")
+    );
+    assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "medium");
+
+    // 4. Resetting to "default" keeps "default" even if Hermes reports the profile's resolved level.
+    fx.script(json!({
+        "effortResult": {
+            "configOptions": [
+                { "id": "reasoning_effort", "currentValue": "high" }
+            ]
+        }
+    }));
+    adapter
+        .configure_thread("t-effort".into(), None, None, None, Some("default".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        adapter.shared.records.lock().unwrap().get("t-effort").and_then(|r| r.reasoning_effort.as_deref()),
+        Some("default")
+    );
+    assert_eq!(fx.saved()["t-effort"]["reasoningEffort"], "default");
+
+    adapter.disconnect().await.unwrap();
+}

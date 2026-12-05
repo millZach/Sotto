@@ -116,6 +116,20 @@ pub(crate) fn effort_value(effort: &str) -> &str {
     if effort == "off" { "none" } else { effort }
 }
 
+/// Reads Hermes's reported `reasoning_effort` value from a `session/set_config_option` reply
+/// (Node's `hermesSettingsOf`), mapping `"none"` back to Sotto's `"off"`. Returns `None` when
+/// the reply names no `reasoning_effort` option or its `currentValue` is empty.
+pub(crate) fn reported_effort(result: &Value) -> Option<String> {
+    result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|opts| opts.iter().find(|opt| opt.get("id").and_then(Value::as_str) == Some("reasoning_effort")))
+        .and_then(|opt| opt.get("currentValue"))
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(|v| if v == "none" { "off".to_string() } else { v.to_string() })
+}
+
 /// What a Hermes action that failed on the wire says in a send or configure: a request Hermes refused or one it
 /// never answered, in plain words, never Hermes's own error text (Node's `HermesRejected`). Sotto's own sentences
 /// pass through unchanged.
@@ -239,6 +253,19 @@ mod tests {
         assert_eq!(effort_value("off"), "none");
         assert_eq!(effort_value("high"), "high");
         assert_eq!(effort_value("default"), "default");
+        assert_eq!(reported_effort(&json!({})), None);
+        assert_eq!(
+            reported_effort(&json!({ "configOptions": [{ "id": "reasoning_effort", "currentValue": "low" }] })).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            reported_effort(&json!({ "configOptions": [{ "id": "reasoning_effort", "currentValue": "none" }] })).as_deref(),
+            Some("off")
+        );
+        assert_eq!(
+            reported_effort(&json!({ "configOptions": [{ "id": "reasoning_effort", "currentValue": "" }] })),
+            None
+        );
     }
 
     #[test]
