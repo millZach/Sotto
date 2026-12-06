@@ -72,12 +72,18 @@ function dh(privateKey: Uint8Array, publicKey: Uint8Array): Buffer {
 /** Any private key will do to try a public one: a low-order key gives an all-zero secret with every one. */
 const PROBE_PRIVATE_KEY = Buffer.alloc(KEY_LENGTH, 1)
 
+/** The field X25519 works in, 2^255 - 19. A canonical public key is a number below it. */
+const X25519_FIELD = 2n ** 255n - 19n
+
 /**
- * Whether a public key can take part in a handshake. A low-order X25519 key, such as 32 zero bytes, makes every
- * shared secret zero, which node:crypto refuses, so a handshake with it would fail.
+ * Whether a public key can take part in a handshake as written. A low-order X25519 key, such as 32 zero bytes, makes
+ * every shared secret zero, which node:crypto refuses. A key that is not canonical (its top bit set, or a number at or
+ * past the field) agrees the same secret as another spelling of it, but Noise hashes the bytes as given, so a handshake
+ * pinned to it fails against the computer's real key.
  */
 export function isUsableX25519PublicKey(publicKey: Uint8Array): boolean {
   if (publicKey.length !== KEY_LENGTH) return false
+  if (BigInt('0x' + Buffer.from(publicKey).reverse().toString('hex')) >= X25519_FIELD) return false
   try {
     dh(PROBE_PRIVATE_KEY, publicKey)
     return true
