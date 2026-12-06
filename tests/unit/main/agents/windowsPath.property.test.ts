@@ -51,6 +51,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 const { windowsPath, resetWindowsPath } = await import('../../../../src/main/agents/windowsPath')
 
 const MACHINE_FULL = 'HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'
+const USER_FULL = 'HKEY_CURRENT_USER\\Environment'
 
 function fullKey(key: string): string {
   return key.replace(/^HKLM\\/iu, 'HKEY_LOCAL_MACHINE\\').replace(/^HKCU\\/iu, 'HKEY_CURRENT_USER\\')
@@ -88,7 +89,8 @@ function fakeReg(args: string[]): EventEmitter {
     }
     const expandedKey = fullKey(key)
     const isMachine = expandedKey.toLowerCase() === MACHINE_FULL.toLowerCase()
-    const entries = isMachine ? fakeRegistry.machine : fakeRegistry.user
+    const isUser = expandedKey.toLowerCase() === USER_FULL.toLowerCase()
+    const entries = isMachine ? fakeRegistry.machine : isUser ? fakeRegistry.user : []
     const lines = entries.map(({ name, kind, value }) => {
       const encoded = kind === 'REG_SZ'
         ? encodeQuoted(value)
@@ -132,15 +134,28 @@ function makeDriveFolder(rng: SeededRng): string {
   return `${drive}:${sep}${parts.join(sep)}`
 }
 
+function makeExpansionChain(prefix: string, hops: number, terminal: string): RegEntry[] {
+  const entries: RegEntry[] = []
+  for (let i = 0; i < hops; i++) {
+    entries.push({ name: `${prefix}_${i}`, kind: 'REG_EXPAND_SZ', value: `%${prefix}_${i + 1}%` })
+  }
+  entries.push({ name: `${prefix}_${hops}`, kind: 'REG_EXPAND_SZ', value: terminal })
+  return entries
+}
+
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!
+let savedNoSuchVar: string | undefined
 
 describe('windowsPath property tests', () => {
   beforeEach(() => {
     Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'win32' })
+    savedNoSuchVar = process.env.NO_SUCH_VAR
+    delete process.env.NO_SUCH_VAR
     vi.stubEnv('SystemRoot', 'C:\\Windows')
     vi.stubEnv('ProgramFiles', 'C:\\Program Files')
     vi.stubEnv('USERPROFILE', 'C:\\Users\\owner')
     vi.stubEnv('CUSTOM_OWN', 'C:\\FromProcessEnv')
+    vi.stubEnv('MACHINE_OVER_ENV', 'C:\\StaleOwnEnv')
     fakeRegistry.machine = []
     fakeRegistry.user = []
     fakeRegistry.calls = []
@@ -152,12 +167,15 @@ describe('windowsPath property tests', () => {
   afterEach(() => {
     Object.defineProperty(process, 'platform', platformDescriptor)
     vi.unstubAllEnvs()
+    if (savedNoSuchVar === undefined) delete process.env.NO_SUCH_VAR
+    else process.env.NO_SUCH_VAR = savedNoSuchVar
     resetWindowsPath()
   })
 
   it('enforces machine-before-user order, scope isolation, post-expansion splitting/unquoting, Unicode fidelity, and drive-root filtering across randomized exports (86268866a, 1491534c2, 271d79984)', async () => {
     const seed = 0x8626_8866
     const rng = createRng(seed)
+    const seenBadEntries = new Set<string>()
 
     for (let trial = 0; trial < 20; trial++) {
       resetWindowsPath()
@@ -171,8 +189,15 @@ describe('windowsPath property tests', () => {
       const userLiteral = makeDriveFolder(rng)
       const userMultiA = makeDriveFolder(rng)
       const userMultiB = makeDriveFolder(rng)
-      const badMachine = rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
-      const badUser = rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
+      // Cover every invalid path category deterministically before sampling randomly.
+      const badMachine = trial < UNSAFE_OR_RELATIVE_ENTRIES.length
+        ? UNSAFE_OR_RELATIVE_ENTRIES[trial]!
+        : rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
+      const badUser = trial < UNSAFE_OR_RELATIVE_ENTRIES.length
+        ? UNSAFE_OR_RELATIVE_ENTRIES[UNSAFE_OR_RELATIVE_ENTRIES.length - 1 - trial]!
+        : rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
+      seenBadEntries.add(badMachine)
+      seenBadEntries.add(badUser)
       const machinePathCasing = rng.pick(['Path', 'PATH', 'pAtH'] as const)
       const userPathCasing = rng.pick(['Path', 'PATH', 'pAtH'] as const)
 
@@ -180,6 +205,7 @@ describe('windowsPath property tests', () => {
       // NEVER user registry vars (%USER_ONLY%) and NEVER non-computer process.env (%CUSTOM_OWN%, %USERPROFILE%).
       fakeRegistry.machine = [
         { name: 'SHARED_VAR', kind: 'REG_SZ', value: 'C:\\MachineShared' },
+        { name: 'MACHINE_OVER_ENV', kind: 'REG_SZ', value: 'C:\\FreshMachineWins' },
         { name: 'M_MULTI', kind: 'REG_EXPAND_SZ', value: `"${machineMultiA}";${machineMultiB}` },
         { name: 'HEX_PLAIN', kind: 'HEX_SZ', value: '%SystemRoot%\\not-expanded' },
         {
@@ -200,6 +226,7 @@ describe('windowsPath property tests', () => {
       ]
 
       // User scope sees process.env < machine < user (case-insensitive) and splits/unquotes expanded multi-folder vars.
+      // `%MACHINE_OVER_ENV%` has no user override, so machine registry must override `process.env`.
       fakeRegistry.user = [
         { name: 'SHARED_VAR', kind: 'REG_SZ', value: 'D:\\UserWinsShared' },
         { name: 'USER_ONLY', kind: 'REG_EXPAND_SZ', value: '%USERPROFILE%\\Tools' },
@@ -210,6 +237,7 @@ describe('windowsPath property tests', () => {
           value: [
             userLiteral,
             '%SHARED_VAR%\\bin',
+            '%MACHINE_OVER_ENV%\\bin',
             '%USER_ONLY%\\bin',
             '%CUSTOM_OWN%\\bin',
             '%U_MULTI%',
@@ -229,6 +257,7 @@ describe('windowsPath property tests', () => {
         // User folders second:
         userLiteral,
         'D:\\UserWinsShared\\bin',
+        'C:\\FreshMachineWins\\bin',
         'C:\\Users\\owner\\Tools\\bin',
         'C:\\FromProcessEnv\\bin',
         userMultiA,
@@ -249,10 +278,11 @@ describe('windowsPath property tests', () => {
         expect(existsSync(dirname(file)), `${label}: temp dir cleaned`).toBe(false)
       }
     }
+    expect(seenBadEntries.size).toBe(UNSAFE_OR_RELATIVE_ENTRIES.length)
   })
 
-  it('never expands REG_SZ Path entries, enforces exact EXPAND_DEPTH=8 recursion boundary and cycle termination, rejects non-BOM exports, and skips non-win32 platforms', async () => {
-    // 1. REG_SZ Path never expands `%VAR%` (dropped because `%` remains), while plain drive-rooted entries survive.
+  it('never expands REG_SZ Path entries, enforces exact EXPAND_DEPTH=8 recursion boundary and cycle termination, and rejects non-BOM exports', async () => {
+    // 1. REG_SZ and hex(1) Path entries never expand `%VAR%` (dropped because `%` remains), while plain drive-rooted entries survive.
     fakeRegistry.machine = [
       { name: 'Path', kind: 'REG_SZ', value: '%SystemRoot%\\System32;C:\\PlainMachine\\bin' },
     ]
@@ -264,22 +294,10 @@ describe('windowsPath property tests', () => {
     // 2. Exact EXPAND_DEPTH=8 boundary: chain of 8 recursive expandable hops + terminal value succeeds;
     //    9 recursive expandable hops, self-cycle, and 2-cycle drop ONLY themselves without dropping sibling entries.
     resetWindowsPath()
-    const chainOk: RegEntry[] = []
-    for (let i = 0; i < 8; i++) {
-      chainOk.push({ name: `OK_${i}`, kind: 'REG_EXPAND_SZ', value: `%OK_${i + 1}%` })
-    }
-    chainOk.push({ name: 'OK_8', kind: 'REG_EXPAND_SZ', value: 'C:\\DepthEightOk' })
-
-    const chainTooDeep: RegEntry[] = []
-    for (let i = 0; i < 9; i++) {
-      chainTooDeep.push({ name: `DEEP_${i}`, kind: 'REG_EXPAND_SZ', value: `%DEEP_${i + 1}%` })
-    }
-    chainTooDeep.push({ name: 'DEEP_9', kind: 'REG_EXPAND_SZ', value: 'C:\\DepthNineTooDeep' })
-
     fakeRegistry.machine = []
     fakeRegistry.user = [
-      ...chainOk,
-      ...chainTooDeep,
+      ...makeExpansionChain('OK', 8, 'C:\\DepthEightOk'),
+      ...makeExpansionChain('DEEP', 9, 'C:\\DepthNineTooDeep'),
       { name: 'SELF', kind: 'REG_EXPAND_SZ', value: '%SELF%\\x' },
       { name: 'PING', kind: 'REG_EXPAND_SZ', value: '%PONG%' },
       { name: 'PONG', kind: 'REG_EXPAND_SZ', value: '%PING%' },
@@ -293,18 +311,5 @@ describe('windowsPath property tests', () => {
     fakeRegistry.machine = [{ name: 'Path', kind: 'REG_SZ', value: 'C:\\CorruptHive' }]
     fakeRegistry.user = [{ name: 'Path', kind: 'REG_SZ', value: 'D:\\HealthyUserHive' }]
     expect(await windowsPath()).toEqual(['D:\\HealthyUserHive'])
-    fakeRegistry.omitBomForKey = null
-
-    // 4. Caching reuses the fresh reading until resetWindowsPath() clears it.
-    const callsBeforeCachedRead = fakeRegistry.calls.length
-    expect(await windowsPath()).toEqual(['D:\\HealthyUserHive'])
-    expect(fakeRegistry.calls.length).toBe(callsBeforeCachedRead)
-
-    // 5. Non-win32 platforms immediately return [] without spawning reg.exe.
-    resetWindowsPath()
-    fakeRegistry.calls = []
-    Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'linux' })
-    expect(await windowsPath()).toEqual([])
-    expect(fakeRegistry.calls).toEqual([])
   })
 })

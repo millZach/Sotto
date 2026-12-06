@@ -51,33 +51,28 @@ function insertAt(text: string, index: number, insertion: string): string {
 }
 
 describe('URL and external link sanitization property tests', () => {
-  it('accepts valid http/https URLs cleanly across both boundaries and preserves idempotence and normalized hrefs', () => {
-    interface ValidHttpCase {
-      readonly url: string
-    }
-
-    assertProperty<ValidHttpCase>({
-      name: 'valid http/https acceptance and idempotence',
+  it('accepts valid http/https URLs cleanly across both boundaries and preserves normalized hrefs and idempotence', () => {
+    assertProperty<string>({
+      name: 'valid http/https acceptance, exact normalization, and idempotence',
       seed: 0x0b70_5e11,
       trials: 160,
-      generate: (rng) => ({ url: makeSafeHttpUrl(rng) }),
-      check: ({ url }) => {
+      generate: makeSafeHttpUrl,
+      check: (url) => {
         expect(UNSAFE_URL_CHARACTERS.test(url)).toBe(false)
-        const parsedLink = externalLinkSchema.safeParse(url)
-        expect(parsedLink.success).toBe(true)
+        expect(externalLinkSchema.safeParse(url).success).toBe(true)
 
+        const expectedHref = new URL(url).href
         const safe = safeBrowserUrl(url)
-        expect(safe).not.toBeNull()
-        const normalized = safe!
-        expect(safeBrowserUrl(normalized)).toBe(normalized)
-        const parsed = new URL(normalized)
+        expect(safe).toBe(expectedHref)
+        expect(safeBrowserUrl(safe!)).toBe(expectedHref)
+        const parsed = new URL(safe!)
         expect(['http:', 'https:']).toContain(parsed.protocol)
         expect(parsed.username).toBe('')
         expect(parsed.password).toBe('')
 
         const openLink = browserOpenLinkSchema.safeParse({ url })
         expect(openLink.success).toBe(true)
-        if (openLink.success) expect(openLink.data.url).toBe(normalized)
+        if (openLink.success) expect(openLink.data.url).toBe(expectedHref)
       },
     })
   })
@@ -126,17 +121,18 @@ describe('URL and external link sanitization property tests', () => {
     expect(seenChars.size).toBe(UNSAFE_CHARS.length)
   })
 
-  it('rejects credentials, dangerous schemes, slashless http(s), empty/double-slash mailto, and over-length URLs while permitting safe mailto only in externalLinkSchema', () => {
+  it('rejects credentials, dangerous schemes, malformed addresses, slashless http(s), empty/double-slash mailto, and over-length URLs while permitting safe mailto only in externalLinkSchema', () => {
     interface BoundaryCase {
       readonly mailtoUrl: string
       readonly credentialUrl: string
       readonly dangerousUrl: string
+      readonly malformedUrl: string
       readonly slashlessHttpUrl: string
       readonly badMailtoUrl: string
     }
 
     assertProperty<BoundaryCase>({
-      name: 'scheme, credential, mailto, and slash-prefix guards',
+      name: 'scheme, credential, malformed-URL, mailto, and slash-prefix guards',
       seed: 0x0bad_5c4e,
       trials: 140,
       generate: (rng) => {
@@ -146,6 +142,7 @@ describe('URL and external link sanitization property tests', () => {
         const pass = rng.stringFrom(['p', 'q', '2'], 1, 6)
         const credForm = rng.pick([`${user}@`, `:${pass}@`, `${user}:${pass}@`] as const)
         const badScheme = rng.pick(DANGEROUS_SCHEMES)
+        const malformedUrl = rng.pick(['https://', 'http://[bad', '://missing-scheme', 'not-a-url'] as const)
         const badMailtoUrl = rng.pick([
           'mailto:',
           'mailto:?subject=hello',
@@ -157,11 +154,12 @@ describe('URL and external link sanitization property tests', () => {
           mailtoUrl: makeSafeMailtoUrl(rng),
           credentialUrl: `${scheme}://${credForm}${host}/page`,
           dangerousUrl: `${badScheme}://${host}/payload`,
+          malformedUrl,
           slashlessHttpUrl: `${scheme}:${host}/path`,
           badMailtoUrl,
         }
       },
-      check: ({ mailtoUrl, credentialUrl, dangerousUrl, slashlessHttpUrl, badMailtoUrl }) => {
+      check: ({ mailtoUrl, credentialUrl, dangerousUrl, malformedUrl, slashlessHttpUrl, badMailtoUrl }) => {
         // Safe mailto is allowed for external message links, never for the embedded browser.
         expect(externalLinkSchema.safeParse(mailtoUrl).success).toBe(true)
         expect(safeBrowserUrl(mailtoUrl)).toBeNull()
@@ -170,9 +168,12 @@ describe('URL and external link sanitization property tests', () => {
         expect(externalLinkSchema.safeParse(credentialUrl).success).toBe(false)
         expect(safeBrowserUrl(credentialUrl)).toBeNull()
 
-        // Dangerous/non-web schemes are rejected everywhere.
+        // Dangerous/non-web schemes and syntactically malformed URLs (without unsafe chars) are rejected everywhere.
         expect(externalLinkSchema.safeParse(dangerousUrl).success).toBe(false)
         expect(safeBrowserUrl(dangerousUrl)).toBeNull()
+        expect(UNSAFE_URL_CHARACTERS.test(malformedUrl)).toBe(false)
+        expect(externalLinkSchema.safeParse(malformedUrl).success).toBe(false)
+        expect(safeBrowserUrl(malformedUrl)).toBeNull()
 
         // External links reject slashless `http:host/path` and empty or `//`-prefixed `mailto:`.
         expect(externalLinkSchema.safeParse(slashlessHttpUrl).success).toBe(false)

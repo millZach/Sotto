@@ -48,6 +48,15 @@ const VALID_KEYS: readonly string[] = [
 const NON_F_KEYS: readonly string[] = ['A', 'K', 'Z', '0', '9', 'Space', 'Enter', 'Tab', 'Backspace', 'Delete', 'Up', 'Home']
 const F_KEYS: readonly string[] = Array.from({ length: 24 }, (_, i) => `F${i + 1}`)
 
+const WIN32_LINUX_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  CommandOrControl: ['CommandOrControl', 'CmdOrCtrl', 'Control', 'Ctrl'],
+  Alt: ['Alt', 'Option'],
+  Shift: ['Shift', 'shift'],
+  Super: ['Super', 'Meta', 'Win', 'Windows'],
+  Enter: ['Enter', 'Return'],
+  Escape: ['Escape', 'Esc'],
+}
+
 const ALIASES: Readonly<Record<SottoPlatform, Readonly<Record<string, readonly string[]>>>> = {
   darwin: {
     CommandOrControl: ['CommandOrControl', 'CmdOrCtrl', 'Command', 'Cmd', 'Super', 'Meta', '⌘'],
@@ -58,22 +67,8 @@ const ALIASES: Readonly<Record<SottoPlatform, Readonly<Record<string, readonly s
     Enter: ['Enter', 'Return'],
     Escape: ['Escape', 'Esc'],
   },
-  win32: {
-    CommandOrControl: ['CommandOrControl', 'CmdOrCtrl', 'Control', 'Ctrl'],
-    Alt: ['Alt', 'Option'],
-    Shift: ['Shift', 'shift'],
-    Super: ['Super', 'Meta', 'Win', 'Windows'],
-    Enter: ['Enter', 'Return'],
-    Escape: ['Escape', 'Esc'],
-  },
-  linux: {
-    CommandOrControl: ['CommandOrControl', 'CmdOrCtrl', 'Control', 'Ctrl'],
-    Alt: ['Alt', 'Option'],
-    Shift: ['Shift', 'shift'],
-    Super: ['Super', 'Meta', 'Win', 'Windows'],
-    Enter: ['Enter', 'Return'],
-    Escape: ['Escape', 'Esc'],
-  },
+  win32: WIN32_LINUX_ALIASES,
+  linux: WIN32_LINUX_ALIASES,
 }
 
 const RESERVED_BY_PLATFORM: Readonly<Record<SottoPlatform, readonly string[]>> = {
@@ -186,13 +181,11 @@ describe('dictationShortcuts property tests', () => {
         expect(sameChord(canonical, distinct, platform)).toBe(false)
         expect(sameChord(variantA, distinct, platform)).toBe(false)
 
-        // Both editing and display formats round-trip through sameChord and parseAccelerator.
+        // Both editing and display formats round-trip through sameChord and parseAccelerator back to the exact canonical chord.
         for (const style of ['editing', 'display'] as const) {
           const formatted = formatAccelerator(canonical, platform, style)
           expect(sameChord(canonical, formatted, platform)).toBe(true)
-          const reparsed = parseAccelerator(formatted, platform)
-          expect(reparsed).not.toBeNull()
-          expect(sameChord(canonical, reparsed!, platform)).toBe(true)
+          expect(parseAccelerator(formatted, platform)).toBe(canonical)
         }
       },
     })
@@ -389,11 +382,18 @@ describe('dictationShortcuts property tests', () => {
           case 'overlap': {
             const holdPair = platform === 'darwin' ? 'Control+Alt' : 'CommandOrControl+Super'
             const longerPress = `${holdPair}+Space`
+            const disjointHold = platform === 'darwin' ? 'Control+Shift' : 'CommandOrControl+Shift'
+            // Strictly larger than `disjointHold` (3 tokens vs 2) without containing all of its modifiers,
+            // so a size-only subset check falsely flags overlap.
+            const disjointPress = platform === 'darwin' ? 'Alt+CommandOrControl+K' : 'Alt+Super+K'
             // Direction 1: adding a longer press chord when hold already holds its proper modifier subset.
             expectRefusal(longerPress, { role: 'press', index: null }, { press: [validMain], hold: [holdPair] }, { listener: true }, 'overlap')
             // Direction 2: adding a modifier-only hold chord that is a proper subset of an existing press chord.
             expectRefusal(holdPair, { role: 'hold', index: null }, { press: [longerPress], hold: [] }, { listener: true }, 'overlap')
-            // Non-overlap control: press-only modifier chord + longer press chord is allowed (press waits for release).
+            // Non-overlap controls: disjoint modifier hold does not overlap a same-sized/longer press chord,
+            // and a press-only modifier chord does not overlap a longer press chord.
+            expect(validateChord(disjointPress, { role: 'press', index: null }, { press: [validMain], hold: [disjointHold] }, platform, { listener: true })).toEqual({ ok: true })
+            expect(validateChord(disjointHold, { role: 'hold', index: null }, { press: [disjointPress], hold: [] }, platform, { listener: true })).toEqual({ ok: true })
             if (platform === 'darwin') {
               expect(validateChord('Fn+Space', { role: 'press', index: null }, { press: [validMain, 'Fn'], hold: [] }, 'darwin', { listener: true })).toEqual({ ok: true })
             }
@@ -402,6 +402,8 @@ describe('dictationShortcuts property tests', () => {
           case 'too-many': {
             const fullRow = Array.from({ length: MAX_SHORTCUTS_PER_ROLE }, (_, i) => canonicalChord([safeMod, `F${i + 1}`], platform)!)
             expectRefusal(validMain, { role: 'press', index: null }, { press: fullRow, hold: [] }, { listener }, 'too-many')
+            // Row-cap check runs before duplicate detection when adding to a full row.
+            expectRefusal(fullRow[0]!, { role: 'press', index: null }, { press: fullRow, hold: [] }, { listener }, 'too-many')
             break
           }
           case 'hold-modifier':
