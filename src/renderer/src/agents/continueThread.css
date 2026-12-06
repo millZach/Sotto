@@ -19,6 +19,7 @@
 .continue-chip .provider-mark[data-provider='claude'], .continue-note .provider-mark[data-provider='claude'] { color: var(--tt-provider-claude-mark); }
 .continue-chip .provider-mark[data-provider='grok'], .continue-note .provider-mark[data-provider='grok'] { color: var(--tt-provider-grok-mark); }
 .continue-chip .provider-mark[data-provider='devin'], .continue-note .provider-mark[data-provider='devin'] { color: var(--tt-provider-devin-mark); }
+.continue-chip .provider-mark[data-provider='antigravity'], .continue-note .provider-mark[data-provider='antigravity'] { color: var(--tt-provider-antigravity); }
 .continue-chip[aria-disabled='true'] .provider-mark { color: inherit; }
 
 /* Over the composer, as Watcher's handover offer is: what sending does, where the new thread works, what it carries. */

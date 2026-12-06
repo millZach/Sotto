@@ -101,6 +101,44 @@ describe('composer option chips', () => {
     expect(within(started).getByText('This thread stays with Claude Code.')).toBeVisible()
     expect(within(started).getAllByRole('option').map(option => option.textContent)).toEqual(['Claude Code model'])
   })
+
+  it('lets an unstarted Antigravity thread switch to another provider in classic and combined composer modes', async () => {
+    const base = fixture({ providerId: 'antigravity', modelId: 'antigravity:gemini-3.8-flash', runtimeMode: 'auto', nativeSessionStarted: false })
+    const capabilities = base.host.capabilities
+    const state: AgentState = {
+      ...base,
+      host: {
+        ...base.host,
+        models: [
+          ...base.host.models,
+          { id: 'antigravity:gemini-3.8-flash', name: 'Gemini 3.8 Flash', provider: 'Antigravity', providerId: 'antigravity', ready: true,
+            reasoningEfforts: ['low', 'medium', 'high'], defaultReasoningEffort: 'high',
+            runtimeModes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'] },
+        ],
+        providers: [
+          ...(base.host.providers ?? []),
+          { id: 'antigravity', name: 'Antigravity', version: '1.5.13', connection: 'connected', capabilities },
+        ],
+      },
+    }
+    // Classic composer
+    const { command } = mount(state)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Thread model' }))
+    const menu = screen.getByRole('dialog', { name: 'Choose model' })
+    fireEvent.click(within(menu).getByRole('tab', { name: 'Claude Code' }))
+    fireEvent.click(within(menu).getByRole('option', { name: 'Claude Code model' }))
+    await waitFor(() => expect(command).toHaveBeenCalledWith({ type: 'configure-thread', threadId: 'thread', modelId: 'claude:model' }))
+    cleanup()
+
+    // Combined (quiet) composer
+    const quietCommand = vi.fn(async () => state)
+    render(<ThreadOptions thread={state.host.threads[0]!} state={state} command={quietCommand} quiet={{ effortScore: 0 }} />)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Thread model' }))
+    const combinedMenu = screen.getByRole('dialog', { name: 'Choose model' })
+    fireEvent.click(within(combinedMenu).getByRole('tab', { name: 'Codex' }))
+    fireEvent.click(within(combinedMenu).getByRole('option', { name: 'Codex model' }))
+    await waitFor(() => expect(quietCommand).toHaveBeenCalledWith({ type: 'configure-thread', threadId: 'thread', modelId: 'codex:model' }))
+  })
 })
 
 describe('a pending setting', () => {

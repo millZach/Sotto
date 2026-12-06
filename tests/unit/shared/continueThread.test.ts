@@ -3,7 +3,7 @@ import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentProviderStatus, typ
 import { CONTINUE_REFUSALS, continuedWordsOf, continuePermission, continueProviderRefusal, continueThreadRefusal } from '../../../src/shared/continueThread'
 import type { AgentModel } from '../../../src/shared/agents'
 import { HANDOVER_LEAD } from '../../../src/shared/handover'
-import { CLAUDE_SPENDING_LIMIT_SENTENCE, claudeUsageLimitSentence, limitStopOf } from '../../../src/shared/limitStops'
+import { ANTIGRAVITY_USAGE_LIMIT_SENTENCE, CLAUDE_SPENDING_LIMIT_SENTENCE, claudeUsageLimitSentence, limitStopOf } from '../../../src/shared/limitStops'
 
 /** What the window and main both say about continuing a thread on another provider (ADR-0089). */
 const thread = (patch: Partial<AgentThread> = {}): AgentThread => ({ id: 'source', projectId: 'project', title: 'WAV preview stall', modelId: 'claude:opus',
@@ -111,6 +111,10 @@ describe('a limit stop, from Sotto’s own sentence', () => {
   it('reads a usage limit, with when it resets where Claude Code said', () => {
     expect(limitStopOf(claudeUsageLimitSentence('6pm'))).toEqual({ kind: 'usage', provider: 'claude', resetsAt: '6pm' })
     expect(limitStopOf(claudeUsageLimitSentence(undefined))).toEqual({ kind: 'usage', provider: 'claude' })
+  })
+
+  it('reads an Antigravity usage limit stop', () => {
+    expect(limitStopOf(ANTIGRAVITY_USAGE_LIMIT_SENTENCE)).toEqual({ kind: 'usage', provider: 'antigravity' })
   })
 
   it('reads a spending limit, and nothing else', () => {

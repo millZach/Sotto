@@ -2403,6 +2403,10 @@ impl AcpAdapter {
             }
             AcpFlavor::Devin | AcpFlavor::Cursor | AcpFlavor::Antigravity => {
                 if let Some(ref mid) = raw_model {
+                    // ADR-0212: Antigravity runs only Google's Gemini models in Sotto; never switch `agy` to another.
+                    if flavor == AcpFlavor::Antigravity && !super::acp_side::is_antigravity_gemini_model(mid) {
+                        return Err(antigravity::GEMINI_ONLY.into());
+                    }
                     if model_changed {
                         self.call_session_config(proc, session_id, "model", mid).await?;
                         let mut map = proc.session_state.lock().unwrap();
@@ -5562,7 +5566,22 @@ impl ProviderAdapter for AcpAdapter {
     /// Every ACP provider on the Rust host now runs in the permission mode its thread shows (`send_grok`, `send_devin`,
     /// `send_cursor`, `send_antigravity`, `send_hermes`).
     fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+        // An unreadable provider store (at startup or later on disk) may still hold a session for this thread,
+        // so report StoreUnreadable first instead of claiming NoSession or a misleading session-exists refusal.
+        if !self.shared.store_readable() {
+            return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+        }
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+            let store_path = self.shared.data_directory.join(self.config.flavor.threads_file());
+            match fs::read_to_string(&store_path) {
+                Ok(raw) if !raw.trim().is_empty() && serde_json::from_str::<Value>(&raw).is_err() => {
+                    return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+                }
+                _ => {}
+            }
             return SessionMode::NoSession;
         }
         SessionMode::Follows
@@ -5602,9 +5621,6 @@ impl ProviderAdapter for AcpAdapter {
             if !self.shared.store_readable() {
                 return Err(flavor.store_unreadable().into());
             }
-            let cwd_path = PathBuf::from(&req.cwd);
-            let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
-
             let existing = self
                 .shared
                 .records
@@ -5612,6 +5628,8 @@ impl ProviderAdapter for AcpAdapter {
                 .unwrap()
                 .get(&req.thread_id)
                 .cloned();
+            let cwd_path = PathBuf::from(&req.cwd);
+            let proc = self.ensure_thread_process(&req.thread_id, &cwd_path).await?;
             let session_id = match existing {
                 None => {
                     // The record carries what Node's schema requires, so Node reads it after a rollback (ADR-0214).
@@ -6106,31 +6124,14 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
     (out, effort_options)
 }
 
-/// Extracts Antigravity's Gemini-only models, each model's `thought_level` option, and whether `auto` is offered
-/// (matching Node's `readCatalog`, `antigravityModelChoices`, `antigravityOffersAuto` and `antigravityCatalog`).
-async fn extract_antigravity_models(
-    probe: &AcpProcess,
-    created: &Value,
-    timeout_ms: u64,
-) -> (Vec<AgentModel>, HashMap<String, String>) {
-    let mut out = Vec::new();
-    let mut effort_options = HashMap::new();
-    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
-        return (out, effort_options);
-    };
-    let Some(model_opt) = opts
-        .iter()
-        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
-    else {
-        return (out, effort_options);
-    };
+/// Extracts Antigravity's Gemini-only model choices from the resolved `model` config option in `agy`'s order
+/// (with the starting Gemini model leading per ADR-0212), deduplicated by raw ID and with duplicate display
+/// names disambiguated as `Name (id)`.
+fn antigravity_model_choices(model_opt: &Value) -> Vec<(String, String)> {
     let Some(entries) = model_opt.get("options").and_then(Value::as_array) else {
-        return (out, effort_options);
+        return Vec::new();
     };
     let current_model = model_opt.get("currentValue").and_then(Value::as_str);
-    let session_id = created.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let runtime_modes = antigravity::Mode::offered(antigravity::offers_auto(created));
-
     let mut seen = HashSet::new();
     let flat_entries = entries.iter().flat_map(|item| {
         if let Some(group_opts) = item.get("options").and_then(Value::as_array) {
@@ -6153,12 +6154,55 @@ async fn extract_antigravity_models(
             }
         }
     }
+    if let Some(current) = current_model {
+        if let Some(pos) = choices.iter().position(|(raw_id, _)| raw_id == current) {
+            if pos > 0 {
+                let starting = choices.remove(pos);
+                choices.insert(0, starting);
+            }
+        }
+    }
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     for (_, name) in &choices {
         *name_counts.entry(name.clone()).or_default() += 1;
     }
+    choices
+        .into_iter()
+        .map(|(raw_id, name)| {
+            let display_name = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
+                format!("{name} ({raw_id})")
+            } else {
+                name
+            };
+            (raw_id, display_name)
+        })
+        .collect()
+}
 
-    for (raw_id, name) in choices {
+/// Extracts Antigravity's Gemini-only models (with the starting Gemini model leading per ADR-0212),
+/// each model's `thought_level` option, and whether `auto` is offered (matching Node's `readCatalog`,
+/// `antigravityModelChoices`, `antigravityOffersAuto` and `antigravityCatalog`).
+async fn extract_antigravity_models(
+    probe: &AcpProcess,
+    created: &Value,
+    timeout_ms: u64,
+) -> (Vec<AgentModel>, HashMap<String, String>) {
+    let mut out = Vec::new();
+    let mut effort_options = HashMap::new();
+    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
+        return (out, effort_options);
+    };
+    let Some(model_opt) = opts
+        .iter()
+        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
+    else {
+        return (out, effort_options);
+    };
+    let current_model = model_opt.get("currentValue").and_then(Value::as_str);
+    let session_id = created.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let runtime_modes = antigravity::Mode::offered(antigravity::offers_auto(created));
+
+    for (raw_id, display_name) in antigravity_model_choices(model_opt) {
         let parsed_effort = if current_model == Some(raw_id.as_str()) {
             super::acp_side::parse_thought_level_option(opts)
         } else if let Some(sid) = session_id {
@@ -6184,11 +6228,6 @@ async fn extract_antigravity_models(
                 (current, (!levels.is_empty()).then_some(levels))
             }
             None => (None, None),
-        };
-        let display_name = if name_counts.get(&name).copied().unwrap_or(0) > 1 {
-            format!("{name} ({raw_id})")
-        } else {
-            name
         };
         out.push(AgentModel {
             id: public_provider_entity_id("antigravity", "model", &raw_id),
@@ -7008,6 +7047,97 @@ mod tests {
         let moved = fs::read_dir(&data).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().contains(".corrupt-"));
         assert!(moved, "the store was not moved aside");
         let _ = adapter.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_catalog_filters_gemini_models_and_reads_efforts_and_auto() {
+        let synthetic = json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-flash",
+                    "options": [
+                        {
+                            "group": "gemini",
+                            "options": [
+                                { "value": "gemini-3.8-flash", "name": "Gemini Flash" },
+                                { "value": "gemini-3.8-flash", "name": "Gemini Flash" },
+                                { "value": "gemini-4-flash", "name": "Gemini Flash" },
+                                { "value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5" },
+                                { "value": "gpt-5.5", "name": "GPT-5.5" }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "mode",
+                    "options": [{ "value": "default" }, { "value": "auto" }]
+                }
+            ]
+        });
+        // Starting Gemini model (`currentValue`) leads per ADR-0212, and duplicate display names are disambiguated.
+        assert_eq!(
+            antigravity_model_choices(&synthetic["configOptions"][0]),
+            vec![
+                ("gemini-4-flash".to_string(), "Gemini Flash (gemini-4-flash)".to_string()),
+                ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),
+            ]
+        );
+        assert!(antigravity::offers_auto(&synthetic));
+        assert!(!antigravity::offers_auto(&json!({ "configOptions": [{ "id": "mode", "options": [{ "value": "default" }] }] })));
+        assert!(antigravity::offers_auto(&json!({ "modes": { "availableModes": [{ "id": "auto" }] } })));
+
+        // Connect to the fake Antigravity agent with Auto offered and verify Gemini-only filtering,
+        // per-model thinking levels, and runtime modes.
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/fakeAntigravityAgent.mjs");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AcpAdapterConfig::fake(AcpFlavor::Antigravity, dir.path().to_path_buf(), fake.into());
+        cfg.request_timeout_ms = 30_000;
+        let adapter = AcpAdapter::new(cfg);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        adapter.connect(tx).await.expect("antigravity connect");
+        let models = adapter.models();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "native:antigravity:model:gemini-3.8-flash",
+                "native:antigravity:model:gemini-4-carbon",
+            ],
+            "non-Gemini models must be filtered out of Antigravity catalog"
+        );
+        assert_eq!(models[0].reasoning_efforts, Some(vec!["low".into(), "medium".into(), "high".into()]));
+        assert_eq!(models[0].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(models[1].reasoning_efforts, Some(vec!["low".into(), "high".into()]));
+        assert_eq!(models[1].default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            models[0].runtime_modes,
+            Some(vec!["approval-required".into(), "auto-accept-edits".into(), "auto".into(), "full-access".into()])
+        );
+        let _ = adapter.disconnect().await;
+
+        // With noAuto, Antigravity omits "auto" from runtime_modes.
+        let dir_no_auto = tempfile::tempdir().unwrap();
+        fs::write(dir_no_auto.path().join("script.json"), r#"{"noAuto":true}"#).unwrap();
+        let mut cfg2 = AcpAdapterConfig::fake(AcpFlavor::Antigravity, dir_no_auto.path().to_path_buf(), fake.into());
+        cfg2.request_timeout_ms = 30_000;
+        let adapter2 = AcpAdapter::new(cfg2);
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        adapter2.connect(tx2).await.expect("antigravity connect noAuto");
+        let models2 = adapter2.models();
+        assert_eq!(
+            models2[0].runtime_modes,
+            Some(vec!["approval-required".into(), "auto-accept-edits".into(), "full-access".into()])
+        );
+        // ADR-0212: sending on a saved or requested non-Gemini model is refused without starting a session.
+        let mut non_gemini_req = send("t-non-gemini", "m-1", dir_no_auto.path());
+        non_gemini_req.model_id = Some("native:antigravity:model:claude-sonnet-5-5".into());
+        let refused = adapter2.send_message(non_gemini_req).await;
+        assert_eq!(
+            refused.err().as_deref(),
+            Some(antigravity::GEMINI_ONLY)
+        );
+        let _ = adapter2.disconnect().await;
     }
 }
 
