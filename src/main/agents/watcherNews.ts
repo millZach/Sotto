@@ -17,6 +17,11 @@ export function eventSlot(event: WatcherEvent): string {
  * Watcher's own question. A takeover never drops it, the limits never leave it out and it is saved until told.
  */
 export const carriesWords = (event: Pick<WatcherEvent, 'kind'>): boolean => event.kind === 'thread-told' || event.kind === 'thread-ready' || event.kind === 'user-answered'
+/**
+ * News saved in `watcher-told.json` until Watcher is told it: what carries words, and a settle's end of a watch, which
+ * nothing observes again once the watch is gone (SBB-2994-N1).
+ */
+export const savedUntilTold = (event: Pick<WatcherEvent, 'kind'>): boolean => carriesWords(event) || event.kind === 'watch-ended'
 export function foldWatcherEvents(earlier: readonly WatcherEvent[], later: readonly WatcherEvent[]): WatcherEvent[] {
   const events = new Map(earlier.map(event => [eventSlot(event), event]))
   for (const event of later) {

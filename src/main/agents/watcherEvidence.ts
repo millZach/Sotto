@@ -262,6 +262,19 @@ export class WatcherEvidenceStore {
     const pr = pullRequestKey(url) ?? url, entry = this.joinTrain(targetKey(target), pr, at).get(pr)!
     if (!entry.ready || Date.parse(entry.ready.at) <= Date.parse(at)) entry.ready = { head, at }
   }
+  /**
+   * A pull request Sotto read merged or closed at `at` leaves the train of every thread whose READY TO MERGE for it is no
+   * newer than that read, so a reopened one waits for a new word instead of keeping its old place. `pr` is its
+   * `pullRequestKey`, or its link where it has none.
+   */
+  endReady(pr: string, at: number): void {
+    for (const [key, train] of this.trains) {
+      const entry = train.get(pr)
+      if (!entry?.ready || Date.parse(entry.ready.at) > at) continue
+      train.delete(pr)
+      if (!train.size) this.trains.delete(key)
+    }
+  }
   /** Since when a pull request has been in the merge train, and the newest READY TO MERGE its thread sent, or undefined while it is not in it. */
   trainOf(target: WatcherThreadTarget, url: string): { readonly since: string; readonly ready?: { readonly head: string; readonly at: string } } | undefined {
     return this.trains.get(targetKey(target))?.get(pullRequestKey(url) ?? url)

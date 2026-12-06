@@ -9,7 +9,7 @@ import { WATCHER_BATCH_MS, WATCHER_BATCH_MAX_MS, WATCHER_ORDINARY_BATCH_MAX_MS, 
   type WatcherEvent, type WatcherNews } from '../../shared/watcherNews'
 import { GIT_PULL_REQUEST_LINKS_MAX, pullRequestKey } from '../../shared/gitPullRequests'
 import { WAKING_ATTENTION, WatcherEvidenceStore, attentionFactParts, isMergeFact, observationDigest, targetKey, type CheckpointObservation, type PullRequestObservation, type WatcherAttentionKind } from './watcherEvidence'
-import { carriesWords, eventSlot, foldWatcherEvents, foldWatcherNews, requestRevision, toldEventsForLater } from './watcherNews'
+import { carriesWords, eventSlot, foldWatcherEvents, foldWatcherNews, requestRevision, savedUntilTold, toldEventsForLater } from './watcherNews'
 import type { HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { isImmutableActivities, isImmutableActivity, isImmutableRecord } from './activitySnapshots'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
@@ -781,7 +781,7 @@ export class WatcherWakeUp {
       // Observed afresh, as after a restart, it goes again by itself, a bounded number of times. A sure failure waits for
       // news that needs Watcher, or for Watcher to come to rest.
       // A thread's own message cannot be observed afresh, and its thread was told it got through, so it goes again by itself too.
-      if ((outcome === 'unknown' || events.some(carriesWords)) && this.misses < WAKE_UP_TRIES) this.retries++
+      if ((outcome === 'unknown' || events.some(savedUntilTold)) && this.misses < WAKE_UP_TRIES) this.retries++
     }
     if (outcome === 'unknown') { this.forget(events); this.observe(); return }
     if (outcome !== 'told') this.withPassReads(() => this.returned(events))
@@ -976,11 +976,12 @@ export class WatcherWakeUp {
    * The user settled a watched thread, or its project, and so ended Watcher's watch on it (ADR-0073, amendment of December
    * 5, 2026). Told once per watch, under no request, since none watches the thread now. It wakes Watcher by itself only when
    * `openPullRequests` names a pull request still open, which is out of the merge train now; otherwise it rides with the next news.
+   * Undefined when Watcher's news is not running. The caller saves it with the told news and sends it with `tellSaved`.
    */
-  watchEnded(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): void {
-    if (!this.started || this.closed) return
-    this.tell([{ kind: 'watch-ended', target, requestId: WATCHER_UNWATCHED_REQUEST_ID, generation: 0, observedAt: new Date(this.now()).toISOString(),
-      ...openPullRequests.length ? { openPullRequests: openPullRequests.slice(0, 20) } : {}, id: observationDigest(['watch-ended', watchId]) }])
+  watchEndedEvent(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): WatcherEvent | undefined {
+    if (!this.started || this.closed) return undefined
+    return { kind: 'watch-ended', target, requestId: WATCHER_UNWATCHED_REQUEST_ID, generation: 0, observedAt: new Date(this.now()).toISOString(),
+      ...openPullRequests.length ? { openPullRequests: openPullRequests.slice(0, 20) } : {}, id: observationDigest(['watch-ended', watchId]) }
   }
   /**
    * A thread sent Watcher a message with `tell_watcher` (ADR-0073, amendment of November 2, 2026): news whether or not a
@@ -1903,7 +1904,9 @@ export class WatcherWakeUp {
     if (!this.started || this.closed) return false
     // A move is news while Watcher is there, whether or not a request watched the thread; a settled one is news too (#1178).
     // So is a thread's own message: the thread was told it got through, watched or not, delegated or not.
-    if (event.kind === 'thread-moved' || event.kind === 'watch-ended' || carriesWords(event)) return !!this.record().current
+    if (event.kind === 'thread-moved' || carriesWords(event)) return !!this.record().current
+    // A watch's end is news until the thread is watched again: then Watcher would be told it is refused a thread it watches (SBB-2994-N4).
+    if (event.kind === 'watch-ended') return !!this.record().current && !this.record().watches?.some(watch => watch.target.hostId === event.target.hostId && watch.target.threadId === event.target.threadId)
     // A restart is news while Watcher is there and its thread still is, whether or not a request watches it (ADR-0144).
     if (event.kind === 'threads-restarted') {
       if (!this.record().current) return false

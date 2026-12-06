@@ -2,6 +2,8 @@
 // Watcher decides when a watched thread is finished (October 29, 2026). Sotto never settles one by itself; settle_thread
 // refuses what Sotto can see is unfinished, and while Settle without asking is off, a settle the user has not agreed to.
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
@@ -331,13 +333,57 @@ it('says nothing more of a watch Watcher’s own settle ended', async () => {
   const f = await fixture(), target = await f.watched()
   const requestId = await f.request()
   await f.endTurn(target.threadId)
-  const ended = vi.spyOn(f.service.wakes, 'watchEnded')
+  const ended = vi.spyOn(f.service.wakes, 'watchEndedEvent')
   expect(await f.settle(requestId, target)).toMatchObject({ status: 'ok' })
   // The look that ended the watch has finished: whatever it would tell, it has.
   await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false))
   await vi.waitFor(() => expect((f.service as unknown as { endingSettled: boolean }).endingSettled).toBe(false))
   expect(ended).not.toHaveBeenCalled()
   expect(f.service.wakes.news().some(event => event.kind === 'watch-ended')).toBe(false)
+})
+
+// SBB-2994-N2: Watcher's settle is timed by this computer's clock and the thread's settle by its host's. A host whose clock
+// ran behind put the thread's settle before Watcher's, and Watcher was told its own settle as the user's.
+it('says nothing of Watcher’s own settle when the thread’s host clock runs behind', async () => {
+  const f = await fixture(), target = await f.watched()
+  const requestId = await f.request()
+  await f.endTurn(target.threadId)
+  const watchedAt = Date.parse(f.control.watcherRecords.copy().watches!.find(watch => watch.target.threadId === target.threadId)!.createdAt)
+  const snapshot = f.control.watcherSnapshot.bind(f.control)
+  // The host says the thread was settled a moment after the watch began: before this computer's time for Watcher's settle.
+  vi.spyOn(f.control, 'watcherSnapshot').mockImplementation(() => {
+    const read = snapshot()
+    return { ...read, threads: read.threads.map(thread => thread.id === target.threadId && thread.workspaceSettledAt ? { ...thread, workspaceSettledAt: new Date(watchedAt + 1).toISOString() } : thread) }
+  })
+  const ended = vi.spyOn(f.service.wakes, 'watchEndedEvent')
+  await new Promise(resolve => setTimeout(resolve, 5))
+  expect(await f.settle(requestId, target)).toMatchObject({ status: 'ok' })
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false))
+  await vi.waitFor(() => expect((f.service as unknown as { endingSettled: boolean }).endingSettled).toBe(false))
+  expect(ended).not.toHaveBeenCalled()
+})
+
+// SBB-2994-N1: the record was saved without the watch while its news waited in memory, so a quit before the news went
+// lost it for good: nothing observes a watch that is gone.
+it('saves a watch’s end with the told news, so Watcher still hears it after a restart', async () => {
+  const f = await fixture(false), target = await f.watched()
+  await f.endTurn(target.threadId)
+  await f.watcherHears()
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false), { timeout: 15_000 })
+  // No pull request is open, so it rides: nothing has told Watcher yet, and it is on disk.
+  const saved = async () => (JSON.parse(await readFile(join(f.root, 'watcher-told.json'), 'utf8')) as { events: { kind: string; target: { threadId: string } }[] }).events
+  await vi.waitFor(async () => expect((await saved()).filter(event => event.kind === 'watch-ended').map(event => event.target.threadId)).toEqual([target.threadId]))
+  f.service.close(); await f.tools.close()
+  const again = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true, ordinaryBatch: { quietMs: 50, maxMs: 200 }, settledLookAfterMs: 0 })
+  const tools = new WatcherToolServer(again)
+  f.workspace.host.useWatcherTools(tools)
+  cleanups.push(async () => { again.close(); await tools.close() })
+  await again.recover()
+  expect(again.wakes.news().filter(event => event.kind === 'watch-ended').map(event => event.target)).toEqual([target])
+  // Told, it leaves the file.
+  again.wakeUpSettled(again.wakes.news().filter(event => event.kind === 'watch-ended'), 'told')
+  await vi.waitFor(async () => expect((await saved()).some(event => event.kind === 'watch-ended')).toBe(false))
 })
 
 it('keeps the watch the user gives a thread that is already settled', async () => {

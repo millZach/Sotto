@@ -2744,11 +2744,12 @@ it('tells Watcher of each move the user made as it ends, watched or not, settled
 it('tells Watcher once of a watch the user’s settle ended: by itself with an open pull request, riding without (December 5, 2026)', async () => {
   const f = fixture()
   const quiet = { hostId: centerTarget.hostId, threadId: 'settled-quiet' }
-  f.wakes.watchEnded('watch-quiet', quiet, [])
+  const ended = (watchId: string, target: typeof centerTarget, open: number[]) => f.wakes.tellSaved([f.wakes.watchEndedEvent(watchId, target, open)!])
+  ended('watch-quiet', quiet, [])
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   expect(f.delivered).toEqual([])
-  f.wakes.watchEnded('watch-open', centerTarget, [7, 9])
-  f.wakes.watchEnded('watch-open', centerTarget, [7, 9])
+  ended('watch-open', centerTarget, [7, 9])
+  ended('watch-open', centerTarget, [7, 9])
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   const told = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'watch-ended')
   expect(told).toHaveLength(2)
@@ -2761,6 +2762,23 @@ it('tells Watcher once of a watch the user’s settle ended: by itself with an o
   // Due while Watcher is there, whatever became of the thread.
   f.snapshot.threads = []
   expect(f.wakes.due(told[0]!)).toBe(true)
+})
+
+// SBB-2994-N4: the user unsettled the thread and Watcher watched it again before the news went, and it was then told it is
+// refused a thread it watches.
+it('drops a watch’s end from the news once the thread is watched again', async () => {
+  const f = fixture()
+  const quiet = { hostId: centerTarget.hostId, threadId: 'settled-then-watched' }
+  const event = f.wakes.watchEndedEvent('watch-quiet', quiet, [])!
+  expect(f.wakes.due(event)).toBe(true)
+  f.wakes.tellSaved([event])
+  f.record.watches = [...f.record.watches ?? [], { id: 'watch-again', target: quiet, createdAt: new Date().toISOString(), generation: 0 }]
+  expect(f.wakes.due(event)).toBe(false)
+  // News that wakes Watcher goes without it.
+  f.wakes.tellSaved([f.wakes.watchEndedEvent('watch-open', centerTarget, [7])!])
+  await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
+  const told = f.delivered.flatMap(news => news.events).filter(item => item.kind === 'watch-ended')
+  expect(told.map(item => item.target.threadId)).toEqual([centerTarget.threadId])
 })
 
 it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {
