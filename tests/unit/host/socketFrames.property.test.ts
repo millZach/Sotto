@@ -8,6 +8,11 @@
  * echo (`9540cc604`), heartbeat/liveness timeouts (`147bacaae`), and
  * unread-output + compression-queue cap accounting (`#2602`, `#2610`,
  * `22a1e195e`, `c0cb45caa`).
+ *
+ * All generated payloads, chunk splits, headers, and incoming frame masks are
+ * seed-deterministic. Outgoing client masks and heartbeat ping payloads use
+ * production `node:crypto` `randomBytes`, and every assertion is invariant to
+ * those bytes.
  */
 import { Duplex, Writable } from 'node:stream'
 import { constants as zlibConstants, deflateRawSync } from 'node:zlib'
@@ -23,6 +28,64 @@ import type { SocketCloseReason } from '../../../src/host/socketDisconnects'
 import { HOST_MAX_FRAME_BYTES } from '../../../src/shared/hostProtocol'
 import { UNICODE_TOKENS } from '../shared/activityGenerators'
 import { assertProperty, createRng, shrinkArray, type SeededRng } from '../shared/seededProperty'
+
+const zlibHook = vi.hoisted(() => ({
+  failNextDeflateRaw: false,
+  inFlightDeflateRaw: 0,
+  idleWaiters: [] as Array<() => void>,
+}))
+
+vi.mock('node:zlib', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:zlib')>()
+  return {
+    ...actual,
+    deflateRaw: ((...args: unknown[]) => {
+      const callback = args[args.length - 1] as (error: Error | null, result: Buffer) => void
+      zlibHook.inFlightDeflateRaw++
+      const settle = (): void => {
+        zlibHook.inFlightDeflateRaw--
+        if (zlibHook.inFlightDeflateRaw === 0) {
+          for (const notify of zlibHook.idleWaiters.splice(0)) notify()
+        }
+      }
+      if (zlibHook.failNextDeflateRaw) {
+        zlibHook.failNextDeflateRaw = false
+        queueMicrotask(() => {
+          try {
+            callback(new Error('forced deflate failure'), Buffer.alloc(0))
+          } finally {
+            settle()
+          }
+        })
+        return
+      }
+      const wrappedArgs = [...args]
+      wrappedArgs[wrappedArgs.length - 1] = (error: Error | null, result: Buffer) => {
+        try {
+          callback(error, result)
+        } finally {
+          settle()
+        }
+      }
+      try {
+        return (actual.deflateRaw as (...callArgs: unknown[]) => unknown)(...wrappedArgs)
+      } catch (error) {
+        settle()
+        throw error
+      }
+    }) as typeof actual.deflateRaw,
+  }
+})
+
+/** Resolves once every in-flight async `deflateRaw` callback has finished running. */
+function waitForDeflateIdle(): Promise<void> {
+  if (zlibHook.inFlightDeflateRaw === 0) return Promise.resolve()
+  return new Promise<void>(resolve => {
+    zlibHook.idleWaiters.push(resolve)
+  })
+}
+
+const DEFLATE_TAIL = Buffer.from([0x00, 0x00, 0xff, 0xff])
 
 interface FrameHarness {
   readonly frames: SocketFrames
@@ -64,7 +127,12 @@ function createStalledHarness(
   client: boolean,
   deflate: boolean,
   extraUnread = 0,
-): { readonly frames: SocketFrames; readonly stream: Duplex; readonly waitForWrites: (expected: number) => Promise<void> } {
+): {
+  readonly frames: SocketFrames
+  readonly stream: Duplex
+  readonly getWriteCount: () => number
+  readonly waitForWrites: (expected: number) => Promise<void>
+} {
   const stream = new Duplex({ read() {}, write() { /* stalled peer */ } })
   if (extraUnread > 0) {
     Object.defineProperty(stream, 'writableLength', {
@@ -94,7 +162,7 @@ function createStalledHarness(
       waiter = { expected, resolve: finish }
     })
   }
-  return { frames, stream, waitForWrites }
+  return { frames, stream, getWriteCount: () => writeCount, waitForWrites }
 }
 
 /** Encodes one RFC 6455 frame with caller-chosen mask bytes, RSV bits, and opcode. */
@@ -460,6 +528,9 @@ describe('SocketFrames property tests', () => {
       Buffer.from([0xfe, 0xff]),
     ] as const
     const invalidOpcodes = [2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15] as const
+    const oversize64Kinds = ['just-over-cap', 'precision-loss', 'high-bit'] as const
+    const seenOversize64Kinds = new Set<string>()
+    let oversize64Index = 0
 
     assertProperty<ViolationCase>({
       name: 'malformed WebSocket frames close with exact reason and zero delivered messages',
@@ -527,7 +598,17 @@ describe('SocketFrames property tests', () => {
             const header = Buffer.alloc(receiverIsClient ? 10 : 14)
             header[0] = 0x81
             header[1] = (receiverIsClient ? 0 : 0x80) | 127
-            header.writeBigUInt64BE(BigInt(HOST_MAX_FRAME_BYTES + rng.int(1, 10_000)), 2)
+            const lengthKind = oversize64Index < oversize64Kinds.length
+              ? oversize64Kinds[oversize64Index]!
+              : rng.pick(oversize64Kinds)
+            oversize64Index++
+            seenOversize64Kinds.add(lengthKind)
+            const declaredLength = lengthKind === 'just-over-cap'
+              ? BigInt(HOST_MAX_FRAME_BYTES + rng.int(1, 10_000))
+              : lengthKind === 'precision-loss'
+                ? (1n << 53n) + BigInt(rng.int(1, 10_000))
+                : (1n << 63n) + BigInt(rng.int(0, 10_000))
+            header.writeBigUInt64BE(declaredLength, 2)
             return {
               receiverIsClient,
               deflate: rng.bool(),
@@ -603,6 +684,7 @@ describe('SocketFrames property tests', () => {
         }
       },
     })
+    expect(seenOversize64Kinds.size).toBe(3)
   })
 
   it('agrees with an independent RFC 7692 oracle for deflateOffered and deflateAccepted across arbitrary headers', () => {
@@ -745,12 +827,14 @@ describe('SocketFrames property tests', () => {
           if (shape === 'small-plain') {
             expect(frame.rsv1, `seed=${seed} trial=${trial} index=${index}`).toBe(false)
           } else if (shape === 'sync-compressible' || shape === 'async-compressible') {
-            // Compressible payloads above DEFLATE_MIN_BYTES must actually go out compressed and smaller.
+            // Compressible payloads above DEFLATE_MIN_BYTES must go out compressed, smaller, and without the RFC 7692 00 00 ff ff tail.
             expect(frame.rsv1, `seed=${seed} trial=${trial} index=${index}`).toBe(true)
             expect(frame.payload.length, `seed=${seed} trial=${trial} index=${index}`).toBeLessThan(byteLen)
+            expect(frame.payload.subarray(-4).equals(DEFLATE_TAIL), `seed=${seed} trial=${trial} index=${index}`).toBe(false)
             if (shape === 'async-compressible') asyncCompressedChecked++
           } else if (frame.rsv1) {
             expect(frame.payload.length, `seed=${seed} trial=${trial} index=${index}`).toBeLessThan(byteLen)
+            expect(frame.payload.subarray(-4).equals(DEFLATE_TAIL), `seed=${seed} trial=${trial} index=${index}`).toBe(false)
           }
         }
 
@@ -846,7 +930,7 @@ describe('SocketFrames property tests', () => {
     interface LivenessCase {
       readonly clientLiveness: boolean
       readonly keepAliveRounds: number
-      readonly answerWithPong: boolean
+      readonly keepAliveKind: 'text' | 'pong' | 'mismatched-pong'
     }
 
     vi.useFakeTimers()
@@ -858,29 +942,42 @@ describe('SocketFrames property tests', () => {
         generate: (rng) => ({
           clientLiveness: rng.bool(),
           keepAliveRounds: rng.int(0, 3),
-          answerWithPong: rng.bool(),
+          keepAliveKind: rng.pick(['text', 'pong', 'mismatched-pong'] as const),
         }),
-        check: ({ clientLiveness, keepAliveRounds, answerWithPong }) => {
+        check: ({ clientLiveness, keepAliveRounds, keepAliveKind }) => {
           const server = createHarness(false)
           try {
             server.frames.setClientLiveness(clientLiveness)
             server.frames.startHeartbeat()
+            let expectedTextCount = 0
 
             for (let round = 0; round < keepAliveRounds; round++) {
               vi.advanceTimersByTime(clientLiveness ? 50_000 : 25_000)
               expect(server.frames.isClosed).toBe(false)
               if (clientLiveness) {
                 expect(server.writes).toEqual([])
-                server.frames.feed(buildRawFrame(Buffer.from('alive'), { opcode: 1, final: true }))
+                if (keepAliveKind === 'text') {
+                  server.frames.feed(buildRawFrame(Buffer.from('alive'), { opcode: 1, final: true }))
+                  expectedTextCount++
+                } else {
+                  const pongPayload = keepAliveKind === 'pong' ? Buffer.from('ok') : Buffer.from('other')
+                  server.frames.feed(buildRawFrame(pongPayload, { opcode: 10, final: true }))
+                }
               } else {
                 const pingFrame = parseWireFrames(server.writes.at(-1)!)[0]!
                 expect(pingFrame.opcode).toBe(9)
-                if (answerWithPong) {
+                if (keepAliveKind === 'pong') {
                   server.frames.feed(buildRawFrame(pingFrame.payload, { opcode: 10, final: true }))
+                } else if (keepAliveKind === 'mismatched-pong') {
+                  const mismatched = Buffer.from(pingFrame.payload)
+                  mismatched[0] = (mismatched[0] ?? 0) ^ 0xff
+                  server.frames.feed(buildRawFrame(mismatched, { opcode: 10, final: true }))
                 } else {
                   server.frames.feed(buildRawFrame(Buffer.from('alive'), { opcode: 1, final: true }))
+                  expectedTextCount++
                 }
               }
+              expect(server.messages).toHaveLength(expectedTextCount)
             }
 
             // Now go completely silent until the ADR-0025 deadline expires:
@@ -911,6 +1008,19 @@ describe('SocketFrames property tests', () => {
     const rng = createRng(seed)
     const cap = HOST_MAX_FRAME_BYTES * 2
 
+    const assertClosedMidDeflateClean = async (
+      harness: ReturnType<typeof createStalledHarness>,
+      label: string,
+    ): Promise<void> => {
+      const state = harness.frames as unknown as { queuedBytes: number; queue: unknown[] }
+      expect(state.queuedBytes, label).toBe(0)
+      expect(state.queue, label).toHaveLength(0)
+      const writesAtClose = harness.getWriteCount()
+      await waitForDeflateIdle()
+      expect(state.queuedBytes, label).toBe(0)
+      expect(harness.getWriteCount(), label).toBe(writesAtClose)
+    }
+
     for (let trial = 0; trial < 10; trial++) {
       const senderIsClient = rng.bool()
       const headBytes = DEFLATE_SYNC_MAX_BYTES + rng.int(1_024, 4_096)
@@ -921,24 +1031,29 @@ describe('SocketFrames property tests', () => {
       const smallText = 'z'.repeat(queuedBodyBytes)
 
       // 1. #2610 exact admission & flush boundary:
-      //    With room = (headBytes + 14) + queuedCount * (queuedBodyBytes + 14) - 14,
-      //    all `queuedCount` queued messages fit and must flush without closing (`frame-over-cap`),
-      //    while sending ONE more message must be refused immediately (`send-over-cap`).
-      //    (Note: the last message checks `writableLength + queuedBytes + queuedBodyBytes <= cap`,
-      //     so its own 14-byte header is reserved upon enqueue after acceptance.)
+      //    With room = (headBytes + 14) + (queuedCount - 1) * (queuedBodyBytes + 14) + queuedBodyBytes,
+      //    all `queuedCount` queued messages fit and must flush without closing (`frame-over-cap`).
+      //    Forcing `deflateRaw` to fail on the head message makes it go out uncompressed (`headBytes` bytes),
+      //    so `overCap(headBytes)` hits `cap` with zero bytes of slack during `flush()` — catching any
+      //    regression that refunds header/message room *after* writing instead of *before* (#2610).
       const exactBudgetForN = (headBytes + 14) + (queuedCount - 1) * (queuedBodyBytes + 14) + queuedBodyBytes
       const flushStalled = createStalledHarness(senderIsClient, true, Math.max(0, cap - exactBudgetForN))
       try {
+        zlibHook.failNextDeflateRaw = true
         expect(flushStalled.frames.sendText(headText), `seed=${seed} trial=${trial}`).toBe(true)
         for (let index = 0; index < queuedCount; index++) {
           expect(flushStalled.frames.sendText(smallText), `seed=${seed} trial=${trial} index=${index}`).toBe(true)
         }
         await flushStalled.waitForWrites(1 + queuedCount)
+        await waitForDeflateIdle()
         expect(flushStalled.frames.isClosed, `seed=${seed} trial=${trial}`).toBe(false)
         expect(flushStalled.stream.destroyed, `seed=${seed} trial=${trial}`).toBe(false)
-        // ADR-0025 permits at most the final frame's actual wire header beyond `cap` (4 B server / 8 B client for 200-900 B payloads).
-        const finalHeaderBytes = senderIsClient ? 8 : 4
-        expect(flushStalled.stream.writableLength, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(cap + finalHeaderBytes)
+        // Exact uncompressed wire total: head (10 B server / 14 B client header) + N small (4 B / 8 B header).
+        const headHeaderBytes = senderIsClient ? 14 : 10
+        const smallHeaderBytes = senderIsClient ? 8 : 4
+        const expectedWritableLength = cap - exactBudgetForN + (headBytes + headHeaderBytes) + queuedCount * (queuedBodyBytes + smallHeaderBytes)
+        expect(flushStalled.stream.writableLength, `seed=${seed} trial=${trial}`).toBe(expectedWritableLength)
+        expect(flushStalled.stream.writableLength, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(cap + smallHeaderBytes)
         // Verify `flush()` refunded every queued header reservation in `queuedBytes`:
         // a follow-up send whose uncompressed byte length exactly equals `cap - writableLength`
         // passes `overCap` if and only if `queuedBytes === 0`.
@@ -946,7 +1061,9 @@ describe('SocketFrames property tests', () => {
         expect(remainingRoom, `seed=${seed} trial=${trial}`).toBeGreaterThan(0)
         expect(flushStalled.frames.sendText('p'.repeat(remainingRoom)), `seed=${seed} trial=${trial} remaining=${remainingRoom}`).toBe(true)
       } finally {
+        zlibHook.failNextDeflateRaw = false
         flushStalled.frames.close()
+        await waitForDeflateIdle()
       }
 
       // 2. #2610 header-reservation enforcement: with 1 byte less room than `exactBudgetForN`,
@@ -961,8 +1078,10 @@ describe('SocketFrames property tests', () => {
         expect(tightStalled.frames.sendText(smallText), `seed=${seed} trial=${trial}`).toBe(false)
         expect(tightStalled.frames.isClosed, `seed=${seed} trial=${trial}`).toBe(true)
         expect(tightStalled.frames.lastClose?.reason, `seed=${seed} trial=${trial}`).toBe('send-over-cap')
+        await assertClosedMidDeflateClean(tightStalled, `seed=${seed} trial=${trial}`)
       } finally {
         tightStalled.frames.close()
+        await waitForDeflateIdle()
       }
 
       // 3. #2602: Incoming pings while async messages sit in the compression queue must accept the exact
@@ -990,8 +1109,10 @@ describe('SocketFrames property tests', () => {
         expect(pingStalled.frames.isClosed, `seed=${seed} trial=${trial}`).toBe(true)
         expect(pingStalled.frames.lastClose?.reason, `seed=${seed} trial=${trial}`).toBe('frame-over-cap')
         expect(peakHeld, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(cap + 2)
+        await assertClosedMidDeflateClean(pingStalled, `seed=${seed} trial=${trial}`)
       } finally {
         pingStalled.frames.close()
+        await waitForDeflateIdle()
       }
     }
   })
