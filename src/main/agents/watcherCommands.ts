@@ -52,6 +52,8 @@ export interface WatcherControlHooks {
   /** The turn Watcher's own stop interrupted in this thread on this computer, while it may still be ending. */
   stoppedTurn?(threadId: string): string | undefined
   watchedThreadIds?(): string[]
+  /** The watched threads and Watcher's own thread on this computer: Sotto sends to them unasked, so their sessions are live. */
+  liveThreadIds?(): string[]
   /** Whether Watcher started this thread. */
   startedByWatcher?(hostId: string, threadId: string): boolean
   /** Whether each queued event may still go, answered in one pass that reads the snapshot and the record once. */
