@@ -591,6 +591,8 @@ export class DelegationService {
   private readonly swarmByRetry = new Map<string, WorkerSwarm>()
   private readonly activeSwarms = new Map<string, WorkerSwarm>()
   private readonly swarmPlans = new Map<string, DelegateInput>()
+  /** Single-flight admission per `(callerId, retryKey)` so concurrent `delegateSwarm` calls cannot double-start. */
+  private readonly admittingSwarms = new Map<string, { readonly digest: string; readonly promise: Promise<unknown> }>()
   private readonly startingSwarms = new Map<string, Promise<unknown>>()
   private readonly planningSwarms = new Map<string, Promise<void>>()
   /** A synthesis reservation or delivery in this process; never saved as proof that the wake-up landed. */
@@ -659,7 +661,7 @@ export class DelegationService {
     // A saved delegation may exist before its member was linked. Recover by its retry key before deciding a plan was unsent.
     for (const swarm of file.swarms ?? []) {
       if (this.options.swarms) {
-        for (const member of swarm.members) if (!swarmMemberTerminal(member.state)) {
+        for (const member of swarm.members) if (!this.memberTerminal(member)) {
           const record = member.delegationId ? this.byId.get(member.delegationId) : this.retried(swarm.leadThreadId ?? '', member.key)
           if (record) {
             member.threadId = record.delegatedThreadId; member.delegationId = record.id; member.state = this.outcomeOf(record)
@@ -702,7 +704,7 @@ export class DelegationService {
         const swarm = this.swarmByLead.get(threadId)
         if (!this.options.swarms || !swarm || !news.some(item => item.swarmId === swarm.id || item.items.some(part => part.delegationId === swarm.id
           || this.swarmByDelegation.get(part.delegationId)?.swarm === swarm))) return true
-        if (swarm.stopped || !swarmReady(swarm)) return false
+        if (swarm.stopped || !this.isSwarmReady(swarm)) return false
         return this.options.swarms.admission.join(`swarm-synthesis:${swarm.id}`, THIS_COMPUTER,
           () => this.options.control.resumeDelegationNews?.(), threadId) === 'working'
       },
@@ -724,8 +726,11 @@ export class DelegationService {
       this.options.swarms?.admission.leave(id)
       void this.letGo(pending.branch)
     }
+    for (const swarmId of this.activeSwarms.keys()) this.options.swarms?.admission.leave(`swarm-synthesis:${swarmId}`)
     this.waitingWorkers.clear()
     this.swarmPlans.clear()
+    this.sendingSwarmCompletions.clear()
+    this.recoveringSwarmCompletions.clear()
     for (const [delegationId] of waiting) this.leaveQueue(delegationId)
     for (const held of this.reservations.values()) { clearTimeout(held.timer); this.options.checks?.leave(held.ticket) }
     this.reservations.clear()
@@ -783,10 +788,36 @@ export class DelegationService {
     }
   }
 
-  private newSwarm(ownerThreadId: string, input: DelegateInput, rootUserMessageId: string, identity: string = randomUUID()): WorkerSwarm {
+  /** Whether a swarm angle has reached a final state (recoverable restart uncertainty waits until history proves or drops it). */
+  private memberTerminal(member: WorkerSwarm['members'][number]): boolean {
+    if (!swarmMemberTerminal(member.state)) return false
+    if (member.state !== 'unknown') return true
+    const record = member.delegationId ? this.byId.get(member.delegationId) : undefined
+    return !record || !this.restarted(record)
+  }
+
+  private isSwarmReady(swarm: WorkerSwarm): boolean {
+    return !swarm.planned && swarmReady(swarm) && swarm.members.every(member => this.memberTerminal(member))
+  }
+
+  private unindexSwarm(swarm: WorkerSwarm): void {
+    this.swarmCounts.delete(swarm)
+    if (this.swarms.get(swarm.id) === swarm) this.swarms.delete(swarm.id)
+    if (this.swarmByLeadKey.get(swarm.leadKey) === swarm) this.swarmByLeadKey.delete(swarm.leadKey)
+    const retrySlot = retryIndex(swarm.ownerThreadId, swarm.retryKey)
+    if (this.swarmByRetry.get(retrySlot) === swarm) this.swarmByRetry.delete(retrySlot)
+    if (swarm.leadThreadId && this.swarmByLead.get(swarm.leadThreadId) === swarm) this.swarmByLead.delete(swarm.leadThreadId)
+    if (this.activeSwarms.get(swarm.id) === swarm) this.activeSwarms.delete(swarm.id)
+    for (const member of swarm.members) {
+      if (member.threadId && this.swarmByMember.get(member.threadId)?.swarm === swarm) this.swarmByMember.delete(member.threadId)
+      if (member.delegationId && this.swarmByDelegation.get(member.delegationId)?.swarm === swarm) this.swarmByDelegation.delete(member.delegationId)
+    }
+  }
+
+  private newSwarm(ownerThreadId: string, input: DelegateInput, rootUserMessageId: string, identity: string = randomUUID(), inputDigest: string = digest(input)): WorkerSwarm {
     const counts = workerCounts(input.work, this.options.roles?.() ?? {})
     const start = roleInForce(input.work, this.options.roles?.() ?? {}, this.snapshot().models).start
-    return { id: identity, ownerThreadId, rootUserMessageId, retryKey: input.retry_key ?? randomUUID(), digest: digest(input),
+    return { id: identity, ownerThreadId, rootUserMessageId, retryKey: input.retry_key ?? randomUUID(), digest: inputDigest,
       work: input.work, count: input.count!, ...counts, effort: input.effort ?? start?.reasoningEffort ?? null,
       createdAt: now(), leadKey: randomUUID(), members: Array.from({ length: input.count! }, (_, index) => ({ index, key: randomUUID(), state: 'planned' as const })),
       planned: true }
@@ -796,14 +827,22 @@ export class DelegationService {
   async startSwarmForLead(leadId: string, input: DelegateInput,
     identity: { readonly id: string; readonly ownerThreadId: string; readonly retryKey: string; readonly rootUserMessageId: string }): Promise<SwarmReceipt> {
     if (!this.options.swarms) throw new Error('Worker swarms are available in Sotto Owl.')
+    const inputDigest = digest(input)
     let swarm = this.swarms.get(identity.id)
-    if (swarm && (swarm.digest !== digest(input) || swarm.leadThreadId !== leadId)) throw new Error('This swarm retry belongs to another request.')
+    if (swarm && (swarm.digest !== inputDigest || swarm.leadThreadId !== leadId)) throw new Error('This swarm retry belongs to another request.')
     if (!swarm) {
-      swarm = this.newSwarm(identity.ownerThreadId, input, identity.rootUserMessageId, identity.id)
-      swarm.retryKey = identity.retryKey; swarm.leadThreadId = leadId
+      const created = this.newSwarm(identity.ownerThreadId, input, identity.rootUserMessageId, identity.id, inputDigest)
+      created.retryKey = identity.retryKey; created.leadThreadId = leadId
+      const previousRoot = this.roots.get(leadId)
       this.roots.set(leadId, identity.rootUserMessageId)
-      this.indexSwarm(swarm)
-      await this.save()
+      this.indexSwarm(created)
+      try { await this.save() } catch (error) {
+        this.unindexSwarm(created)
+        if (previousRoot === undefined) this.roots.delete(leadId)
+        else this.roots.set(leadId, previousRoot)
+        throw error
+      }
+      swarm = created
     }
     if (input.prompts && swarm.planned) await this.fillSwarm(swarm, input)
     this.options.swarms.changed?.(swarm)
@@ -831,12 +870,28 @@ export class DelegationService {
     const swarm = this.options.swarms ? this.swarmByLead.get(leadId) : undefined
     if (!swarm) return undefined
     if (swarm.stopped) return { pending: false }
-    if (!swarmReady(swarm) || !swarm.synthesisStarted) return { pending: true }
+    if (!this.isSwarmReady(swarm) || !swarm.synthesisStarted) return { pending: true }
     if (!swarm.synthesisMessageId) {
       const head = nativeHead(thread)
-      if (head && head !== swarm.synthesisAfterMessageId && (swarm.synthesisFailed || thread.hiddenWakeUpMessageIds?.includes(head)
-        || thread.messages.some(message => message.id === head && message.hiddenWakeUp === true))) {
-        swarm.synthesisMessageId = head
+      const headIsWakeUp = head !== null && head !== swarm.synthesisAfterMessageId
+        && (thread.hiddenWakeUpMessageIds?.includes(head) || thread.messages.some(message => message.id === head && message.hiddenWakeUp === true))
+      let candidate = head !== null && head !== swarm.synthesisAfterMessageId && (swarm.synthesisFailed || headIsWakeUp) ? head : undefined
+      if (!candidate && !swarm.synthesisFailed) {
+        const afterIndex = swarm.synthesisAfterMessageId
+          ? thread.messages.findIndex(message => message.id === swarm.synthesisAfterMessageId)
+          : -1
+        if (!swarm.synthesisAfterMessageId || afterIndex >= 0) {
+          for (let i = afterIndex + 1; i < thread.messages.length; i++) {
+            const message = thread.messages[i]!
+            if (message.role === 'user' && (thread.hiddenWakeUpMessageIds?.includes(message.id) || message.hiddenWakeUp === true)) {
+              candidate = message.id
+              break
+            }
+          }
+        }
+      }
+      if (candidate) {
+        swarm.synthesisMessageId = candidate
         if (swarm.synthesisFailed) {
           delete swarm.synthesisFailed
           // The lead delegation represents the whole swarm. Its failed attempt ended, but this later turn retries it.
@@ -892,9 +947,9 @@ export class DelegationService {
   canSettle(threadId: string): boolean {
     if (!this.options.swarms) return true
     const swarm = this.swarmByLead.get(threadId)
-    if (swarm) return swarm.stopped === true || swarmReady(swarm) && (swarm.synthesisDone === true || swarm.synthesisFailed !== undefined)
+    if (swarm) return swarm.stopped === true || this.isSwarmReady(swarm) && (swarm.synthesisDone === true || swarm.synthesisFailed !== undefined)
     const member = this.swarmByMember.get(threadId)
-    return !member || swarmMemberTerminal(member.swarm.members[member.index]!.state)
+    return !member || this.memberTerminal(member.swarm.members[member.index]!)
   }
 
   /** A queued angle has a stable thread ID before its provider starts. Stop removes exactly that reservation. */
@@ -912,6 +967,7 @@ export class DelegationService {
     const swarm = this.options.swarms ? this.swarmByLead.get(leadId) : undefined
     if (!swarm) return
     swarm.stopped = true; swarm.planned = false; this.activeSwarms.delete(swarm.id); this.swarmPlans.delete(swarm.id)
+    this.sendingSwarmCompletions.delete(swarm.id); this.recoveringSwarmCompletions.delete(swarm.id)
     for (const member of swarm.members) if (member.state === 'planned') member.state = 'stopped'
     this.swarmCounts.delete(swarm)
     this.options.swarms!.admission.leave(`swarm-synthesis:${swarm.id}`)
@@ -932,28 +988,46 @@ export class DelegationService {
       return delegationRefusal('LEVEL_LIMIT', 'A swarm needs a lead and its angles within the two delegation levels. This thread cannot start another swarm. Nothing was started.')
     if (input.thread) return delegationRefusal('INVALID_INPUT', 'A swarm starts new angle threads. Leave thread out. Nothing was sent.')
     const key = input.retry_key ?? randomUUID()
-    let swarm = this.swarmByRetry.get(retryIndex(caller.id, key))
-    if (swarm && swarm.digest !== digest(input)) return delegationRefusal('RETRY_KEY_CONFLICT', 'This retry key belongs to another swarm. Nothing was started.')
-    if (swarm?.leadThreadId) {
-      if (input.prompts && swarm.planned) await this.fillSwarm(swarm, input)
-      return await this.swarmResult(swarm)
+    const retrySlot = retryIndex(caller.id, key)
+    const inputDigest = context.askedDigest ?? digest(input)
+    const inFlight = this.admittingSwarms.get(retrySlot)
+    if (inFlight) {
+      if (inFlight.digest !== inputDigest) return delegationRefusal('RETRY_KEY_CONFLICT', 'This retry key belongs to another swarm. Nothing was started.')
+      return await inFlight.promise
     }
-    if (!swarm) {
-      const retried = input.retry_key ? this.options.remote?.retried(threadId, input.retry_key) : undefined
-      if (retried) return await this.options.remote!.read(threadId, retried)
-      const placed = context.placement ? { elsewhere: context.placement } : await this.place(threadId, input)
-      if (placed === RELAYED) return await this.relayStart(threadId, input, context)
-      if (placed && 'elsewhere' in placed) return await this.remoteStart(threadId, input, context, placed.elsewhere)
-      if (placed && 'status' in placed) return placed
-      swarm = this.newSwarm(caller.id, input, this.rootOf(caller)); swarm.retryKey = key
-      this.indexSwarm(swarm)
-      await this.save()
+    const run = (async (): Promise<unknown> => {
+      if (this.retried(caller.id, key)) return delegationRefusal('RETRY_KEY_CONFLICT', 'This retry key belongs to another delegation. Nothing was started.')
+      let swarm = this.swarmByRetry.get(retrySlot)
+      if (swarm && swarm.digest !== inputDigest) return delegationRefusal('RETRY_KEY_CONFLICT', 'This retry key belongs to another swarm. Nothing was started.')
+      if (swarm?.leadThreadId) {
+        if (input.prompts && swarm.planned) await this.fillSwarm(swarm, input)
+        return await this.swarmResult(swarm)
+      }
+      if (!swarm) {
+        const retried = input.retry_key ? this.options.remote?.retried(threadId, input.retry_key) : undefined
+        if (retried) return await this.options.remote!.read(threadId, retried)
+        const placed = context.placement ? { elsewhere: context.placement } : await this.place(threadId, input)
+        if (placed === RELAYED) return await this.relayStart(threadId, input, context)
+        if (placed && 'elsewhere' in placed) return await this.remoteStart(threadId, input, context, placed.elsewhere)
+        if (placed && 'status' in placed) return placed
+        const created = this.newSwarm(caller.id, input, this.rootOf(caller), undefined, inputDigest); created.retryKey = key
+        this.indexSwarm(created)
+        try { await this.save() } catch (error) {
+          this.unindexSwarm(created)
+          throw error
+        }
+        swarm = created
+      }
+      const pending = this.startingSwarms.get(swarm.id)
+      if (pending) return await pending
+      const start = this.startDelegatedSwarm(swarm, input, context)
+      this.startingSwarms.set(swarm.id, start)
+      try { return await start } finally { this.startingSwarms.delete(swarm.id) }
+    })()
+    this.admittingSwarms.set(retrySlot, { digest: inputDigest, promise: run })
+    try { return await run } finally {
+      if (this.admittingSwarms.get(retrySlot)?.promise === run) this.admittingSwarms.delete(retrySlot)
     }
-    const pending = this.startingSwarms.get(swarm.id)
-    if (pending) return await pending
-    const start = this.startDelegatedSwarm(swarm, input, context)
-    this.startingSwarms.set(swarm.id, start)
-    try { return await start } finally { this.startingSwarms.delete(swarm.id) }
   }
 
   private async startDelegatedSwarm(swarm: WorkerSwarm, input: DelegateInput, context: DelegateContext): Promise<unknown> {
@@ -964,7 +1038,7 @@ export class DelegationService {
       working_copy: 'independent', title: `${input.title ?? DELEGATION_WORK_TITLES[input.work]} lead`.slice(0, 120),
       brief: swarmLeadPrompt(input.brief, swarm.count, swarm.retryKey, prompts, input.work) }, { ...context, waitMs: 0 }) as
       { readonly status: string; readonly delegation?: DelegationRead }
-    if (lead.status !== 'ok' || !lead.delegation?.thread) return lead
+    if (lead.status !== 'ok' || !lead.delegation?.thread) { this.swarmPlans.delete(swarm.id); return lead }
     swarm.leadThreadId = lead.delegation.thread; swarm.leadDelegationId = lead.delegation.id
     this.roots.set(swarm.leadThreadId, swarm.rootUserMessageId)
     this.indexSwarm(swarm)
@@ -1038,7 +1112,7 @@ export class DelegationService {
   }
 
   private sendSwarmCompletion(swarm: WorkerSwarm): void {
-    if (!this.options.swarms || !swarmReady(swarm) || !swarm.leadThreadId || swarm.stopped) return
+    if (!this.options.swarms || !this.isSwarmReady(swarm) || !swarm.leadThreadId || swarm.stopped) return
     if (this.recoveringSwarmCompletions.has(swarm.id)) {
       const lead = this.snapshot().threads.find(thread => thread.id === swarm.leadThreadId)
       if (!lead) return
@@ -1051,19 +1125,21 @@ export class DelegationService {
       else {
         swarm.completionSent = false; swarm.synthesisStarted = false
         this.recoveringSwarmCompletions.delete(swarm.id)
+        // Drop any stale queued admission registered by newsReady so our fresh `tell` callback runs when capacity opens.
+        this.options.swarms.admission.leave(`swarm-synthesis:${swarm.id}`)
       }
     }
     // A failed delivery can retry once recovery proves it never landed, however long the provider was unavailable.
     if (swarm.completionSent || this.sendingSwarmCompletions.has(swarm.id)) return
     this.sendingSwarmCompletions.add(swarm.id)
     const tell = () => { void (async () => {
-      if (this.closed || swarm.stopped) return
+      if (this.closed || swarm.stopped) { this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return }
       const lead = this.snapshot().threads.find(thread => thread.id === swarm.leadThreadId)
       swarm.synthesisAfterMessageId = lead ? nativeHead(lead) ?? undefined : undefined
       swarm.synthesisStarted = true
       // The pre-send head is durable before delivery. A restart can prove a later wake-up landed, or retry an unsent one.
       await this.save()
-      if (this.closed || swarm.stopped) return
+      if (this.closed || swarm.stopped) { this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return }
       const records = swarm.members.flatMap(member => { const record = member.delegationId ? this.byId.get(member.delegationId) : undefined; return record ? [record] : [] })
       const delivered = records.slice(0, DELEGATION_NEWS_MAX)
       const items = delivered.map(record => ({ delegationId: record.id, threadId: record.delegatedThreadId, outcome: this.outcomeOf(record) }))
@@ -1098,7 +1174,8 @@ export class DelegationService {
     return retry || answer.status === 'refused' ? answer : { ...answer, heldToRole: held.note }
   }
   private alreadyAsked(threadId: string, key: string | undefined): boolean {
-    return key !== undefined && (this.retried(threadId, key) !== undefined || this.options.remote?.retried(threadId, key) !== undefined || this.swarmByRetry.has(retryIndex(threadId, key)))
+    return key !== undefined && (this.retried(threadId, key) !== undefined || this.options.remote?.retried(threadId, key) !== undefined
+      || this.swarmByRetry.has(retryIndex(threadId, key)) || this.admittingSwarms.has(retryIndex(threadId, key)))
   }
   /**
    * What a new thread's call becomes where its role holds (#1202): the call without the model it named, and what it named
@@ -1598,6 +1675,7 @@ export class DelegationService {
         ?? (lead?.leadDelegationId === parsed.data.delegation ? lead : undefined) : undefined
       if (swarm && (swarm.ownerThreadId === caller.id || swarm.leadThreadId === caller.id)) {
         swarm.stopped = true; swarm.planned = false; this.activeSwarms.delete(swarm.id); this.swarmPlans.delete(swarm.id)
+        this.sendingSwarmCompletions.delete(swarm.id); this.recoveringSwarmCompletions.delete(swarm.id)
         for (const member of swarm.members) if (member.state === 'planned') member.state = 'stopped'
         this.swarmCounts.delete(swarm)
         if (swarm.leadThreadId) await this.stopThreads([swarm.leadThreadId], new Set([caller.id]))
@@ -2150,6 +2228,8 @@ export class DelegationService {
     const snapshot = this.snapshot(), caller = this.caller(threadId, snapshot)
     const inputDigest = askedDigest ?? digest(input)
     if (input.retry_key) {
+      const slot = retryIndex(caller.id, input.retry_key)
+      if (this.swarmByRetry.has(slot) || this.admittingSwarms.has(slot)) refuse('RETRY_KEY_CONFLICT', 'This retry key belongs to another swarm. Nothing was started.')
       const retry = this.retried(caller.id, input.retry_key)
       if (retry) {
         if (retry.inputDigest !== inputDigest) refuse('RETRY_KEY_CONFLICT', 'This retry key belongs to another delegation. Nothing was started.')
@@ -2329,6 +2409,7 @@ export class DelegationService {
     this.syncSwarmMember(delegationId)
     try { await this.execute(record, waiting.brief, waiting.start) }
     finally {
+      if (!this.open(record) || this.closed) this.options.swarms?.admission.leave(delegationId)
       if (!this.snapshot().threads.some(thread => thread.id === record.delegatedThreadId)) await this.letGo(waiting.branch)
       this.touched(record)
     }
@@ -2642,7 +2723,7 @@ export class DelegationService {
             this.activeSwarms.delete(swarm.id)
           } else {
             swarm.synthesisFailed = synthesis.outcome === 'stopped' ? 'stopped' : 'failed'
-            swarm.synthesisAfterMessageId = progress.messageId
+            swarm.synthesisAfterMessageId = nativeHead(lead) ?? progress.messageId
             delete swarm.synthesisMessageId
           }
           this.options.swarms.admission.leave(`swarm-synthesis:${swarm.id}`)
@@ -2789,6 +2870,21 @@ export class DelegationService {
       const waiting = this.waitingWorkers.get(record.id)
       if (waiting) { this.waitingWorkers.delete(record.id); this.creating.delete(record.id); void this.letGo(waiting.branch) }
       this.options.swarms?.admission.leave(record.id)
+      const leadSwarm = this.swarmByLead.get(record.delegatedThreadId)
+      if (leadSwarm?.leadDelegationId === record.id && !this.restarted(record) && !leadSwarm.synthesisDone && !leadSwarm.synthesisFailed && !leadSwarm.stopped) {
+        const finalOutcome = this.outcomeOf(record)
+        if (leadSwarm.synthesisStarted || finalOutcome === 'unknown' || finalOutcome === 'paused') {
+          if (leadSwarm.synthesisStarted) {
+            leadSwarm.synthesisFailed = finalOutcome === 'stopped' ? 'stopped' : 'failed'
+            delete leadSwarm.synthesisMessageId
+          }
+          if (finalOutcome === 'unknown') this.activeSwarms.delete(leadSwarm.id)
+          this.sendingSwarmCompletions.delete(leadSwarm.id)
+          this.recoveringSwarmCompletions.delete(leadSwarm.id)
+          this.options.swarms?.admission.leave(`swarm-synthesis:${leadSwarm.id}`)
+          this.options.swarms?.changed?.(leadSwarm)
+        }
+      }
     }
     this.syncSwarmMember(delegationId)
     const outcome = this.outcomeOf(record)
@@ -2802,7 +2898,8 @@ export class DelegationService {
     const swarm = this.swarmByDelegation.get(delegationId)?.swarm
     if (swarm) return
     const lead = this.swarmByLead.get(record.delegatedThreadId)
-    if (lead && !lead.synthesisDone && !lead.synthesisFailed && !lead.stopped && outcome !== 'failed' && outcome !== 'stopped') return
+    if (lead && !lead.synthesisDone && !lead.synthesisFailed && !lead.stopped
+      && outcome !== 'failed' && outcome !== 'stopped' && outcome !== 'paused' && (outcome !== 'unknown' || this.restarted(record))) return
     const pending = this.untold.get(record.delegatingThreadId) ?? { ids: new Set<string>(), attempts: 0 }
     pending.ids.add(record.id); this.untold.set(record.delegatingThreadId, pending)
     this.scheduleNews()
@@ -2977,7 +3074,7 @@ export class DelegationService {
     const group = this.options.swarms ? this.swarmByLead.get(threadId) : undefined
     const summary = group ? swarmReceipt(group) : undefined
     const included = new Set(folded.items.map(item => item.delegationId))
-    const omitted = group && swarmReady(group)
+    const omitted = group && this.isSwarmReady(group)
       ? group.members.filter(member => member.delegationId && this.byId.has(member.delegationId) && !included.has(member.delegationId)).length : 0
     return [omitted ? `${omitted} angle results omitted from this news. Call read_delegation with delegation: "${group!.id}" for the full receipt, then read those delegations for their results.` : '',
       delegationNewsText(folded, details, undefined, summary ? `Swarm ${summary.swarmId}: ${summary.note}${omitted ? '' : ' Read the swarm receipt with read_delegation for every angle, including missing and refused ones. Write the synthesis only after reading their results.'}` : undefined)].filter(Boolean).join('\n\n')

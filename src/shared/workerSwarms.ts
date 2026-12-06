@@ -50,4 +50,4 @@ export interface SwarmThreadView {
   readonly state?: SwarmMemberState
 }
 export const swarmMemberTerminal = (state: SwarmMemberState): boolean =>
-  state === 'answered' || state === 'failed' || state === 'stopped' || state === 'refused'
+  state === 'answered' || state === 'failed' || state === 'stopped' || state === 'paused' || state === 'unknown' || state === 'refused'
