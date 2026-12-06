@@ -232,6 +232,22 @@ export class AttachmentPreviews {
   messages(): Map<string, { readonly threadId: string; readonly messageId: string }> {
     return new Map(this.entries.map(entry => [JSON.stringify([entry.threadId, entry.messageId]), { threadId: entry.threadId, messageId: entry.messageId }]))
   }
+  /**
+   * Cheap stamp of live preview entries for `threadId` so cached phone conversation reads stay exact across preview
+   * loads, saves, expiries, and history-privacy toggles without walking or cloning messages when unchanged.
+   */
+  threadStamp(threadId: string): string {
+    const now = this.now(), history = this.historyEnabled()
+    let parts: string[] | undefined
+    for (const entry of this.entries) {
+      if (entry.threadId !== threadId) continue
+      if (this.preserveThread?.(entry.threadId) || entry.storedAt <= now - ATTACHMENT_PREVIEW_RETENTION_MS || entry.storedAt > now) continue
+      if (!history && entry.retain) continue
+      ;(parts ??= []).push(JSON.stringify([entry.messageId, entry.commandId, entry.storedAt,
+        entry.attachments.map(attachment => [attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes])]))
+    }
+    return parts ? parts.join('\n') : ''
+  }
   /** Entries retention and the privacy setting still allow, keyed by thread and message. */
   private live(): Map<string, Entry> {
     const now = this.now()

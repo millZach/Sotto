@@ -40,7 +40,7 @@ import { takesPartInActiveRequest, watcherContinueHandoverRequestSchema, watcher
 import type { AgentHostCommand } from './host'
 import type { AgentControl, HostThreadsChange, HostThreadsView } from './control'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
-import { threadsById, WatcherHosts } from './watcherHosts'
+import { threadsById, WatcherHosts, type WatcherHostsIndex } from './watcherHosts'
 import type { WorkspaceHost } from './workspace'
 import { WatcherWakeUp, watcherBackgroundWorkCount, watcherRosterWork, watcherProgressFingerprint, type WatcherWakeOptions } from './watcherWakeUp'
 import { watcherEndedPullRequests, watcherHostInput, watcherOpenPullRequests, watcherPullRequestSummaries, watcherSlimRead, watcherThreadPullRequests } from './watcherSlimReads'
@@ -1021,6 +1021,8 @@ export class WatcherService implements WatcherControlHooks {
   private hostId(): string { const id = this.options.control.hostId(); if (!id) refuse('HOST_DISCONNECTED', 'This computer is not ready. Reconnect its provider.', true); return id }
   private target(threadId: string): WatcherThreadTarget { return { hostId: this.hostId(), threadId } }
   phoneSnapshot(): AgentHostSnapshot { return this.snapshot() }
+  /** O(1) indexed look-up for a `phoneSnapshot()` without materializing its lazy merged `threads` array. */
+  phoneSnapshotIndex(snapshot: AgentHostSnapshot): WatcherHostsIndex | undefined { return this.hosts.index(snapshot) }
   /** Whether the thread is in its owning host's last snapshot, so a start that failed may still have made it. */
   private madeThread(target: WatcherThreadTarget): boolean {
     return this.owningSnapshot(target.hostId)?.threads.some(item => item.id === target.threadId) === true

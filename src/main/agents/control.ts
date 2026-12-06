@@ -687,7 +687,7 @@ export class AgentControl {
   }
   /** Watcher's thread as a phone's send reads it (#1229): whether a turn runs there, and whether its provider takes a steer. */
   watcherPhoneTurn(threadId: string): { readonly running: boolean; readonly steers: boolean } {
-    const thread = this.state.host.threads.find(row => row.id === threadId)
+    const thread = this.threadById(threadId)
     if (thread?.kind !== 'watcher') return { running: false, steers: false }
     return { running: thread.status === 'running', steers: capabilitiesForThread(this.state.host, thread).steer === true }
   }
@@ -1156,7 +1156,7 @@ export class AgentControl {
     this.sends = new DetailSends({
       state: () => this.state, threadById: threadId => this.threadById(threadId), paneActivities: thread => this.paneActivities(thread),
       presentedMessages: thread => this.presentedMessages(thread), revision: (thread, pane) => this.detailRevision(thread, pane),
-      certifiedActivitySignature: () => this.revisions.certifiedActivitySignature, decorate: host => this.attachmentPreviews.decorate(host), dependencies,
+      certifiedActivitySignature: () => this.revisions.certifiedActivitySignature, previews: () => this.attachmentPreviews, dependencies,
     })
     this.state = {
       configuration: defaultAgentConfiguration(), connection: 'disconnected', host: structuredClone(EMPTY_AGENT_HOST),
@@ -2094,6 +2094,8 @@ export class AgentControl {
   }
   /** One thread's history for a window looking at it, which resets what the deltas after it are measured from (`DetailSends`). */
   threadDetail(threadId: string): AgentThreadDetail | null { return this.sends.threadDetail(threadId) }
+  /** Message-only detail for Watcher's phone page without cloning activities or resetting window detail deltas. */
+  watcherPhoneDetail(threadId: string): AgentThreadDetail | null { return this.sends.phoneDetail(threadId) }
   /**
    * The activity a detail carries beside the thread's messages. The host keeps back the work of turns above
    * the loaded window, which waits there with their messages; everything else in main reads every record.
@@ -5671,18 +5673,14 @@ export class AgentControl {
    * write leaves the preview unavailable, which is all a lost thumbnail costs; the message was already sent.
    */
   private rememberPreviews(threadId: string, messageId: string, commandId: string, attachments: readonly AgentAttachmentHandle[]): void {
-    const before = this.sends.markersOf(threadId, messageId), kept = this.attachmentPreviews.messages()
-    void this.attachmentPreviews.remember(threadId, messageId, commandId, attachments).catch(() => undefined)
     // The provider's echo of this message can land while it is still being sent, and a listener that already holds it
     // without its preview markers would never be sent them. They are a change like any other: the thread's revision
     // moves and the message goes whole in the next delta (#2699). A send whose markers did not move, such as one with
     // files alone, sends nothing again. An older message whose entry this one pushed out under the size limit loses its
     // markers the same way.
-    const moved: { readonly threadId: string; readonly messageId: string }[] = before !== undefined && this.sends.markersOf(threadId, messageId) !== before ? [{ threadId, messageId }] : []
-    const still = this.attachmentPreviews.messages()
-    for (const [key, gone] of kept) if (!still.has(key)) moved.push(gone)
-    for (const message of moved) { this.revisions.moved(message.threadId); this.sends.redecorate(message.threadId, message.messageId) }
-    if (moved.length) this.publish()
+    if (this.sends.rememberPreviews(threadId, messageId, () => {
+      void this.attachmentPreviews.remember(threadId, messageId, commandId, attachments).catch(() => undefined)
+    }, movedThreadId => this.revisions.moved(movedThreadId))) this.publish()
   }
   private hasSetAsideUpdateHold(threadId: string): boolean {
     return this.pendingSetAsideDeliveries.has(threadId)
