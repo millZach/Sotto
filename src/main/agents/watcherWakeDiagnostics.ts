@@ -1,4 +1,4 @@
-import { appendFile } from 'node:fs/promises'
+import { appendFile, rename, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { WatcherWakeDiagnostic } from './watcherWakeUp'
 
@@ -10,6 +10,8 @@ import type { WatcherWakeDiagnostic } from './watcherWakeUp'
 export const WATCHER_WAKE_DIAGNOSTICS_FILE = 'watcher-wake-diagnostics.jsonl'
 /** How many lines one run writes at most. The watchdog writes one only when what holds the news changes, so this is ample. */
 export const WATCHER_WAKE_DIAGNOSTICS_PER_RUN = 100
+/** Past this size the file is set aside as `.1`, replacing the last one, before a run first writes, so runs cannot grow it without end. */
+export const WATCHER_WAKE_DIAGNOSTICS_BYTES = 256 * 1024
 
 export type AppendLine = (path: string, line: string) => Promise<void>
 const appendLine: AppendLine = (path, line) => appendFile(path, line, { encoding: 'utf8', mode: 0o600 })
@@ -21,6 +23,9 @@ export function watcherWakeDiagnostics(directory: string, append: AppendLine = a
   let chain: Promise<void> = Promise.resolve()
   return line => {
     if (written >= WATCHER_WAKE_DIAGNOSTICS_PER_RUN) return
+    if (written === 0) chain = chain.then(async () => {
+      if (((await stat(path).catch(() => undefined))?.size ?? 0) > WATCHER_WAKE_DIAGNOSTICS_BYTES) await rename(path, `${path}.1`)
+    }).catch(() => undefined)
     written += 1
     const text = `${JSON.stringify({ at: now().toISOString(), ...line })}\n`
     chain = chain.then(() => append(path, text)).catch(() => undefined)

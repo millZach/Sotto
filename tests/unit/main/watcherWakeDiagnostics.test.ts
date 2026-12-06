@@ -1,9 +1,9 @@
 // @vitest-environment node
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { WATCHER_WAKE_DIAGNOSTICS_FILE, WATCHER_WAKE_DIAGNOSTICS_PER_RUN, watcherWakeDiagnostics } from '../../../src/main/agents/watcherWakeDiagnostics'
+import { WATCHER_WAKE_DIAGNOSTICS_BYTES, WATCHER_WAKE_DIAGNOSTICS_FILE, WATCHER_WAKE_DIAGNOSTICS_PER_RUN, watcherWakeDiagnostics } from '../../../src/main/agents/watcherWakeDiagnostics'
 import type { WatcherWakeDiagnostic } from '../../../src/main/agents/watcherWakeUp'
 
 const cleanup: (() => Promise<void>)[] = []
@@ -24,4 +24,15 @@ it('writes the file in the folder it is given', async () => {
   cleanup.push(() => rm(root, { recursive: true, force: true }))
   watcherWakeDiagnostics(root)(stalled)
   await vi.waitFor(async () => { expect(await readFile(join(root, WATCHER_WAKE_DIAGNOSTICS_FILE), 'utf8')).toContain('"gate":"cannot-deliver"') })
+})
+
+it('sets a file past its size aside before a run first writes, so runs cannot grow it without end', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sotto-wake-diagnostics-'))
+  cleanup.push(() => rm(root, { recursive: true, force: true }))
+  const path = join(root, WATCHER_WAKE_DIAGNOSTICS_FILE)
+  await writeFile(path, 'x'.repeat(WATCHER_WAKE_DIAGNOSTICS_BYTES + 1))
+  watcherWakeDiagnostics(root)(stalled)
+  await vi.waitFor(async () => { expect(await readFile(path, 'utf8')).toContain('"gate":"cannot-deliver"') })
+  expect((await readFile(path, 'utf8')).length).toBeLessThan(1_000)
+  expect((await readFile(`${path}.1`, 'utf8')).length).toBe(WATCHER_WAKE_DIAGNOSTICS_BYTES + 1)
 })

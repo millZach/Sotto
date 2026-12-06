@@ -466,6 +466,8 @@ export class WatcherWakeUp {
   private closed = false
   /** The wake-up lane's step under way and since when, for the watchdog (#2992): one step runs at a time. */
   private laneStep: { readonly step: NonNullable<WatcherWakeDiagnostic['step']>; readonly since: number } | undefined
+  /** The hidden wake-up made last and not yet out of its queue: when, and what it carries that needs Watcher (#2992). */
+  private queuedWakeUp: { readonly since: number; readonly events: readonly WatcherEvent[] } | undefined
   /** How the last hidden wake-up left its queue, and when. */
   private lastSettled: { readonly outcome: HiddenWakeUpOutcome; readonly at: number } | undefined
   /** What the watchdog last found holding news, and since when; undefined while nothing has been held too long. */
@@ -813,7 +815,7 @@ export class WatcherWakeUp {
    */
   settled(events: readonly WatcherEvent[], outcome: HiddenWakeUpOutcome): void {
     if (!this.started || this.closed) return
-    this.lastSettled = { outcome, at: this.now() }
+    this.lastSettled = { outcome, at: this.now() }; this.queuedWakeUp = undefined
     if (outcome !== 'told') for (const event of events) this.rememberPending.delete(event.id)
     this.noteToldAttention(events, outcome)
     // A held busy finish that earned its retry by ripening or by its thread moving on was not in this wake-up; one that
@@ -830,7 +832,8 @@ export class WatcherWakeUp {
       // Observed afresh, as after a restart, it goes again by itself, a bounded number of times. A sure failure waits for
       // news that needs Watcher, or for Watcher to come to rest.
       // A thread's own message cannot be observed afresh, and its thread was told it got through, so it goes again by itself too.
-      if ((outcome === 'unknown' || events.some(savedUntilTold)) && this.misses < WAKE_UP_TRIES) this.retries++
+      // A watch's end that only rode earns none: it goes with the next news that wakes Watcher, as it would have.
+      if ((outcome === 'unknown' || events.some(event => savedUntilTold(event) && this.attends(event))) && this.misses < WAKE_UP_TRIES) this.retries++
     }
     if (outcome === 'unknown') { this.forget(events); this.observe(); return }
     if (outcome !== 'told') this.withPassReads(() => this.returned(events))
@@ -1278,6 +1281,7 @@ export class WatcherWakeUp {
             await this.inLane('deliver', () => this.options.deliver(valid))
             if (this.closed) return
             this.consumedRetries = Math.max(this.consumedRetries, retries)
+            this.queuedWakeUp = { since: this.now(), events: valid.events.filter(event => this.attends(event)) }
             this.carrying(valid.events)
             for (const event of valid.events) this.rememberPending.add(event.id)
             while (this.rememberPending.size > 1_000) this.rememberPending.delete(this.rememberPending.values().next().value!)
@@ -1955,7 +1959,9 @@ export class WatcherWakeUp {
     // So is a thread's own message: the thread was told it got through, watched or not, delegated or not.
     if (event.kind === 'thread-moved' || carriesWords(event)) return !!this.record().current
     // A watch's end is news until the thread is watched again: then Watcher would be told it is refused a thread it watches (SBB-2994-N4).
-    if (event.kind === 'watch-ended') return !!this.record().current && !this.record().watches?.some(watch => watch.target.hostId === event.target.hostId && watch.target.threadId === event.target.threadId)
+    // Watched means a standing watch or an open request working with the thread, as the pass's workers are (CONTEXT.md, Watched thread).
+    if (event.kind === 'watch-ended') return !!this.record().current
+      && !(this.workerIndex(false).byTarget.get(targetKey(event.target)) ?? []).some(({ participant }) => participant.state === 'participating' && !participant.automationStopped)
     // A restart is news while Watcher is there and its thread still is, whether or not a request watches it (ADR-0144).
     if (event.kind === 'threads-restarted') {
       if (!this.record().current) return false
@@ -2037,8 +2043,12 @@ export class WatcherWakeUp {
     this.cancelWatchdog = this.closed ? undefined : this.schedule(() => this.watchdog(), WATCHER_WAKE_WATCH_MS)
     if (this.closed || !this.options.diagnostic) return
     const now = this.now(), lane = this.laneStep && now - this.laneStep.since >= WATCHER_WAKE_STALL_MS ? this.laneStep : undefined
-    const waking = this.withPassReads(() => this.pending.filter(event => this.attends(event) && this.due(event)))
-    const oldest = waking.reduce((at, event) => Math.min(at, Math.max(Date.parse(event.observedAt) || now, this.startedAt)), now)
+    // News handed to Watcher's queue has left `pending`, but is not told until its wake-up leaves the queue.
+    const queued = this.options.wakeUpQueued?.() === true ? this.queuedWakeUp : undefined
+    const waking = [...this.withPassReads(() => this.pending.filter(event => this.attends(event) && this.due(event))), ...queued?.events ?? []]
+    // A busy finish waits WATCHER_QUIET_MS for its work on purpose; its wait counts from then.
+    const from = (event: WatcherEvent) => Math.max((Date.parse(event.observedAt) || now) + (busyFinish(event) ? WATCHER_QUIET_MS : 0), this.startedAt)
+    const oldest = waking.reduce((at, event) => Math.min(at, from(event)), now)
     const line = (event: WatcherWakeDiagnostic['event'], gate: WatcherWakeGate, waitedMs: number): WatcherWakeDiagnostic => ({ event, gate,
       ...gate === 'lane' && lane ? { step: lane.step } : {}, waitedMs: Math.round(waitedMs), waiting: waking.length,
       kinds: [...new Set(waking.map(event => event.kind))].sort(), misses: this.misses, retryFailures: this.retryFailures,

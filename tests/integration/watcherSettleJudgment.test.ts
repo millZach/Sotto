@@ -77,6 +77,26 @@ async function fixture(on = true, babysittingRetired = false, pullRequestState?:
   }
   return { ...f, workspace, service, tools, setting, native, emit, endTurn, watched, thread, settled, watching, watcherHears, watcherId, request, settle, links, branchRead }
 }
+type Fixture = Awaited<ReturnType<typeof fixture>>
+/** Sotto starts again over the same coordinator: a new Watcher reads its saved record and told news back. */
+async function restarted(f: Fixture): Promise<WatcherService> {
+  f.service.close(); await f.tools.close()
+  const again = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true, ordinaryBatch: { quietMs: 50, maxMs: 200 }, settledLookAfterMs: 0 })
+  const tools = new WatcherToolServer(again)
+  f.workspace.host.useWatcherTools(tools)
+  cleanups.push(async () => { again.close(); await tools.close() })
+  await again.recover()
+  return again
+}
+/** Waits for the next settle look of `service` to run to its end, so a test knows it looked. */
+async function nextSettleLook(service: WatcherService, emit: () => Promise<void>): Promise<void> {
+  const looks = vi.spyOn(service as unknown as { endSettledWatches(): Promise<void> }, 'endSettledWatches')
+  try {
+    await emit()
+    await vi.waitFor(() => expect(looks).toHaveBeenCalled(), { timeout: 15_000 })
+    await looks.mock.results.at(-1)!.value
+  } finally { looks.mockRestore() }
+}
 
 it('never settles a finished watched thread by itself, whatever the setting says', async () => {
   const f = await fixture(), target = await f.watched()
@@ -374,12 +394,7 @@ it('saves a watch’s end with the told news, so Watcher still hears it after a 
   // No pull request is open, so it rides: nothing has told Watcher yet, and it is on disk.
   const saved = async () => (JSON.parse(await readFile(join(f.root, 'watcher-told.json'), 'utf8')) as { events: { kind: string; target: { threadId: string } }[] }).events
   await vi.waitFor(async () => expect((await saved()).filter(event => event.kind === 'watch-ended').map(event => event.target.threadId)).toEqual([target.threadId]))
-  f.service.close(); await f.tools.close()
-  const again = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true, ordinaryBatch: { quietMs: 50, maxMs: 200 }, settledLookAfterMs: 0 })
-  const tools = new WatcherToolServer(again)
-  f.workspace.host.useWatcherTools(tools)
-  cleanups.push(async () => { again.close(); await tools.close() })
-  await again.recover()
+  const again = await restarted(f)
   expect(again.wakes.news().filter(event => event.kind === 'watch-ended').map(event => event.target)).toEqual([target])
   // Told, it leaves the file.
   again.wakeUpSettled(again.wakes.news().filter(event => event.kind === 'watch-ended'), 'told')
@@ -400,27 +415,31 @@ it('never ends a watch on a thread with an open pull request silently, through r
     expect(fenced()).toBe(false)
     expect(f.control.watcherRecords.copy().readyPullRequests?.map(item => item.target.threadId)).toEqual([target.threadId])
   }
-  const settle = async () => { await f.emit(); await new Promise(resolve => setTimeout(resolve, 50)) }
-  for (let refresh = 0; refresh < 3; refresh++) await settle()
+  for (let refresh = 0; refresh < 3; refresh++) await nextSettleLook(f.service, f.emit)
   intact()
-  // A reconnect: the provider is connecting and lists none of its threads for a moment.
+  // A reconnect: the provider is connecting and lists none of its threads for a moment. Its thread index answers from
+  // that list, so only the connecting state keeps the look from reading the thread as gone.
   const snapshot = f.control.watcherSnapshot.bind(f.control)
   const connecting = vi.spyOn(f.control, 'watcherSnapshot').mockImplementation(() => {
     const read = snapshot()
     return { ...read, threads: read.threads.filter(thread => thread.id !== target.threadId), providers: (read.providers ?? []).map(provider => ({ ...provider, connection: 'connecting' as const })) }
   })
-  await settle()
-  connecting.mockRestore()
-  await settle()
+  const realIndex = f.control.hostThreadsOf.bind(f.control)
+  const index = vi.spyOn(f.control, 'hostThreadsOf').mockImplementation(() => {
+    const real = realIndex(snapshot())!
+    return new Proxy(real, { get: (view, name) => {
+      if (name === 'thread') return (id: string) => id === target.threadId ? undefined : real.thread(id)
+      const value = Reflect.get(view, name) as unknown
+      return typeof value === 'function' ? (...args: unknown[]) => (value as (...args: unknown[]) => unknown).apply(real, args) : value
+    } })
+  })
+  await nextSettleLook(f.service, f.emit)
+  connecting.mockRestore(); index.mockRestore()
+  await nextSettleLook(f.service, f.emit)
   intact()
   // A restart: the record is read back, and nothing is ended for it.
-  f.service.close(); await f.tools.close()
-  const again = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true, ordinaryBatch: { quietMs: 50, maxMs: 200 }, settledLookAfterMs: 0 })
-  const tools = new WatcherToolServer(again)
-  f.workspace.host.useWatcherTools(tools)
-  cleanups.push(async () => { again.close(); await tools.close() })
-  await again.recover()
-  await settle()
+  const again = await restarted(f)
+  await nextSettleLook(again, f.emit)
   intact()
   // Only the user's settle ends it, and Watcher hears so, with the pull request that left the merge train.
   expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()

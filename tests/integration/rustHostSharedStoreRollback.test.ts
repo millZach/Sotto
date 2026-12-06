@@ -190,6 +190,7 @@ const STORES: readonly { file: string; rust: string; parse: (value: unknown) => 
       evidenceIds: ['ev-1'], delegatedThreadId: 't-3', answeredByUser: true, endedWithoutAnswer: true,
       swarm: { id: '1760c7d8-0dbf-4fc0-9bd2-8091a2b3c4d5', count: 3, done: 1, failed: 0, queued: 2 }, restartedBy: 'limit', restartCause: 'work-left',
       moveId: '2871d8e9-1ec0-4ad1-8ce3-91a2b3c4d5e6', movedTo: target('t-4'), moveOutcome: 'moved', machine: 'forge' },
+    { ...event('e-5', 'watch-ended'), openPullRequests: [7, 9] },
   ] } },
   // Out of thread order on purpose: Node keeps its records in the order they came, and so must a Rust save.
   { file: 'limit-restarts.json', rust: 'watcher::tests::node_limit_restarts_survives_a_rust_load_and_save', parse: parseLimitRestartFile, store: { version: 1, threads: [

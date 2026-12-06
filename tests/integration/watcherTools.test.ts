@@ -3272,6 +3272,17 @@ it('lets a closed pull request go from the merge train in memory too, so a reope
   const read = watcherToolSchemas.read_state.output.parse((await f.tools.call(f.id, 'read_state', {})).structuredContent)
   if (read.status !== 'ok') throw new Error('read refused')
   expect(read.mergeQueue.map(item => item.pullRequest.number)).not.toContain(814)
+  // Out of order: a READY TO MERGE before a close, another after the reopen, and the close read late. The newer word
+  // stays, and its place starts with it, not before the close.
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const closedAt = new Date().toISOString()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  const place = f.service.wakes.evidence.trainOf(started.target, prUrl)!
+  expect(Date.parse(place.since)).toBeLessThan(Date.parse(closedAt))
+  f.service.pullRequestObserved({ url: prUrl, head, observedAt: closedAt, availability: 'available', checks: 'passed', checkCount: 1, state: 'closed' })
+  expect(f.service.wakes.evidence.trainOf(started.target, prUrl)).toMatchObject({ since: place.ready!.at, ready: place.ready })
 })
 
 it('unparks on user re-watch, ignores Watcher’s own in-flight send when parking, and supports parking request-only watches', async () => {

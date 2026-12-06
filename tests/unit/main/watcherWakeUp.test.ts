@@ -2748,8 +2748,9 @@ it('tells Watcher once of a watch the user’s settle ended: by itself with an o
   ended('watch-quiet', quiet, [])
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   expect(f.delivered).toEqual([])
-  ended('watch-open', centerTarget, [7, 9])
-  ended('watch-open', centerTarget, [7, 9])
+  const open = { hostId: centerTarget.hostId, threadId: 'settled-open' }
+  ended('watch-open', open, [7, 9])
+  ended('watch-open', open, [7, 9])
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   const told = f.delivered.flatMap(news => news.events).filter(event => event.kind === 'watch-ended')
   expect(told).toHaveLength(2)
@@ -2775,10 +2776,12 @@ it('drops a watch’s end from the news once the thread is watched again', async
   f.record.watches = [...f.record.watches ?? [], { id: 'watch-again', target: quiet, createdAt: new Date().toISOString(), generation: 0 }]
   expect(f.wakes.due(event)).toBe(false)
   // News that wakes Watcher goes without it.
-  f.wakes.tellSaved([f.wakes.watchEndedEvent('watch-open', centerTarget, [7])!])
+  f.wakes.tellSaved([f.wakes.watchEndedEvent('watch-open', { hostId: centerTarget.hostId, threadId: 'settled-open' }, [7])!])
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   const told = f.delivered.flatMap(news => news.events).filter(item => item.kind === 'watch-ended')
-  expect(told.map(item => item.target.threadId)).toEqual([centerTarget.threadId])
+  expect(told.map(item => item.target.threadId)).toEqual(['settled-open'])
+  // A thread an open request still works with is watched too, standing watch or not.
+  expect(f.wakes.due(f.wakes.watchEndedEvent('watch-center', centerTarget, [])!)).toBe(false)
 })
 
 it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {
@@ -3041,6 +3044,19 @@ describe('the wake-up watchdog (#2992)', () => {
     expect(f.delivered.flatMap(news => news.events).map(event => event.kind)).toContain('watch-ended')
     expect(lines.at(-1)).toMatchObject({ event: 'watcher-wake-recovered', gate: 'cannot-deliver', waiting: 0 })
     expect(lines).toHaveLength(2)
+  })
+  it('counts news handed to Watcher’s queue as waiting until its wake-up leaves the queue', async () => {
+    const lines: WatcherWakeDiagnostic[] = []
+    let queued = false
+    const f = fixture(true, undefined, { diagnostic: line => { lines.push(line) }, wakeUpQueued: () => queued })
+    f.deliver.mockImplementation(async news => { f.delivered.push(structuredClone(news)); queued = true })
+    ended(f)
+    await f.advance(WATCHER_WAKE_STALL_MS + WATCHER_WAKE_WATCH_MS * 2)
+    expect(f.delivered).toHaveLength(1)
+    expect(lines).toEqual([expect.objectContaining({ event: 'watcher-wake-stalled', gate: 'wake-up-queued', waiting: 1, kinds: ['watch-ended'] })])
+    queued = false; f.wakes.settled(f.delivered[0]!.events, 'told')
+    await f.advance(WATCHER_WAKE_WATCH_MS)
+    expect(lines.at(-1)).toMatchObject({ event: 'watcher-wake-recovered', gate: 'wake-up-queued', waiting: 0, lastOutcome: 'told' })
   })
   it('names a step of the wake-up lane that never finishes', async () => {
     const lines: WatcherWakeDiagnostic[] = []

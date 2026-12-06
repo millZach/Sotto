@@ -270,7 +270,9 @@ export class WatcherEvidenceStore {
   endReady(pr: string, at: number): void {
     for (const [key, train] of this.trains) {
       const entry = train.get(pr)
-      if (!entry?.ready || Date.parse(entry.ready.at) > at) continue
+      if (!entry?.ready) continue
+      // A READY TO MERGE sent after the close is kept, but the place it holds starts with it, not before the close.
+      if (Date.parse(entry.ready.at) > at) { if (Date.parse(entry.since) <= at) entry.since = entry.ready.at; continue }
       train.delete(pr)
       if (!train.size) this.trains.delete(key)
     }
