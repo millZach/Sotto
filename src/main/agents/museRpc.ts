@@ -1,9 +1,8 @@
-import { stderrRateExceeded } from './stderrRate'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
-import { withCliPath, type CliLookupOptions } from './cliLookup'
+import type { CliLookupOptions } from './cliLookup'
 import { findMuseNativeExecutable } from './museClientInstall'
+import { pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS } from './stdioJsonRpc'
 
 /**
  * Muse's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
@@ -29,14 +28,14 @@ export class MuseRejected extends Error {
   /** `code` is the wire error's JSON-RPC code: -32601 is a method this client does not have. */
   constructor(message: string, readonly kind?: string, readonly reason?: string, readonly code?: number) { super(message) }
 }
-const safeEnvironment = new Set(['path', 'pathext', 'systemroot', 'windir', 'temp', 'tmp', 'tmpdir', 'home', 'user', 'logname', 'username', 'userprofile', 'homedrive', 'homepath', 'appdata', 'localappdata', 'programdata', 'allusersprofile', 'lang', 'lc_all', 'lc_ctype', 'tz', 'https_proxy', 'http_proxy', 'no_proxy', 'ssl_cert_file', 'ssl_cert_dir', 'xdg_data_home', 'xdg_config_home', 'xdg_cache_home'])
+const safeEnvironment = safeEnvironmentSet(['tmpdir'], TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS)
 /**
  * The environment a Muse process gets: the shared allow-list and nothing else. `META_API_KEY` is not on it, so a
  * thread always runs on the sign-in Muse itself holds (`muse login`, or credentials stored with `muse auth`),
  * never on a key that happened to be in Sotto's own environment (ADR-0079).
  */
 export function museEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(environment).filter(([key]) => safeEnvironment.has(key.toLowerCase())))
+  return pickSafeEnvironment(safeEnvironment, environment)
 }
 /** The shared lookup order, resolving maker launchers to their current native binary (ADR-0079). */
 export async function findMuseExecutable(environment: NodeJS.ProcessEnv = process.env, lookup: Omit<CliLookupOptions, 'environment'> = {}): Promise<string | undefined> {
@@ -55,89 +54,39 @@ const errorSchema = z.object({ code: z.number(), message: z.string(),
   data: z.looseObject({ kind: z.string().optional(), reason: z.string().optional() }).optional() })
 const frameSchema = z.object({ jsonrpc: z.literal('2.0'), id: z.union([z.string(), z.number()]).optional(), method: z.string().optional(), params: z.unknown().optional(), result: z.unknown().optional(), error: errorSchema.optional() })
 export type MuseFrame = z.infer<typeof frameSchema>
-type Waiter = { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> | undefined }
-
-// A resume answers with a thread's whole folded history on one line, so a large line is an ordinary read of an
-// ordinary thread, not a runaway client. These caps are a runaway guard, sized like the other transports'.
-const MAX_FRAME_BYTES = 128 * 1024 * 1024
-const MAX_QUEUED_BYTES = MAX_FRAME_BYTES * 2
+const MUSE_MESSAGES = {
+  disconnected: 'Muse disconnected.',
+  tooManyPending: 'Muse has too many unacknowledged requests. Reconnect before continuing.',
+  timedOut: 'Muse did not acknowledge the operation in time.',
+  closedBeforeSend: 'Muse disconnected before acknowledgement.',
+  closedBeforeAnswer: 'Muse disconnected before acknowledgement.',
+} as const
 
 /** Bounded stdio transport for one `muse serve` host. A timeout never retries: the adapter reconciles instead. */
 export class MuseRpc {
-  private readonly child: ChildProcessWithoutNullStreams
-  private readonly pending = new Map<string, Waiter>()
-  private serial = 0
-  private stopped = false
-  private frames = Promise.resolve()
+  private readonly rpc: StdioJsonRpc<MuseFrame>
   readonly closed: Promise<void>
-  constructor(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly timeoutMs: number,
-    private readonly receive: (frame: MuseFrame) => Promise<void> | void, private readonly lost: () => void) {
-    this.child = spawn(executable, args, { cwd, env: withCliPath(env, executable), windowsHide: true, shell: false, stdio: 'pipe' })
-    this.closed = new Promise(resolve => this.child.once('close', () => { this.fail(); void this.frames.finally(resolve) }))
-    this.child.once('exit', () => { this.child.stdout.destroy(); this.child.stderr.destroy() })
-    this.child.on('error', () => this.fail()); this.child.stdin.on('error', () => this.fail())
-    let buffer = ''; let bufferedBytes = 0; let queued = 0
-    this.child.stdout.setEncoding('utf8')
-    this.child.stdout.on('data', (chunk: string) => {
-      buffer += chunk; bufferedBytes += Buffer.byteLength(chunk)
-      if (bufferedBytes > MAX_FRAME_BYTES) { this.fail(); return }
-      let end: number
-      while ((end = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1)
-        const size = Buffer.byteLength(line); bufferedBytes -= size + 1
-        if (!line.trim()) continue
-        queued += size
-        if (queued > MAX_QUEUED_BYTES) { this.fail(); return }
-        this.frames = this.frames.then(async () => {
-          try {
-            if (this.stopped) return
-            const frame = frameSchema.parse(JSON.parse(line))
-            if (!frame.method && frame.id !== undefined) {
-              const key = JSON.stringify(frame.id)
-              const waiter = this.pending.get(key); if (!waiter) return
-              clearTimeout(waiter.timer); this.pending.delete(key)
-              if (frame.error !== undefined) waiter.reject(new MuseRejected('Muse rejected the operation. Review the thread before retrying.', frame.error.data?.kind, frame.error.data?.reason, frame.error.code))
-              else waiter.resolve(frame.result)
-            } else await this.receive(frame)
-          } finally { queued -= size }
-        }).catch(() => this.fail())
-      }
+  constructor(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
+    receive: (frame: MuseFrame) => Promise<void> | void, lost: () => void) {
+    this.rpc = new StdioJsonRpc({
+      child: spawnStdioRpcProcess(executable, args, cwd, env),
+      timeoutMs,
+      parseFrame: value => frameSchema.parse(value),
+      receive,
+      lost,
+      messages: MUSE_MESSAGES,
+      uncertain: message => new MuseUncertain(message),
+      rejected: error => new MuseRejected('Muse rejected the operation. Review the thread before retrying.', error?.data?.kind, error?.data?.reason, error?.code),
+      closeKillMs: 200,
+      dropPendingOnTimeout: () => true,
+      writeErrorMode: 'reject-and-fail',
     })
-    const stderrExceeded = stderrRateExceeded()
-    this.child.stderr.on('data', (chunk: Buffer) => { if (stderrExceeded(chunk.length)) this.fail() })
+    this.closed = this.rpc.closed
   }
   /** The client process's ID, for telling one thread's process from another's. */
-  get pid(): number | undefined { return this.child.pid }
-  request(method: string, params: unknown, timeoutMs = this.timeoutMs): Promise<unknown> {
-    return new Promise((resolve, reject) => {
-      if (this.stopped) { reject(new MuseUncertain('Muse disconnected.')); return }
-      if (this.pending.size >= 128) { reject(new MuseUncertain('Muse has too many unacknowledged requests. Reconnect before continuing.')); this.fail(); return }
-      const id = ++this.serial
-      const timer = setTimeout(() => {
-        this.pending.delete(JSON.stringify(id))
-        reject(new MuseUncertain('Muse did not acknowledge the operation in time.'))
-      }, timeoutMs)
-      this.pending.set(JSON.stringify(id), { resolve, reject, timer })
-      try { this.write({ jsonrpc: '2.0', id, method, params }) } catch (error) { reject(error); this.fail() }
-    })
-  }
-  notify(method: string, params?: unknown): void {
-    this.write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params })
-  }
-  write(frame: unknown): void {
-    if (this.stopped || this.child.stdin.destroyed) throw new MuseUncertain('Muse disconnected before acknowledgement.')
-    this.child.stdin.write(JSON.stringify(frame) + '\n')
-  }
-  close(): void {
-    if (this.stopped) return
-    this.child.stdin.end()
-    const timer = setTimeout(() => this.child.kill('SIGKILL'), 200); timer.unref()
-    this.child.once('close', () => clearTimeout(timer))
-  }
-  private fail(): void {
-    if (this.stopped) return
-    this.stopped = true
-    for (const waiter of this.pending.values()) { clearTimeout(waiter.timer); waiter.reject(new MuseUncertain('Muse disconnected before acknowledgement.')) }
-    this.pending.clear(); this.child.kill(); this.lost()
-  }
+  get pid(): number | undefined { return this.rpc.pid }
+  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> { return this.rpc.requestValue(method, params, timeoutMs) }
+  notify(method: string, params?: unknown): void { this.rpc.notify(method, params) }
+  write(frame: unknown): void { this.rpc.write(frame) }
+  close(): void { this.rpc.close() }
 }
