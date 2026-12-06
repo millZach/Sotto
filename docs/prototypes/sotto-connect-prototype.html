@@ -518,11 +518,19 @@ const ic = (n, s = 20, cls = '', sw = 1.9) => `<svg class="ic ${cls}" width="${s
 const di = (n, s = 17) => ic(n, s, '', 1.7)
 
 /* ---------- a drawn QR code (not a real code) ---------- */
-function qr(seed = 7) {
-  const n = 29; let x = seed, cells = ''
+function qrGrid(seed) {
+  const n = 29; let x = seed
   const rnd = () => (x = (x * 1103515245 + 12345) % 2147483648) / 2147483648
-  const finder = (r, c) => { for (const [rr, cc] of [[0, 0], [0, n - 7], [n - 7, 0]]) { const i = r - rr, j = c - cc; if (i >= -1 && i <= 7 && j >= -1 && j <= 7) return (i >= 0 && i <= 6 && j >= 0 && j <= 6) ? (i === 0 || i === 6 || j === 0 || j === 6 || (i >= 2 && i <= 4 && j >= 2 && j <= 4)) : false } return null }
-  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) { const f = finder(r, c); if (f === true || (f === null && rnd() > .52)) cells += `<rect x="${c}" y="${r}" width="1.02" height="1.02"/>` }
+  const grid = Array.from({ length: n }, () => Array.from({ length: n }, () => rnd() > .52))
+  for (const [rr, cc] of [[0, 0], [0, n - 7], [n - 7, 0]]) for (let i = -1; i <= 7; i++) for (let j = -1; j <= 7; j++) {
+    const r = rr + i, c = cc + j
+    if (r >= 0 && c >= 0 && r < n && c < n) grid[r][c] = i >= 0 && i <= 6 && j >= 0 && j <= 6 && (i === 0 || i === 6 || j === 0 || j === 6 || (i >= 2 && i <= 4 && j >= 2 && j <= 4))
+  }
+  return grid
+}
+function qr(seed = 7) {
+  const grid = qrGrid(seed), n = grid.length
+  const cells = grid.flatMap((row, r) => row.map((on, c) => on ? `<rect x="${c}" y="${r}" width="1.02" height="1.02"/>` : '')).join('')
   return `<svg viewBox="0 0 ${n} ${n}" fill="#000" shape-rendering="crispEdges" role="img" aria-label="Connect link as a QR code">${cells}</svg>`
 }
 
@@ -530,27 +538,33 @@ function qr(seed = 7) {
 const root = document.documentElement
 const q0 = new URLSearchParams(location.search)
 const VARIANTS = { A: 'One more switch', B: 'Two ways in', C: 'Pair first' }
-const STATES = [['off', 'Connect off'], ['on', 'Connect on'], ['link', 'Link showing'], ['own', 'Own relay'], ['down', 'Relay down'], ['tailoff', 'Tailnet off']]
+const STATES = [['off', 'Connect off'], ['on', 'Connect on'], ['link', 'Link showing'], ['expired', 'Link expired'], ['own', 'Own relay'], ['down', 'Relay down'], ['tailoff', 'Tailnet off']]
 let VAR = VARIANTS[q0.get('variant')] ? q0.get('variant') : 'A'
 let ST = STATES.some(s => s[0] === q0.get('state')) ? q0.get('state') : 'on'
 let SCENE = q0.get('scene') === 'host' ? 'host' : 'local'
 let IPH = q0.get('iphone') === '2' ? '2' : '1'
 let reduced = q0.get('motion') === 'reduced', small = q0.get('size') === 'min'
 if (q0.get('theme') === 'light') root.dataset.theme = 'light'
-let S = {}
-function preset(s) {
-  S = { tail: true, conn: true, relay: 'ok', own: '', editing: false, link: false, dialog: false, tab: 'scan', deadline: 0, copied: false }
-  if (s === 'off') S.conn = false
-  if (s === 'link') { S.link = true; S.dialog = true; S.deadline = Date.now() + 292000 }
-  if (s === 'own') S.own = 'https://connect.zach.dev'
-  if (s === 'down') S.relay = 'down'
-  if (s === 'tailoff') S.tail = false
+/* Each computer has its own switches: this computer's and forge's are separate states. */
+let SS = {}, S = {}, seedNext = 3
+function fresh(s) {
+  const o = { tail: true, conn: true, relay: 'ok', own: '', editing: false, relayError: '', link: false, expired: false, dialog: false, tab: 'scan', deadline: 0, seed: 1, copied: false }
+  if (s === 'off') o.conn = false
+  if (s === 'link' || s === 'expired') { o.link = true; o.dialog = true; o.deadline = Date.now() + (s === 'expired' ? 0 : 292000); o.expired = s === 'expired' }
+  if (s === 'own') o.own = 'https://connect.zach.dev'
+  if (s === 'down') o.relay = 'down'
+  if (s === 'tailoff') o.tail = false
+  return o
 }
+function preset(s) { SS = { local: fresh(s), host: fresh(s) }; S = SS[SCENE] }
+function newLink() { S.link = true; S.expired = false; S.seed = seedNext++; S.deadline = Date.now() + 300000 }
 preset(ST)
 const LOCAL = 'Zach-PC', HOST = 'forge'
 const SOTTO_RELAY = 'connect.saysotto.com'
 const relayName = () => S.own ? S.own.replace(/^https:\/\//, '') : SOTTO_RELAY
-const LINK = 'sotto://connect#r=connect.saysotto.com&id=9f2c4e1ab07d33e5&k=Qx7vT2mN…&s=…&c=R4TN8WKP&l=5d1e…'
+const CODES = ['R4TN8WKP', 'K7QD2MXH', 'W3FB9TJC', 'H6PZ4NRE', 'M2XC8VKA']
+const codeFor = seed => CODES[seed % CODES.length]
+const linkText = (relay, seed) => `sotto://connect#r=${relay}&id=9f2c4e1ab07d33e5&k=Qx7vT2mN…&s=…&c=${codeFor(seed)}&l=${(5000 + seed * 7919).toString(16)}…`
 
 /* ---------- shared desktop pieces ---------- */
 const toggle = (label, on, desc, act, extra = '') => `<button type="button" class="tt-toggle" role="switch" aria-checked="${on}" data-act="${act}" ${extra}>
@@ -561,7 +575,7 @@ const btn = (label, act, kind = 'secondary', icon = '') => `<button type="button
 const note = (text, warn) => `<div class="cx-note"${warn ? ' data-warn' : ''}>${di(warn ? 'alert' : 'info', 15)}<p>${text}</p></div>`
 
 const tailDesc = who => `Phones reach ${who} over your tailnet, through Tailscale Serve on port 8443. Only phones you pair can connect.`
-const connDesc = who => `Paired phones reach ${who} through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect.`
+const connDesc = who => `Paired phones reach ${who} through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect.`
 function tailExtra(who) {
   if (S.tail) return `<div class="cx-tailline">${di('check', 15)}<span>Tailscale and Serve are ready. Phones use <span class="mono">${who === HOST ? 'forge.tail5728ca.ts.net' : 'zach-pc.tail5728ca.ts.net'}:8443</span>.</span></div>`
     + (S.conn ? `<div class="cx-under"><p>Paired phones still reach ${phrase(who)} through Sotto Connect while Reach ${who === LOCAL ? 'this computer' : who} from anywhere is on.</p></div>` : '')
@@ -569,11 +583,11 @@ function tailExtra(who) {
 }
 function relayBlock(who) {
   const status = S.relay === 'down'
-    ? `<div class="cx-ok"><span class="lamp" data-s="down"></span><span>Can’t reach the relay at ${relayName()}. Phones use your tailnet until it answers. Sotto tries again every minute.</span></div>`
+    ? `<div class="cx-ok"><span class="lamp" data-s="down"></span><span>Can’t reach the Connect relay at ${relayName()}. Phones use your tailnet until it answers. Sotto tries again every minute.</span></div>`
     : `<div class="cx-ok"><span class="lamp"></span><span>Connected to ${S.own ? 'your relay' : 'Sotto’s relay'}. Nothing passes through it until a phone connects.</span></div>`
   const addr = S.editing
-    ? `<div class="cx-relay-edit"><input id="relayInput" aria-label="Relay address" value="${S.own || 'https://'}" spellcheck="false">${btn('Save', 'relay-save', 'primary')}${btn('Cancel', 'relay-cancel', 'ghost')}</div>
-       <p>The <span class="mono">https://</span> address of the Connect relay deployed to your own Cloudflare account. <a href="#" style="color:var(--tt-accent-text)">How to run your own relay</a></p>`
+    ? `<div class="cx-relay-edit"><input id="relayInput" aria-label="Relay address" value="${S.own || 'https://'}" spellcheck="false"${S.relayError ? ' aria-invalid="true" aria-describedby="relayError"' : ''}>${btn('Save', 'relay-save', 'primary')}${btn('Cancel', 'relay-cancel', 'ghost')}</div>
+       ${S.relayError ? `<p id="relayError" role="alert" style="color:var(--tt-error)">${S.relayError}</p>` : ''}<p>The <span class="mono">https://</span> address of the Connect relay deployed to your own Cloudflare account. <a href="#" style="color:var(--tt-accent-text)">How to run your own relay</a></p>`
     : `<div class="cx-relay"><span class="k">Relay address</span><span class="v">${S.own ? `<span class="mono">${S.own}</span>` : `Sotto’s relay <span class="mono" style="color:var(--tt-text-muted)">${SOTTO_RELAY}</span>`}</span>${btn(S.own ? 'Use Sotto’s relay' : 'Use my own', S.own ? 'relay-reset' : 'relay-edit', 'ghost')}${S.own ? btn('Change', 'relay-edit', 'ghost') : ''}</div>`
   const ownNote = S.own && !S.editing ? note('Pushed alerts still go through Sotto’s relay, because only it can send through Apple. They are sealed, so it cannot read them. Phones paired before the change need a new Connect link.') : ''
   return `<div class="cx-under">${status}${addr}${ownNote}${S.tail ? '' : ''}<p>While this is on, turning off Let phones ${who === LOCAL ? 'connect' : `reach ${who}`} does not stop paired phones.</p></div>`
@@ -586,20 +600,24 @@ function linkCard(who, compact) {
       ${can ? btn(S.conn ? 'Show a Connect link' : 'Show a code', 'pair', 'primary', 'plus') : ''}
       ${!S.conn && S.tail ? `<p style="color:var(--tt-text-muted)">To pair by scanning, turn on Reach ${who === LOCAL ? 'this computer' : who} from anywhere.</p>` : ''}</div>`
   }
-  const code = `<span class="cx-code" aria-label="Pairing code R 4 T N 8 W K P">R4TN<i></i>8WKP</span>`
+  const c = codeFor(S.seed)
+  if (S.expired) return `<div class="cx-link" role="group" aria-label="${S.conn ? 'Connect link' : 'Pairing code'}">
+    <p>This ${S.conn ? 'link' : 'code'} expired. Nothing was paired with it.</p>
+    <div class="cx-actions">${btn(S.conn ? 'Make a new link' : 'Make a new code', 'pair', 'primary', 'refresh')}${btn('Cancel', 'cancel', 'ghost')}</div></div>`
+  const code = `<span class="cx-code" aria-label="Pairing code ${[...c].join(' ')}">${c.slice(0, 4)}<i></i>${c.slice(4)}</span>`
   const count = `<span class="pa-count"><span class="pa-bar"><i class="js-bar"></i></span><span>Works once. Expires in <b class="js-count">4:52</b></span></span>`
   const acts = `<div class="cx-actions">${S.conn ? btn(S.copied ? 'Copied' : 'Copy link', 'copy', 'ghost', S.copied ? 'check' : 'copy') : ''}${btn(S.conn ? 'Make a new link' : 'Make a new code', 'pair', 'ghost', 'refresh')}${btn(S.conn ? 'Cancel link' : 'Cancel code', 'cancel', 'ghost')}</div>`
   if (!S.conn) return `<div class="cx-link" role="group" aria-label="Pairing code">${code}${count}${acts}</div>`
   return `<div class="cx-link" role="group" aria-label="Connect link">
-    <div class="cx-link-top"><div class="cx-qr${compact ? '' : ' big'}">${qr(who === HOST ? 11 : 7)}</div>
+    <div class="cx-link-top"><div class="cx-qr${compact ? '' : ' big'}">${qr(S.seed * 13 + (who === HOST ? 5 : 0))}</div>
       <div class="cx-codecol"><span class="k">On your iPhone, open Sotto, tap <b>Add computer</b>, then <b>Scan code</b>.</span>
       ${S.tail ? `<span class="k" style="margin-top:8px">Or, on your tailnet, enter <b class="mono">${who === LOCAL ? 'zach-pc' : who}</b> and this code:</span>${code}` : `<span class="k" style="margin-top:8px">Typing a code instead needs Let phones ${who === LOCAL ? 'connect' : `reach ${who}`}.</span>`}</div></div>
-    ${count}<span class="cx-linktext" title="${LINK}">${LINK}</span>${acts}</div>`
+    ${count}<span class="cx-linktext" title="${linkText(relayName(), S.seed)}">${linkText(relayName(), S.seed)}</span>${acts}</div>`
 }
 function phonesList(who) {
   return `<div><h4 style="margin:0 0 8px">Paired phones</h4>
     <div class="cx-phone">${di('phone', 18)}<div class="grow"><b>Zach’s iPhone</b><p>${S.conn && S.relay === 'ok' && !S.tail ? 'Connected through Sotto Connect' : S.conn && S.relay === 'ok' ? 'Connected through Sotto Connect · reaches you on your tailnet too' : 'Connected on your tailnet'} · can answer</p></div>${btn('Remove', 'noop', 'danger')}</div>
-    <div class="cx-phone">${di('phone', 18)}<div class="grow"><b>iPad mini</b><p>Last connected yesterday · reads only</p></div>${btn('Remove', 'noop', 'danger')}</div></div>`
+    <div class="cx-phone">${di('phone', 18)}<div class="grow"><b>iPad mini</b><p>Last connected yesterday · can answer</p></div>${btn('Remove', 'noop', 'danger')}</div></div>`
 }
 const pairHow = who => `<div><h4>Pair a phone</h4><ol class="cx-how">
   <li>On your iPhone, open Sotto and tap <b>Add computer</b>.</li>
@@ -645,7 +663,6 @@ const LAYOUT = { A: layoutA, B: layoutB, C: layoutC }
 /* B's Connect link dialog */
 function linkDialog(who) {
   if (VAR !== 'B' || !S.dialog) return ''
-  if (!S.link) { S.link = true; S.deadline = Date.now() + 300000 }
   return `<div class="tt-dialog-backdrop"><div class="tt-dialog cx-linkdlg" role="dialog" aria-modal="true" aria-labelledby="dlgT">
     <div class="cx-dlghead"><div><h2 id="dlgT">Pair a phone with ${who === LOCAL ? 'this computer' : who}</h2><p class="intro">${S.conn ? 'Scan this with Sotto on your iPhone: Add computer › Scan code.' : 'Type this code on your iPhone after its name.'}</p></div>${`<button type="button" class="tt-button tt-button--ghost tt-button--icon" aria-label="Close" data-act="closedialog">${di('x', 16)}</button>`}</div>
     <div class="hosts-settings" style="margin-top:12px">${linkCard(who, false)}</div></div></div>`
@@ -662,7 +679,7 @@ function localPage() {
   <div class="hosts-settings" style="margin-top:20px">
     <div class="hosts-local"><div class="hosts-local__copy"><h4>Run the local host</h4><p>Threads on this computer run in Sotto’s own host.</p></div>${toggle('', true, '', 'noop', 'aria-label="Run the local host"')}</div>
     <div><div class="hosts-heading"><h3>Remote hosts</h3>${btn('Add host', 'noop', 'secondary', 'plus')}</div>
-      <div class="hosts-list" style="margin-top:10px"><div class="hosts-row"><span class="hosts-row__icon">${di('server', 18)}</span><div class="hosts-row__info"><h4>forge</h4><p class="hosts-row__meta"><span data-phase="connected">Connected</span> · on your tailnet · Phones on, 1 paired${S.conn ? ' · from anywhere' : ''}</p></div><div class="hosts-row__actions">${btn('Phones…', 'scene-host', 'secondary')}</div></div></div></div>
+      <div class="hosts-list" style="margin-top:10px"><div class="hosts-row"><span class="hosts-row__icon">${di('server', 18)}</span><div class="hosts-row__info"><h4>forge</h4><p class="hosts-row__meta"><span data-phase="connected">Connected</span> · on your tailnet · Phones on, 1 paired${SS.host.conn ? ' · from anywhere' : ''}</p></div><div class="hosts-row__actions">${btn('Phones…', 'scene-host', 'secondary')}</div></div></div></div>
     <h3 style="margin-top:8px">Phones <span class="cx-tag">Owl</span></h3>
     ${LAYOUT[VAR](LOCAL)}
   </div>`
@@ -680,12 +697,13 @@ const CAPS = {
 function renderDesktop() {
   const win = document.getElementById('win')
   const top = win.querySelector('#scroll')?.scrollTop ?? 0
-  if (SCENE === 'local' && VAR !== 'B') S.dialog = false
-  const modal = SCENE === 'host' ? hostDialog() : ''
-  const dlg = linkDialog(SCENE === 'host' ? HOST : LOCAL)
+  if (VAR !== 'B') { SS.local.dialog = false; SS.host.dialog = false }
+  S = SS.local; const page = localPage()
+  S = SS.host; const modal = SCENE === 'host' ? hostDialog() : ''
+  S = SS[SCENE]; const dlg = linkDialog(SCENE === 'host' ? HOST : LOCAL)
   win.style.width = small ? '820px' : '1280px'; win.style.height = small ? '560px' : '800px'
   win.querySelector('.layout')
-  win.innerHTML = `<div class="layout" style="${small ? 'grid-template-columns:200px minmax(0,1fr)' : ''}">${sidebar()}<main class="detail"><div class="scroll" id="scroll" style="${small ? 'padding:28px 24px 40px' : ''}"><div class="form">${localPage()}</div></div></main></div>
+  win.innerHTML = `<div class="layout" style="${small ? 'grid-template-columns:200px minmax(0,1fr)' : ''}">${sidebar()}<main class="detail"><div class="scroll" id="scroll" style="${small ? 'padding:28px 24px 40px' : ''}"><div class="form">${page}</div></div></main></div>
     <div class="winctl" aria-hidden="true"><span>${di('min', 15)}</span><span>${di('max', 13)}</span><span>${di('x', 15)}</span></div>${modal}${dlg}`
   win.querySelector('#scroll').scrollTop = top
   const [t, c] = CAPS[VAR]
@@ -696,10 +714,7 @@ function renderDesktop() {
 
 /* ---------- terminal ---------- */
 function renderTerm() {
-  const svgRows = []; const n = 29; let x = 11
-  const rnd = () => (x = (x * 1103515245 + 12345) % 2147483648) / 2147483648
-  const grid = Array.from({ length: n }, () => Array.from({ length: n }, () => rnd() > .52))
-  for (const [rr, cc] of [[0, 0], [0, n - 7], [n - 7, 0]]) for (let i = -1; i <= 7; i++) for (let j = -1; j <= 7; j++) { const r = rr + i, c = cc + j; if (r < 0 || c < 0 || r >= n || c >= n) continue; grid[r][c] = i >= 0 && i <= 6 && j >= 0 && j <= 6 && (i === 0 || i === 6 || j === 0 || j === 6 || (i >= 2 && i <= 4 && j >= 2 && j <= 4)) }
+  const svgRows = [], grid = qrGrid(11), n = grid.length
   for (let r = 0; r < n; r += 2) svgRows.push('  ' + grid[r].map((v, c) => { const b = grid[r + 1]?.[c]; return v && b ? '█' : v ? '▀' : b ? '▄' : ' ' }).join(''))
   document.getElementById('term').innerHTML = `<span class="p">forge$</span> sotto-host connect
 Reach this computer from anywhere: on (Sotto’s relay, connect.saysotto.com)
@@ -708,7 +723,7 @@ Reach this computer from anywhere: on (Sotto’s relay, connect.saysotto.com)
 
 Scan it with Sotto on your iPhone: Add computer › Scan code.
 Or open this link on the iPhone:
-  ${LINK}
+  ${linkText(SOTTO_RELAY, 11)}
 
 <span class="m">Works once, for five minutes. Showing a new link cancels this one.
 A phone paired here can read and reply. To let it answer, start the host
@@ -733,27 +748,27 @@ const computersScreen = `<div class="ph-nav"><span></span><b></b>${ic('plus', 24
 const chooser = `<div class="ph-nav"><span>Cancel</span><b></b><span></span></div>
   <div class="ph-step" style="padding-bottom:0"><div><h2>Add computer</h2><p class="det">Pair this iPhone with Sotto on a computer.</p></div></div>
   <div class="ph-choice ph-new" style="margin-top:22px">
-    <button class="first"><span class="icb">${ic('scan', 24)}</span><span><b>Scan code</b><small>Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts &amp; phones › Pair a phone.</small></span></button>
+    <button class="first" data-ph="scan"><span class="icb">${ic('scan', 24)}</span><span><b>Scan code</b><small>Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts &amp; phones › Pair a phone.</small></span></button>
     <button><span class="icb">${ic('keyb', 24)}</span><span><b>Type a machine name</b><small>On your tailnet. Needs Tailscale on this iPhone and the computer.</small></span></button>
   </div>`
 
 const camera = withType => `<div class="cam"><div class="desk"><div class="mini">${qr(7)}</div></div><div class="reticle"></div></div>
-  <div class="cam-top"><span>${withType ? 'Cancel' : `${ic('back', 22)}`}</span><b>${withType ? 'Add computer' : 'Scan code'}</b><span style="width:44px"></span></div>
+  <div class="cam-top"><span>${withType ? 'Cancel' : `<button type="button" data-ph="back" aria-label="Back to Add computer" style="color:#fff">${ic('back', 22)}</button>`}</span><b>${withType ? 'Add computer' : 'Scan code'}</b><span style="width:44px"></span></div>
   <div class="cam-copy"><h2>Scan the Connect link</h2><p>On the computer: Settings › Hosts &amp; phones › Pair a phone. For a server, run <span class="mono" style="font-size:13px">sotto-host connect</span> there.</p></div>
   <div class="cam-foot">${withType ? `<button class="btn">Type a machine name instead</button><p>On your tailnet, with Tailscale on this iPhone</p>` : `<p>The link works once, for five minutes.</p>`}</div>`
 
 const confirm = `<div class="ph-nav"><span>${ic('back', 22)}</span><b></b><span></span></div>
   <div class="ph-confirm"><span class="bigic">${ic('laptop', 36)}</span><div><h2>Pair with Zach-PC?</h2><p style="margin-top:8px">This iPhone will read its threads, reply, and answer questions and permissions.</p></div>
-  <div class="ph-facts ph-new"><div><span>Reached</span><span>from anywhere</span></div><div><span>Relay</span><span class="mono">connect.saysotto.com</span></div><div><span>Also on your tailnet</span><span>when it answers</span></div></div>
-  <p style="font-size:14px">The relay passes along sealed data it cannot read.</p></div>
+  <div class="ph-facts ph-new"><div><span>Reached</span><span>from anywhere</span></div><div><span>Connect relay</span><span class="mono">connect.saysotto.com</span></div><div><span>Also on your tailnet</span><span>when it answers</span></div></div>
+  <p style="font-size:14px">The Connect relay passes along sealed data it cannot read.</p></div>
   <div style="padding:0 24px 34px;margin-top:auto"><button class="btn accent" style="width:100%">Pair</button></div>`
 
-const alertsScreen = `<div class="ph-nav"><span>${ic('back', 22)}</span><b>Alerts</b><span></span></div>
+let PH = { scanning: false, push: false }
+const alertsScreen = () => `<div class="ph-nav"><span>${ic('back', 22)}</span><b>Alerts</b><span></span></div>
   <p class="ph-sec">Alert me when a thread</p>
   <div class="ph-group"><div class="r"><div class="grow"><b>Needs you</b></div>${sw(true)}</div><div class="r"><div class="grow"><b>Finishes</b></div>${sw(true)}</div><div class="r"><div class="grow"><b>Stops with an error</b></div>${sw(false)}</div><div class="r"><div class="grow"><b>Play a sound</b></div>${sw(true)}</div></div>
-  <div class="ph-group ph-new" style="margin-top:14px"><div class="r"><div class="grow"><b>Also when Sotto is closed</b><small>For Zach-PC. Sealed so only this iPhone can read them. Apple and Sotto’s relay see only that an alert was sent.</small></div>${sw(true)}</div>
-  <div class="r"><div class="grow"><small>forge has Sotto Connect off, so its alerts arrive only while Sotto is open.</small></div></div></div>
-  <p class="ph-note">Without it, alerts arrive only while Sotto is open on this iPhone.</p>`
+  <div class="ph-group ph-new" style="margin-top:14px"><div class="r"><div class="grow"><b>Also when Sotto is closed</b><small>${PH.push ? 'For Zach-PC. Only this iPhone can read the words. Apple and Sotto’s Connect relay see this iPhone’s push token, when each alert is sent, its size, and a fixed line that names nothing.' : 'Off. Alerts arrive only while Sotto is open on this iPhone.'}</small></div><button type="button" data-ph="push" aria-label="Also when Sotto is closed" style="display:contents">${sw(PH.push)}</button></div>
+  ${PH.push ? '<div class="r"><div class="grow"><small>forge has Sotto Connect off, so its alerts arrive only while Sotto is open.</small></div></div>' : ''}</div>`
 
 const lockScreen = `<div class="lock"><div class="time">9:41</div><div class="date">Saturday, December 5</div>
   <div class="notes">
@@ -764,13 +779,14 @@ const lockScreen = `<div class="lock"><div class="time">9:41</div><div class="da
 function renderPhones() {
   const add = IPH === '1'
     ? cell(camera(true), '1 · Add computer opens the camera', 'Scan code is the whole first screen. Typing a machine name for Tailscale is one button below it. Fastest for a new user; the tailnet way is quieter.', true)
-    : cell(chooser, '2 · Add computer asks first', 'Two rows, Scan code first. Each says what it needs, so a Tailscale user sees their way is still there. Scan code then opens the camera.')
+    : PH.scanning
+      ? cell(camera(false), '2 · Scan code', 'The camera, after Scan code. The arrow goes back to Add computer.', true)
+      : cell(chooser, '2 · Add computer asks first', 'Two rows, Scan code first. Each says what it needs, so a Tailscale user sees their way is still there. Tap Scan code to open the camera.')
   document.getElementById('phones').innerHTML = [
     add,
-    ...(IPH === '2' ? [cell(camera(false), '2 · Scan code', 'The camera, after Scan code.', true)] : []),
     cell(confirm, 'Before pairing', 'Names the computer and its relay before anything is sent. Pair runs the handshake, then today’s pairing inside it. A wrong or spent link fails here, saying so.'),
     cell(computersScreen, 'Computers, with each path', 'Each row says how it is reached now: on your tailnet, or through Sotto Connect. A computer that answers through the relay with another key gets nothing, and the row asks to pair again.'),
-    cell(alertsScreen, 'Alerts › Also when Sotto is closed', 'Off until turned on, and needs an alert kind on. It covers each computer with Sotto Connect on and says which do not.'),
+    cell(alertsScreen(), 'Alerts › Also when Sotto is closed', 'Off until turned on: tap the switch. It needs an alert kind on, covers each computer with Sotto Connect on, and says which do not.'),
     cell(lockScreen, 'A pushed alert, with Sotto closed', 'Top: the extension opened the sealed alert and shows its real words. Below: what shows when it cannot, the fixed line Apple carries.', true),
   ].join('')
 }
@@ -793,10 +809,11 @@ function render() {
   history.replaceState(null, '', '?' + q)
 }
 function tick() {
-  if (!S.link) return
+  if (!S.link || S.expired) return
   const left = Math.max(0, S.deadline - Date.now())
   const m = Math.floor(left / 60000), s = Math.floor(left / 1000) % 60
-  document.querySelectorAll('.js-count').forEach(e => { e.textContent = left ? `${m}:${String(s).padStart(2, '0')}` : 'now' })
+  if (!left && !S.expired) { S.expired = true; renderDesktop(); return }
+  document.querySelectorAll('.js-count').forEach(e => { e.textContent = `${m}:${String(s).padStart(2, '0')}` })
   document.querySelectorAll('.js-bar').forEach(e => { e.style.width = `${(left / 300000) * 100}%` })
 }
 setInterval(tick, 1000)
@@ -805,45 +822,81 @@ document.getElementById('win').addEventListener('click', e => {
   const el = e.target.closest('[data-act]')
   if (!el || el.disabled) return
   const a = el.dataset.act
+  S = SS[SCENE]
   if (a === 'tail') S.tail = !S.tail
   else if (a === 'conn') { S.conn = !S.conn; S.link = false; S.editing = false }
-  else if (a === 'pair') { S.link = true; S.deadline = Date.now() + 300000 }
-  else if (a === 'cancel') { S.link = false; S.dialog = false }
-  else if (a === 'dialog') { S.dialog = true; S.link = true; S.deadline = Date.now() + 300000 }
+  else if (a === 'pair') newLink()
+  else if (a === 'cancel') { S.link = false; S.expired = false; S.dialog = false }
+  else if (a === 'dialog') { S.dialog = true; newLink() }
   else if (a === 'closedialog') { S.dialog = false; S.link = false }
   else if (a === 'copy') { S.copied = true; setTimeout(() => { S.copied = false; renderDesktop() }, 1500) }
-  else if (a === 'relay-edit') S.editing = true
-  else if (a === 'relay-cancel') S.editing = false
+  else if (a === 'relay-edit') { S.editing = true; S.relayError = '' }
+  else if (a === 'relay-cancel') { S.editing = false; S.relayError = '' }
   else if (a === 'relay-reset') S.own = ''
-  else if (a === 'relay-save') { const v = document.getElementById('relayInput').value.trim(); S.own = /^https:\/\/.+/.test(v) ? v : S.own; S.editing = false }
+  else if (a === 'relay-save') {
+    const v = document.getElementById('relayInput').value.trim()
+    if (/^https:\/\/[^\s/]+\.[^\s]+$/.test(v)) { S.own = v; S.editing = false; S.relayError = ''; S.link = false }
+    else S.relayError = `${v || 'That'} is not an https:// address. Nothing was changed. Enter the address your relay answers at, such as https://connect.example.com.`
+  }
   else if (a === 'tab-scan') S.tab = 'scan'
   else if (a === 'tab-code') S.tab = 'code'
-  else if (a === 'scene-host') { SCENE = 'host'; S.link = false; S.dialog = false }
-  else if (a === 'scene-local') { SCENE = 'local'; S.link = false; S.dialog = false }
+  else if (a === 'scene-host') { SCENE = 'host' }
+  else if (a === 'scene-local') { SCENE = 'local'; SS.host.link = false; SS.host.dialog = false }
   render()
-  if (a === 'relay-edit') document.getElementById('relayInput')?.focus()
-  else document.querySelector(`#win [data-act="${a}"]`)?.focus()
+  focusAfter(a)
+})
+/* Focus goes into a dialog when it opens and back to what opened it when it closes. */
+const OPENER = { closedialog: 'dialog', 'scene-local': 'scene-host', cancel: 'dialog' }
+function focusAfter(a) {
+  const q = sel => document.querySelector(`#win ${sel}`)
+  if (a === 'relay-edit' || a === 'relay-save') { (q('#relayInput') ?? q('[data-act="relay-edit"]'))?.focus(); return }
+  if (a === 'dialog') { q('.cx-linkdlg [data-act]')?.focus(); return }
+  if (a === 'scene-host') { q('.cx-hostdlg [data-act]')?.focus(); return }
+  ;(q(`[data-act="${a}"]`) ?? q(`[data-act="${OPENER[a] ?? a}"]`) ?? q('[data-act="pair"]'))?.focus()
+}
+/* Tab stays inside the top dialog. */
+document.getElementById('win').addEventListener('keydown', e => {
+  if (e.key !== 'Tab') return
+  const dialogs = document.querySelectorAll('#win .tt-dialog'), top = dialogs[dialogs.length - 1]
+  if (!top) return
+  const items = [...top.querySelectorAll('button,input,a[href]')].filter(el => !el.disabled)
+  if (!items.length) return
+  const first = items[0], last = items[items.length - 1]
+  if (!top.contains(document.activeElement)) { e.preventDefault(); first.focus() }
+  else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus() }
 })
 const keys = Object.keys(VARIANTS)
 const step = d => { VAR = keys[(keys.indexOf(VAR) + d + keys.length) % keys.length]; preset(ST); render() }
 document.getElementById('prev').onclick = () => step(-1)
 document.getElementById('next').onclick = () => step(1)
 document.getElementById('states').addEventListener('click', e => { const s = e.target.closest('[data-state]'); if (s) { ST = s.dataset.state; preset(ST); render() } })
-document.getElementById('scenes').addEventListener('click', e => { const s = e.target.closest('[data-scene]'); if (s) { SCENE = s.dataset.scene; preset(ST); render() } })
-document.getElementById('iph').onclick = () => { IPH = IPH === '1' ? '2' : '1'; render() }
+document.getElementById('scenes').addEventListener('click', e => { const s = e.target.closest('[data-scene]'); if (s) { SCENE = s.dataset.scene; S = SS[SCENE]; render() } })
+document.getElementById('iph').onclick = () => { IPH = IPH === '1' ? '2' : '1'; PH.scanning = false; render() }
+document.getElementById('phones').addEventListener('click', e => {
+  const el = e.target.closest('[data-ph]')
+  if (!el) return
+  const a = el.dataset.ph
+  if (a === 'scan') PH.scanning = true
+  else if (a === 'back') PH.scanning = false
+  else if (a === 'push') PH.push = !PH.push
+  renderPhones()
+  document.querySelector(`#phones [data-ph="${a === 'scan' ? 'back' : a === 'back' ? 'scan' : 'push'}"]`)?.focus()
+})
 document.getElementById('theme').onclick = () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'; render() }
 document.getElementById('motion').onclick = () => { reduced = !reduced; render() }
 document.getElementById('size').onclick = () => { small = !small; render() }
 document.addEventListener('keydown', e => {
   if (e.target.closest('input,textarea,select,[contenteditable]')) { if (e.key === 'Escape' && S.editing) { S.editing = false; render() } return }
   if (e.key === 'Escape') {
-    if (S.dialog) { S.dialog = false; S.link = false; render(); document.querySelector('#win [data-act="dialog"]')?.focus() }
-    else if (S.link) { S.link = false; render(); document.querySelector('#win [data-act="pair"]')?.focus() }
-    else if (SCENE === 'host') { SCENE = 'local'; render(); document.querySelector('#win [data-act="scene-host"]')?.focus() }
+    S = SS[SCENE]
+    if (S.dialog) { S.dialog = false; S.link = false; render(); focusAfter('closedialog') }
+    else if (S.link) { S.link = false; S.expired = false; render(); focusAfter('pair') }
+    else if (SCENE === 'host') { SCENE = 'local'; render(); focusAfter('scene-local') }
   }
   if (e.key === 'ArrowLeft' && !e.target.closest('[role=tablist]')) step(-1)
   if (e.key === 'ArrowRight' && !e.target.closest('[role=tablist]')) step(1)
-  if (/^[1-6]$/.test(e.key)) { ST = STATES[Number(e.key) - 1][0]; preset(ST); render() }
+  if (/^[1-7]$/.test(e.key)) { ST = STATES[Number(e.key) - 1][0]; preset(ST); render() }
 })
 renderTerm()
 render()
