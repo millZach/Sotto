@@ -161,7 +161,7 @@ export function browserLinesByTurn(activities: readonly AgentActivity[] | undefi
   }
   const lines = new Map<string, TurnBrowserLines>()
   for (const [turnId, turn] of turns) {
-    if (turn.runs.size === 0) { lines.set(turnId, { ...NO_LINES, newest: turn.newest }); continue }
+    if (turn.runs.size === 0) continue
     const folded = new Map<string, BrowserRun>()
     const runs = [...turn.runs.entries()].map(([kind, steps]) => {
       steps.sort((a, b) => a.record.sequence - b.record.sequence)

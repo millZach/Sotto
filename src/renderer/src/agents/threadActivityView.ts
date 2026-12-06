@@ -59,6 +59,19 @@ export function isTurnRecord(record: AgentActivity): boolean {
 
 const bySequence = (a: AgentActivity, b: AgentActivity): number => a.sequence - b.sequence
 
+function isSortedBySequence(records: readonly AgentActivity[]): boolean {
+  for (let index = 1; index < records.length; index += 1) {
+    if (records[index - 1]!.sequence > records[index]!.sequence) return false
+  }
+  return true
+}
+
+function appendToMapList<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  let list = map.get(key)
+  if (list === undefined) { list = []; map.set(key, list) }
+  list.push(value)
+}
+
 /**
  * Puts each record after the message it followed when the provider produced it. A record without
  * a known anchor joins the nearest anchored record of its own turn (earlier first), else the turn's
@@ -97,8 +110,9 @@ export function placeActivities(
   const named = namingUnshown(messages, known)
   const visible = new Set(rendered.map(message => message.id))
   if (!activities?.length) return named.size ? { ...EMPTY, unshown: new Map([...named].filter(id => visible.has(id)).map(id => [id, []])) } : EMPTY
-  const order = new Map(messages.map((message, index) => [message.id, index]))
-  const sorted = [...activities].sort(bySequence)
+  const order = new Map<string, number>()
+  for (let index = 0; index < messages.length; index += 1) order.set(messages[index]!.id, index)
+  const sorted = isSortedBySequence(activities) ? activities : [...activities].sort(bySequence)
 
   const anchors = new Map<AgentActivity, string | null>()
   const lastByTurn = new Map<string, string>()
@@ -108,23 +122,27 @@ export function placeActivities(
     if (anchor !== undefined) { lastByTurn.set(record.turnId, anchor); anchors.set(record, anchor) }
   }
   const nextByTurn = new Map<string, string>()
-  for (const record of [...sorted].reverse()) {
+  for (let index = sorted.length - 1; index >= 0; index -= 1) {
+    const record = sorted[index]!
     const anchor = anchors.get(record)
     if (anchor) nextByTurn.set(record.turnId, anchor)
     else anchors.set(record, nextByTurn.get(record.turnId) ?? (known.has(record.turnId) ? record.turnId : null))
   }
-  const namedTurnIds = new Set(messages.flatMap(message => message.role !== 'user' && message.turnMessageId !== undefined ? [message.turnMessageId] : []))
+  const namedTurnIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'user' && message.turnMessageId !== undefined) namedTurnIds.add(message.turnMessageId)
+  }
   const turnIdOf = resolveChildTurns(sorted, anchors, namedTurnIds)
   // A visual an agent drew sits right after the message it was drawn under, which is also the message the work after
   // it names (ADR-0056). Work that started once the visual was drawn follows the visual rather than sitting above it.
   const visualsAfter = new Map<string, AgentMessage[]>()
-  for (const [index, message] of messages.entries()) {
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!
     if (!isVisualMessage(message)) continue
     let under = index - 1
     while (under >= 0 && isVisualMessage(messages[under]!)) under--
     if (under < 0) continue
-    const id = messages[under]!.id
-    visualsAfter.set(id, [...visualsAfter.get(id) ?? [], message])
+    appendToMapList(visualsAfter, messages[under]!.id, message)
   }
   if (visualsAfter.size) {
     for (const record of sorted) {
@@ -167,12 +185,12 @@ export function placeActivities(
   // The lifecycle heads whichever of the turn's groups with work reads first in the transcript.
   const position = (draft: Draft): number => draft.anchorMessageId === null ? Number.POSITIVE_INFINITY : order.get(draft.anchorMessageId) ?? Number.POSITIVE_INFINITY
   const byTurn = new Map<string, Draft[]>()
-  for (const draft of drafts.values()) byTurn.set(draft.turnId, [...byTurn.get(draft.turnId) ?? [], draft])
+  for (const draft of drafts.values()) appendToMapList(byTurn, draft.turnId, draft)
   for (const group of byTurn.values()) {
     const turn = group.find(draft => draft.turn)?.turn
     if (!turn) continue
     for (const draft of group) delete draft.turn
-    const reading = [...group].sort((a, b) => position(a) - position(b) || a.first - b.first)
+    const reading = group.length > 1 ? [...group].sort((a, b) => position(a) - position(b) || a.first - b.first) : group
     ;(reading.find(draft => draft.records.length && !draft.boundary) ?? reading.find(draft => !draft.boundary) ?? reading[0]!).turn = turn
   }
 
@@ -182,7 +200,7 @@ export function placeActivities(
   const before = new Map<string, ActivityGroup[]>()
   const leading: ActivityGroup[] = []
   const trailing: ActivityGroup[] = []
-  const put = (map: Map<string, ActivityGroup[]>, id: string, group: ActivityGroup): void => { if (visible.has(id)) map.set(id, [...map.get(id) ?? [], group]) }
+  const put = (map: Map<string, ActivityGroup[]>, id: string, group: ActivityGroup): void => { if (visible.has(id)) appendToMapList(map, id, group) }
   // Work that leads the conversation is only in view while nothing sits above the first message.
   const leads = !historyLoading && !earlierAvailable && rendered[0] !== undefined && rendered[0].id === messages[0]?.id
   for (const draft of [...drafts.values()].sort((a, b) => a.first - b.first)) {
@@ -366,7 +384,8 @@ function namingUnshown(messages: readonly AgentMessage[], known: ReadonlySet<str
   const seen = new Set<string>()
   const first = messages.findIndex(item => item.role === 'user')
   if (first < 0) return replies
-  for (const message of messages.slice(first + 1)) {
+  for (let index = first + 1; index < messages.length; index += 1) {
+    const message = messages[index]!
     const turn = message.role === 'user' ? undefined : message.turnMessageId
     if (turn === undefined || known.has(turn) || seen.has(turn)) continue
     seen.add(turn)
@@ -430,18 +449,30 @@ function unshownPlaces(messages: readonly AgentMessage[], sorted: readonly Agent
   const opened = messages[0] ? Date.parse(messages[0].createdAt) : Number.NaN
   const dated = [...turns].filter(([turnId, turn]) => !turn.placed && !places.has(turnId) && turn.start !== undefined && turn.start >= opened)
     .sort(([, a], [, b]) => a.start! - b.start!)
-  for (const [turnId, turn] of dated) {
-    let next = Number.POSITIVE_INFINITY
-    for (const [other, { start }] of turns) if (other !== turnId && start !== undefined && start > turn.start! && start < next) next = start
-    const end = Math.min(next, !turn.running && turn.ended !== undefined ? turn.ended + REPLY_SLACK_MS : Number.POSITIVE_INFINITY)
-    const first = messages.find(message => Date.parse(message.createdAt) >= turn.start!)
-    if (first && first.role !== 'user' && first.turnMessageId === undefined && Date.parse(first.createdAt) < end && !claimed.has(first.id)) claim(turnId, first)
-  }
-  // A turn that wrote nothing goes before the next turn the transcript starts: a user's message or an unshown turn's reply.
-  for (const [turnId, turn] of dated) {
-    if (places.has(turnId)) continue
-    const next = messages.find(message => (message.role === 'user' || claimed.has(message.id)) && Date.parse(message.createdAt) >= turn.start!)
-    if (next) places.set(turnId, { next: next.id })
+  if (dated.length > 0) {
+    const messageTimes = messages.map(message => Date.parse(message.createdAt))
+    for (const [turnId, turn] of dated) {
+      let next = Number.POSITIVE_INFINITY
+      for (const [other, { start }] of turns) if (other !== turnId && start !== undefined && start > turn.start! && start < next) next = start
+      const end = Math.min(next, !turn.running && turn.ended !== undefined ? turn.ended + REPLY_SLACK_MS : Number.POSITIVE_INFINITY)
+      let firstIndex = -1
+      for (let index = 0; index < messages.length; index += 1) {
+        if (messageTimes[index]! >= turn.start!) { firstIndex = index; break }
+      }
+      const first = firstIndex >= 0 ? messages[firstIndex] : undefined
+      if (first && first.role !== 'user' && first.turnMessageId === undefined && messageTimes[firstIndex]! < end && !claimed.has(first.id)) claim(turnId, first)
+    }
+    // A turn that wrote nothing goes before the next turn the transcript starts: a user's message or an unshown turn's reply.
+    for (const [turnId, turn] of dated) {
+      if (places.has(turnId)) continue
+      for (let index = 0; index < messages.length; index += 1) {
+        const message = messages[index]!
+        if ((message.role === 'user' || claimed.has(message.id)) && messageTimes[index]! >= turn.start!) {
+          places.set(turnId, { next: message.id })
+          break
+        }
+      }
+    }
   }
   return places
 }
@@ -458,10 +489,26 @@ function shouldShow(group: { records: readonly AgentActivity[]; turn?: AgentActi
  * provider's own history carries no record of Sotto's watching, so the turn's user message stands in for it and
  * the line reads without a clock rather than not at all.
  */
+/** The newest running turn lifecycle record, or undefined when none runs. */
+export function runningTurnRecord(activities: readonly AgentActivity[] | undefined): AgentActivity | undefined {
+  let latest: AgentActivity | undefined
+  for (const record of activities ?? []) {
+    if (isTurnRecord(record) && record.status === 'running' && (latest === undefined || record.sequence >= latest.sequence)) {
+      latest = record
+    }
+  }
+  return latest
+}
+
 export function liveTurnId(thread: Pick<AgentThread, 'status' | 'activities' | 'messages'>): string | null {
   if (thread.status !== 'running') return null
-  const turns = (thread.activities ?? []).filter(record => isTurnRecord(record) && record.status === 'running').sort(bySequence)
-  return turns.at(-1)?.turnId ?? thread.messages.findLast(message => message.role === 'user')?.id ?? null
+  const latest = runningTurnRecord(thread.activities)
+  if (latest !== undefined) return latest.turnId
+  for (let index = thread.messages.length - 1; index >= 0; index -= 1) {
+    const message = thread.messages[index]!
+    if (message.role === 'user') return message.id
+  }
+  return null
 }
 
 /**
@@ -469,14 +516,29 @@ export function liveTurnId(thread: Pick<AgentThread, 'status' | 'activities' | '
  * the turn went rather than what it did, and a compaction is a boundary drawn across the transcript, so neither counts.
  */
 export function turnSteps(thread: Pick<AgentThread, 'activities'>, turnId: string): AgentActivity[] {
-  return (thread.activities ?? []).filter(record => record.turnId === turnId && isStep(record)).sort(bySequence)
+  const steps: AgentActivity[] = []
+  let sorted = true
+  let lastSequence = Number.NEGATIVE_INFINITY
+  for (const record of thread.activities ?? []) {
+    if (record.turnId !== turnId || !isStep(record)) continue
+    if (record.sequence < lastSequence) sorted = false
+    lastSequence = record.sequence
+    steps.push(record)
+  }
+  return sorted ? steps : steps.sort(bySequence)
 }
 export const isStep = (record: AgentActivity): boolean => !isTurnRecord(record) && record.kind !== 'compaction'
 export const stepsLabel = (count: number): string => plural(count, { one: `${{ stepCount: shownCount(count) }} step`, other: `${{ stepCount: shownCount(count) }} steps` })
 
 /** The most recent record of the live turn that is still running: the current action. */
 export function currentAction(thread: Pick<AgentThread, 'activities'>, turnId: string): AgentActivity | undefined {
-  return (thread.activities ?? []).filter(record => record.turnId === turnId && !isTurnRecord(record) && record.status === 'running').sort(bySequence).at(-1)
+  let latest: AgentActivity | undefined
+  for (const record of thread.activities ?? []) {
+    if (record.turnId === turnId && !isTurnRecord(record) && record.status === 'running' && (latest === undefined || record.sequence >= latest.sequence)) {
+      latest = record
+    }
+  }
+  return latest
 }
 
 /** A file's name or a command kept in its own direction inside a sentence of either direction (ADR-0123). */
@@ -831,18 +893,26 @@ export function openActivityLabel(record: AgentActivity): ActivityLabel {
     : { ...activityLabel(record), preview: '' }
 }
 
+const parsedInputs = new WeakMap<Pick<AgentActivity, 'kind' | 'text'>, { readonly text: string | undefined; readonly value: Record<string, unknown> | null }>()
+
 /**
  * Native tool input the provider reported as JSON (Claude tool_use input, Grok rawInput). Null when the text is
  * prose or not an object: previews and details then use the text as written.
  */
 export function activityInput(record: Pick<AgentActivity, 'kind' | 'text'>): Record<string, unknown> | null {
   if (record.kind === 'reasoning' || record.kind === 'plan' || record.kind === 'status' || record.kind === 'turn') return null
+  const cached = parsedInputs.get(record)
+  if (cached !== undefined && cached.text === record.text) return cached.value
   const text = record.text?.trim()
-  if (!text?.startsWith('{') || !text.endsWith('}')) return null
-  try {
-    const value: unknown = JSON.parse(text)
-    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
-  } catch { return null }
+  let parsed: Record<string, unknown> | null = null
+  if (text?.startsWith('{') && text.endsWith('}')) {
+    try {
+      const value: unknown = JSON.parse(text)
+      parsed = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+    } catch { parsed = null }
+  }
+  parsedInputs.set(record, { text: record.text, value: parsed })
+  return parsed
 }
 
 /** The input fields that say what a tool acted on, most specific first. */
@@ -1028,16 +1098,23 @@ export interface ActivityNode {
  * parent cycle.
  */
 export function nestActivities(records: readonly AgentActivity[]): readonly ActivityNode[] {
-  const ids = new Set(records.map(record => record.id))
+  const ids = new Set<string>()
+  for (const record of records) ids.add(record.id)
   const hasParent = (record: AgentActivity): boolean => record.parentId !== undefined && record.parentId !== record.id && ids.has(record.parentId)
   const children = new Map<string, AgentActivity[]>()
-  for (const record of records) if (hasParent(record)) children.set(record.parentId!, [...children.get(record.parentId!) ?? [], record])
+  for (const record of records) if (hasParent(record)) appendToMapList(children, record.parentId!, record)
   const placed = new Set<string>()
   const build = (record: AgentActivity): ActivityNode => {
     placed.add(record.id)
-    return { record, children: (children.get(record.id) ?? []).filter(child => !placed.has(child.id)).map(build) }
+    const nested = children.get(record.id)
+    const childNodes: ActivityNode[] = []
+    if (nested !== undefined) {
+      for (const child of nested) if (!placed.has(child.id)) childNodes.push(build(child))
+    }
+    return { record, children: childNodes }
   }
-  const roots = records.filter(record => !hasParent(record)).map(build)
+  const roots: ActivityNode[] = []
+  for (const record of records) if (!hasParent(record)) roots.push(build(record))
   for (const record of records) if (!placed.has(record.id)) roots.push(build(record))
   return roots
 }
@@ -1080,24 +1157,41 @@ export const agentStatusLabel = (status: string): string => Object.hasOwn(AGENT_
  * denied or that failed is a step, not a changed file (#2159); one cut short or never seen to end may be on disk, so it counts.
  */
 export function groupSummary(records: readonly AgentActivity[]): string {
-  const count = (kind: AgentActivity['kind']): AgentActivity[] => records.filter(record => record.kind === kind)
-  const files = new Set(count('file-change').filter(record => !changeFailed(record)).flatMap(record => record.changes?.length ? record.changes.map(change => change.path) : [record.id]))
-  // Thinking a provider streamed and Codex's reasoning summaries share a row, but not a name.
-  const thoughts = count('reasoning').filter(record => record.title === THINKING_TITLE).length
-  const summaries = count('reasoning').length - thoughts
-  const commands = count('command').length, changed = files.size, tools = count('tool').length, actions = count('subagent').length
-  const notices = count('status').length
+  const files = new Set<string>()
+  let commands = 0, tools = 0, actions = 0, plans = 0, summaries = 0, thoughts = 0, notices = 0, compactions = 0
+  for (const record of records) {
+    switch (record.kind) {
+      case 'command': commands += 1; break
+      case 'file-change':
+        if (!changeFailed(record)) {
+          if (record.changes?.length) { for (const change of record.changes) files.add(change.path) }
+          else files.add(record.id)
+        }
+        break
+      case 'tool': tools += 1; break
+      case 'subagent': actions += 1; break
+      case 'plan': plans += 1; break
+      case 'reasoning':
+        if (record.title === THINKING_TITLE) thoughts += 1
+        else summaries += 1
+        break
+      case 'status': notices += 1; break
+      case 'compaction': compactions += 1; break
+      default: break
+    }
+  }
+  const changed = files.size
   // Each part starts lowercase: they are joined with commas, and the first letter of the whole is made a capital.
   const parts = [
     commands ? plural(commands, { one: `ran ${{ commandCount: shownCount(commands) }} command`, other: `ran ${{ commandCount: shownCount(commands) }} commands` }) : '',
     changed ? plural(changed, { one: `changed ${{ fileCount: shownCount(changed) }} file`, other: `changed ${{ fileCount: shownCount(changed) }} files` }) : '',
     tools ? plural(tools, { one: `used ${{ toolCount: shownCount(tools) }} tool`, other: `used ${{ toolCount: shownCount(tools) }} tools` }) : '',
     actions ? plural(actions, { one: `${{ actionCount: shownCount(actions) }} agent action`, other: `${{ actionCount: shownCount(actions) }} agent actions` }) : '',
-    count('plan').length ? t({ message: 'updated the plan', comment: 'One part of a list of what a turn did, starting lowercase.' }) : '',
+    plans ? t({ message: 'updated the plan', comment: 'One part of a list of what a turn did, starting lowercase.' }) : '',
     summaries ? plural(summaries, { one: `${{ summaryCount: shownCount(summaries) }} reasoning summary`, other: `${{ summaryCount: shownCount(summaries) }} reasoning summaries` }) : '',
     thoughts ? plural(thoughts, { one: 'thought once', other: `thought ${{ times: shownCount(thoughts) }} times` }) : '',
     notices ? plural(notices, { one: `${{ noticeCount: shownCount(notices) }} notice`, other: `${{ noticeCount: shownCount(notices) }} notices` }) : '',
-    count('compaction').length ? t({ message: 'compacted the context', comment: 'One part of a list of what a turn did, starting lowercase.' }) : '',
+    compactions ? t({ message: 'compacted the context', comment: 'One part of a list of what a turn did, starting lowercase.' }) : '',
   ].filter(Boolean)
   const text = parts.join(', ')
   return text.charAt(0).toUpperCase() + text.slice(1)
@@ -1187,13 +1281,20 @@ function toolsPart(records: readonly AgentActivity[]): string {
  * to anything, so neither is here; a turn that did nothing else has no words.
  */
 export function workSummary(records: readonly AgentActivity[]): string {
-  const steps = records.filter(isStep)
-  const commands = steps.filter(record => record.kind === 'command').length
-  const actions = steps.filter(record => record.kind === 'subagent').length
-  const progress = planProgress(steps)
+  let commands = 0, actions = 0
+  const toolRecords: AgentActivity[] = []
+  let latestPlan: AgentActivity | undefined
+  for (const record of records) {
+    if (!isStep(record)) continue
+    if (record.kind === 'command') commands += 1
+    else if (record.kind === 'subagent') actions += 1
+    else if (record.kind === 'tool') toolRecords.push(record)
+    else if (record.kind === 'plan' && record.steps?.length) latestPlan = record
+  }
+  const progress = latestPlan ? planProgress([latestPlan]) : ''
   const did = [
     commands ? plural(commands, { one: `ran ${{ commandCount: shownCount(commands) }} command`, other: `ran ${{ commandCount: shownCount(commands) }} commands` }) : '',
-    toolsPart(steps.filter(record => record.kind === 'tool')),
+    toolsPart(toolRecords),
     actions ? plural(actions, { one: `${{ actionCount: shownCount(actions) }} agent action`, other: `${{ actionCount: shownCount(actions) }} agent actions` }) : '',
     progress ? t({ message: `plan ${progress}`, comment: 'One part of a list of what a turn did, starting lowercase; {progress} is how far its plan got, such as 3 of 7 done.' }) : '',
   ].filter(Boolean).join(', ')
@@ -1375,8 +1476,15 @@ export function quietTurn(turn: AgentActivity | undefined, startedAt: string | u
 }
 
 function workDuration(turn: AgentActivity | undefined, startedAt: string | undefined, moments: readonly (string | undefined)[]): number | undefined {
+  const reported = turn ? recordDuration(turn) : undefined
+  if (reported !== undefined) return reported
   const start = startedAt ? Date.parse(startedAt) : Number.NaN
-  const end = Math.max(...moments.map(moment => moment ? Date.parse(moment) : Number.NaN).filter(Number.isFinite))
-  const spanned = Number.isFinite(start) && Number.isFinite(end) && end > start ? end - start : undefined
-  return (turn ? recordDuration(turn) : undefined) ?? spanned
+  if (!Number.isFinite(start)) return undefined
+  let end = Number.NEGATIVE_INFINITY
+  for (const moment of moments) {
+    if (!moment) continue
+    const at = Date.parse(moment)
+    if (Number.isFinite(at) && at > end) end = at
+  }
+  return Number.isFinite(end) && end > start ? end - start : undefined
 }

@@ -12,7 +12,7 @@ import { CodeBlock, MessageContent } from './MessageContent'
 import { isTerminalActivity } from '../../../shared/agentActivity'
 import {
   activityChanges, activityInput, activityLabel, activityLineCounts, agentStatusLabel, changeDiffIsCut, changeLeadKind, changesLineCounts, changeVerb, compactionSummary, displayDiff, fenced, formatDuration, groupSummary, inputDetail,
-  isTurnRecord, liveTurnId, nestActivities, newestPlan, openActivityLabel, recordsLineCounts, spokenLineCounts, statusText, stepsLabel, timingNote, turnHeadline, turnSteps, workingNow, workSummary, type ActivityGroup, type ActivityNode, type LineCounts, type TurnChange,
+  isTurnRecord, liveTurnId, nestActivities, newestPlan, openActivityLabel, recordsLineCounts, runningTurnRecord, spokenLineCounts, statusText, stepsLabel, timingNote, turnHeadline, turnSteps, workingNow, workSummary, type ActivityGroup, type ActivityNode, type LineCounts, type TurnChange,
   activityLeadKind, commandCut, quickStep, spokenActivity, stepDescription, summaryBody, type ActivityLabel, type ActivityLeadKind, type CommandPart, type WorkingNow,
 } from './threadActivityView'
 import { useActivityBodies, useActivityBody } from './activityBodies'
@@ -729,7 +729,7 @@ function OwnServerLine({ actions, server, mark, startedAt, steps }: {
  * stays the words alone (ADR-0134, October 26 amendment); the time is one press away. It counts up once a second while the
  * steps are open, and only while the provider is connected.
  */
-function WorkingFor({ startedAt, connected, steps }: {
+const WorkingFor = memo(function WorkingFor({ startedAt, connected, steps }: {
   readonly startedAt: string | undefined; readonly connected: boolean; readonly steps: readonly AgentActivity[]
 }): ReactNode {
   const { t } = useLingui()
@@ -745,7 +745,7 @@ function WorkingFor({ startedAt, connected, steps }: {
     : took ? t({ message: `Working for ${took}`, comment: '{took} is how long the running turn has worked so far, such as 2m 14s.' })
       : t({ message: 'Working', comment: 'A turn that is running.' })
   return <p className="thread-activity-live__head">{headline} · {stepsLabel(steps.length)}{did ? ` · ${did}` : null}</p>
-}
+})
 
 /** A running turn's folded steps, as the line that holds them offers them. */
 interface StepsDisclosure {
@@ -786,14 +786,21 @@ export function LiveActivity({ thread, connected, provider, onDisclosure, sendin
 }): ReactNode {
   const { t, i18n } = useLingui()
   const stepsId = useId()
-  const turnId = liveTurnId(thread)
+  const activities = thread.activities
+  // Memoise the running lifecycle record on `activities` alone so text streaming chunks never scan every activity.
+  const activeTurn = useMemo(() => runningTurnRecord(activities), [activities])
+  const turnId = thread.status !== 'running' ? null
+    : activeTurn !== undefined ? activeTurn.turnId
+      : liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
   // The line stays mounted between turns and threads. Each turn holds what the user chose on its line, kept for the
   // window's life so it holds when the thread is shown again; until then it starts folded.
   const [held, setHeld] = useState(() => lineStart(thread.id, turnId))
   const start = held.threadId === thread.id && held.turnId === turnId ? held : lineStart(thread.id, turnId)
   if (start !== held) setHeld(start)
-  const turn = turnId === null ? undefined : thread.activities?.find(record => record.turnId === turnId && isTurnRecord(record))
-  const activities = thread.activities
+  const turn = useMemo(
+    () => turnId === null ? undefined : activeTurn?.turnId === turnId ? activeTurn : activities?.find(record => record.turnId === turnId && isTurnRecord(record)),
+    [turnId, activeTurn, activities],
+  )
   // On Owl the calls a browser line stands for are in the transcript already (ADR-0154), so they are not here too. A call
   // under a subagent keeps its row, under that subagent.
   const quiet = useOwlFeature('quiet-browser')
@@ -836,13 +843,18 @@ export function LiveActivity({ thread, connected, provider, onDisclosure, sendin
   const pictureScope = usePictureScope(steps)
   const pictures = useStepPictures(steps, !open)
   const checklist = plan ? <PlanSteps record={plan} live /> : null
+  // Stable group object for the memoised ActivityGroupView so text chunks that leave `steps` unchanged skip redrawing it.
+  const liveGroup = useMemo<ActivityGroup | null>(
+    () => turnId === null || !steps.length ? null : { key: `live:${turnId}`, turnId, anchorMessageId: null, records: steps },
+    [turnId, steps],
+  )
   // The line holds the user's choice, and the turn's Worked for line takes it over once the turn ends.
   const choose = (turnId: string, open: boolean): void => { setHeld({ threadId: thread.id, turnId, open }); chooseSteps(thread.id, turnId, open) }
-  const disclosure: StepsDisclosure | undefined = turnId === null || !steps.length ? undefined : {
+  const disclosure: StepsDisclosure | undefined = liveGroup === null || turnId === null ? undefined : {
     id: stepsId, label: stepsLabel(steps.length), open,
     opened: <Fold open={open}><div id={stepsId} className="thread-activity-live__steps">
       <WorkingFor startedAt={turn?.startedAt ?? sendingSince} connected={connected} steps={steps} />
-      <ActivityGroupView group={{ key: `live:${turnId}`, turnId, anchorMessageId: null, records: steps }} live threadRunning connected={connected} provider={provider} onDisclosure={onDisclosure} />
+      <ActivityGroupView group={liveGroup} live threadRunning connected={connected} provider={provider} onDisclosure={onDisclosure} />
     </div></Fold>,
     onToggle: event => { onDisclosure?.(event.currentTarget); choose(turnId, !open) },
     onKeyDown: foldOnEscape(open, summary => { onDisclosure?.(summary); choose(turnId, false) }),

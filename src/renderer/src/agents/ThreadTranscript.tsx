@@ -20,7 +20,7 @@ import { watchAfterSend } from '../watcher/watchOnSend'
 import { followupsFor } from './ThreadFollowups'
 import { deliveryFor, deliveryPending, hasDraftContent, queuedRevision, submissionStatus, useSubmissions, useThreadComposer, type Submission, type SubmissionStatus, type ThreadDraftStore } from './threadDraftStore'
 import { clockLabel, type ThreadRow } from './threadFacts'
-import { useShared } from './stateSharing'
+import { share, useShared } from './stateSharing'
 import { useTurnSteps } from './stepsOpen'
 import { MessageContent, AttachmentPreviews } from './MessageContent'
 import { SentSkillsContext, useSentSkills } from './sentSkills'
@@ -76,11 +76,254 @@ import { aboveWindow, joinedMarks, scrubberMarks, storedMarks, SCRUBBER_FEWEST, 
 import { useSlidMarks, useStoredPrompts } from './useStoredPrompts'
 import { shownWords, type LaterWords } from './interfaceWords'
 import { shownCount } from '../state/interfaceNumbers'
-import { compactionOf, isStep, isTurnRecord, liveTurnId, newsWorkLabel, onlyAMoment, placeActivities, quietTurn, splitTurns, stepsLabel, turnChanges, workHeadline, workSummary, type ActivityGroup, type ActivityPlacement, type TranscriptTurn, type TurnChange } from './threadActivityView'
+import { compactionOf, isStep, isTurnRecord, liveTurnId, newsWorkLabel, onlyAMoment, placeActivities, quietTurn, runningTurnRecord, splitTurns, stepsLabel, turnChanges, workHeadline, workSummary, type ActivityGroup, type ActivityPlacement, type TranscriptTurn, type TurnChange } from './threadActivityView'
 
 type Command = AgentConnection['command']
 /** No message is left behind while no fork card is open. */
 const NOTHING_AFTER: ReadonlySet<string> = new Set()
+const EMPTY_AFTER: ReadonlyMap<string, readonly ActivityGroup[]> = new Map()
+const EMPTY_GROUPS: readonly ActivityGroup[] = []
+const EMPTY_DELEGATIONS: ReadonlyMap<string, readonly DelegationView[]> = new Map()
+const EMPTY_PEER_EXCHANGES: ReadonlyMap<string, readonly CoordinationExchangeView[]> = new Map()
+const EMPTY_IDS: readonly string[] = []
+
+/** Activity groups scoped to a single turn so unaffected finished turns keep `React.memo` equality across live updates. */
+interface TurnPlacement {
+  readonly opening: readonly ActivityGroup[] | undefined
+  readonly after: ReadonlyMap<string, readonly ActivityGroup[]>
+  readonly groups: readonly ActivityGroup[]
+}
+const EMPTY_TURN_PLACEMENT: TurnPlacement = { opening: undefined, after: EMPTY_AFTER, groups: EMPTY_GROUPS }
+
+function scopeTurnPlacement(
+  turn: TranscriptTurn,
+  placement: ActivityPlacement,
+  previous: TurnPlacement | undefined,
+): TurnPlacement {
+  const opening = turn.unshown && turn.replies[0] !== undefined ? placement.unshown.get(turn.replies[0].id) : undefined
+  let afterEntries: [string, readonly ActivityGroup[]][] | undefined
+  if (turn.user !== undefined) {
+    const groups = placement.after.get(turn.user.id)
+    if (groups !== undefined) afterEntries = [[turn.user.id, groups]]
+  }
+  for (const reply of turn.replies) {
+    const groups = placement.after.get(reply.id)
+    if (groups !== undefined) {
+      if (afterEntries === undefined) afterEntries = []
+      afterEntries.push([reply.id, groups])
+    }
+  }
+  if (opening === undefined && afterEntries === undefined) return EMPTY_TURN_PLACEMENT
+  if (previous !== undefined && previous.opening === opening) {
+    const count = afterEntries?.length ?? 0
+    if (previous.after.size === count) {
+      let same = true
+      if (afterEntries !== undefined) {
+        for (const [id, groups] of afterEntries) {
+          if (previous.after.get(id) !== groups) { same = false; break }
+        }
+      }
+      if (same) return previous
+    }
+  }
+  const after = afterEntries === undefined ? EMPTY_AFTER : new Map(afterEntries)
+  let groups: readonly ActivityGroup[]
+  if (afterEntries === undefined) {
+    groups = opening ?? EMPTY_GROUPS
+  } else if (opening === undefined && afterEntries.length === 1) {
+    groups = afterEntries[0]![1]
+  } else {
+    const combined: ActivityGroup[] = opening ? [...opening] : []
+    for (const [, list] of afterEntries) for (const group of list) combined.push(group)
+    groups = combined
+  }
+  return { opening, after, groups }
+}
+
+/** Preserves unchanged `TranscriptTurn` references by message identity without deep-walking message text. */
+function shareTurnsByIdentity(
+  previous: readonly TranscriptTurn[] | undefined,
+  next: readonly TranscriptTurn[],
+): readonly TranscriptTurn[] {
+  if (previous === undefined) return next
+  const prevByKey = new Map<string, TranscriptTurn>()
+  for (const turn of previous) prevByKey.set(turn.key, turn)
+  let sameList = previous.length === next.length
+  let borrowed = false
+  const merged = next.map((turn, index) => {
+    const prev = prevByKey.get(turn.key)
+    if (
+      prev !== undefined
+      && prev.user === turn.user
+      && prev.unshown === turn.unshown
+      && prev.replies.length === turn.replies.length
+      && prev.replies.every((reply, at) => reply === turn.replies[at])
+    ) {
+      if (previous[index] !== prev) sameList = false
+      borrowed = true
+      return prev
+    }
+    sameList = false
+    return turn
+  })
+  return sameList ? previous : borrowed ? merged : next
+}
+
+function samePlacementMessage(left: AgentMessage, right: AgentMessage): boolean {
+  return left === right || (
+    left.id === right.id
+    && left.role === right.role
+    && left.turnMessageId === right.turnMessageId
+    && left.createdAt === right.createdAt
+    && isVisualMessage(left) === isVisualMessage(right)
+  )
+}
+
+function samePlacementMessages(previous: readonly AgentMessage[], next: readonly AgentMessage[]): boolean {
+  if (previous === next) return true
+  if (previous.length !== next.length) return false
+  for (let index = previous.length - 1; index >= 0; index -= 1) {
+    if (!samePlacementMessage(previous[index]!, next[index]!)) return false
+  }
+  return true
+}
+
+function samePlacementActivity(left: AgentActivity, right: AgentActivity): boolean {
+  return left === right || (
+    left.id === right.id
+    && left.turnId === right.turnId
+    && left.afterMessageId === right.afterMessageId
+    && left.parentId === right.parentId
+    && left.kind === right.kind
+    && left.status === right.status
+    && left.sequence === right.sequence
+    && left.startedAt === right.startedAt
+    && left.completedAt === right.completedAt
+    && left.agents === right.agents
+  )
+}
+
+function patchGroupRecords(group: ActivityGroup, replacements: ReadonlyMap<AgentActivity, AgentActivity>): ActivityGroup {
+  const nextTurn = group.turn === undefined ? undefined : replacements.get(group.turn)
+  let nextRecords: AgentActivity[] | undefined
+  for (let index = 0; index < group.records.length; index += 1) {
+    const record = group.records[index]!
+    const replaced = replacements.get(record)
+    if (replaced !== undefined) {
+      if (nextRecords === undefined) nextRecords = [...group.records]
+      nextRecords[index] = replaced
+    }
+  }
+  if (nextTurn === undefined && nextRecords === undefined) return group
+  const turn = nextTurn ?? group.turn
+  return {
+    key: group.key,
+    turnId: group.turnId,
+    anchorMessageId: group.anchorMessageId,
+    records: nextRecords ?? group.records,
+    ...(turn !== undefined ? { turn } : {}),
+  }
+}
+
+function patchGroupList(groups: readonly ActivityGroup[], replacements: ReadonlyMap<AgentActivity, AgentActivity>): readonly ActivityGroup[] {
+  let next: ActivityGroup[] | undefined
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!
+    const patched = patchGroupRecords(group, replacements)
+    if (patched !== group) {
+      if (next === undefined) next = [...groups]
+      next[index] = patched
+    }
+  }
+  return next ?? groups
+}
+
+function patchGroupMap(
+  map: ReadonlyMap<string, readonly ActivityGroup[]>,
+  replacements: ReadonlyMap<AgentActivity, AgentActivity>,
+): ReadonlyMap<string, readonly ActivityGroup[]> {
+  let next: Map<string, readonly ActivityGroup[]> | undefined
+  for (const [key, groups] of map) {
+    const patched = patchGroupList(groups, replacements)
+    if (patched !== groups) {
+      if (next === undefined) next = new Map(map)
+      next.set(key, patched)
+    }
+  }
+  return next ?? map
+}
+
+function patchPlacementActivities(
+  placement: ActivityPlacement,
+  replacements: ReadonlyMap<AgentActivity, AgentActivity>,
+): ActivityPlacement {
+  const after = patchGroupMap(placement.after, replacements)
+  const unshown = patchGroupMap(placement.unshown, replacements)
+  const before = patchGroupMap(placement.before, replacements)
+  const leading = patchGroupList(placement.leading, replacements)
+  const trailing = patchGroupList(placement.trailing, replacements)
+  if (after === placement.after && unshown === placement.unshown && before === placement.before && leading === placement.leading && trailing === placement.trailing) {
+    return placement
+  }
+  return { ...placement, after, unshown, before, leading, trailing }
+}
+
+/**
+ * Reuses or patches the previous `ActivityPlacement` without calling `placeActivities` when only message text/attachments
+ * or existing activity payload fields (such as streaming command output) changed and every placement input is unchanged.
+ */
+function useActivityPlacement(
+  allMessages: readonly AgentMessage[],
+  rendered: readonly AgentMessage[],
+  activities: readonly AgentActivity[] | undefined,
+  historyLoading: boolean,
+  earlierAvailable: boolean,
+): ActivityPlacement {
+  const held = useRef<{
+    allMessages: readonly AgentMessage[]
+    rendered: readonly AgentMessage[]
+    activities: readonly AgentActivity[] | undefined
+    historyLoading: boolean
+    earlierAvailable: boolean
+    placement: ActivityPlacement
+  } | undefined>(undefined)
+  return useMemo(() => {
+    const previous = held.current
+    if (
+      previous !== undefined
+      && previous.historyLoading === historyLoading
+      && previous.earlierAvailable === earlierAvailable
+      && samePlacementMessages(previous.allMessages, allMessages)
+      && samePlacementMessages(previous.rendered, rendered)
+    ) {
+      if (previous.activities === activities) {
+        previous.allMessages = allMessages
+        previous.rendered = rendered
+        return previous.placement
+      }
+      if (previous.activities !== undefined && activities !== undefined && previous.activities.length === activities.length) {
+        let sameStructure = true
+        const replacements = new Map<AgentActivity, AgentActivity>()
+        for (let index = activities.length - 1; index >= 0; index -= 1) {
+          const prevRecord = previous.activities[index]!
+          const nextRecord = activities[index]!
+          if (prevRecord === nextRecord) continue
+          if (!samePlacementActivity(prevRecord, nextRecord)) { sameStructure = false; break }
+          replacements.set(prevRecord, nextRecord)
+        }
+        if (sameStructure) {
+          const placement = replacements.size === 0 ? previous.placement : patchPlacementActivities(previous.placement, replacements)
+          held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement }
+          return placement
+        }
+      }
+    }
+    const computed = placeActivities(allMessages, rendered, activities, historyLoading, earlierAvailable)
+    const placement = previous === undefined ? computed : share(previous.placement, computed)
+    held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement }
+    return placement
+  }, [allMessages, rendered, activities, historyLoading, earlierAvailable])
+}
 
 export const TRANSCRIPT_PAGE = 80
 /** Within this many pixels of the end, the reader is following the conversation. */
@@ -486,7 +729,7 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
   /** Where the reply being written stands instead, under the working line (`MessageList`'s `writingBelow`). */
   readonly writingBelow?: HTMLElement | null | undefined
   readonly speaker?: 'watcher' | undefined
-  readonly placement: ActivityPlacement; readonly context: ActivityContext; readonly streamText: boolean
+  readonly placement: TurnPlacement; readonly context: ActivityContext; readonly streamText: boolean
   readonly threadId: string | undefined
   /** The delegations this turn's message rooted (ADR-0081), as rows in its Worked for fold, or under its reply when nothing folds. */
   readonly delegations?: readonly DelegationView[] | undefined
@@ -535,7 +778,7 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
   }
   // An unshown turn's work, which happened before the reply that opens the turn. In Watcher's pane a news turn's work
   // shows only folded into its reply, so a finished one with no written reply to carry it shows none (variant b).
-  const shownOpening = turn.unshown ? placement.unshown.get(turn.replies[0]!.id) : undefined
+  const shownOpening = placement.opening
   const opening = speaker === 'watcher' && !(running && last) ? withoutFinishedNews(shownOpening, context.liveTurn) : shownOpening
   // The running turn keeps its live layout, and a page that starts mid-turn has no start to fold from;
   // a finished turn folds under its last written reply.
@@ -547,9 +790,8 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
     if (message !== final && kept.has(message.id) && !isVisualMessage(message)) visuals.push({ message, at })
   }
   visuals.sort((a, b) => a.at - b.at)
-  const replyGroups = everything.flatMap(message => placement.after.get(message.id) ?? [])
-  // Shared across updates, so the reply that carries a news turn's work keeps its memo while other turns change.
-  const groups = useShared(!replyGroups.length && shownOpening ? shownOpening : [...shownOpening ?? [], ...replyGroups])
+  // Already scoped and shared by identity per turn in `MessageList`.
+  const groups = placement.groups
   // A viewer opened from any line of the turn steps through the turn's pictures, as its tiles did (ADR-0170, pictures in steps).
   const turnRecords = useMemo(() => groups.flatMap(group => group.records), [groups])
   const pictureScope = usePictureScope(turnRecords)
@@ -576,14 +818,15 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
       <ActivityGroups groups={replyWork ? boundaries : groups} context={context} />
       {turn.replies.map(message => <React.Fragment key={message.id}>{article(message, message === head ? replyWork : undefined)}</React.Fragment>)}
       <ThreadMediaTiles groups={groups} threadId={threadId} who={speaker === 'watcher' ? 'Watcher' : provider} />
-      <DelegatedWork views={delegations} />
+      {delegations?.length ? <DelegatedWork views={delegations} /> : null}
       {continued}
     </>
   }
   const work = final ? written.filter(message => message !== final && drawn(message) && !visuals.some(visual => visual.message === message)) : []
   // A turn whose only record is how it ended has nothing to fold; its group states the outcome itself.
+  const unfoldedWork = final || running && last ? backgroundWork : undefined
   if (!final || (!work.length && !groups.some(group => group.records.length && !compactionOf(group)))) return <>
-    <ActivityGroups groups={opening} context={context} />{everything.map(plain)}<ThreadMediaTiles groups={groups} threadId={threadId} who={speaker === 'watcher' ? 'Watcher' : provider} /><UnfoldedWork views={delegations} work={final || running && last ? backgroundWork : undefined} /><PeerCoordinationWork views={peerExchanges} />{continued}</>
+    <ActivityGroups groups={opening} context={context} />{everything.map(plain)}<ThreadMediaTiles groups={groups} threadId={threadId} who={speaker === 'watcher' ? 'Watcher' : provider} />{delegations?.length || unfoldedWork?.length ? <UnfoldedWork views={delegations} work={unfoldedWork} /> : null}{peerExchanges?.length ? <PeerCoordinationWork views={peerExchanges} /> : null}{continued}</>
   const finalAt = turn.replies.indexOf(final)
   const unfolded = new Set(visuals.map(visual => visual.message))
   const shown = (from: number, to: number): ReactNode => visuals.filter(visual => visual.at > from && visual.at < to)
@@ -606,7 +849,7 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
   const quiet = !pictured && !delegations?.length && !peerExchanges?.length && quietTurn(lifecycle, startedAt, moments, steps.length)
   return <PictureScopeContext.Provider value={pictureScope}>
     {turn.user ? article(turn.user) : null}
-    <TurnWork records={records} headline={workHeadline(lifecycle, context.running, startedAt, moments)} steps={steps.length} did={workSummary(records)} sayOnce={sayOnce} delegated={<DelegatedWorkSummary views={delegations} />} moment={moment} quiet={quiet} open={workOpen} setOpen={setWorkOpen} turn={lifecycle} failed={lifecycle?.status === 'failed'}
+    <TurnWork records={records} headline={workHeadline(lifecycle, context.running, startedAt, moments)} steps={steps.length} did={workSummary(records)} sayOnce={sayOnce} delegated={delegations?.length ? <DelegatedWorkSummary views={delegations} /> : undefined} moment={moment} quiet={quiet} open={workOpen} setOpen={setWorkOpen} turn={lifecycle} failed={lifecycle?.status === 'failed'}
       changes={turnChanges(groups)} onDisclosure={context.onDisclosure} onSeek={context.onSeek} lifted={lifted} who={speaker === 'watcher' ? 'Watcher' : provider}>
       <ActivityGroups groups={folded(opening)} context={context} outcome={lifecycle?.status} bare={bare} />
       {everything.filter(message => message !== final).map(message => <React.Fragment key={message.id}>
@@ -614,14 +857,14 @@ const TurnView = memo(function TurnView({ turn, provider, running, last, writing
         <ActivityGroups groups={folded(placement.after.get(message.id))} context={context} outcome={lifecycle?.status} bare={bare} />
       </React.Fragment>)}
       <ActivityGroups groups={folded(placement.after.get(final.id))} context={context} outcome={lifecycle?.status} bare={bare} />
-      <DelegatedWork views={delegations} />
+      {delegations?.length ? <DelegatedWork views={delegations} /> : null}
     </TurnWork>
     <ThreadMediaTiles groups={groups} threadId={threadId} who={speaker === 'watcher' ? 'Watcher' : provider} />
     {shown(-1, finalAt)}
     <ActivityGroups groups={boundaries} context={context} />
     {article(final)}
-    {workOpen ? null : <StillWorking views={delegations} work={backgroundWork} />}
-    <PeerCoordinationWork views={peerExchanges} />
+    {workOpen || (!delegations?.length && !backgroundWork?.length) ? null : <StillWorking views={delegations} work={backgroundWork} />}
+    {peerExchanges?.length ? <PeerCoordinationWork views={peerExchanges} /> : null}
     {shown(finalAt, Number.POSITIVE_INFINITY)}
     {continued}
   </PictureScopeContext.Provider>
@@ -732,9 +975,74 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
   /** Sotto moved this thread off a retired model (ADR-0171); its note follows the turn begun last before the move. */
   readonly modelMoved?: ThreadModelMoved | undefined
 }): ReactNode {
-  // Turns are re-split on every arrival but hold the same messages; sharing their structure lets the
-  // memoised turns below compare equal.
-  const turns = useShared(useMemo(() => splitTurns(messages, placement.unshown), [messages, placement.unshown]))
+  // Turns are re-split on arrival; when only the newest non-user reply updated in place (streaming text), update
+  // only the last turn in O(1) without re-splitting every earlier turn or rebuilding per-turn placements.
+  const turnsState = useRef<{
+    messages: readonly AgentMessage[]
+    unshown: ReadonlyMap<string, readonly ActivityGroup[]>
+    turns: readonly TranscriptTurn[]
+    placement: ActivityPlacement
+    turnPlacements: readonly TurnPlacement[]
+    turnPlacementCache: Map<string, TurnPlacement>
+  } | undefined>(undefined)
+  const { turns, turnPlacements } = useMemo(() => {
+    const previous = turnsState.current
+    if (
+      previous !== undefined
+      && previous.unshown === placement.unshown
+      && previous.messages.length === messages.length
+      && messages.length > 0
+    ) {
+      const lastIndex = messages.length - 1
+      let prefixSame = true
+      for (let index = 0; index < lastIndex; index += 1) {
+        if (previous.messages[index] !== messages[index]) { prefixSame = false; break }
+      }
+      const prevLast = previous.messages[lastIndex]!
+      const nextLast = messages[lastIndex]!
+      if (prefixSame && prevLast === nextLast) {
+        if (previous.placement === placement) return { turns: previous.turns, turnPlacements: previous.turnPlacements }
+        const nextPlacements = previous.turns.map(turn => {
+          const value = scopeTurnPlacement(turn, placement, previous.turnPlacementCache.get(turn.key))
+          previous.turnPlacementCache.set(turn.key, value)
+          return value
+        })
+        turnsState.current = { ...previous, messages, placement, turnPlacements: nextPlacements }
+        return { turns: previous.turns, turnPlacements: nextPlacements }
+      } else if (
+        prefixSame
+        && prevLast.id === nextLast.id
+        && prevLast.role !== 'user'
+        && nextLast.role !== 'user'
+        && !placement.unshown.has(nextLast.id)
+      ) {
+        const prevLastTurn = previous.turns.at(-1)
+        if (prevLastTurn !== undefined && prevLastTurn.replies.at(-1) === prevLast) {
+          const nextLastTurn: TranscriptTurn = { ...prevLastTurn, replies: [...prevLastTurn.replies.slice(0, -1), nextLast] }
+          const nextTurns = [...previous.turns.slice(0, -1), nextLastTurn]
+          const nextPlacements = previous.placement === placement
+            ? previous.turnPlacements
+            : nextTurns.map(turn => {
+                const value = scopeTurnPlacement(turn, placement, previous.turnPlacementCache.get(turn.key))
+                previous.turnPlacementCache.set(turn.key, value)
+                return value
+              })
+          turnsState.current = { messages, unshown: placement.unshown, turns: nextTurns, placement, turnPlacements: nextPlacements, turnPlacementCache: previous.turnPlacementCache }
+          return { turns: nextTurns, turnPlacements: nextPlacements }
+        }
+      }
+    }
+    const nextTurns = shareTurnsByIdentity(previous?.turns, splitTurns(messages, placement.unshown))
+    const prevCache = previous?.turnPlacementCache
+    const nextCache = new Map<string, TurnPlacement>()
+    const nextPlacements = nextTurns.map(turn => {
+      const value = scopeTurnPlacement(turn, placement, prevCache?.get(turn.key))
+      nextCache.set(turn.key, value)
+      return value
+    })
+    turnsState.current = { messages, unshown: placement.unshown, turns: nextTurns, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
+    return { turns: nextTurns, turnPlacements: nextPlacements }
+  }, [messages, placement])
   const trailingDelegations = useMemo(() => delegations?.get('')?.filter(view => !finishedDelegation(view)), [delegations])
   const trailingPeerExchanges = peerExchanges?.get('')
   // The newest turn drawn is the one being worked on while the thread runs, except in Watcher's conversation when that turn
@@ -777,18 +1085,23 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
   const close = useMemo(() => closeKey === '' ? undefined : new Set(closeKey.split('\n')), [closeKey])
   const movedAfter = modelMoved ? turnBefore(turns, modelMoved.at) : undefined
   const movedLine = modelMoved ? <ModelMovedLine moved={modelMoved} provider={provider} /> : null
-  return <><ActivityGroups groups={unshown(placement.leading)} context={context} />
+  const lastTurnIndex = turns.length - 1
+  return <>{placement.leading.length > 0 ? <ActivityGroups groups={unshown(placement.leading)} context={context} /> : null}
   {movedAfter === -1 ? movedLine : null}
-  {turns.map((turn, index) => <React.Fragment key={turn.key}>
-    <ActivityGroups groups={unshown(placement.before.get((turn.user ?? turn.replies[0])!.id))} context={context} />
-    <TurnView turn={turn} provider={provider} running={live}
-      last={index === turns.length - 1} writing={writing} revealedId={index === turns.length - 1 ? revealedId : undefined} writingBelow={index === turns.length - 1 ? writingBelow : null} placement={placement} context={context} streamText={streamText} threadId={threadId} speaker={speaker}
-      delegations={turn.user ? delegations?.get(turn.user.id) : undefined} peerExchanges={turn.user ? peerExchanges?.get(turn.user.id) : undefined} receivedPeer={turn.user ? receivedPeers?.get(turn.user.id) : undefined} hideCoordinationWakeUps={hideCoordinationWakeUps} backgroundWork={index === agentsAt ? shownAgents : undefined} briefs={briefs} continuedIn={turn.user ? continuedIn?.get(turn.user.id) : undefined} close={close} />
-    {movedAfter === index ? movedLine : null}
-  </React.Fragment>)}
-  <ActivityGroups groups={unshown(placement.trailing)} context={context} />
-  <DelegatedWork views={trailingDelegations} />
-  <PeerCoordinationWork views={trailingPeerExchanges} />
+  {turns.map((turn, index) => {
+    const isLast = index === lastTurnIndex
+    const beforeGroups = placement.before.size > 0 ? placement.before.get((turn.user ?? turn.replies[0])!.id) : undefined
+    return <React.Fragment key={turn.key}>
+      {beforeGroups !== undefined ? <ActivityGroups groups={unshown(beforeGroups)} context={context} /> : null}
+      <TurnView turn={turn} provider={provider} running={live && isLast}
+        last={isLast} writing={isLast ? writing : undefined} revealedId={isLast ? revealedId : undefined} writingBelow={isLast ? writingBelow : null} placement={turnPlacements[index]!} context={context} streamText={streamText} threadId={threadId} speaker={speaker}
+        delegations={turn.user ? delegations?.get(turn.user.id) : undefined} peerExchanges={turn.user ? peerExchanges?.get(turn.user.id) : undefined} receivedPeer={turn.user ? receivedPeers?.get(turn.user.id) : undefined} hideCoordinationWakeUps={hideCoordinationWakeUps} backgroundWork={index === agentsAt ? shownAgents : undefined} briefs={briefs} continuedIn={turn.user ? continuedIn?.get(turn.user.id) : undefined} close={close} />
+      {movedAfter === index ? movedLine : null}
+    </React.Fragment>
+  })}
+  {placement.trailing.length > 0 ? <ActivityGroups groups={unshown(placement.trailing)} context={context} /> : null}
+  {trailingDelegations?.length ? <DelegatedWork views={trailingDelegations} /> : null}
+  {trailingPeerExchanges?.length ? <PeerCoordinationWork views={trailingPeerExchanges} /> : null}
   </>
 })
 
@@ -1078,29 +1391,36 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   const messages = useMemo(() => thread.messages.slice(start), [thread.messages, start])
   const hidden = thread.messages.length - messages.length
   const lastMessageId = thread.messages.at(-1)?.id
-  // Placement is rebuilt whenever a message arrives, but the groups it holds are mostly the ones already on
-  // screen; sharing their structure keeps the memoised activity views from redrawing the whole history.
-  const placement = useShared(useMemo(() => placeActivities(thread.messages, messages, thread.activities, thread.historyStatus === 'loading', thread.earlierAvailable === true),
-    [thread.messages, messages, thread.activities, thread.historyStatus, thread.earlierAvailable]))
-  const liveTurn = liveTurnId(thread)
+  // Placement is skipped when only message text or attachments streamed in and all placement inputs are unchanged.
+  const placement = useActivityPlacement(thread.messages, messages, thread.activities, thread.historyStatus === 'loading', thread.earlierAvailable === true)
+  const activeTurnRecord = useMemo(() => runningTurnRecord(thread.activities), [thread.activities])
+  const liveTurn = thread.status !== 'running' ? null
+    : activeTurnRecord !== undefined ? activeTurnRecord.turnId
+      : liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
   const isSending = sending.some(item => item.status === 'queued' || item.status === 'submitting' || item.status === 'accepted')
   const live = thread.status === 'running' && !(watcher && placement.newestTurnEnded === true)
   const liveTurnFacts = useMemo(() => {
-    if (liveTurn === null) return { hasRunningStep: false, startedAt: undefined as number | undefined }
+    if (liveTurn === null) return { hasRunningStep: false, stepped: false, startedAt: undefined as number | undefined, startedAtIso: undefined as string | undefined }
     let hasRunningStep = false
+    let stepped = false
     let startedAt: number | undefined
+    let startedAtIso: string | undefined
     for (const record of thread.activities ?? []) {
       if (record.turnId !== liveTurn) continue
       if (isTurnRecord(record)) {
-        if (startedAt === undefined && record.startedAt) {
+        if (startedAtIso === undefined && record.startedAt) {
+          startedAtIso = record.startedAt
           const parsed = Date.parse(record.startedAt)
           if (Number.isFinite(parsed)) startedAt = parsed
         }
-      } else if (isStep(record) && record.status === 'running' && record.kind !== 'plan' && record.kind !== 'reasoning') {
-        hasRunningStep = true
+      } else if (isStep(record)) {
+        stepped = true
+        if (record.status === 'running' && record.kind !== 'plan' && record.kind !== 'reasoning') {
+          hasRunningStep = true
+        }
       }
     }
-    return { hasRunningStep, startedAt }
+    return { hasRunningStep, stepped, startedAt, startedAtIso }
   }, [thread.activities, liveTurn])
   // Detached runs outlive turns on every provider and never hold a prompt open; only non-detached background work
   // started in the live turn (or any non-detached background work on Antigravity, whose session/prompt stays open)
@@ -1146,10 +1466,10 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   // the thread that delegated to it, not the user's.
   const delegationsOn = useDelegationsEnabled()
   const delegations = useDelegations(delegationsOn && !watcher ? thread.id : undefined)
-  const delegatedWork = useShared(useMemo(() => delegationsByTurn(delegations.made, messages), [delegations.made, messages]))
+  const delegatedWork = useShared(useMemo(() => delegations.made.length === 0 ? EMPTY_DELEGATIONS : delegationsByTurn(delegations.made, messages), [delegations.made, messages]))
   const delegationWorld = useDelegationWorld(state, command, undefined, { thread, lastReadAt: delegations.lastReadAt })
   const coordination = useThreadCoordination(coordinationOn ? thread.id : undefined)
-  const peerExchanges = useShared(useMemo(() => peerExchangesByTurn(coordination.sent, messages), [coordination.sent, messages]))
+  const peerExchanges = useShared(useMemo(() => coordination.sent.length === 0 ? EMPTY_PEER_EXCHANGES : peerExchangesByTurn(coordination.sent, messages), [coordination.sent, messages]))
   const receivedPeers = useShared(useMemo(() => coordination.received.length ? new Map(coordination.received.map(view => [view.messageId, view])) : undefined, [coordination.received]))
   const peerWorld = usePeerCoordinationWorld(thread.id, state, command)
   // The provider's own agents still running in the background, which stand under the last reply when the composer's
@@ -1167,7 +1487,15 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   // thread's store above it.
   const scrubberOn = useOwlFeature('message-scrubber')
   const windowMarks = useMemo(() => scrubberOn ? scrubberMarks(thread.messages, briefs?.ids) : [], [scrubberOn, thread.messages, briefs])
-  const windowIds = useMemo(() => windowMarks.map(mark => mark.messageId), [windowMarks])
+  const windowIdsRef = useRef<readonly string[]>(EMPTY_IDS)
+  const windowIds = useMemo(() => {
+    if (windowMarks.length === 0) { windowIdsRef.current = EMPTY_IDS; return EMPTY_IDS }
+    const previous = windowIdsRef.current
+    if (previous.length === windowMarks.length && windowMarks.every((mark, index) => mark.messageId === previous[index])) return previous
+    const next = windowMarks.map(mark => mark.messageId)
+    windowIdsRef.current = next
+    return next
+  }, [windowMarks])
   const stored = useStoredPrompts(thread.id, thread.messages[0]?.id, windowIds, thread.earlierAvailable === true, thread.historyEpoch, thread.summary?.messageCount, scrubberOn)
   const slidMarks = useSlidMarks(`${thread.id}\n${thread.historyEpoch ?? ''}`, windowMarks)
   const aboveMarks = useMemo(() => aboveWindow(storedMarks(stored.prompts, briefs?.ids), slidMarks), [stored.prompts, briefs, slidMarks])
@@ -1223,7 +1551,7 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   }, [councilHere, thread.id, onThreadsPage, navigate, command])
   // Continuing on another provider (ADR-0089; Owl only): where this thread came from, where it went, and its handover's source.
   const continueOn = useContinueEnabled() && !watcher
-  const continuedIn = useShared(useMemo(() => continueOn ? continuedInByTurn(thread.continuedIn, messages) : undefined, [continueOn, thread.continuedIn, messages]))
+  const continuedIn = useShared(useMemo(() => continueOn && thread.continuedIn?.length ? continuedInByTurn(thread.continuedIn, messages) : undefined, [continueOn, thread.continuedIn, messages]))
   const threads = state.host.threads
   const continueLinks = useMemo<ContinueLinks>(() => ({ threads, open: threadId => { void command({ type: 'select-thread', threadId }) } }), [threads, command])
   const handoverSource = continueOn && thread.continuedFrom ? threads.find(item => item.id === thread.continuedFrom!.threadId)?.title ?? t`a thread that is no longer listed` : undefined
@@ -1485,19 +1813,9 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   // drawn into the place after the line through a portal, keeping the conversation's own providers. A request waiting on
   // the user keeps the line with its card at the end, and a reply from before the turn began is not being written now.
   const [writingPlace, setWritingPlace] = useState<HTMLDivElement | null>(null)
-  const liveWork = useMemo(() => {
-    if (liveTurn === null) return null
-    let stepped = false, startedAt: string | undefined
-    for (const record of thread.activities ?? []) {
-      if (record.turnId !== liveTurn) continue
-      if (isStep(record)) stepped = true
-      else if (record.kind === 'turn') startedAt ??= record.startedAt
-    }
-    return stepped ? { startedAt } : null
-  }, [thread.activities, liveTurn])
   const newest = thread.messages.at(-1)
-  const writingBelow = !replySettled && !replyRevealed && liveWork !== null && thread.requests.length === 0 && newest?.role === 'assistant'
-    && !(liveWork.startedAt && Date.parse(newest.createdAt) < Date.parse(liveWork.startedAt)) ? writingPlace : null
+  const writingBelow = !replySettled && !replyRevealed && liveTurnFacts.stepped && thread.requests.length === 0 && newest?.role === 'assistant'
+    && !(liveTurnFacts.startedAt !== undefined && Date.parse(newest.createdAt) < liveTurnFacts.startedAt) ? writingPlace : null
 
   const showEarlier = (): void => {
     const element = scroller.current
