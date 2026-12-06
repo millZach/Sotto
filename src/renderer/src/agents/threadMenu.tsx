@@ -7,7 +7,7 @@ import type { PaneMenuItem } from './PaneMenu'
 import { rowMenuPressed } from './RowMenu'
 import type { ThreadRow } from './threadFacts'
 import { openBesidePressed, type ThreadChordLabel } from './threadShortcuts'
-import type { PaneActions } from './ThreadSidebar'
+import type { RowMenuPanes, RowPaneActions } from './ThreadSidebar'
 
 /** A menu row's keys, from a chord's label. */
 export const menuKeys = (label: ThreadChordLabel | undefined): PaneMenuItem['shortcut'] => label === undefined ? undefined : { plain: label.plain, keys: label.keys }
@@ -27,16 +27,15 @@ export interface ThreadOffers {
   readonly renameKey: boolean
 }
 
-export function threadOffers(row: ThreadRow, panes: PaneActions): ThreadOffers {
-  const id = row.thread.id
+export function rowOffers(row: ThreadRow, panes: RowPaneActions, focused: boolean): ThreadOffers {
   const archived = isThreadArchived(row.thread)
   return {
     // Beside the focused pane's own thread, which a row marked current only for a delegated thread in the pane is not.
-    beside: panes.currentThreadId !== null && panes.currentThreadId !== id,
+    beside: panes.hasFocused && !focused,
     rename: !archived,
     // Watcher talks only to parent threads (#1217, Zach's pick B): a delegated thread offers no Watch; its parent does.
     watch: row.thread.kind !== 'watcher' && row.thread.kind !== 'watcher-history' && row.thread.delegatedBy === undefined,
-    shelfKeys: panes.currentThreadId === id,
+    shelfKeys: focused,
     renameKey: panes.rowKeys?.rename ?? true,
   }
 }
@@ -46,7 +45,7 @@ export function threadOffers(row: ThreadRow, panes: PaneActions): ThreadOffers {
  * open it beside, Shift+F10 or the menu key open the menu, and F2 renames. Shift+F10 and F2 stand down where one of
  * dictation's shortcuts holds them.
  */
-export function threadKeyDown(event: React.KeyboardEvent, offers: ThreadOffers, panes: PaneActions, does: {
+export function threadKeyDown(event: React.KeyboardEvent, offers: ThreadOffers, panes: RowMenuPanes, does: {
   readonly openBeside: () => void; readonly openMenu: () => void; readonly rename: () => void
 }): void {
   if (offers.beside && panes.openBesideChord && openBesidePressed(event, panes.openBesideChord.chord, panes.openBesideChord.platform)) { event.preventDefault(); does.openBeside(); return }
@@ -94,7 +93,7 @@ export interface ThreadMenuState {
  * the thread offers it and with the keys that do the same from its row or its rail tile. A sidebar row and a rail tile
  * build it here, so the two say the same words with the same keys. The builder is called only while a menu is open.
  */
-export function useThreadMenu(): (row: ThreadRow, panes: PaneActions, state: ThreadMenuState, actions: ThreadActions) => PaneMenuItem[][] {
+export function useThreadMenu(): (row: ThreadRow, panes: RowMenuPanes, state: ThreadMenuState, actions: ThreadActions) => PaneMenuItem[][] {
   const { t } = useLingui()
   return (row, panes, { offers, open, busy, watched, enterOpens, projectBusy }, actions) => [
     [{ id: 'open', label: t({ message: 'Open', comment: 'A sidebar row\'s menu: open the thread in the focused pane.' }), icon: <MessageSquare size={15} aria-hidden="true" />, shortcut: enterOpens ? { plain: 'Enter', keys: 'Enter' } : undefined, run: actions.open },

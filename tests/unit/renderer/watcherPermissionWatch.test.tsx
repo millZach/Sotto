@@ -15,7 +15,7 @@ import { SidebarChromeProvider } from '../../../src/renderer/src/agents/SidebarF
 import { ThreadsView } from '../../../src/renderer/src/agents/ThreadsView'
 import { codexModeLine, cursorModeLine } from '../../../src/renderer/src/agents/permissionPresentation'
 import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
-import { threadOffers } from '../../../src/renderer/src/agents/threadMenu'
+import { rowOffers } from '../../../src/renderer/src/agents/threadMenu'
 import { WatcherRoomProvider, targetForThread, watchedTargets } from '../../../src/renderer/src/watcher/watcherRoom'
 import { roomView } from '../../../src/renderer/src/watcher/WatcherBeside'
 import { WatcherView } from '../../../src/renderer/src/watcher/WatcherView'
@@ -490,9 +490,9 @@ describe('watching a thread', () => {
       cleanup()
       // Its row's menu, and its tile's on the rail, offer no Watch either: they share one offer.
       const child = delegated().host.threads.find(item => item.id === 'weekly-note')!
-      const panes = { currentThreadId: null } as unknown as Parameters<typeof threadOffers>[1]
-      expect(threadOffers({ thread: child } as Parameters<typeof threadOffers>[0], panes).watch).toBe(false)
-      expect(threadOffers({ thread: { ...child, delegatedBy: undefined } } as Parameters<typeof threadOffers>[0], panes).watch).toBe(true)
+      const panes = { hasFocused: false } as unknown as Parameters<typeof rowOffers>[1]
+      expect(rowOffers({ thread: child } as Parameters<typeof rowOffers>[0], panes, false).watch).toBe(false)
+      expect(rowOffers({ thread: { ...child, delegatedBy: undefined } } as Parameters<typeof rowOffers>[0], panes, false).watch).toBe(true)
       // All threads has no owl at the end of its row.
       const user = userEvent.setup()
       renderRoom(roomState(), { state: delegated(), delegation: true })

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, type RefObject } from 'react'
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 
 const ELLIPSIS = '…'
 
@@ -43,11 +43,16 @@ const observe = (element: Element, measure: () => void): (() => void) => {
  */
 export function useWordCut(box: RefObject<HTMLElement | null>, title: string, look: string | null): string {
   const [cut, setCut] = useState(title)
+  const cutRef = useRef(cut)
+  cutRef.current = cut
   useLayoutEffect(() => {
+    const update = (next: string): void => {
+      if (cutRef.current !== next) { cutRef.current = next; setCut(next) }
+    }
     const element = box.current
     // Where nothing reports a width, as in a test's document, the title stays whole for the box's own ellipsis.
     const pen = look === null || element === null || typeof ResizeObserver === 'undefined' ? null : context()
-    if (element === null || pen === null) { setCut(title); return undefined }
+    if (element === null || pen === null) { update(title); return undefined }
     let width = -1, font = ''
     const measure = (): void => {
       const style = getComputedStyle(element)
@@ -56,10 +61,10 @@ export function useWordCut(box: RefObject<HTMLElement | null>, title: string, lo
       if (nextWidth === width && nextFont === font) return
       width = nextWidth
       font = nextFont
-      if (width <= 0) { setCut(title); return }
+      if (width <= 0) { update(title); return }
       pen.font = font
       // A pixel to spare, so the box's own ellipsis never has to cut what the canvas measured as fitting.
-      setCut(cutAtWord(title, text => pen.measureText(text).width <= width - 1))
+      update(cutAtWord(title, text => pen.measureText(text).width <= width - 1))
     }
     measure()
     let live = true

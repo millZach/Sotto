@@ -341,4 +341,15 @@ describe('the settle toast', () => {
     fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Dismiss' }))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
+
+  it('keeps the focused settled row marked current in Settled while its held gap stands in open work', async () => {
+    mount()
+    const settledRegion = screen.getByRole('region', { name: 'Settled' })
+    fireEvent.click(within(settledRegion).getByRole('button', { name: /^Settled/ }))
+    pointerSettle('Visual gate flake')
+    await waitFor(() => expect(document.querySelector('.thread-nav__gap')).not.toBeNull())
+    const settledRow = within(settledRegion).getByRole('button', { name: 'Visual gate flake' })
+    expect(settledRow).toHaveAttribute('aria-current', 'page')
+    expect(within(settledRegion).queryByRole('button', { name: 'Open Visual gate flake beside' })).toBeNull()
+  })
 })

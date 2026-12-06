@@ -64,6 +64,7 @@ export function useThreadSnoozes(threads: readonly AgentThread[] = []): Readonly
         .finally(() => migrating.delete(thread.id))
     }
   }, [on, snoozes, threads])
+  const previous = useRef<ReadonlyMap<string, number>>(NONE)
   return useMemo(() => {
     if (!on) return NONE
     const shared = new Map(snoozes)
@@ -73,6 +74,16 @@ export function useThreadSnoozes(threads: readonly AgentThread[] = []): Readonly
       else if (thread.snoozedUntil === null) continue
       else shared.set(thread.id, Date.parse(thread.snoozedUntil))
     }
+    if (shared.size === 0) { previous.current = NONE; return NONE }
+    const last = previous.current
+    if (last.size === shared.size) {
+      let same = true
+      for (const [id, until] of shared) {
+        if (!Object.is(last.get(id), until)) { same = false; break }
+      }
+      if (same) return last
+    }
+    previous.current = shared
     return shared
   }, [on, snoozes, threads])
 }

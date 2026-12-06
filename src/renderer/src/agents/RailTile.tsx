@@ -4,15 +4,17 @@ import { useWatchActions } from '../watcher/watcherRoom'
 import type { AgentConnection } from './AgentContext'
 import { followRow, RowMenu, rowMenuPlace, type RowMenuPlace } from './RowMenu'
 import type { ThreadRow } from './threadFacts'
-import { threadKeyDown, threadOffers, useThreadMenu } from './threadMenu'
+import { threadKeyDown, rowOffers, useThreadMenu } from './threadMenu'
 import { ThreadNameField } from './ThreadName'
 import { snoozeThread, SnoozeUntil, useSnoozeMenu } from './threadSnooze'
-import type { PaneActions } from './ThreadSidebar'
+import type { RowPaneActions } from './ThreadSidebar'
 import type { useSettleThread } from './ThreadWorkingCopy'
 
 export interface RailTileProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'type' | 'onContextMenu'> {
   readonly row: ThreadRow
-  readonly panes: PaneActions
+  readonly panes: RowPaneActions
+  /** Whether this tile's thread is the focused pane's thread. */
+  readonly focused: boolean
   /** Open in a pane already, so the menu offers no Open beside. */
   readonly open: boolean
   /** This thread's own lane is running a command. */
@@ -34,7 +36,7 @@ export interface RailTileProps extends Omit<ButtonHTMLAttributes<HTMLButtonEleme
  * names: F2 renames, in a field beside the tile since a tile has no room for one, and Open beside's keys open it beside.
  * Everything else about the tile, its look and its press, is the caller's.
  */
-export function RailTile({ row, panes, open, busy, watched, pressOpens, command, settle, onOpen, onKeyDown, children, ...button }: RailTileProps): ReactNode {
+export function RailTile({ row, panes, focused, open, busy, watched, pressOpens, command, settle, onOpen, onKeyDown, children, ...button }: RailTileProps): ReactNode {
   const { t } = useLingui()
   const tile = useRef<HTMLButtonElement>(null)
   const [menu, setMenu] = useState<RowMenuPlace | null>(null)
@@ -50,7 +52,7 @@ export function RailTile({ row, panes, open, busy, watched, pressOpens, command,
   }, [renaming])
   const watchActions = useWatchActions()
   const threadMenu = useThreadMenu()
-  const offers = threadOffers(row, panes)
+  const offers = rowOffers(row, panes, focused)
   const id = row.thread.id
   const title = row.thread.title
   const openBeside = (): void => panes.onOpenBeside(id)
