@@ -21,7 +21,7 @@ import { existsSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { dirname, win32 } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createRng, type SeededRng } from '../../shared/seededProperty'
+import { createRng, pickCoveringAll, type SeededRng } from '../../shared/seededProperty'
 
 interface RegEntry {
   readonly name: string
@@ -32,9 +32,8 @@ interface RegEntry {
 const fakeRegistry = vi.hoisted(() => ({
   machine: [] as RegEntry[],
   user: [] as RegEntry[],
-  calls: [] as string[][],
   exportFiles: [] as string[],
-  omitBomForKey: null as 'machine' | 'user' | null,
+  omitMachineBom: false,
 }))
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -71,7 +70,6 @@ function encodeQuoted(value: string): string {
 }
 
 function fakeReg(args: string[]): EventEmitter {
-  fakeRegistry.calls.push(args)
   const child = Object.assign(new EventEmitter(), {
     stdout: null,
     stderr: null,
@@ -99,8 +97,7 @@ function fakeReg(args: string[]): EventEmitter {
     })
     const subkeyNoise = `[${expandedKey}\\Subkey]\r\n"Path"="C:\\\\ShouldNeverBeRead"\r\n`
     const body = `Windows Registry Editor Version 5.00\r\n\r\n[${expandedKey}]\r\n${lines.join('\r\n')}\r\n\r\n${subkeyNoise}\r\n`
-    const omitBom = (isMachine && fakeRegistry.omitBomForKey === 'machine') || (!isMachine && fakeRegistry.omitBomForKey === 'user')
-    const raw = omitBom
+    const raw = isMachine && fakeRegistry.omitMachineBom
       ? Buffer.from(body, 'utf16le')
       : Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(body, 'utf16le')])
     await writeFile(file, raw)
@@ -120,6 +117,7 @@ const UNSAFE_OR_RELATIVE_ENTRIES = [
   '/posix/bin',
   'relative\\bin',
   'C:drive-relative',
+  '1:\\Tools',
   'C:\\Unresolved\\%NO_SUCH_VAR%\\bin',
   'C:\\Literal\\100%\\bin',
   '',
@@ -144,13 +142,19 @@ function makeExpansionChain(prefix: string, hops: number, terminal: string): Reg
 }
 
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')!
-let savedNoSuchVar: string | undefined
+let savedNoSuchVars: [string, string | undefined][] = []
 
 describe('windowsPath property tests', () => {
   beforeEach(() => {
     Object.defineProperty(process, 'platform', { ...platformDescriptor, value: 'win32' })
-    savedNoSuchVar = process.env.NO_SUCH_VAR
-    delete process.env.NO_SUCH_VAR
+    // Clear any casing of NO_SUCH_VAR (important on case-sensitive Linux/macOS runners where `no_such_var` folds in windowsPath).
+    savedNoSuchVars = []
+    for (const key of Object.keys(process.env)) {
+      if (key.toLowerCase() === 'no_such_var') {
+        savedNoSuchVars.push([key, process.env[key]])
+        delete process.env[key]
+      }
+    }
     vi.stubEnv('SystemRoot', 'C:\\Windows')
     vi.stubEnv('ProgramFiles', 'C:\\Program Files')
     vi.stubEnv('USERPROFILE', 'C:\\Users\\owner')
@@ -158,28 +162,30 @@ describe('windowsPath property tests', () => {
     vi.stubEnv('MACHINE_OVER_ENV', 'C:\\StaleOwnEnv')
     fakeRegistry.machine = []
     fakeRegistry.user = []
-    fakeRegistry.calls = []
     fakeRegistry.exportFiles = []
-    fakeRegistry.omitBomForKey = null
+    fakeRegistry.omitMachineBom = false
     resetWindowsPath()
   })
 
   afterEach(() => {
     Object.defineProperty(process, 'platform', platformDescriptor)
     vi.unstubAllEnvs()
-    if (savedNoSuchVar === undefined) delete process.env.NO_SUCH_VAR
-    else process.env.NO_SUCH_VAR = savedNoSuchVar
+    for (const [key, value] of savedNoSuchVars) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    savedNoSuchVars = []
     resetWindowsPath()
   })
 
   it('enforces machine-before-user order, scope isolation, post-expansion splitting/unquoting, Unicode fidelity, and drive-root filtering across randomized exports (86268866a, 1491534c2, 271d79984)', async () => {
     const seed = 0x8626_8866
     const rng = createRng(seed)
-    const seenBadEntries = new Set<string>()
+    const seenBadMachine = new Set<string>()
+    const seenBadUser = new Set<string>()
 
     for (let trial = 0; trial < 20; trial++) {
       resetWindowsPath()
-      fakeRegistry.calls = []
       fakeRegistry.exportFiles = []
       const label = `seed=${seed} trial=${trial}`
 
@@ -189,15 +195,8 @@ describe('windowsPath property tests', () => {
       const userLiteral = makeDriveFolder(rng)
       const userMultiA = makeDriveFolder(rng)
       const userMultiB = makeDriveFolder(rng)
-      // Cover every invalid path category deterministically before sampling randomly.
-      const badMachine = trial < UNSAFE_OR_RELATIVE_ENTRIES.length
-        ? UNSAFE_OR_RELATIVE_ENTRIES[trial]!
-        : rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
-      const badUser = trial < UNSAFE_OR_RELATIVE_ENTRIES.length
-        ? UNSAFE_OR_RELATIVE_ENTRIES[UNSAFE_OR_RELATIVE_ENTRIES.length - 1 - trial]!
-        : rng.pick(UNSAFE_OR_RELATIVE_ENTRIES)
-      seenBadEntries.add(badMachine)
-      seenBadEntries.add(badUser)
+      const badMachine = pickCoveringAll(rng, UNSAFE_OR_RELATIVE_ENTRIES, seenBadMachine)
+      const badUser = pickCoveringAll(rng, UNSAFE_OR_RELATIVE_ENTRIES, seenBadUser)
       const machinePathCasing = rng.pick(['Path', 'PATH', 'pAtH'] as const)
       const userPathCasing = rng.pick(['Path', 'PATH', 'pAtH'] as const)
 
@@ -278,7 +277,8 @@ describe('windowsPath property tests', () => {
         expect(existsSync(dirname(file)), `${label}: temp dir cleaned`).toBe(false)
       }
     }
-    expect(seenBadEntries.size).toBe(UNSAFE_OR_RELATIVE_ENTRIES.length)
+    expect(seenBadMachine.size).toBe(UNSAFE_OR_RELATIVE_ENTRIES.length)
+    expect(seenBadUser.size).toBe(UNSAFE_OR_RELATIVE_ENTRIES.length)
   })
 
   it('never expands REG_SZ Path entries, enforces exact EXPAND_DEPTH=8 recursion boundary and cycle termination, and rejects non-BOM exports', async () => {
@@ -307,7 +307,7 @@ describe('windowsPath property tests', () => {
 
     // 3. Missing UTF-16LE BOM drops only the corrupted hive without breaking the other hive.
     resetWindowsPath()
-    fakeRegistry.omitBomForKey = 'machine'
+    fakeRegistry.omitMachineBom = true
     fakeRegistry.machine = [{ name: 'Path', kind: 'REG_SZ', value: 'C:\\CorruptHive' }]
     fakeRegistry.user = [{ name: 'Path', kind: 'REG_SZ', value: 'D:\\HealthyUserHive' }]
     expect(await windowsPath()).toEqual(['D:\\HealthyUserHive'])

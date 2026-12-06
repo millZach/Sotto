@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest'
 import { BROWSER_URL_MAX, browserOpenLinkSchema, safeBrowserUrl } from '../../../src/shared/browser'
 import { UNSAFE_URL_CHARACTERS, externalLinkSchema } from '../../../src/shared/externalLinks'
-import { assertProperty, type SeededRng } from './seededProperty'
+import { assertProperty, pickCoveringAll, type SeededRng } from './seededProperty'
 
 const SAFE_PATH_TOKENS = ['a', 'z', '0', '9', '-', '_', '.', '~', '/'] as const
 const SAFE_HOST_LABELS = ['example', 'sotto', 'sub-1', 'docs', 'localhost', 'app2'] as const
@@ -93,10 +93,7 @@ describe('URL and external link sanitization property tests', () => {
       seed: 0x202e_2069,
       trials: 160,
       generate: (rng) => {
-        const unsafeChar = seenChars.size < UNSAFE_CHARS.length
-          ? UNSAFE_CHARS[seenChars.size]!
-          : rng.pick(UNSAFE_CHARS)
-        seenChars.add(unsafeChar)
+        const unsafeChar = pickCoveringAll(rng, UNSAFE_CHARS, seenChars)
         const httpUrl = makeSafeHttpUrl(rng)
         const mailtoUrl = makeSafeMailtoUrl(rng)
         return {
@@ -155,7 +152,7 @@ describe('URL and external link sanitization property tests', () => {
           credentialUrl: `${scheme}://${credForm}${host}/page`,
           dangerousUrl: `${badScheme}://${host}/payload`,
           malformedUrl,
-          slashlessHttpUrl: `${scheme}:${host}/path`,
+          slashlessHttpUrl: rng.bool() ? `${scheme}:${host}/path` : `${scheme}:/${host}/path`,
           badMailtoUrl,
         }
       },
@@ -181,15 +178,19 @@ describe('URL and external link sanitization property tests', () => {
       },
     })
 
-    // Exact length boundaries: externalLinkSchema max 4096, safeBrowserUrl max BROWSER_URL_MAX (8192).
+    // Exact length boundaries pinned independently of production constants (4096 external, 8192 browser).
+    const EXPECTED_EXTERNAL_MAX = 4096
+    const EXPECTED_BROWSER_URL_MAX = 8192
+    expect(BROWSER_URL_MAX).toBe(EXPECTED_BROWSER_URL_MAX)
+
     const prefix = 'https://example.com/'
-    const exactExternal = `${prefix}${'a'.repeat(4096 - prefix.length)}`
+    const exactExternal = `${prefix}${'a'.repeat(EXPECTED_EXTERNAL_MAX - prefix.length)}`
     const overExternal = `${exactExternal}a`
     expect(externalLinkSchema.safeParse('').success).toBe(false)
     expect(externalLinkSchema.safeParse(exactExternal).success).toBe(true)
     expect(externalLinkSchema.safeParse(overExternal).success).toBe(false)
 
-    const exactBrowser = `${prefix}${'a'.repeat(BROWSER_URL_MAX - prefix.length)}`
+    const exactBrowser = `${prefix}${'a'.repeat(EXPECTED_BROWSER_URL_MAX - prefix.length)}`
     const overBrowser = `${exactBrowser}a`
     expect(safeBrowserUrl('')).toBeNull()
     expect(safeBrowserUrl(exactBrowser)).toBe(exactBrowser)

@@ -22,7 +22,7 @@ import {
   type ShortcutRole,
 } from '../../../src/shared/dictationShortcuts'
 import type { SottoPlatform } from '../../../src/shared/platform'
-import { assertProperty, type SeededRng } from './seededProperty'
+import { assertProperty, pickCoveringAll, type SeededRng } from './seededProperty'
 
 const PLATFORMS: readonly SottoPlatform[] = ['darwin', 'win32', 'linux']
 
@@ -181,39 +181,68 @@ describe('dictationShortcuts property tests', () => {
         expect(sameChord(canonical, distinct, platform)).toBe(false)
         expect(sameChord(variantA, distinct, platform)).toBe(false)
 
-        // Both editing and display formats round-trip through sameChord and parseAccelerator back to the exact canonical chord.
-        for (const style of ['editing', 'display'] as const) {
-          const formatted = formatAccelerator(canonical, platform, style)
+        // Both editing and display formats preserve visible platform labels and round-trip through parseAccelerator back to the exact canonical chord.
+        const editing = formatAccelerator(canonical, platform, 'editing')
+        const display = formatAccelerator(canonical, platform, 'display')
+        for (const formatted of [editing, display]) {
           expect(sameChord(canonical, formatted, platform)).toBe(true)
           expect(parseAccelerator(formatted, platform)).toBe(canonical)
+        }
+        const canonicalParts = chordTokens(canonical)
+        if (platform === 'darwin') {
+          if (canonicalParts.includes('CommandOrControl')) {
+            expect(display).toContain('⌘')
+            expect(editing).toContain('Command')
+          }
+          if (canonicalParts.includes('Alt')) {
+            expect(display).toContain('⌥')
+            expect(editing).toContain('Option')
+          }
+          if (canonicalParts.includes('Control')) {
+            expect(display).toContain('⌃')
+            expect(editing).toContain('Control')
+          }
+          if (canonicalParts.includes('Shift')) {
+            expect(display).toContain('⇧')
+            expect(editing).toContain('Shift')
+          }
+        } else if (platform === 'win32') {
+          if (canonicalParts.includes('Super')) expect(display).toContain('Win')
+          if (canonicalParts.includes('CommandOrControl')) expect(display).toContain('Ctrl')
         }
       },
     })
   })
 
   it('chordFromKeyboardEvent keeps held modifiers, replaces prior non-modifier key, avoids duplicates, and applies Linux layout symbol rules', () => {
+    interface KeyEventSpec {
+      readonly code: string
+      readonly key: string
+      readonly expected: Readonly<Record<SottoPlatform, string | null>>
+    }
+
     interface KeyEventCase {
       readonly platform: SottoPlatform
-      readonly events: readonly { readonly code: string; readonly key: string }[]
+      readonly events: readonly KeyEventSpec[]
       readonly linuxLetterCode: string
       readonly linuxLayoutKey: string
     }
 
-    const CODE_POOL: readonly { readonly code: string; readonly key: string }[] = [
-      { code: 'ControlLeft', key: 'Control' },
-      { code: 'ControlRight', key: 'Control' },
-      { code: 'MetaLeft', key: 'Meta' },
-      { code: 'OSRight', key: 'Meta' },
-      { code: 'AltLeft', key: 'Alt' },
-      { code: 'ShiftLeft', key: 'Shift' },
-      { code: 'KeyA', key: 'a' },
-      { code: 'KeyQ', key: 'q' },
-      { code: 'Digit5', key: '5' },
-      { code: 'F9', key: 'F9' },
-      { code: 'Space', key: ' ' },
-      { code: 'ArrowUp', key: 'ArrowUp' },
-      { code: 'Numpad1', key: '1' },
-      { code: 'CapsLock', key: 'CapsLock' },
+    const CODE_POOL: readonly KeyEventSpec[] = [
+      { code: 'ControlLeft', key: 'Control', expected: { darwin: 'Control', win32: 'CommandOrControl', linux: 'CommandOrControl' } },
+      { code: 'ControlRight', key: 'Control', expected: { darwin: 'Control', win32: 'CommandOrControl', linux: 'CommandOrControl' } },
+      { code: 'MetaLeft', key: 'Meta', expected: { darwin: 'CommandOrControl', win32: 'Super', linux: 'Super' } },
+      { code: 'OSRight', key: 'Meta', expected: { darwin: 'CommandOrControl', win32: 'Super', linux: 'Super' } },
+      { code: 'AltLeft', key: 'Alt', expected: { darwin: 'Alt', win32: 'Alt', linux: 'Alt' } },
+      { code: 'ShiftLeft', key: 'Shift', expected: { darwin: 'Shift', win32: 'Shift', linux: 'Shift' } },
+      { code: 'KeyA', key: 'a', expected: { darwin: 'A', win32: 'A', linux: 'A' } },
+      { code: 'KeyQ', key: 'q', expected: { darwin: 'Q', win32: 'Q', linux: 'Q' } },
+      { code: 'Digit5', key: '5', expected: { darwin: '5', win32: '5', linux: '5' } },
+      { code: 'F9', key: 'F9', expected: { darwin: 'F9', win32: 'F9', linux: 'F9' } },
+      { code: 'Space', key: ' ', expected: { darwin: 'Space', win32: 'Space', linux: 'Space' } },
+      { code: 'ArrowUp', key: 'ArrowUp', expected: { darwin: 'Up', win32: 'Up', linux: 'Up' } },
+      { code: 'Numpad1', key: '1', expected: { darwin: null, win32: null, linux: null } },
+      { code: 'CapsLock', key: 'CapsLock', expected: { darwin: null, win32: null, linux: null } },
     ]
 
     assertProperty<KeyEventCase>({
@@ -231,24 +260,22 @@ describe('dictationShortcuts property tests', () => {
         let held: string[] = []
         for (const event of events) {
           const prev = [...held]
-          const next = chordFromKeyboardEvent(event, held, platform)
+          const expectedToken = event.expected[platform]
+          const next = chordFromKeyboardEvent({ code: event.code, key: event.key }, held, platform)
           // Never mutates caller array.
           expect(held).toEqual(prev)
-          // Never contains duplicates and holds at most one non-modifier key.
-          expect(new Set(next).size).toBe(next.length)
-          const nonMods = next.filter(token => !modSet.has(token))
-          expect(nonMods.length).toBeLessThanOrEqual(1)
+          expect(keyTokenFromCode(event.code, event.key, platform)).toBe(expectedToken)
 
-          const mapped = keyTokenFromCode(event.code, event.key, platform)
-          if (mapped === null) {
-            expect(next).toEqual(prev)
+          // Compute exact expected next chord independently of production implementation.
+          let expectedNext: string[]
+          if (expectedToken === null || prev.includes(expectedToken)) {
+            expectedNext = prev
+          } else if (modSet.has(expectedToken)) {
+            expectedNext = [...prev, expectedToken]
           } else {
-            expect(next).toContain(mapped)
-            // Every previously held modifier stays held.
-            for (const prevMod of prev.filter(t => modSet.has(t))) {
-              expect(next).toContain(prevMod)
-            }
+            expectedNext = [...prev.filter(token => modSet.has(token)), expectedToken]
           }
+          expect(next).toEqual(expectedNext)
           held = next
         }
 
@@ -283,17 +310,12 @@ describe('dictationShortcuts property tests', () => {
       seed: 0x0a11_da7e,
       trials: 160,
       generate: (rng) => {
-        const refusal = seenRefusals.size < ALL_REFUSALS.length
-          ? ALL_REFUSALS[seenRefusals.size]!
-          : rng.pick(ALL_REFUSALS)
-        seenRefusals.add(refusal)
+        const refusal = pickCoveringAll(rng, ALL_REFUSALS, seenRefusals)
         const platform: SottoPlatform = refusal === 'hold-modifier'
           ? 'linux'
-          : refusal === 'reserved'
+          : refusal === 'reserved' || refusal === 'overlap' || refusal === 'lone-modifier'
             ? rng.pick(['darwin', 'win32'] as const)
-            : refusal === 'overlap'
-              ? rng.pick(['darwin', 'win32'] as const)
-              : rng.pick(PLATFORMS)
+            : rng.pick(PLATFORMS)
         const nonShiftMods = PLATFORM_MODIFIERS[platform].filter(m => m !== 'Shift' && m !== 'Fn')
         return {
           platform,
@@ -349,18 +371,9 @@ describe('dictationShortcuts property tests', () => {
               expectRefusal('Super+Shift', { role: 'press', index: null }, { press: [validMain], hold: [] }, { listener: true }, 'needs-key')
             }
             break
-          case 'lone-modifier': {
-            const lone = platform === 'linux' ? 'Alt' : 'Shift'
-            if (platform !== 'linux') {
-              expectRefusal(`${lone}+${lone}`, { role: 'press', index: null }, { press: [validMain], hold: [] }, { listener: true }, 'lone-modifier')
-            } else {
-              // On Linux, modifier-only triggers needs-key before lone-modifier; verify win32/darwin lone-modifier directly.
-              const res = validateChord('Alt+Alt', { role: 'press', index: null }, { press: ['CommandOrControl+Shift+K'], hold: [] }, 'win32', { listener: true })
-              expect(res.ok).toBe(false)
-              if (!res.ok) expect(res.code).toBe('lone-modifier')
-            }
+          case 'lone-modifier':
+            expectRefusal('Shift+Shift', { role: 'press', index: null }, { press: [validMain], hold: [] }, { listener: true }, 'lone-modifier')
             break
-          }
           case 'reserved': {
             const reservedList = RESERVED_BY_PLATFORM[platform]
             for (const reserved of reservedList) {

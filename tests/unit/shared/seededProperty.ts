@@ -165,3 +165,10 @@ export function seededUuid(rng: SeededRng, tag: number): string {
   const hex = (len: number): string => Array.from({ length: len }, () => rng.int(0, 15).toString(16)).join('')
   return `${(tag >>> 0).toString(16).padStart(8, '0')}-${hex(4)}-4${hex(3)}-8${hex(3)}-${hex(12)}`
 }
+
+/** Visits every element in `items` at least once (recording into `seen`), then samples randomly. */
+export function pickCoveringAll<T>(rng: SeededRng, items: readonly T[], seen: Set<T>): T {
+  const chosen = seen.size < items.length ? items[seen.size]! : rng.pick(items)
+  seen.add(chosen)
+  return chosen
+}
