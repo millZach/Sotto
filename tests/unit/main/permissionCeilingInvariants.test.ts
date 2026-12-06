@@ -1,0 +1,457 @@
+// @vitest-environment node
+/**
+ * Formal finite-state invariant proofs and counterexample regressions for ADR-0004 permission ceilings across
+ * Watcher (`WatcherService`) and Delegation (`DelegationService`).
+ *
+ * Invariants verified exhaustively over every combination of `newThreadRuntimeMode`, caller mode, paired-host hold,
+ * non-empty `model.runtimeModes` subset, and explicit requested permission:
+ * 1. Safety: no admitted runtime mode is ever wider than the effective ceiling, and every admitted mode is offered by the model.
+ * 2. Completeness: admission succeeds if and only if an offered mode satisfies the ceiling (and matches any explicit ask).
+ * 3. Monotonicity: narrowing `newThreadRuntimeMode`, narrowing the caller's mode, or adding a paired-host hold never turns a
+ *    refusal into an admission and never widens the admitted mode.
+ */
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { DelegationService, type DelegationCoordinator, type DelegationServiceOptions } from '../../../src/main/agents/delegation'
+import { HERMES_RUNTIME_MODES } from '../../../src/main/agents/hermesModels'
+import { WatcherService } from '../../../src/main/agents/watcher'
+import type { AgentControl } from '../../../src/main/agents/control'
+import type { WorkspaceHost } from '../../../src/main/agents/workspace'
+import { EMPTY_AGENT_HOST, type AgentCommand, type AgentHostSnapshot, type AgentModel, type AgentRuntimeMode, type AgentThread } from '../../../src/shared/agents'
+import { RUNTIME_MODE_ORDER } from '../../../src/shared/newThreadDefaults'
+import { emptyWatcherRecord, watcherRecordSchema, type WatcherRecord } from '../../../src/shared/watcher'
+import type { WatcherRemoteHosts } from '../../../src/shared/watcherHost'
+import type { WorkerRoleChoices } from '../../../src/shared/workerRoles'
+
+const HOST = '11111111-1111-4111-8111-111111111111'
+const REMOTE = '22222222-2222-4222-8222-222222222222'
+const AT = '2026-12-05T20:00:00.000Z'
+const CONFIGURED_MODES: readonly (AgentRuntimeMode | undefined)[] = [undefined, ...RUNTIME_MODE_ORDER]
+const EXPLICIT_MODES: readonly (AgentRuntimeMode | undefined)[] = [undefined, ...RUNTIME_MODE_ORDER]
+const MODE_SUBSETS: readonly (readonly AgentRuntimeMode[])[] = (() => {
+  const subsets: AgentRuntimeMode[][] = []
+  for (let mask = 1; mask < 1 << RUNTIME_MODE_ORDER.length; mask++) {
+    subsets.push(RUNTIME_MODE_ORDER.filter((_, bit) => (mask & (1 << bit)) !== 0))
+  }
+  return subsets
+})()
+
+const rank = (mode: AgentRuntimeMode): number => RUNTIME_MODE_ORDER.indexOf(mode)
+const modelWith = (runtimeModes: readonly AgentRuntimeMode[], patch: Partial<AgentModel> = {}): AgentModel => ({
+  id: 'hermes:model', provider: 'Hermes', providerId: 'hermes', name: 'Synthetic model', ready: true,
+  reasoningEfforts: [], runtimeModes: [...runtimeModes], ...patch,
+})
+
+const roots: string[] = []
+const cleanups: (() => Promise<void> | void)[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  for (const root of roots.splice(0)) {
+    if (dirname(resolve(root)) !== resolve(tmpdir()) || !root.includes('sotto-perm-ceiling-')) throw new Error('Unexpected test directory')
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+type WatcherPermissionInternal = {
+  permission(
+    model: AgentModel | undefined,
+    explicit?: { kind: 'runtime'; mode: AgentRuntimeMode },
+    limits?: { readonly base?: AgentRuntimeMode; readonly paired?: 'approval-required' },
+  ): { kind: 'runtime'; mode: AgentRuntimeMode } | { kind: 'provider'; choiceId: string }
+}
+
+type DelegationPermissionInternal = {
+  permission(model: AgentModel, caller: AgentThread, models: readonly AgentModel[], explicit?: AgentRuntimeMode): { runtimeMode?: AgentRuntimeMode; providerMode?: string }
+  heldToCeiling(wanted: AgentRuntimeMode, model: AgentModel, caller: AgentThread, models: readonly AgentModel[]): { mode: AgentRuntimeMode } | undefined
+}
+
+function watcherHarness(options: {
+  newThreadRuntimeMode?: AgentRuntimeMode
+  models?: readonly AgentModel[]
+  remote?: WatcherRemoteHosts
+} = {}) {
+  const watcher = { hostId: HOST, threadId: 'watcher' }
+  const requestId = '33333333-3333-4333-8333-333333333333'
+  let record: WatcherRecord = emptyWatcherRecord()
+  record.current = { target: watcher, projectId: 'project', provider: 'codex', creationOperationId: '44444444-4444-4444-8444-444444444444', createdAt: AT }
+  record.requests = [{ id: requestId, watcher, rootUserMessageId: 'u-1', state: 'active', createdAt: AT, closedAt: null, participants: [] }]
+  let configured = options.newThreadRuntimeMode
+  const capabilities = { ...EMPTY_AGENT_HOST.capabilities, threads: true, submit: true, reconcile: true, observe: true }
+  const snapshot: AgentHostSnapshot = {
+    ...EMPTY_AGENT_HOST,
+    hostId: HOST,
+    connected: true,
+    capabilities,
+    models: [...(options.models ?? [])],
+    projects: [{ id: 'project', title: 'Project', path: 'C:\\synthetic\\project' }],
+    threads: [{
+      id: watcher.threadId, projectId: 'project', providerId: 'codex', title: 'Watcher', kind: 'watcher',
+      modelId: 'codex:model', status: 'idle', runtimeMode: 'approval-required',
+      messages: [{ id: 'u-1', role: 'user', text: 'Start a worker.', createdAt: AT }], requests: [],
+    }],
+  }
+  const commands: AgentCommand[] = []
+  const update = (change: (next: WatcherRecord) => void): void => {
+    const next = structuredClone(record)
+    change(next)
+    record = watcherRecordSchema.parse(next)
+  }
+  const control = {
+    watcherRecords: { copy: () => structuredClone(record), view: () => record, mutate: update, update: async (change: (next: WatcherRecord) => void) => update(change) },
+    hostId: () => HOST,
+    configuration: () => ({ newThreadRuntimeMode: configured }),
+    watcherSnapshot: () => snapshot,
+    hostThreadsOf: () => undefined,
+    shell: () => ({ host: snapshot }),
+    hostView: () => snapshot,
+    useWatcher: () => () => undefined,
+    subscribe: () => () => undefined,
+    commandFromWatcher: async (command: AgentCommand, origin: { guard: () => void }) => {
+      origin.guard()
+      commands.push(command)
+      return { host: snapshot }
+    },
+    hasPendingThreadWork: () => false,
+    cancelWatcherQueue: async () => undefined,
+    refreshWatcherObservation: () => undefined,
+    watcherSendRecords: () => ({ deliveries: [], followups: [] }),
+  } as unknown as AgentControl
+  const service = new WatcherService({ directory: '', control, host: {} as WorkspaceHost, historyEnabled: () => false })
+  if (options.remote) service.useRemoteHosts(options.remote)
+  cleanups.push(() => service.close())
+  return {
+    service,
+    requestId,
+    watcherId: watcher.threadId,
+    commands,
+    setConfigured: (mode: AgentRuntimeMode | undefined) => { configured = mode },
+  }
+}
+
+async function delegationHarness(options: {
+  configured?: AgentRuntimeMode
+  callerMode?: AgentRuntimeMode
+  models?: readonly AgentModel[]
+  serviceOptions?: Partial<DelegationServiceOptions>
+} = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'sotto-perm-ceiling-'))
+  roots.push(root)
+  let configured = options.configured
+  const models = [...(options.models ?? [
+    modelWith(RUNTIME_MODE_ORDER, { id: 'codex:model', provider: 'Codex', providerId: 'codex' }),
+    modelWith(HERMES_RUNTIME_MODES, { id: 'hermes:model', provider: 'Hermes', providerId: 'hermes' }),
+  ])]
+  const parent: AgentThread = {
+    id: 'parent', projectId: 'project', providerId: 'codex', title: 'Parent', modelId: 'codex:model',
+    status: 'idle', runtimeMode: options.callerMode ?? 'approval-required',
+    messages: [{ id: 'parent-ask', role: 'user', text: 'Delegate this.', createdAt: AT }], requests: [],
+  }
+  const snapshot: AgentHostSnapshot = {
+    ...EMPTY_AGENT_HOST, connected: true, models,
+    projects: [{ id: 'project', title: 'Project', path: join(root, 'project') }],
+    threads: [parent],
+  }
+  const commands: AgentCommand[] = []
+  const control: DelegationCoordinator = {
+    hostId: () => HOST,
+    watcherSnapshot: () => snapshot,
+    configuration: () => ({ newThreadRuntimeMode: configured }),
+    useDelegation: () => () => undefined,
+    commandFromDelegation: async (command, guard) => { guard(); commands.push(command); return { host: snapshot } as never },
+    hasPendingThreadWork: () => false,
+    hasUserDraft: () => false,
+    refreshDelegationObservation: () => undefined,
+    deliverWakeUp: async () => undefined,
+  }
+  const service = new DelegationService({
+    directory: root, control,
+    host: { setDelegatedBy: async () => undefined, threadMessage: () => undefined },
+    historyEnabled: () => true,
+    ...options.serviceOptions,
+  })
+  cleanups.push(() => service.close())
+  await service.recover()
+  return {
+    service, parent, snapshot, commands,
+    setConfigured: (mode: AgentRuntimeMode | undefined) => { configured = mode },
+    setCallerMode: (mode: AgentRuntimeMode) => { parent.runtimeMode = mode },
+  }
+}
+
+describe('ADR-0004 permission ceiling formal invariants', () => {
+  it('proves safety, completeness, and monotonicity exhaustively for WatcherService across all 750 states', () => {
+    const h = watcherHarness()
+    const internal = h.service as unknown as WatcherPermissionInternal
+    const outcomes = new Map<string, AgentRuntimeMode | null>()
+    const stateKey = (configured: AgentRuntimeMode | undefined, paired: 'approval-required' | undefined, subsetKey: string, explicit: AgentRuntimeMode | undefined) =>
+      `${configured ?? 'unset'}|${paired ?? 'none'}|${subsetKey}|${explicit ?? 'default'}`
+
+    let checked = 0
+    for (const configured of CONFIGURED_MODES) {
+      h.setConfigured(configured)
+      for (const paired of [undefined, 'approval-required'] as const) {
+        const effectiveRank = Math.min(rank(configured ?? 'approval-required'), paired ? rank(paired) : rank('full-access'))
+        for (const subset of MODE_SUBSETS) {
+          const subsetKey = subset.join(',')
+          const model = modelWith(subset)
+          const bestAllowed = subset.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
+          for (const explicit of EXPLICIT_MODES) {
+            checked++
+            let admitted: AgentRuntimeMode | null
+            try {
+              const result = internal.permission(model, explicit ? { kind: 'runtime', mode: explicit } : undefined, paired ? { paired } : {})
+              if (result.kind !== 'runtime') throw new Error('Expected runtime permission')
+              admitted = result.mode
+            } catch {
+              admitted = null
+            }
+            outcomes.set(stateKey(configured, paired, subsetKey, explicit), admitted)
+
+            const expected: AgentRuntimeMode | null = explicit === undefined
+              ? bestAllowed
+              : subset.includes(explicit) && rank(explicit) <= effectiveRank ? explicit : null
+
+            // Safety + completeness: never wider than effective ceiling, exact iff admission.
+            expect(admitted, `Watcher state ${stateKey(configured, paired, subsetKey, explicit)}`).toBe(expected)
+            if (admitted !== null) {
+              expect(subset).toContain(admitted)
+              expect(rank(admitted)).toBeLessThanOrEqual(effectiveRank)
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(750)
+
+    // Monotonicity: tightening configured default or adding a paired-host hold never turns refusal into admission or widens mode.
+    for (const subset of MODE_SUBSETS) {
+      const subsetKey = subset.join(',')
+      for (const explicit of EXPLICIT_MODES) {
+        for (const wide of RUNTIME_MODE_ORDER) {
+          for (const narrow of RUNTIME_MODE_ORDER) {
+            if (rank(narrow) > rank(wide)) continue
+            for (const paired of [undefined, 'approval-required'] as const) {
+              const a = outcomes.get(stateKey(narrow, paired, subsetKey, explicit))!
+              const b = outcomes.get(stateKey(wide, paired, subsetKey, explicit))!
+              if (b === null) expect(a, `Tightening default ${wide}->${narrow} must not admit`).toBeNull()
+              else if (a !== null) expect(rank(a)).toBeLessThanOrEqual(rank(b))
+            }
+          }
+          const withHold = outcomes.get(stateKey(wide, 'approval-required', subsetKey, explicit))!
+          const withoutHold = outcomes.get(stateKey(wide, undefined, subsetKey, explicit))!
+          if (withoutHold === null) expect(withHold, `Adding paired hold under ${wide} must not admit`).toBeNull()
+          else if (withHold !== null) expect(rank(withHold)).toBeLessThanOrEqual(rank(withoutHold))
+        }
+      }
+    }
+  })
+
+  it('proves safety, completeness, monotonicity, and role-cap agreement exhaustively for DelegationService across all 1,500 states', async () => {
+    const h = await delegationHarness()
+    const internal = h.service as unknown as DelegationPermissionInternal
+    const outcomes = new Map<string, AgentRuntimeMode | null>()
+    const stateKey = (configured: AgentRuntimeMode | undefined, callerMode: AgentRuntimeMode, subsetKey: string, explicit: AgentRuntimeMode | undefined) =>
+      `${configured ?? 'unset'}|${callerMode}|${subsetKey}|${explicit ?? 'default'}`
+
+    let checked = 0
+    for (const configured of CONFIGURED_MODES) {
+      h.setConfigured(configured)
+      for (const callerMode of RUNTIME_MODE_ORDER) {
+        h.setCallerMode(callerMode)
+        const effectiveRank = Math.min(rank(configured ?? 'approval-required'), rank(callerMode))
+        for (const subset of MODE_SUBSETS) {
+          const subsetKey = subset.join(',')
+          const model = modelWith(subset)
+          const bestAllowed = subset.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
+          for (const explicit of EXPLICIT_MODES) {
+            checked++
+            let admitted: AgentRuntimeMode | null
+            try {
+              admitted = internal.permission(model, h.parent, [model], explicit).runtimeMode ?? null
+            } catch {
+              admitted = null
+            }
+            outcomes.set(stateKey(configured, callerMode, subsetKey, explicit), admitted)
+
+            const expected: AgentRuntimeMode | null = explicit === undefined
+              ? bestAllowed
+              : subset.includes(explicit) && rank(explicit) <= effectiveRank ? explicit : null
+
+            expect(admitted, `Delegation state ${stateKey(configured, callerMode, subsetKey, explicit)}`).toBe(expected)
+            if (admitted !== null) {
+              expect(subset).toContain(admitted)
+              expect(rank(admitted)).toBeLessThanOrEqual(effectiveRank)
+            }
+          }
+
+          // Role capping (`heldToCeiling`) must agree with the same effective ceiling for every offered role permission (`fitRuntimeMode`).
+          for (const wanted of subset) {
+            const held = internal.heldToCeiling(wanted, model, h.parent, [model])
+            if (bestAllowed === null) {
+              expect(held, `heldToCeiling must return undefined when no mode fits (${configured ?? 'unset'}|${callerMode}|${subsetKey}|${wanted})`).toBeUndefined()
+            } else {
+              expect(held).toBeDefined()
+              expect(rank(held!.mode)).toBeLessThanOrEqual(Math.min(rank(wanted), effectiveRank))
+              expect(internal.permission(model, h.parent, [model], held!.mode)).toEqual({ runtimeMode: held!.mode })
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(1500)
+
+    // Monotonicity across both configured default and caller permission narrowing.
+    for (const subset of MODE_SUBSETS) {
+      const subsetKey = subset.join(',')
+      for (const explicit of EXPLICIT_MODES) {
+        for (const wideDefault of RUNTIME_MODE_ORDER) {
+          for (const narrowDefault of RUNTIME_MODE_ORDER) {
+            if (rank(narrowDefault) > rank(wideDefault)) continue
+            for (const wideCaller of RUNTIME_MODE_ORDER) {
+              for (const narrowCaller of RUNTIME_MODE_ORDER) {
+                if (rank(narrowCaller) > rank(wideCaller)) continue
+                const a = outcomes.get(stateKey(narrowDefault, narrowCaller, subsetKey, explicit))!
+                const b = outcomes.get(stateKey(wideDefault, wideCaller, subsetKey, explicit))!
+                if (b === null) expect(a).toBeNull()
+                else if (a !== null) expect(rank(a)).toBeLessThanOrEqual(rank(b))
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
+  it('refuses starting a Hermes (full-access-only) worker from Watcher when newThreadRuntimeMode is approval-required', async () => {
+    const hermes = modelWith(HERMES_RUNTIME_MODES)
+    const h = watcherHarness({ newThreadRuntimeMode: 'approval-required', models: [hermes] })
+
+    const listed = await h.service.invoke(h.watcherId, 'list_projects', { includeModels: true }) as {
+      status: string
+      workersByHost?: readonly { hostId: string; workers: readonly { modelId: string; defaultPermission: unknown; permissionComparable: boolean }[] }[]
+    }
+    expect(listed.status).toBe('ok')
+    expect(listed.workersByHost?.[0]?.workers.find(item => item.modelId === hermes.id)).toMatchObject({
+      defaultPermission: null, permissionComparable: false,
+    })
+
+    for (const permission of [undefined, { kind: 'runtime' as const, mode: 'full-access' as const }]) {
+      const refused = await h.service.invoke(h.watcherId, 'start_thread', {
+        requestId: h.requestId, retryKey: randomUUID(),
+        project: { hostId: HOST, projectId: 'project' }, modelId: hermes.id,
+        title: 'Hermes worker', workingCopy: { kind: 'new-worktree' }, firstPrompt: 'Run task.',
+        ...(permission ? { permission } : {}),
+      })
+      expect(refused).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+    }
+    expect(h.commands).toEqual([])
+
+    // Widening the user's new-thread default to full-access makes Hermes comparable and startable.
+    h.setConfigured('full-access')
+    const listedWide = await h.service.invoke(h.watcherId, 'list_projects', { includeModels: true }) as {
+      status: string
+      workersByHost?: readonly { hostId: string; workers: readonly { modelId: string; defaultPermission: unknown; permissionComparable: boolean }[] }[]
+    }
+    expect(listedWide.status).toBe('ok')
+    expect(listedWide.workersByHost?.[0]?.workers.find(item => item.modelId === hermes.id)).toMatchObject({
+      defaultPermission: { kind: 'runtime', mode: 'full-access' }, permissionComparable: true,
+    })
+  })
+
+  it('keeps paired-host refusal monotonic when newThreadRuntimeMode tightens from full-access to approval-required', async () => {
+    const remoteModel = modelWith(['auto', 'full-access'], { id: 'codex:no-ask', provider: 'Codex', providerId: 'codex' })
+    const remoteSnapshot: AgentHostSnapshot = {
+      ...EMPTY_AGENT_HOST,
+      hostId: REMOTE,
+      connected: true,
+      capabilities: { ...EMPTY_AGENT_HOST.capabilities, threads: true, submit: true, reconcile: true, observe: true },
+      models: [remoteModel],
+      projects: [{ id: 'remote-project', title: 'Remote', path: '/srv/remote' }],
+      threads: [],
+    }
+    const remoteControl = vi.fn()
+    const remote: WatcherRemoteHosts = {
+      hosts: () => [{
+        hostId: REMOTE, name: 'forge', connected: true, reads: true, control: true,
+        standingWatch: true, workSettled: true, outcomes: true,
+        permissionCeiling: 'approval-required',
+      }],
+      snapshot: hostId => hostId === REMOTE ? remoteSnapshot : undefined,
+      control: remoteControl,
+      read: async () => ({ status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: 'unused', retryable: false }),
+      subscribe: () => () => undefined,
+    }
+    const h = watcherHarness({ newThreadRuntimeMode: 'full-access', remote })
+
+    for (const defaultMode of ['full-access', 'approval-required'] as const) {
+      h.setConfigured(defaultMode)
+      const listed = await h.service.invoke(h.watcherId, 'list_projects', { hostId: REMOTE, includeModels: true }) as {
+        status: string
+        workersByHost?: readonly { hostId: string; workers: readonly { modelId: string; defaultPermission: unknown; permissionComparable: boolean }[] }[]
+      }
+      expect(listed.status).toBe('ok')
+      expect(listed.workersByHost?.[0]?.workers.find(item => item.modelId === remoteModel.id)).toMatchObject({
+        defaultPermission: null, permissionComparable: false,
+      })
+      const refused = await h.service.invoke(h.watcherId, 'start_thread', {
+        requestId: h.requestId, retryKey: randomUUID(),
+        project: { hostId: REMOTE, projectId: 'remote-project' }, modelId: remoteModel.id,
+        title: 'Remote worker', workingCopy: { kind: 'new-worktree' }, firstPrompt: 'Run task.',
+      })
+      expect(refused, `Under newThreadRuntimeMode=${defaultMode}`).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+    }
+    expect(remoteControl).not.toHaveBeenCalled()
+  })
+
+  it('refuses delegating to Hermes (full-access-only) when ceiling is narrower, including via worker roles and held host ceilings', async () => {
+    const roles: WorkerRoleChoices = {
+      building: { modelId: 'hermes:model', reasoningEffort: null, speed: null, runtimeMode: 'full-access' },
+    }
+    const h = await delegationHarness({
+      configured: 'approval-required',
+      callerMode: 'approval-required',
+      serviceOptions: { roles: () => roles },
+    })
+
+    // Explicit delegate to Hermes is refused.
+    expect(await h.service.delegate('parent', {
+      work: 'building', brief: 'Build it.', provider: 'hermes', model: 'hermes:model', permission: 'full-access', wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+
+    // Role-based delegate (permission omitted) to Hermes is also refused.
+    expect(await h.service.delegate('parent', {
+      work: 'building', brief: 'Build it.', wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+
+    // `read_delegation` does not advertise `permission: 'full-access'` for Hermes while ceiling is narrower.
+    const listed = await h.service.read('parent', {}) as { status: string; roles?: readonly { work: string; permission?: string }[] }
+    expect(listed.status).toBe('ok')
+    expect(listed.roles?.find(item => item.work === 'building')?.permission).toBeUndefined()
+    expect(h.commands).toEqual([])
+
+    // Headless host with held ceiling (`not-told`) also refuses Hermes even when caller is full-access.
+    const held = await delegationHarness({
+      configured: 'full-access',
+      callerMode: 'full-access',
+      serviceOptions: { newThreadCeiling: () => ({ mode: 'approval-required', held: 'not-told' }) },
+    })
+    expect(await held.service.delegate('parent', {
+      work: 'building', brief: 'Build it.', provider: 'hermes', model: 'hermes:model', permission: 'full-access', wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+    expect(held.commands).toEqual([])
+
+    // Widening both caller and default to full-access admits Hermes.
+    h.setConfigured('full-access')
+    h.setCallerMode('full-access')
+    expect(await h.service.delegate('parent', {
+      work: 'building', brief: 'Build it.', wait_seconds: 0,
+    })).toMatchObject({ status: 'ok' })
+    expect(h.commands.find(command => command.type === 'create-thread')).toMatchObject({
+      type: 'create-thread', modelId: 'hermes:model', runtimeMode: 'full-access',
+    })
+  })
+})

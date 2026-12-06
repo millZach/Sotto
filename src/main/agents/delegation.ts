@@ -2057,7 +2057,8 @@ export class DelegationService {
     if (!ceiling.runtimeMode) refuse('PERMISSION_NOT_COMPARABLE', 'This model has no permission mode Sotto can compare. Choose another model. Nothing was started.')
     const mode = explicit ?? ceiling.runtimeMode
     if (!model.runtimeModes?.includes(mode)) refuse('PERMISSION_NOT_COMPARABLE', 'This model does not offer that permission mode. Nothing was started.')
-    if (index(mode) > index(ceiling.runtimeMode)) {
+    // A model offering no mode at or under the ceiling fits upward in `resolveNewThreadPermission`; never widen past the ceiling.
+    if (index(ceiling.runtimeMode) > index(ceiling.limit) || index(mode) > index(ceiling.runtimeMode)) {
       // On a host that holds starts to Ask for approval, the refusal says why when that, not the calling thread, held it.
       const held = this.newThreadDefault().held, own = !('rootUserMessageId' in caller) && caller.providerMode ? 'approval-required' : caller.runtimeMode ?? 'approval-required'
       refuse('PERMISSION_TOO_WIDE', `A delegated thread cannot have more permission than this thread has, or than the user's new-thread default.${held && index(own) > 0 ? ` ${HOST_CEILING_HOLD_WORDS[held]}` : ''} Nothing was started.`)
@@ -2078,7 +2079,8 @@ export class DelegationService {
       own = 'approval-required'
     }
     const configured = this.newThreadDefault().mode
-    return resolveNewThreadPermission(model, index(own) < index(configured) ? own : configured)
+    const limit = index(own) < index(configured) ? own : configured
+    return { ...resolveNewThreadPermission(model, limit), limit }
   }
   /**
    * A role's permission held to the ceiling: what it starts on, and, when that was narrower than the role wanted, which
@@ -2086,7 +2088,7 @@ export class DelegationService {
    */
   private heldToCeiling(wanted: AgentRuntimeMode, model: AgentModel, caller: DelegationCaller, models: readonly AgentModel[]): { mode: AgentRuntimeMode; held?: HeldPermission } | undefined {
     const ceiling = this.ceiling(model, caller, models)
-    if (ceiling.providerMode !== undefined || !ceiling.runtimeMode) return undefined
+    if (ceiling.providerMode !== undefined || !ceiling.runtimeMode || RUNTIME_MODE_ORDER.indexOf(ceiling.runtimeMode) > RUNTIME_MODE_ORDER.indexOf(ceiling.limit)) return undefined
     const mode = capRuntimeMode(wanted, ceiling.runtimeMode)
     if (mode === wanted) return { mode }
     const index = (value: AgentRuntimeMode) => RUNTIME_MODE_ORDER.indexOf(value)

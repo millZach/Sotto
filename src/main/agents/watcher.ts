@@ -2090,8 +2090,8 @@ export class WatcherService implements WatcherControlHooks {
     const tooWide = () => refuse('PERMISSION_TOO_WIDE', ceiling.by === 'paired-host'
       ? 'That host does not let this computer answer there, so Watcher can give a thread on it no more than Ask for approval. Nothing was sent or started. To give it more, let this computer answer on that host first.'
       : 'Watcher cannot give a thread more permission than your new-thread default. Nothing was sent or started. To give it more, widen New threads start with in Settings → Threads first.')
-    // A model without an asking mode fits the hold-back to its nearest mode, which skips asking: a grant the host withheld.
-    if (ceiling.by === 'paired-host' && RUNTIME_MODE_ORDER.indexOf(ceiling.runtimeMode) > RUNTIME_MODE_ORDER.indexOf(ceiling.limit)) tooWide()
+    // A model offering no mode at or under the ceiling fits upward in `resolveNewThreadPermission`; never widen past the ceiling.
+    if (RUNTIME_MODE_ORDER.indexOf(ceiling.runtimeMode) > RUNTIME_MODE_ORDER.indexOf(ceiling.limit)) tooWide()
     if (RUNTIME_MODE_ORDER.indexOf(mode) > RUNTIME_MODE_ORDER.indexOf(ceiling.runtimeMode)) tooWide()
     return { kind: 'runtime' as const, mode }
   }
