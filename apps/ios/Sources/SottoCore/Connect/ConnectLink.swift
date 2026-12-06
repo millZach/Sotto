@@ -58,9 +58,10 @@ extension ConnectLink {
     /// the desktop reads code units: Swift's `String` and `Character` compare by canonical equivalence, so the Kelvin
     /// sign would otherwise pass for a `K`, and a link would have more than one spelling.
     public init(reading text: String) throws {
-        var link = Array(text.unicodeScalars)
-        while let first = link.first, Self.javaScriptWhitespace.contains(first) { link.removeFirst() }
-        while let last = link.last, Self.javaScriptWhitespace.contains(last) { link.removeLast() }
+        let scalars = Array(text.unicodeScalars)
+        let start = scalars.firstIndex { !Self.javaScriptWhitespace.contains($0) } ?? scalars.endIndex
+        let end = scalars.lastIndex { !Self.javaScriptWhitespace.contains($0) }.map { $0 + 1 } ?? start
+        let link = Array(scalars[start..<end])
         let prefix = Array(Self.prefix.unicodeScalars)
         guard link.starts(with: prefix) else { throw ConnectLinkError(part: .link, reason: .notALink) }
         var values: [Int: String.UnicodeScalarView] = [:]

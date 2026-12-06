@@ -215,8 +215,8 @@ final class ConnectTests: XCTestCase {
         for item in transcript.exchange {
             let written = try writers[item.end]!.write(stream: item.stream, message: item.message, call: item.call.flatMap(ControlCall.init(rawValue:)))
             guard written.count == item.records.count else {
-                XCTFail("\(written.count) records where the desktop wrote \(item.records.count)")
-                continue
+                // Stop here: the writer's nonces have moved on, so every later comparison would fail for this reason.
+                return XCTFail("\(written.count) records where the desktop wrote \(item.records.count)")
             }
             let storedFlags = try flags(storedFlagOpeners[item.end]!, item.records.map(hex))
             // Each record ends its message and is deflated exactly where the desktop's was.
