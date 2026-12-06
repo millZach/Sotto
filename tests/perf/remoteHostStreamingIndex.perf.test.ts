@@ -371,7 +371,7 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
 
     // 5. Unpatched addition & removal: falls back cleanly while preserving === on frozen unchanged raw threads.
     remote.pushWhole(next => {
-      next.host.threads = next.host.threads.map(thread => Object.freeze({ ...thread }))
+      next.host.threads = Object.freeze(next.host.threads.map(thread => Object.freeze({ ...thread }))) as AgentThread[]
     })
     const beforeAdd = watcherRemote.snapshot(REMOTE_ID)!
     remote.pushWhole(next => {
@@ -632,6 +632,165 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
         expect(router.requestDraftWatcherOwnerIds()).toEqual([])
       }
       expect(tracker.reads()).toBe(0)
+    }
+  })
+
+  it('guards against in-place mutable array/row/project edits, capability flips, duplicate-ID owlets, persistent hidden threads, alternating streams, and removed-host retention', () => {
+    // 1. In-place insertion / reversal on a previously published mutable array never crashes or misaligns wrappers.
+    {
+      const { remote, hosts } = setupWatcherStack(4)
+      expect(hosts.snapshot().threads.length).toBe(14)
+      const mutable = remote.state().host.threads
+      mutable.unshift(Object.freeze(makeThread(REMOTE_ID, 900)))
+      remote.pushWhole(next => { next.host.threads = mutable })
+      const afterPrepend = hosts.snapshot()
+      expect(afterPrepend.threads.every(t => t !== undefined && typeof t.hostId === 'string')).toBe(true)
+      expect(hosts.index(afterPrepend)?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-900' })).toBeDefined()
+
+      mutable.reverse()
+      remote.pushWhole(next => { next.host.threads = mutable })
+      const afterReverse = hosts.snapshot()
+      expect(hosts.index(afterReverse)?.place({ hostId: REMOTE_ID, threadId: 'codex:thread-900' })).toEqual([1, mutable.length - 1])
+    }
+
+    // 2. Enabling `supportsOwlets` without replacing the pushed host hides the owlet; disabling `supportsOwlets` on an
+    //    empty patch still hides a Pi owlet via dormant-provider filtering.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { remote, router, hosts } = setupWatcherStack(4, { owletsEnabled: false, supportsOwlets: false, heldProviders: held })
+      remote.pushWhole(next => {
+        next.host.threads[1] = { ...next.host.threads[1]!, providerId: 'codex', owlet: { kind: 'briefing' } as unknown as AgentThread['owlet'] }
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'pi', owlet: { kind: 'briefing' } as unknown as AgentThread['owlet'] }
+      })
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-1' })).toBeDefined()
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-2' })).toBeUndefined()
+
+      // Enable supportsOwlets WITHOUT pushing a new host: cached watcherSnapshot must invalidate and hide thread-1.
+      remote.setSupportsOwlets(true)
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-1' })).toBeUndefined()
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-2' })).toBeUndefined()
+
+      // Disable supportsOwlets with an empty patch: Pi owlet (thread-2) must STAY hidden in both Watcher and window!
+      remote.setSupportsOwlets(false)
+      remote.pushPatched([], thread => thread, undefined, { notice: 'Drop owlets capability' })
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-2' })).toBeUndefined()
+      expect(router.view().host.threads.some(t => t.hostId === REMOTE_ID && t.id.endsWith('codex:thread-2'))).toBe(false)
+    }
+
+    // 3. Duplicate thread IDs with Watcher & owlets disabled: turning a Watcher row ordinary still hides an unchanged owlet sharing its ID.
+    {
+      const local = createMockHost(LOCAL_ID, 'local', 2)
+      const remote = createMockHost(REMOTE_ID, 'remote', 4, { supportsOwlets: true })
+      const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: false, owletsEnabled: false, crossMachineWork: true })
+      routers.push(router)
+      router.add(local.connection)
+      router.add(remote.connection)
+      router.select(LOCAL_ID)
+
+      remote.pushWhole(next => {
+        next.host.threads[1] = { ...next.host.threads[1]!, id: 'shared-id', kind: 'watcher' }
+        next.host.threads[2] = { ...next.host.threads[2]!, id: 'shared-id', owlet: { kind: 'briefing' } as unknown as AgentThread['owlet'] }
+      })
+      expect(router.view().host.threads.some(t => t.hostId === REMOTE_ID && t.id.endsWith('shared-id'))).toBe(false)
+
+      remote.pushPatched([1], thread => ({ ...thread, kind: undefined }))
+      expect(router.view().host.threads.some(t => t.hostId === REMOTE_ID && t.id.endsWith('shared-id'))).toBe(false)
+    }
+
+    // 4. Shallow-frozen array with mutated row field + in-place mutated projects array: never returns stale results.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { remote, router, hosts } = setupWatcherStack(4, { heldProviders: held })
+      const frozenArrayWithMutableRows = Object.freeze(remote.state().host.threads.map(t => ({ ...t }))) as AgentThread[]
+      remote.pushWhole(next => { next.host.threads = frozenArrayWithMutableRows })
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-1' })).toBeDefined()
+      expect(router.requestDraftWatcherOwnerIds()).toEqual([])
+
+      // Mutate a row inside the shallow-frozen array and mutate projects in place, then publish a new unpatched host.
+      frozenArrayWithMutableRows[1]!.providerId = 'muse'
+      const projects = remote.state().host.projects
+      projects.push({ hostId: REMOTE_ID, id: 'codex:project-1', providerId: 'codex', title: 'Added Project', path: '/added' })
+      remote.pushWhole(next => {
+        next.host.threads = frozenArrayWithMutableRows
+        next.host.projects = projects
+      })
+      expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-1' })).toBeUndefined()
+      expect(router.requestDraftWatcherOwnerIds().some(id => id.endsWith('codex:thread-1'))).toBe(true)
+      expect(router.watcherHosts().snapshot(REMOTE_ID)?.projects).toHaveLength(2)
+    }
+
+    // 5. Persistent hidden owlet AND persistent hidden dormant thread: unrelated streaming pushes still do 0 idle reads!
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      for (const n of [40, 400]) {
+        const { local, remote, hosts } = setupWatcherStack(n, { owletsEnabled: false, supportsOwlets: true, heldProviders: held })
+        remote.pushWhole(next => {
+          next.host.threads[1] = { ...next.host.threads[1]!, owlet: { kind: 'briefing' } as unknown as AgentThread['owlet'] }
+          next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse' }
+        })
+        const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+        remote.pushPatched([0], thread => ({ ...thread, title: 'Prime persistent hidden' }))
+        void hosts.takeChanges(hosts.snapshot())
+
+        tracker.reset()
+        remote.pushPatched([0], thread => ({ ...thread, title: 'Stream with persistent hidden' }))
+        const nextSnap = hosts.snapshot()
+        expect(hosts.touchedSince(nextSnap)?.keys.size).toBe(1)
+        expect(hosts.takeChanges(nextSnap)?.size).toBe(0)
+        expect(tracker.reads()).toBe(0)
+        expect(nextSnap.threads).toStrictEqual(freshSnapshotAndIndex(local, remote, { heldProviders: held, owletsEnabled: false }).mergedThreads)
+      }
+    }
+
+    // 6. Alternating two snapshot streams sharing a hostId in standalone `threadsById()`: 0 idle reads on both streams.
+    {
+      const N = 80
+      const makeStream = () => {
+        const raw = Array.from({ length: N }, (_, i) => makeThread(REMOTE_ID, i))
+        const tracker = instrumentUnchangedThreads(raw)
+        let snap: AgentHostSnapshot = {
+          ...emptyDesktopState(REMOTE_ID).host,
+          hostId: REMOTE_ID,
+          connected: true,
+          threads: Object.freeze(raw.slice()) as AgentThread[],
+        }
+        return {
+          tracker,
+          current: () => snap,
+          step(chunk: number) {
+            const prev = snap
+            const nextThreads = prev.threads.slice()
+            nextThreads[0] = makeThread(REMOTE_ID, 0, { title: `Alt ${chunk}` })
+            const next: AgentHostSnapshot = { ...prev, threads: Object.freeze(nextThreads) as AgentThread[] }
+            noteThreadsReplaced(next, prev, [0])
+            snap = next
+          },
+        }
+      }
+      const streamA = makeStream(), streamB = makeStream()
+      expect(threadsById(streamA.current()).get('codex:thread-0')?.id).toBe('codex:thread-0')
+      expect(threadsById(streamB.current()).get('codex:thread-0')?.id).toBe('codex:thread-0')
+      streamA.tracker.reset(); streamB.tracker.reset()
+
+      for (let i = 1; i <= 4; i++) {
+        streamA.step(i)
+        expect(threadsById(streamA.current()).get('codex:thread-0')?.title).toBe(`Alt ${i}`)
+        streamB.step(i)
+        expect(threadsById(streamB.current()).get('codex:thread-0')?.title).toBe(`Alt ${i}`)
+      }
+      expect(streamA.tracker.reads()).toBe(0)
+      expect(streamB.tracker.reads()).toBe(0)
+    }
+
+    // 7. Calling `owning()` before the first baseline and then removing that host evicts it from `lastIndexedRemote`.
+    {
+      const { router, hosts } = setupWatcherStack(10)
+      expect(hosts.owning(REMOTE_ID, 'codex:thread-0', LOCAL_ID)).toBeDefined()
+      router.remove(REMOTE_ID)
+      const afterRemove = hosts.snapshot()
+      expect(hosts.takeChanges(afterRemove)).toBeUndefined()
+      const indexedMap = (hosts as unknown as { lastIndexedRemote: Map<string, AgentHostSnapshot> }).lastIndexedRemote
+      expect(indexedMap.has(REMOTE_ID)).toBe(false)
     }
   })
 

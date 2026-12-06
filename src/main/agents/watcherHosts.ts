@@ -68,17 +68,55 @@ function makeListIndex(
  * the router hands it to Watcher is frozen for each push; any other list is searched as it always was.
  */
 const listIndexes = new WeakMap<readonly AgentThread[], ListIndex>()
-/** Weakly remembers the last frozen snapshot indexed per `hostId` so standalone `threadsById()` stays O(K). */
-const lastIndexedSnapshotByHost = new Map<string, WeakRef<AgentHostSnapshot>>()
+/**
+ * Weakly remembers up to `LAST_INDEXED_PER_HOST_MAX` recent frozen snapshots per `hostId` so standalone `threadsById()`
+ * stays O(K) even when multiple snapshot streams share a `hostId` without retaining collected snapshots.
+ */
+const lastIndexedSnapshotByHost = new Map<string, WeakRef<AgentHostSnapshot>[]>()
 const LAST_INDEXED_HOSTS_MAX = 64
+const LAST_INDEXED_PER_HOST_MAX = 4
 function rememberIndexedSnapshot(snapshot: AgentHostSnapshot): void {
   const hostId = snapshot.hostId
   if (!hostId) return
-  if (!lastIndexedSnapshotByHost.has(hostId) && lastIndexedSnapshotByHost.size >= LAST_INDEXED_HOSTS_MAX) {
-    const oldest = lastIndexedSnapshotByHost.keys().next().value
-    if (oldest !== undefined) lastIndexedSnapshotByHost.delete(oldest)
+  let refs = lastIndexedSnapshotByHost.get(hostId)
+  if (!refs) {
+    if (lastIndexedSnapshotByHost.size >= LAST_INDEXED_HOSTS_MAX) {
+      const oldest = lastIndexedSnapshotByHost.keys().next().value
+      if (oldest !== undefined) lastIndexedSnapshotByHost.delete(oldest)
+    }
+    refs = []
+    lastIndexedSnapshotByHost.set(hostId, refs)
   }
-  lastIndexedSnapshotByHost.set(hostId, new WeakRef(snapshot))
+  const live: WeakRef<AgentHostSnapshot>[] = [new WeakRef(snapshot)]
+  for (const ref of refs) {
+    const held = ref.deref()
+    if (held && held !== snapshot) {
+      live.push(ref)
+      if (live.length >= LAST_INDEXED_PER_HOST_MAX) break
+    }
+  }
+  lastIndexedSnapshotByHost.set(hostId, live)
+}
+function findPatchedListIndex(snapshot: AgentHostSnapshot, previous?: AgentHostSnapshot): ListIndex | undefined {
+  const tryPrior = (prior: AgentHostSnapshot | undefined): ListIndex | undefined => {
+    if (!prior || !Object.isFrozen(prior.threads)) return undefined
+    const prevIndex = listIndexes.get(prior.threads)
+    const replaced = prevIndex ? threadsReplacedSince(snapshot, prior) : undefined
+    return prevIndex && replaced !== undefined ? patchListIndex(prior.threads, prevIndex, snapshot.threads, replaced) : undefined
+  }
+  const fromPrevious = tryPrior(previous)
+  if (fromPrevious) return fromPrevious
+  const hostId = snapshot.hostId
+  if (!hostId) return undefined
+  const refs = lastIndexedSnapshotByHost.get(hostId)
+  if (!refs) return undefined
+  for (const ref of refs) {
+    const candidate = ref.deref()
+    if (!candidate || candidate === previous) continue
+    const patched = tryPrior(candidate)
+    if (patched) return patched
+  }
+  return undefined
 }
 function listIndex(threads: readonly AgentThread[]): ListIndex | undefined {
   if (!Object.isFrozen(threads)) return undefined
@@ -135,24 +173,17 @@ function patchListIndex(
   }
   return makeListIndex(prevIndex.base, overrides, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, false)
 }
-/** Returns the `ListIndex` of `snapshot.threads`, deriving it in O(K) from `previous` when patched in place. */
+/** Returns the `ListIndex` of `snapshot.threads`, deriving it in O(K) from `previous` (or a recent weak predecessor) when patched in place. */
 function listIndexFor(snapshot: AgentHostSnapshot, previous?: AgentHostSnapshot): ListIndex | undefined {
   const threads = snapshot.threads
   if (!Object.isFrozen(threads)) return undefined
   const cached = listIndexes.get(threads)
   if (cached) { rememberIndexedSnapshot(snapshot); return cached }
-  const prior = previous ?? (snapshot.hostId ? lastIndexedSnapshotByHost.get(snapshot.hostId)?.deref() : undefined)
-  if (prior && Object.isFrozen(prior.threads)) {
-    const prevIndex = listIndexes.get(prior.threads)
-    const replaced = prevIndex ? threadsReplacedSince(snapshot, prior) : undefined
-    if (prevIndex && replaced !== undefined) {
-      const patched = patchListIndex(prior.threads, prevIndex, threads, replaced)
-      if (patched) {
-        listIndexes.set(threads, patched)
-        rememberIndexedSnapshot(snapshot)
-        return patched
-      }
-    }
+  const patched = findPatchedListIndex(snapshot, previous)
+  if (patched) {
+    listIndexes.set(threads, patched)
+    rememberIndexedSnapshot(snapshot)
+    return patched
   }
   const built = listIndex(threads)
   if (built) rememberIndexedSnapshot(snapshot)
@@ -354,6 +385,8 @@ export class WatcherHosts implements WatcherHostsReader {
     const built = this.built
     if (built?.snapshot !== snapshot) return undefined
     const local = built.parts[0]!.snapshot
+    const seen = new Set(built.parts.slice(1).map(part => part.hostId!))
+    for (const hostId of [...this.lastIndexedRemote.keys()]) if (!seen.has(hostId)) this.lastIndexedRemote.delete(hostId)
     if (!this.baseline) {
       this.baseline = true
       this.local = local; this.unfollowed = undefined; this.localView = built.parts[0]!.view
@@ -362,8 +395,7 @@ export class WatcherHosts implements WatcherHostsReader {
       return undefined
     }
     this.follow(built)
-    const seen = new Set(built.parts.slice(1).map(part => part.hostId!))
-    for (const [hostId, before] of [...this.remotes]) if (!seen.has(hostId)) { this.compare(before, undefined, local.hostId); this.remotes.delete(hostId); this.lastIndexedRemote.delete(hostId) }
+    for (const [hostId, before] of [...this.remotes]) if (!seen.has(hostId)) { this.compare(before, undefined, local.hostId); this.remotes.delete(hostId) }
     const changes = new Map(this.journal)
     this.journal.clear(); this.untouched(built)
     return changes
@@ -504,8 +536,10 @@ export class WatcherHosts implements WatcherHostsReader {
         if (part.hostId !== undefined) prevParts.set(part.hostId, part.snapshot)
       }
     }
+    const activeHosts = new Set<string>()
     for (const { host, snapshot } of others) {
       if (!snapshot) continue
+      activeHosts.add(host.hostId)
       const previous = prevParts?.get(host.hostId) ?? this.lastIndexedRemote.get(host.hostId) ?? this.remotes.get(host.hostId)
       const list = snapshot === local ? undefined : listIndexFor(snapshot, previous)
       if (list) this.lastIndexedRemote.set(host.hostId, snapshot)
@@ -513,6 +547,7 @@ export class WatcherHosts implements WatcherHostsReader {
       if (!list || hasForeignHost(list.hostIds, host.hostId, localId)) exact = false
       parts.push({ snapshot, hostId: host.hostId, list })
     }
+    for (const hostId of [...this.lastIndexedRemote.keys()]) if (!activeHosts.has(hostId)) this.lastIndexedRemote.delete(hostId)
     const snapshot = this.merged(parts, local, localId)
     const index = exact ? this.indexOf(parts, localId) : undefined
     return this.built = { key, parts, snapshot, index }
