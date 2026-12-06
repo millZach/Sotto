@@ -26,9 +26,10 @@ export function foldWatcherEvents(earlier: readonly WatcherEvent[], later: reado
   const events = new Map(earlier.map(event => [eventSlot(event), event]))
   for (const event of later) {
     const target = targetKey(event.target)
-    // A thread's own message, and its READY TO MERGE, is told whoever holds the thread: a takeover fences what Watcher sends, not what it hears.
-    if (event.kind === 'taken-over') { for (const [slot, previous] of events) if (targetKey(previous.target) === target && !carriesWords(previous)) events.delete(slot) }
-    else if (!carriesWords(event) && [...events.values()].some(previous => targetKey(previous.target) === target && previous.kind === 'taken-over')) continue
+    // A thread's own message, its READY TO MERGE and a settle's end of its watch are told whoever holds the thread: a
+    // takeover fences what Watcher sends, not what it hears, and dropped here their saved copy would outlive them (SBB-2996-L1).
+    if (event.kind === 'taken-over') { for (const [slot, previous] of events) if (targetKey(previous.target) === target && !savedUntilTold(previous)) events.delete(slot) }
+    else if (!savedUntilTold(event) && [...events.values()].some(previous => targetKey(previous.target) === target && previous.kind === 'taken-over')) continue
     const slot = eventSlot(event), previous = events.get(slot)
     if (previous?.kind === 'turn-failed' && event.kind === 'turn-finished') continue
     events.set(slot, event)

@@ -428,6 +428,24 @@ it('saves a watch’s end with the told news, so Watcher still hears it after a 
   await vi.waitFor(async () => expect((await saved()).some(event => event.kind === 'watch-ended')).toBe(false))
 })
 
+// SBB-2996-L1: a quit between remembering a watch's end as told and removing its saved copy left the copy for good; once
+// its ID aged out of the told list, a restart told it again.
+it('removes at restart the saved copy of a watch’s end already told', async () => {
+  const f = await fixture(false), target = await f.watched()
+  await f.endTurn(target.threadId)
+  await f.watcherHears()
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false), { timeout: 15_000 })
+  const saved = async () => (JSON.parse(await readFile(join(f.root, 'watcher-told.json'), 'utf8')) as { events: { id: string; kind: string }[] }).events.filter(event => event.kind === 'watch-ended')
+  await vi.waitFor(async () => expect(await saved()).toHaveLength(1))
+  const [ended] = await saved()
+  // Told and remembered, and Sotto quit before the copy went.
+  await f.control.watcherRecords.update(record => { record.wakeEventIds = [...record.wakeEventIds ?? [], ended!.id] })
+  const again = await restarted(f)
+  await vi.waitFor(async () => expect(await saved()).toEqual([]))
+  expect(again.wakes.news().some(event => event.kind === 'watch-ended')).toBe(false)
+})
+
 // The invariant behind December 5, 2026 (#2994): Sotto's own background work never ends a watch on a thread whose pull
 // request is still open without telling Watcher. Refreshes, a reconnect that lists no threads for a moment and a restart
 // leave the watch and its READY TO MERGE alone; only the user's settle ends it, and Watcher hears that it did.

@@ -875,7 +875,8 @@ export class WatcherWakeUp {
   takeRiding(watcher: WatcherThreadTarget): { readonly news: WatcherNews; told(): void; back(): void } | undefined {
     if (!this.started || this.closed) return undefined
     return this.withPassReads(() => {
-      const due = this.stillDue(this.pending), held = this.heldForGitRead()
+      // What is no longer due leaves the wait now, as on every other pass: a watch's end dropped here was forgotten on disk.
+      const due = this.pending = this.stillDue(this.pending), held = this.heldForGitRead()
       const waking = new Set(due.filter(event => this.attends(event)).map(event => targetKey(event.target)))
       const riding = due.filter(event => !this.attends(event) && !busyFinish(event) && !waking.has(targetKey(event.target)) && !this.waitsForGitRead(event, held))
       if (!riding.length) return undefined

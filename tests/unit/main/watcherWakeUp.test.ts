@@ -2800,6 +2800,21 @@ it('forgets the saved copy of a watch’s end once it is told riding', () => {
   expect(forgetSaved).toHaveBeenCalledWith(new Set([event.id]))
 })
 
+// SBB-2996-L1: with nothing to ride, a watch's end the thread's new watch dropped and forgot on disk stayed in the wait,
+// and rode the user's next message once that watch was gone.
+it('lets a watch’s end its thread’s new watch dropped leave the wait when nothing rides', () => {
+  const forgetSaved = vi.fn()
+  const f = fixture(true, undefined, { forgetSaved })
+  const quiet = { hostId: centerTarget.hostId, threadId: 'settled-then-watched' }
+  const event = f.wakes.watchEndedEvent('watch-quiet', quiet, [])!
+  f.wakes.tellSaved([event])
+  f.record.watches = [...f.record.watches ?? [], { id: 'watch-again', target: quiet, createdAt: new Date().toISOString(), generation: 0 }]
+  expect(f.wakes.takeRiding(f.record.current!.target)).toBeUndefined()
+  expect(forgetSaved).toHaveBeenCalledWith(new Set([event.id]))
+  f.record.watches = f.record.watches.filter(watch => watch.id !== 'watch-again')
+  expect(f.wakes.takeRiding(f.record.current!.target)).toBeUndefined()
+})
+
 it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {
   const f = fixture()
   // Watcher was replaced: the request that thread belongs to was made by the last conversation, which is history now.
@@ -2833,6 +2848,10 @@ describe('a thread’s message for Watcher (#2059)', () => {
     expect(foldWatcherEvents([told('e1')], [takeover]).map(event => event.id)).toEqual(['e1', 'x'])
     expect(foldWatcherEvents([takeover], [told('e1')]).map(event => event.id)).toEqual(['x', 'e1'])
     expect(foldWatcherEvents([told('e1')], [told('e2')]).map(event => event.id)).toEqual(['e1', 'e2'])
+    // So does a settle's end of its watch, saved until told like the thread's own words (SBB-2996-L1).
+    const ended = { id: 'w1', kind: 'watch-ended' as const, requestId: '00000000-0000-0000-0000-000000000000', target: { hostId: 'h', threadId: 't1' }, generation: 0, observedAt: '2026-11-02T21:40:00.000Z' }
+    expect(foldWatcherEvents([ended], [takeover]).map(event => event.id)).toEqual(['w1', 'x'])
+    expect(foldWatcherEvents([takeover], [ended]).map(event => event.id)).toEqual(['x', 'w1'])
   })
   it('quotes what a finished turn said once another turn has begun, and nothing from before its own user message', () => {
     const user = (id: string, createdAt: string) => ({ id, role: 'user' as const, text: 'Synthetic ask', createdAt })

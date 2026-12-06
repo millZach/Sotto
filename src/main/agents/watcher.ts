@@ -1881,6 +1881,9 @@ export class WatcherService implements WatcherControlHooks {
     const queued = this.options.control.restoredWatcherEvents().filter(savedUntilTold), saved = await this.toldSaved.load()
     const told = new Set(this.view().wakeEventIds ?? []), queuedIds = new Set(queued.map(event => event.id))
     this.toldToRetell = saved.filter(event => !queuedIds.has(event.id) && !told.has(event.id))
+    // Told before a quit cut its saved copy's removal short: gone now, before its ID ages out of the told list.
+    const toldBefore = new Set(saved.flatMap(event => told.has(event.id) && !queuedIds.has(event.id) ? [event.id] : []))
+    if (toldBefore.size) void this.toldSaved.forget(toldBefore).catch(() => undefined)
     // Its record write runs after this, so what it drops is left out here by hand.
     const merged = this.dropReadyEndedHere()
     const readyKept = (this.view().readyPullRequests ?? []).filter(item => !merged.has(readyKey(item.url)))
