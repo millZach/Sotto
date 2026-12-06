@@ -165,6 +165,21 @@ h1[tabindex='-1']:focus {
   border: 0;
 }
 
+/* ---- type helpers ---- */
+
+/* Small engraved labels: panel eyebrows, table headers, group titles. */
+.tt-instrument {
+  color: var(--tt-text-faint);
+  font-size: var(--tt-type-caption);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.5;
+}
+
+.tt-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---- controls ---- */
 
 /* Buttons are soft squares with 6px corners, never pills (ADR-0110). The primary action
@@ -1206,6 +1221,33 @@ textarea.tt-input {
   background: color-mix(in srgb, var(--tt-error) 9%, transparent);
 }
 
+.management-empty {
+  display: grid;
+  min-height: 240px;
+  place-content: center;
+  border: 1px dashed var(--tt-border-faint);
+  border-radius: var(--tt-radius-md);
+  padding: 32px;
+  text-align: center;
+}
+
+.management-empty h2,
+.management-empty p {
+  margin: 0;
+}
+
+.management-empty h2 {
+  font-size: var(--tt-type-reading);
+  font-weight: 600;
+}
+
+.management-empty p {
+  max-width: 480px;
+  margin-top: 6px;
+  color: var(--tt-text-muted);
+  font-size: var(--tt-type-caption);
+}
+
 /* ---- settings: subnav and rows ---- */
 
 .settings-view {
@@ -1487,6 +1529,29 @@ textarea.tt-input {
   margin-top: 1px;
   color: var(--tt-text-muted);
   font-size: var(--tt-type-caption);
+}
+
+.settings-download-dialog {
+  display: grid;
+  gap: 12px;
+}
+
+.settings-download-dialog p {
+  margin: 0;
+}
+
+.settings-download-dialog label {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 9px;
+  cursor: default;
+}
+
+.settings-download-dialog input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--tt-primary);
 }
 
 /* ---- help ---- */

@@ -243,6 +243,10 @@
 
 .settings-view .tt-toggle[aria-checked='true'] .tt-toggle__track { border-color: var(--tt-accent); background: var(--tt-accent); }
 .settings-view .tt-toggle[aria-checked='true'] .tt-toggle__thumb { background: var(--tt-on-accent); }
+.settings-view .agent-wake-advanced { margin-top: 24px; border-top: 1px solid var(--tt-hairline); }
+.settings-view .agent-wake-advanced > summary { padding: 18px 0; color: var(--tt-text-muted); font-size: var(--tt-type-body); }
+.settings-view .agent-wake-advanced > summary:hover, .settings-view .agent-wake-advanced[open] > summary { color: var(--tt-text); }
+.settings-view .agent-wake-advanced > summary:focus-visible { outline: 2px solid var(--tt-focus-ring); outline-offset: 3px; }
 .settings-view #settings-agents > .account-settings > .account-settings .account-rows > label:first-child { border-top: 0; }
 @media (max-height: 650px) {
   .settings-view .account-rows > label, .settings-view .account-rows > .account-row { padding-block: 13px; }
