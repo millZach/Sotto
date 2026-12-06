@@ -219,10 +219,8 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     void this.runtime.start(executable, this.runtime.stops).catch(() => undefined)
   }
 
-  async connect(): Promise<AgentHostSnapshot> {
-    this.disconnect(); await this.closed()
-    const generation = this.generation
-    try {
+  connect(): Promise<AgentHostSnapshot> {
+    return this.runConnect(async generation => {
       await mkdir(this.homeDirectory, { recursive: true })
       const executable = this.options.executable ?? await findHermesExecutable(this.options.environment)
       if (!executable || !isAbsolute(executable)) throw new ProviderUnavailable('not-installed', 'Install Hermes, then connect it again. Your threads are kept.')
@@ -244,13 +242,15 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
       await this.writePatch()
       this.assertGeneration(generation)
       this.warmChatGptGateway(executable)
-      return await this.finishConnect(generation, version, models, () => {
-        if (chatGptModels.length) this.state.account = HERMES_CHATGPT_SOURCE
-        else delete this.state.account
-      })
-    } catch (error) {
-      this.handleConnectError(generation, error)
-    }
+      return {
+        version,
+        models,
+        beforeConnected: () => {
+          if (chatGptModels.length) this.state.account = HERMES_CHATGPT_SOURCE
+          else delete this.state.account
+        },
+      }
+    })
   }
   /** Refresh only the catalog when the user signs in or out while Hermes has open threads. */
   async refreshChatGptModels(): Promise<boolean> {
@@ -440,28 +440,34 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     this.emit()
     return { accepted: true }
   }
-  protected override async formatPromptText(
+  protected override formatPromptText(
     id: string,
     alias: Alias,
     sessionId: string,
     command: Extract<AgentHostCommand, { type: 'send' }>,
     note: string,
     checkCurrent: () => void,
-  ): Promise<string> {
+  ): Promise<string> | string {
+    const finish = (words: string): string => {
+      checkCurrent()
+      return `Work in this project directory: ${alias.cwd}\nUse this directory for relative file paths and command working directories.\n\n${withAttachedFilesNote(words, note)}`
+    }
     // A skill is read only for a message that picked one or opens with a slash, so ordinary words cost no folder read.
-    const skill = command.skills?.length || SLASH_WORD.test(command.text) ? invokedHermesSkill(command.text, command.skills ?? [], await this.listThreadSkills(id)) : undefined
-    const words = skill ? hermesSkillPrompt(command.text, skill, await readFile(skill.path, 'utf8').catch(() => {
-      throw new Error(`Hermes’s ${skill.name} skill could not be read. Nothing was sent. Check the skill’s file, then send again.`)
-    }), sessionId) : command.text
-    checkCurrent()
-    return `Work in this project directory: ${alias.cwd}\nUse this directory for relative file paths and command working directories.\n\n${withAttachedFilesNote(words, note)}`
-  }
-  protected override beforeSendCommit(alias: Alias): Promise<void> | undefined {
-    if (!isHermesChatGptModel(alias.modelId)) return undefined
+    if (!command.skills?.length && !SLASH_WORD.test(command.text)) return finish(command.text)
     return (async () => {
-      if (this.hasChatGptModels() && await this.runtime.chatGptAuthChanged()) await this.refreshChatGptModels()
-      if (!this.hasChatGptModels()) throw new Error(CHATGPT_SIGN_IN_REQUIRED)
+      const skill = invokedHermesSkill(command.text, command.skills ?? [], await this.listThreadSkills(id))
+      const words = skill ? hermesSkillPrompt(command.text, skill, await readFile(skill.path, 'utf8').catch(() => {
+        throw new Error(`Hermes’s ${skill.name} skill could not be read. Nothing was sent. Check the skill’s file, then send again.`)
+      }), sessionId) : command.text
+      return finish(words)
     })()
+  }
+  protected override beforeSendCommit(alias: Alias): Promise<unknown> | undefined {
+    if (!isHermesChatGptModel(alias.modelId) || !this.hasChatGptModels()) return undefined
+    return this.runtime.chatGptAuthChanged().then(changed => changed ? this.refreshChatGptModels() : undefined)
+  }
+  protected override assertSendReady(alias: Alias): void {
+    if (isHermesChatGptModel(alias.modelId) && !this.hasChatGptModels()) throw new Error(CHATGPT_SIGN_IN_REQUIRED)
   }
   protected override settlePromptAnswer(id: string, turn: LiveTurn, stop: string | undefined, superseded: () => boolean): void {
     void this.lookBeforeEnd(id, turn.places.key).then(() => {

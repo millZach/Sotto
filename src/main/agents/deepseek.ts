@@ -165,10 +165,8 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
 
   // ---- Connecting & settings -----------------------------------------------------------------------------------------
 
-  async connect(): Promise<AgentHostSnapshot> {
-    this.disconnect(); await this.closed()
-    const generation = this.generation
-    try {
+  connect(): Promise<AgentHostSnapshot> {
+    return this.runConnect(async generation => {
       await mkdir(this.homeDirectory, { recursive: true })
       const executable = this.options.executable ?? await findDeepSeekExecutable(this.options.environment)
       if (!executable || !isAbsolute(executable)) throw new ProviderUnavailable('not-installed', 'Install DeepSeek, then connect it again. Your threads are kept.')
@@ -183,10 +181,8 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
       if (!models.length) throw new ProviderUnavailable('signed-out', 'DeepSeek runs your own model servers, and none it can run is saved yet. Add one under Your own model servers, then connect again. Your threads are kept.', version)
       this.executable = executable
       await this.writePatch()
-      return await this.finishConnect(generation, version, models)
-    } catch (error) {
-      this.handleConnectError(generation, error)
-    }
+      return { version, models }
+    })
   }
 
   /** The model and effort a session answer names, as the harness last said them. */

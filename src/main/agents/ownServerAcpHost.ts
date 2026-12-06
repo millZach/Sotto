@@ -271,35 +271,40 @@ export abstract class OwnServerAcpHost<
 
   // ---- Connecting & client updates -----------------------------------------------------------------------------------
 
-  protected async finishConnect(generation: number, version: string, models: AgentModel[], beforeConnected?: () => void): Promise<AgentHostSnapshot> {
-    const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
-    this.assertGeneration(generation)
-    for (const id of this.forgottenAliasIds) delete aliases[id]
-    this.aliases = aliases; this.aliasesLoaded = true; this.indexes.clear(); this.state.projects = projects; this.state.models = models
-    this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
-    for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
-    beforeConnected?.()
-    this.state.connected = true; this.state.version = `${version} / ACP ${this.own.acpVersion}`
-    delete this.state.error; delete this.state.problem; delete this.state.requiredVersion
-    if (this.compareVersions(version, this.own.cliVersion) > 0) this.state.verifiedVersion = this.own.cliVersion
-    else delete this.state.verifiedVersion
-    // A thread that cannot open is that thread's error, not the provider's: the rest stay usable.
-    await Promise.all([...this.observed].filter(id => { const alias = this.aliases[id]; return Boolean(alias && this.sessionIdOf(alias)) }).map(id => this.open(id).catch((error: unknown) => {
-      if (generation !== this.generation) return
-      this.markOpenFailed(id, error)
-    })))
-    this.assertGeneration(generation)
-    this.reaper.start(); this.emit(); return this.current()
-  }
-
-  protected handleConnectError(generation: number, error: unknown): never {
-    if (generation === this.generation) this.disconnect()
-    if (error instanceof WatcherProfileRefusal) throw error
-    const refused = error instanceof ProviderUnavailable
-    const detail = refused || this.own.isUncertain(error) ? (error as Error).message : error instanceof Error && /^Sotto could not read/u.test(error.message) ? error.message : ''
-    const message = [`Could not connect ${this.state.name}.`, detail, refused ? '' : 'Connect again to retry.'].filter(Boolean).join(' ')
-    if (refused) throw new ProviderUnavailable(error.problem, message, error.version, error.requiredVersion)
-    throw new Error(message, { cause: error })
+  protected async runConnect(
+    prepare: (generation: number) => Promise<{ readonly version: string; readonly models: AgentModel[]; readonly beforeConnected?: () => void }>,
+  ): Promise<AgentHostSnapshot> {
+    this.disconnect(); await this.closed()
+    const generation = this.generation
+    try {
+      const { version, models, beforeConnected } = await prepare(generation)
+      const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
+      this.assertGeneration(generation)
+      for (const id of this.forgottenAliasIds) delete aliases[id]
+      this.aliases = aliases; this.aliasesLoaded = true; this.indexes.clear(); this.state.projects = projects; this.state.models = models
+      this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
+      for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
+      beforeConnected?.()
+      this.state.connected = true; this.state.version = `${version} / ACP ${this.own.acpVersion}`
+      delete this.state.error; delete this.state.problem; delete this.state.requiredVersion
+      if (this.compareVersions(version, this.own.cliVersion) > 0) this.state.verifiedVersion = this.own.cliVersion
+      else delete this.state.verifiedVersion
+      // A thread that cannot open is that thread's error, not the provider's: the rest stay usable.
+      await Promise.all([...this.observed].filter(id => { const alias = this.aliases[id]; return Boolean(alias && this.sessionIdOf(alias)) }).map(id => this.open(id).catch((error: unknown) => {
+        if (generation !== this.generation) return
+        this.markOpenFailed(id, error)
+      })))
+      this.assertGeneration(generation)
+      this.reaper.start(); this.emit(); return this.current()
+    } catch (error) {
+      if (generation === this.generation) this.disconnect()
+      if (error instanceof WatcherProfileRefusal) throw error
+      const refused = error instanceof ProviderUnavailable
+      const detail = refused || this.own.isUncertain(error) ? (error as Error).message : error instanceof Error && /^Sotto could not read/u.test(error.message) ? error.message : ''
+      const message = [`Could not connect ${this.state.name}.`, detail, refused ? '' : 'Connect again to retry.'].filter(Boolean).join(' ')
+      if (refused) throw new ProviderUnavailable(error.problem, message, error.version, error.requiredVersion)
+      throw new Error(message, { cause: error })
+    }
   }
 
   /**
@@ -688,10 +693,11 @@ export abstract class OwnServerAcpHost<
     void id; void alias; void sessionId; void checkCurrent
     return withAttachedFilesNote(command.text, note)
   }
-  protected beforeSendCommit(alias: Alias): Promise<void> | undefined {
+  protected beforeSendCommit(alias: Alias): Promise<unknown> | undefined {
     void alias
     return undefined
   }
+  protected assertSendReady(alias: Alias): void { void alias }
   protected settlePromptAnswer(id: string, turn: AcpLiveTurn<AcpOrigin>, stop: string | undefined, superseded: () => boolean): void {
     void turn; void superseded; this.finishPromptAnswer(id, stop)
   }
@@ -736,15 +742,18 @@ export abstract class OwnServerAcpHost<
     if (preCommit) {
       try {
         await preCommit
+        this.assertSendReady(alias)
         current()
         watcherGuard?.()
       } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
     } else if (this.own.rollbackOriginOnSendConnectionChange) {
       try {
+        this.assertSendReady(alias)
         current()
         watcherGuard?.()
       } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
     } else {
+      this.assertSendReady(alias)
       current()
       try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
     }

@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { AgentHostSnapshot, AgentModel, AgentThread } from '../../../src/shared/agents'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
@@ -72,6 +72,8 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
   activityThreadCalls = 0
   threadValuesScans = 0
   threadValuesVisits = 0
+  preCommitHook: (() => Promise<unknown> | undefined) | undefined
+  sendReady = true
 
   constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean; rollbackOriginOnSendConnectionChange?: boolean } = {}) {
     const serversBox: { current: readonly OwnServer[] } = { current: [] }
@@ -129,12 +131,16 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
     return super.activityThread(id, historyFromEvents)
   }
 
-  async connect(): Promise<AgentHostSnapshot> {
-    this.executable = this.nextExecutable
-    this.servers = this.availableServers
-    this.patchText = this.overlayFingerprint(this.servers)
-    return this.finishConnect(this.generation, this.nextVersion, this.buildCatalog(this.servers, false))
+  connect(): Promise<AgentHostSnapshot> {
+    return this.runConnect(async () => {
+      this.executable = this.nextExecutable
+      this.servers = this.availableServers
+      this.patchText = this.overlayFingerprint(this.servers)
+      return { version: this.nextVersion, models: this.buildCatalog(this.servers, false) }
+    })
   }
+  protected override beforeSendCommit(): Promise<unknown> | undefined { return this.preCommitHook?.() }
+  protected override assertSendReady(): void { if (!this.sendReady) throw new Error('Send sign-in missing') }
 
   protected sessionIdOf(alias: FakeAlias): string | undefined { return alias.fakeSessionId }
   protected setSessionId(alias: FakeAlias, sessionId: string): void { alias.fakeSessionId = sessionId }
@@ -318,7 +324,7 @@ describe('OwnServerAcpHost', () => {
     await host.closed()
   })
 
-  it('enforces watcherGuard synchronously before session/prompt and rolls back persisted origin on withdrawal', async () => {
+  it('enforces assertSendReady and watcherGuard synchronously on the dispatch continuation and rolls back persisted origins', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sotto-own-guard-'))
     dirs.push(dir)
     const host = new TestOwnServerHost(dir, { rollbackOriginOnSendConnectionChange: true })
@@ -328,13 +334,44 @@ describe('OwnServerAcpHost', () => {
     const conn: FakeConnection = { rpc, nonce: 'n1', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
     host.seedConnectedThread('t1', 'sess-1', conn)
 
+    // 1. Immediate watcherGuard refusal blocks session/prompt and rolls back persisted threads.json on disk.
     await expect(host.executeFromWatcher(
       { type: 'send', commandId: 'cmd-w1', threadId: 't1', messageId: 'msg-w1', text: 'do not send' },
       () => { throw new Error('Watcher authority withdrawn') },
     )).rejects.toThrow('Watcher authority withdrawn')
     expect(rpc.requests).toEqual([])
     expect(host.originCount('t1')).toBe(0)
+    const persistedAfterGuard = JSON.parse(await readFile(join(dir, 'threads.json'), 'utf8')) as Record<string, { origins: unknown[] }>
+    expect(persistedAfterGuard.t1?.origins).toEqual([])
     expect((await host.snapshot()).threads.find(t => t.id === 't1')?.status).toBe('idle')
+
+    // 2. Concurrent sign-out during beforeSendCommit is caught synchronously by assertSendReady before session/prompt.
+    host.preCommitHook = () => Promise.resolve().then(() => { host.sendReady = false })
+    await expect(host.execute(
+      { type: 'send', commandId: 'cmd-w2', threadId: 't1', messageId: 'msg-w2', text: 'signed out mid-flight' },
+    )).rejects.toThrow('Send sign-in missing')
+    expect(rpc.requests).toEqual([])
+    const persistedAfterSignOut = JSON.parse(await readFile(join(dir, 'threads.json'), 'utf8')) as Record<string, { origins: unknown[] }>
+    expect(persistedAfterSignOut.t1?.origins).toEqual([])
+
+    // 3. Queued withdrawal after watcherGuard runs cannot slip ahead of session/prompt (zero microtask gap).
+    host.preCommitHook = undefined
+    host.sendReady = true
+    let withdrawn = false
+    let withdrawnAtPromptWrite: boolean | undefined
+    rpc.nextHandler = method => {
+      if (method === 'session/prompt') {
+        withdrawnAtPromptWrite = withdrawn
+        return { stopReason: 'end_turn' }
+      }
+      return undefined
+    }
+    const result = await host.executeFromWatcher(
+      { type: 'send', commandId: 'cmd-w3', threadId: 't1', messageId: 'msg-w3', text: 'dispatch synchronously' },
+      () => { queueMicrotask(() => { withdrawn = true }) },
+    )
+    expect(result).toEqual({ accepted: true })
+    expect(withdrawnAtPromptWrite).toBe(false)
 
     host.disconnect()
     await host.closed()
@@ -399,7 +436,7 @@ describe('OwnServerAcpHost', () => {
     await host.closed()
   })
 
-  it('streams liveUpdate chunks with zero full-snapshot copies, one changed-thread view per batch, and one item-count scan per flush', async () => {
+  it('streams liveUpdate chunks with zero full-snapshot copies and one changed-thread view per delivered batch', async () => {
     const measure = async (threadCount: number) => {
       const dir = await mkdtemp(join(tmpdir(), 'sotto-own-stream-'))
       dirs.push(dir)
@@ -410,59 +447,69 @@ describe('OwnServerAcpHost', () => {
       for (let i = 0; i < threadCount; i++) {
         host.seedConnectedThread(`t-${i}`, `sess-${i}`, i === 0 ? conn0 : { rpc: new FakeOwnRpc(), nonce: `n-${i}`, clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() })
       }
-      // Open the assistant reply once before measuring subsequent streamed appends.
-      host.deliverFrame('t-0', conn0, {
-        method: 'session/update',
-        params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'start' } } },
-      })
-      let deliveredBatches = 0
-      const unsub = host.subscribeActivityChanges(() => { deliveredBatches++ }, { historyFromEvents: true })
-      host.emitBaseline()
-      deliveredBatches = 0
-      host.currentCalls = 0
-      host.activitySnapshotCalls = 0
-      host.activityThreadCalls = 0
-      host.threadValuesScans = 0
-      host.threadValuesVisits = 0
-
-      // Single streamed chunk flush through OwnServerAcpHost.frame -> liveUpdate -> AcpSessionHost publisher.
-      host.deliverFrame('t-0', conn0, {
-        method: 'session/update',
-        params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' first' } } },
-      })
-      const single = {
-        deliveredBatches,
-        currentCalls: host.currentCalls,
-        activitySnapshotCalls: host.activitySnapshotCalls,
-        activityThreadCalls: host.activityThreadCalls,
-        threadValuesScans: host.threadValuesScans,
-        threadValuesVisits: host.threadValuesVisits,
-      }
-
-      // Sustained 40-chunk burst also performs 0 full snapshots and 1 activityThread view per delivered batch.
-      deliveredBatches = 0
-      host.currentCalls = 0
-      host.activitySnapshotCalls = 0
-      host.activityThreadCalls = 0
-      for (let i = 0; i < 40; i++) {
+      vi.useFakeTimers()
+      try {
+        // Open the assistant reply once before measuring subsequent streamed appends.
         host.deliverFrame('t-0', conn0, {
           method: 'session/update',
-          params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ` w${i}` } } },
+          params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'start' } } },
         })
-        await new Promise(resolve => setTimeout(resolve, 2))
+        let deliveredBatches = 0
+        const unsub = host.subscribeActivityChanges(() => { deliveredBatches++ }, { historyFromEvents: true })
+        host.emitBaseline()
+        deliveredBatches = 0
+        host.currentCalls = 0
+        host.activitySnapshotCalls = 0
+        host.activityThreadCalls = 0
+        host.threadValuesScans = 0
+        host.threadValuesVisits = 0
+
+        // Single streamed chunk into an idle publish window flushes immediately with zero full-snapshot copies
+        // and one baseline adapterItemCount scan (N thread visits).
+        host.deliverFrame('t-0', conn0, {
+          method: 'session/update',
+          params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' first' } } },
+        })
+        const single = {
+          deliveredBatches,
+          currentCalls: host.currentCalls,
+          activitySnapshotCalls: host.activitySnapshotCalls,
+          activityThreadCalls: host.activityThreadCalls,
+          threadValuesScans: host.threadValuesScans,
+          threadValuesVisits: host.threadValuesVisits,
+        }
+
+        // Controlled-clock 40-chunk burst: 0 full snapshots, 1 changed-thread view per delivered batch,
+        // and identical batch/scan counts at 20 and 200 threads.
+        await vi.advanceTimersByTimeAsync(20)
+        deliveredBatches = 0
+        host.currentCalls = 0
+        host.activitySnapshotCalls = 0
+        host.activityThreadCalls = 0
+        host.threadValuesScans = 0
+        for (let i = 0; i < 40; i++) {
+          host.deliverFrame('t-0', conn0, {
+            method: 'session/update',
+            params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ` w${i}` } } },
+          })
+          await vi.advanceTimersByTimeAsync(2)
+        }
+        await vi.advanceTimersByTimeAsync(120)
+        const burst = {
+          deliveredBatches,
+          currentCalls: host.currentCalls,
+          activitySnapshotCalls: host.activitySnapshotCalls,
+          activityThreadCalls: host.activityThreadCalls,
+          threadValuesScans: host.threadValuesScans,
+        }
+        const messages = (await host.snapshot()).threads.find(t => t.id === 't-0')!.messages
+        unsub()
+        return { single, burst, messageCount: messages.length, text: messages[0]!.text }
+      } finally {
+        vi.useRealTimers()
+        host.disconnect()
+        await host.closed()
       }
-      await new Promise(resolve => setTimeout(resolve, 120))
-      const burst = {
-        deliveredBatches,
-        currentCalls: host.currentCalls,
-        activitySnapshotCalls: host.activitySnapshotCalls,
-        activityThreadCalls: host.activityThreadCalls,
-      }
-      const messages = (await host.snapshot()).threads.find(t => t.id === 't-0')!.messages
-      unsub()
-      host.disconnect()
-      await host.closed()
-      return { single, burst, messageCount: messages.length, text: messages[0]!.text }
     }
 
     const small = await measure(20)
@@ -490,12 +537,9 @@ describe('OwnServerAcpHost', () => {
       threadValuesVisits: 200,
     })
     expect(small.burst.deliveredBatches).toBeGreaterThan(0)
-    expect(large.burst.deliveredBatches).toBeGreaterThan(0)
     expect(small.burst.currentCalls).toBe(0)
-    expect(large.burst.currentCalls).toBe(0)
     expect(small.burst.activitySnapshotCalls).toBe(0)
-    expect(large.burst.activitySnapshotCalls).toBe(0)
     expect(small.burst.activityThreadCalls).toBe(small.burst.deliveredBatches)
-    expect(large.burst.activityThreadCalls).toBe(large.burst.deliveredBatches)
+    expect(large.burst).toEqual(small.burst)
   })
 })
