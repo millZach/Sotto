@@ -20,6 +20,7 @@ function freezeWhole(value: unknown): void {
   Object.freeze(value)
 }
 const retainedDraftsSchema = z.array(retainedDraftSchema).max(1024)
+const EMPTY_RETAINED_DRAFTS: readonly Readonly<RetainedDraft>[] = Object.freeze([])
 const owner = (hostId: string, threadId: string): string => JSON.stringify([hostId, threadId])
 
 /** Latest full remote edits survive a connection replacement. No delivery command is stored or replayed. */
@@ -28,6 +29,9 @@ export class RetainedDraftStore {
   private readonly dormant = new Map<string, RetainedDraft>()
   /** Older disk copies stay private until a host names the provider that owns their thread. */
   private readonly unclassified = new Map<string, RetainedDraft>()
+  /** Per-host indexes maintained directly on insert/delete so lookups never scan unrelated hosts' drafts. */
+  private readonly editsByHost = new Map<string, Map<string, RetainedDraft>>()
+  private readonly unclassifiedByHost = new Map<string, Map<string, RetainedDraft>>()
   private readonly diskOrder = new Map<string, number>()
   private readonly disk?: AtomicJsonStore<RetainedDraft[]>
   private loading: Promise<void> | undefined
@@ -49,6 +53,28 @@ export class RetainedDraftStore {
     this.holdsRemoteProvider = [...this.held].some(id => id !== 'pi')
     this.heldProviderWords = this.held.size ? new RegExp(`"providerId"\\s*:\\s*"(?:${[...this.held].join('|')})"`, 'u') : undefined
     if (options.directory) this.disk = new AtomicJsonStore(join(options.directory, 'remote-drafts.json'), retainedDraftsSchema.parse, () => [], undefined, undefined, options.onRecovery)
+  }
+  private setEdit(key: string, edit: RetainedDraft): void {
+    this.edits.set(key, edit)
+    let bucket = this.editsByHost.get(edit.hostId)
+    if (!bucket) this.editsByHost.set(edit.hostId, bucket = new Map())
+    bucket.set(key, edit)
+  }
+  private deleteEdit(key: string, hostId: string): void {
+    this.edits.delete(key)
+    const bucket = this.editsByHost.get(hostId)
+    if (bucket) { bucket.delete(key); if (bucket.size === 0) this.editsByHost.delete(hostId) }
+  }
+  private setUnclassified(key: string, edit: RetainedDraft): void {
+    this.unclassified.set(key, edit)
+    let bucket = this.unclassifiedByHost.get(edit.hostId)
+    if (!bucket) this.unclassifiedByHost.set(edit.hostId, bucket = new Map())
+    bucket.set(key, edit)
+  }
+  private deleteUnclassified(key: string, hostId: string): void {
+    this.unclassified.delete(key)
+    const bucket = this.unclassifiedByHost.get(hostId)
+    if (bucket) { bucket.delete(key); if (bucket.size === 0) this.unclassifiedByHost.delete(hostId) }
   }
   private parksFeature(edit: Pick<RetainedDraft, 'threadKind' | 'providerId'>): boolean {
     return this.options.watcherEnabled !== true && (edit.threadKind === 'watcher' || edit.threadKind === 'watcher-history')
@@ -82,7 +108,7 @@ export class RetainedDraftStore {
             if (Array.isArray(saved)) for (const value of saved) {
               const parsed = retainedDraftSchema.safeParse(value)
               if (parsed.success && this.parksFeature(parsed.data)) this.dormant.set(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data)
-              else if (parsed.success && this.parksLegacy(parsed.data)) this.unclassified.set(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data)
+              else if (parsed.success && this.parksLegacy(parsed.data)) this.setUnclassified(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data)
               else if (!parsed.success && this.needsPreservation(value)) throw new Error('A saved remote draft could not be read.')
             }
             else if (this.needsPreservation(saved)) throw new Error('Saved remote drafts could not be read.')
@@ -116,12 +142,12 @@ export class RetainedDraftStore {
         this.diskOrder.set(key, index)
         if (this.parksFeature(edit)) { this.dormant.set(key, edit); continue }
         if (this.parksLegacy(edit)) {
-          if (this.acceptsEdit(edit) && (this.savedHosts || !this.retiredDiskHosts.has(edit.hostId))) this.unclassified.set(key, edit)
+          if (this.acceptsEdit(edit) && (this.savedHosts || !this.retiredDiskHosts.has(edit.hostId))) this.setUnclassified(key, edit)
           else removed = true
           continue
         }
         if (!this.acceptsEdit(edit) || !this.savedHosts && this.retiredDiskHosts.has(edit.hostId)) { removed = true; continue }
-        if (!this.edits.has(key)) this.edits.set(key, { ...edit, recovery: !edit.saved || edit.recovery })
+        if (!this.edits.has(key)) this.setEdit(key, { ...edit, recovery: !edit.saved || edit.recovery })
       }
       else {
         try { await this.clearHistory() }
@@ -138,8 +164,8 @@ export class RetainedDraftStore {
   setSavedHosts(hosts: Array<{ hostId: string; registrationId: string }>): void {
     this.savedHosts = new Map(hosts.map(host => [host.hostId, host.registrationId]))
     let removed = false
-    for (const [key, edit] of this.edits) if (!this.acceptsEdit(edit)) { this.edits.delete(key); removed = true }
-    for (const [key, edit] of this.unclassified) if (!this.acceptsEdit(edit)) { this.unclassified.delete(key); removed = true }
+    for (const [key, edit] of this.edits) if (!this.acceptsEdit(edit)) { this.deleteEdit(key, edit.hostId); removed = true }
+    for (const [key, edit] of this.unclassified) if (!this.acceptsEdit(edit)) { this.deleteUnclassified(key, edit.hostId); removed = true }
     if (removed) this.changed()
   }
   /** Only a completed Add admits a new host; canceled Forget never changes its admission. */
@@ -149,28 +175,30 @@ export class RetainedDraftStore {
     if (registrationId !== undefined) this.savedHosts?.set(hostId, registrationId)
     this.forgottenHosts.delete(hostId)
     let removed = false
-    for (const [key, edit] of this.edits) if (edit.hostId === hostId && !this.acceptsEdit(edit)) { this.edits.delete(key); removed = true }
+    for (const [key, edit] of [...(this.editsByHost.get(hostId) ?? [])]) if (!this.acceptsEdit(edit)) { this.deleteEdit(key, hostId); removed = true }
     if (removed) this.changed()
   }
   registrationForHost(hostId: string): string | undefined { return this.savedHosts?.get(hostId) }
+  /** Whether this host has any unclassified or live retained drafts that could be affected by `identifyThreads` (O(1)). */
+  needsThreadIdentification(hostId: string): boolean {
+    return (this.editsByHost.get(hostId)?.size ?? 0) > 0 || (this.unclassifiedByHost.get(hostId)?.size ?? 0) > 0
+  }
   /** A real host snapshot resolves old provider-less disk copies; a missing thread proves nothing. */
   identifyThreads(hostId: string, threads: readonly (Pick<AgentThread, 'id' | 'kind'> & { providerId: ProviderId })[]): void {
     let changed = false
     const identities = new Map(threads.map(thread => [thread.id, thread]))
-    for (const [key, edit] of this.unclassified) {
-      if (edit.hostId !== hostId) continue
+    for (const [key, edit] of [...(this.unclassifiedByHost.get(hostId) ?? [])]) {
       const thread = identities.get(edit.draft.threadId)
       if (!thread) continue
-      this.unclassified.delete(key); changed = true
+      this.deleteUnclassified(key, hostId); changed = true
       if (this.parksFeature({ providerId: thread.providerId, threadKind: thread.kind })) this.dormant.set(key, edit)
-      else if (this.keepsHistory && this.acceptsEdit(edit) && !this.edits.has(key)) this.edits.set(key, { ...edit, providerId: thread.providerId,
+      else if (this.keepsHistory && this.acceptsEdit(edit) && !this.edits.has(key)) this.setEdit(key, { ...edit, providerId: thread.providerId,
         ...(thread.kind === 'watcher' || thread.kind === 'watcher-history' ? { threadKind: thread.kind } : {}), recovery: !edit.saved || edit.recovery })
     }
     // A live socket may have retained an edit before its provider metadata arrived.
-    for (const [key, edit] of this.edits) {
-      if (edit.hostId !== hostId) continue
+    for (const [key, edit] of [...(this.editsByHost.get(hostId) ?? [])]) {
       const thread = identities.get(edit.draft.threadId)
-      if (thread && this.parksFeature({ providerId: thread.providerId, threadKind: thread.kind })) { this.edits.delete(key); this.dormant.set(key, edit); changed = true }
+      if (thread && this.parksFeature({ providerId: thread.providerId, threadKind: thread.kind })) { this.deleteEdit(key, hostId); this.dormant.set(key, edit); changed = true }
     }
     if (changed) this.changed()
   }
@@ -182,7 +210,8 @@ export class RetainedDraftStore {
   }
   /** A copy of the host's drafts, for a caller that may change what it is given. */
   list(hostId: string): RetainedDraft[] {
-    return structuredClone([...this.read(hostId)])
+    const drafts = this.read(hostId)
+    return drafts.length ? structuredClone([...drafts]) : []
   }
   /**
    * The host's drafts as the store holds them, without a copy, for a reader that only reads: the socket service's view, which
@@ -192,15 +221,21 @@ export class RetainedDraftStore {
    * all it holds, so a reader that writes into one fails rather than changes the user's unsent words.
    */
   read(hostId: string): readonly Readonly<RetainedDraft>[] {
-    const drafts = [...this.edits.values()].filter(edit => edit.hostId === hostId && this.acceptsEdit(edit))
-    for (const { draft } of drafts) if (!Object.isFrozen(draft)) freezeWhole(draft)
+    const bucket = this.editsByHost.get(hostId)
+    if (!bucket || bucket.size === 0) return EMPTY_RETAINED_DRAFTS
+    const drafts: RetainedDraft[] = []
+    for (const edit of bucket.values()) {
+      if (!this.acceptsEdit(edit)) continue
+      if (!Object.isFrozen(edit.draft)) freezeWhole(edit.draft)
+      drafts.push(edit)
+    }
     return drafts
   }
   put(edit: RetainedDraft): void {
     if (this.parksFeature(edit) || !this.acceptsEdit(edit)) return
     const key = owner(edit.hostId, edit.draft.threadId)
     if (!this.edits.has(key) && this.edits.size >= 512) throw new Error(t`This computer has too many unsent remote drafts. Save or clear a draft before starting another.`)
-    this.edits.set(key, retainedDraftSchema.parse(structuredClone(edit)))
+    this.setEdit(key, retainedDraftSchema.parse(structuredClone(edit)))
     this.changed()
   }
   saved(hostId: string, threadId: string, draftId: string, acknowledged: AgentThreadDraft): void {
@@ -211,20 +246,29 @@ export class RetainedDraftStore {
     this.changed()
   }
   recover(hostId: string): void {
-    for (const edit of this.edits.values()) if (edit.hostId === hostId && !edit.saved) edit.recovery = true
+    const bucket = this.editsByHost.get(hostId)
+    if (bucket) for (const edit of bucket.values()) if (!edit.saved) edit.recovery = true
     this.changed()
   }
   remove(hostId: string, threadId: string, draftId?: string): void {
     const key = owner(hostId, threadId), edit = this.edits.get(key)
     if (!edit || draftId !== undefined && edit.draft.draftId !== draftId) return
-    this.edits.delete(key); this.changed()
+    this.deleteEdit(key, hostId); this.changed()
   }
   async forgetHost(hostId: string): Promise<void> {
     this.forgottenHosts.add(hostId)
     this.retiredDiskHosts.add(hostId)
     this.savedHosts?.delete(hostId)
-    for (const [key, edit] of this.edits) if (edit.hostId === hostId) this.edits.delete(key)
-    for (const [key, edit] of this.unclassified) if (edit.hostId === hostId) this.unclassified.delete(key)
+    const hostEdits = this.editsByHost.get(hostId)
+    if (hostEdits) {
+      for (const key of hostEdits.keys()) this.edits.delete(key)
+      this.editsByHost.delete(hostId)
+    }
+    const hostUnclassified = this.unclassifiedByHost.get(hostId)
+    if (hostUnclassified) {
+      for (const key of hostUnclassified.keys()) this.unclassified.delete(key)
+      this.unclassifiedByHost.delete(hostId)
+    }
     this.changed(); await this.close().catch(() => undefined)
   }
   /** Turning history off removes disk copies; current window edits remain in memory. */
