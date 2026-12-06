@@ -61,7 +61,7 @@ const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
 /**
  * One relay ID's relay (ADR-0224, decision 3): the computer that proved it holds the relay ID, and up to eight phone
  * connections. It forwards records both ways as they are and reads none of them. Its sockets use the hibernation API,
- * so a computer with no phones costs nothing while it waits.
+ * so a computer with no phones costs only two short wake-ups an hour while it waits.
  */
 export class Relay extends DurableObject<Env> {
   /** The minute of the computer that last left, so one that comes back while this object lives cannot reset it. */

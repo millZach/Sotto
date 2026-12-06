@@ -271,7 +271,7 @@ describe('limits', () => {
       keys.push(await makeComputerKey())
       await attachComputer(keys[index], address)
     }
-    // Every hold is about to lapse, as after nearly ten quiet minutes; each relay's alarm keeps its computer's.
+    // Every hold is about to lapse, as after nearly an hour with no renewal; each relay's alarm keeps its computer's.
     await runInDurableObject(env.ADDRESSES.getByName(address), instance => {
       for (const held of (instance as unknown as { relays: Map<string, { until: number }> }).relays.values()) held.until = Date.now() + 1
     })
