@@ -2768,7 +2768,8 @@ it('tells Watcher once of a watch the user’s settle ended: by itself with an o
 // SBB-2994-N4: the user unsettled the thread and Watcher watched it again before the news went, and it was then told it is
 // refused a thread it watches.
 it('drops a watch’s end from the news once the thread is watched again', async () => {
-  const f = fixture()
+  const forgetSaved = vi.fn()
+  const f = fixture(true, undefined, { forgetSaved })
   const quiet = { hostId: centerTarget.hostId, threadId: 'settled-then-watched' }
   const event = f.wakes.watchEndedEvent('watch-quiet', quiet, [])!
   expect(f.wakes.due(event)).toBe(true)
@@ -2780,8 +2781,23 @@ it('drops a watch’s end from the news once the thread is watched again', async
   await f.advance(WATCHER_ORDINARY_BATCH_MAX_MS)
   const told = f.delivered.flatMap(news => news.events).filter(item => item.kind === 'watch-ended')
   expect(told.map(item => item.target.threadId)).toEqual(['settled-open'])
+  // The dropped one is done with on disk too, so no restart tells it (SBB-2996-L1).
+  expect(forgetSaved.mock.calls.flatMap(([ids]) => [...ids as Set<string>])).toContain(event.id)
   // A thread an open request still works with is watched too, standing watch or not.
   expect(f.wakes.due(f.wakes.watchEndedEvent('watch-center', centerTarget, [])!)).toBe(false)
+})
+
+// SBB-2996-L1: a watch's end told riding with the user's message left its saved copy, so a restart told it again.
+it('forgets the saved copy of a watch’s end once it is told riding', () => {
+  const forgetSaved = vi.fn()
+  const f = fixture(true, undefined, { forgetSaved })
+  const event = f.wakes.watchEndedEvent('watch-quiet', { hostId: centerTarget.hostId, threadId: 'settled-quiet' }, [])!
+  f.wakes.tellSaved([event])
+  const riding = f.wakes.takeRiding(f.record.current!.target)!
+  expect(riding.news.events.map(item => item.id)).toContain(event.id)
+  expect(forgetSaved).not.toHaveBeenCalled()
+  riding.told()
+  expect(forgetSaved).toHaveBeenCalledWith(new Set([event.id]))
 })
 
 it('keeps telling the new Watcher of a thread the last one worked on for a request it inherited (#1735)', async () => {

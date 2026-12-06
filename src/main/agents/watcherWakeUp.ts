@@ -378,6 +378,8 @@ export interface WatcherWakeOptions {
   remember: (ids: string[]) => Promise<void>; changed?: () => void; failed?: () => void
   /** Whether Watcher's hold keeps its news (#2234), which `canDeliver` also answers: named apart by the watchdog. */
   held?: () => boolean
+  /** News saved until told (`savedUntilTold`) that is done with other than by a hidden wake-up's outcome: forgotten from the file. */
+  forgetSaved?: (ids: ReadonlySet<string>) => void
   /** The wake-up watchdog's lines (#2992), each written once when what holds news that needs Watcher changes. */
   diagnostic?: (line: WatcherWakeDiagnostic) => void
   now?: () => number; schedule?: (callback: () => void, delay: number) => () => void
@@ -889,6 +891,9 @@ export class WatcherWakeUp {
           settled = true
           this.noteToldAttention(events, 'told')
           void this.options.remember(events.map(event => event.id)).catch(() => undefined)
+          // Told riding with the user's message: what was saved until told is done with (SBB-2996-L1).
+          const saved = new Set(events.filter(savedUntilTold).map(event => event.id))
+          if (saved.size) this.options.forgetSaved?.(saved)
         },
         back: () => {
           if (settled || this.closed) return
@@ -984,13 +989,22 @@ export class WatcherWakeUp {
    * so it is forgotten as seen: if it is true again, as under another request after its own stopped, it is news again.
    */
   private stillDue(events: readonly WatcherEvent[]): WatcherEvent[] {
-    return events.filter(event => {
+    let worked: Set<string> | undefined
+    const kept = events.filter(event => {
       if (this.due(event)) return true
+      // A watch's end dropped because the thread is watched again is done with, on disk too (SBB-2996-L1).
+      if (event.kind === 'watch-ended' && this.record().current && this.watchedAgain(event.target)) (worked ??= new Set()).add(event.id)
       // Never told: once it is true again it is news again, under whichever request then tells the thread's news.
       if (TOLD_ONCE.has(event.kind)) this.seen.delete(event.id)
       if (event.kind === 'work-settled') this.oweWorkSettled(workSettledScope(event.target, event.turnId))
       return false
     })
+    if (worked) this.options.forgetSaved?.(worked)
+    return kept
+  }
+  /** Whether a standing watch or an open request works with the thread now, as the pass's workers say (CONTEXT.md, Watched thread). */
+  private watchedAgain(target: WatcherThreadTarget): boolean {
+    return (this.workerIndex(false).byTarget.get(targetKey(target)) ?? []).some(({ participant }) => participant.state === 'participating' && !participant.automationStopped)
   }
   /**
    * Sotto restarted these threads, Watcher's own among them or not, when the usage limit of `provider` that had stopped
@@ -1960,8 +1974,7 @@ export class WatcherWakeUp {
     if (event.kind === 'thread-moved' || carriesWords(event)) return !!this.record().current
     // A watch's end is news until the thread is watched again: then Watcher would be told it is refused a thread it watches (SBB-2994-N4).
     // Watched means a standing watch or an open request working with the thread, as the pass's workers are (CONTEXT.md, Watched thread).
-    if (event.kind === 'watch-ended') return !!this.record().current
-      && !(this.workerIndex(false).byTarget.get(targetKey(event.target)) ?? []).some(({ participant }) => participant.state === 'participating' && !participant.automationStopped)
+    if (event.kind === 'watch-ended') return !!this.record().current && !this.watchedAgain(event.target)
     // A restart is news while Watcher is there and its thread still is, whether or not a request watches it (ADR-0144).
     if (event.kind === 'threads-restarted') {
       if (!this.record().current) return false

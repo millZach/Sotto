@@ -61,7 +61,10 @@ async function fixture(on = true, babysittingRetired = false, pullRequestState?:
   }
   /** The user's own message to Watcher, which opens the request settle_thread names. */
   const request = async () => {
+    const before = service.state().requests.length
     expect((await f.control.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text: 'Synthetic Watcher user request' })).error).toBeNull()
+    // Watcher records the request once it sees the message, which on a busy machine is after the send returns.
+    await vi.waitFor(() => expect(service.state().requests.length).toBeGreaterThan(before), { timeout: 15_000 })
     return service.state().requests.at(-1)!.id
   }
   const settle = async (requestId: string, target: { hostId: string; threadId: string }, extra: Record<string, unknown> = {}) =>
@@ -383,6 +386,25 @@ it('says nothing of Watcher’s own settle when the thread’s host clock runs b
   expect(ended).not.toHaveBeenCalled()
 })
 
+// SBB-2996-N2: a settle of Watcher's made well after the user's own settle of a thread, as one seen late from a paired
+// host, is not the settle that ended the watch, so the user's settle is still news.
+it('still tells Watcher of the user’s settle when its own settle came well after it', async () => {
+  const f = await fixture(), other = await f.watched(), target = await f.watched()
+  const requestId = await f.request()
+  await f.endTurn(other.threadId); await f.endTurn(target.threadId)
+  expect(await f.settle(requestId, other)).toMatchObject({ status: 'ok' })
+  await vi.waitFor(() => expect(f.watching(other.threadId)).toBe(false))
+  // Watcher's settle of this thread, accepted ten minutes after the user's below: more than any clock's slack.
+  await f.control.watcherRecords.update(record => {
+    const settle = record.operations.findLast(operation => operation.action === 'settle')!
+    record.operations.push({ ...structuredClone(settle), id: randomUUID(), retryKey: randomUUID(), target, createdAt: new Date(Date.now() + 10 * 60_000).toISOString() })
+  })
+  const ended = vi.spyOn(f.service.wakes, 'watchEndedEvent')
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false), { timeout: 15_000 })
+  expect(ended).toHaveBeenCalledWith(expect.any(String), target, [])
+})
+
 // SBB-2994-N1: the record was saved without the watch while its news waited in memory, so a quit before the news went
 // lost it for good: nothing observes a watch that is gone.
 it('saves a watch’s end with the told news, so Watcher still hears it after a restart', async () => {
@@ -446,6 +468,23 @@ it('never ends a watch on a thread with an open pull request silently, through r
   await vi.waitFor(() => expect(fenced()).toBe(true), { timeout: 15_000 })
   await vi.waitFor(() => expect(again.wakes.news().find(event => event.kind === 'watch-ended' && event.target.threadId === target.threadId))
     .toMatchObject({ openPullRequests: [7] }), { timeout: 15_000 })
+})
+
+// SBB-2996-L1: the saved copy of a watch's end went only with a hidden wake-up's outcome, so news dropped because the
+// thread was watched again stayed on disk and a later restart told it.
+it('forgets a saved watch’s end once the thread is watched again', async () => {
+  const f = await fixture(false), target = await f.watched()
+  await f.endTurn(target.threadId)
+  await f.watcherHears()
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(f.watching(target.threadId)).toBe(false), { timeout: 15_000 })
+  const saved = async () => (JSON.parse(await readFile(join(f.root, 'watcher-told.json'), 'utf8')) as { events: { kind: string }[] }).events.filter(event => event.kind === 'watch-ended')
+  await vi.waitFor(async () => expect(await saved()).toHaveLength(1))
+  expect((await f.control.commandShell({ type: 'restore-thread', threadId: target.threadId })).error).toBeNull()
+  expect(await f.service.watchThread({ target })).toMatchObject({ status: 'ok' })
+  f.service.wakes.observe()
+  await vi.waitFor(async () => expect(await saved()).toEqual([]), { timeout: 15_000 })
+  expect(f.service.wakes.news().some(event => event.kind === 'watch-ended')).toBe(false)
 })
 
 it('keeps the watch the user gives a thread that is already settled', async () => {

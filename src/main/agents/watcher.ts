@@ -85,6 +85,8 @@ const FIRST_REMOTE_RECONNECT_DELAY_MS = 3_000
 const key = (target: WatcherThreadTarget) => JSON.stringify([target.hostId, target.threadId])
 /** A saved READY TO MERGE's pull request, by the key its address spellings share. */
 const readyKey = (url: string): string => pullRequestKey(url) ?? url
+/** How far a paired host's clock may sit behind this computer's when a settle is matched to Watcher's own. */
+const WATCHER_SETTLE_CLOCK_SLACK_MS = 5 * 60_000
 /** A read leaves room for the unchanged mark (#1552), so a read at the bound can still be marked. */
 const WATCHER_READ_BOUND = WATCHER_READ_BYTES_MAX - 64
 /** Whether two targets name the same thread: what equal keys say, without building either key. */
@@ -888,7 +890,8 @@ export class WatcherService implements WatcherControlHooks {
       deliver: news => options.control.deliverWakeUp(news.watcher.threadId, news, { tool: false }),
       prune: () => options.control.pruneWatcherWakeUps(), remember: ids => options.control.watcherRecords.update(record => { record.wakeEventIds = [...new Set([...record.wakeEventIds ?? [], ...ids])].slice(-1_000) }),
       changed: () => this.publish(), failed: () => { this.recoveryNotice = 'Watcher news could not be saved. Reconnect or refresh its threads to retry. Nothing was approved.' },
-      held: () => this.holding(), diagnostic: watcherWakeDiagnostics(options.directory) })
+      held: () => this.holding(), diagnostic: watcherWakeDiagnostics(options.directory),
+      forgetSaved: ids => { void this.toldSaved.forget(ids).catch(() => undefined) } })
     this.kept = new WatcherStateStore(options.directory, options.historyEnabled)
     this.toldSaved = new WatcherToldNews(options.directory, options.historyEnabled)
     this.questions = new WatcherQuestions(options.directory, options.historyEnabled)
@@ -1278,7 +1281,7 @@ export class WatcherService implements WatcherControlHooks {
     this.endingSettled = true
     try {
       const record = this.view(), delegated: WatcherStandingWatch[] = [], missingWatchCandidates: WatcherStandingWatch[] = []
-      const settledThreadByWatch = new Map<string, AgentThread>()
+      const settledThreadByWatch = new Map<string, { thread: AgentThread; at: number }>()
       const localId = this.options.control.hostId()
       const localSnapshot = localId ? this.options.control.watcherSnapshot() : undefined
       const localThreads = localSnapshot ? this.options.control.hostThreadsOf(localSnapshot) : undefined
@@ -1298,7 +1301,7 @@ export class WatcherService implements WatcherControlHooks {
         const project = thread.workspaceSettledAt ? undefined : this.owningSnapshot(watch.target.hostId)?.projects.find(item => item.id === thread.projectId)
         const at = Date.parse(thread.workspaceSettledAt ?? project?.workspaceSettledAt ?? '')
         if (!(at > Date.parse(watch.createdAt))) return false
-        settledThreadByWatch.set(watch.id, thread)
+        settledThreadByWatch.set(watch.id, { thread, at })
         return true
       })
       const missingParticipantCandidates: WatcherThreadTarget[] = []
@@ -1343,15 +1346,17 @@ export class WatcherService implements WatcherControlHooks {
         // Watcher is told of a settle it did not make, and of the open pull requests that leave its merge train with the
         // watch (ADR-0073, amendment of December 5, 2026). Ended without a word, a thread the user settled with a pull
         // request still open lost its READY TO MERGE and refused Watcher's next action as unwatched (December 5, 2026).
-        const thread = settledThreadByWatch.get(watch.id)!
+        const { thread, at } = settledThreadByWatch.get(watch.id)!
         if (!ownSettles) {
           ownSettles = new Map()
           for (const operation of record.operations) if (operation.action === 'settle' && operation.deliveryState === 'accepted') ownSettles.set(key(operation.target), [...ownSettles.get(key(operation.target)) ?? [], operation])
         }
-        // Any settle of Watcher's accepted since the watch began is its own. Its time is this computer's and the thread's
-        // settle time its host's, so the two are not compared: a paired host whose clock ran behind made Watcher's own
-        // settle read as the user's (SBB-2994-N2).
-        const own = ownSettles.get(key(watch.target))?.some(operation => Date.parse(operation.createdAt) >= Date.parse(watch.createdAt)) === true
+        // A settle of Watcher's accepted since the watch began, and no later than the thread's settle, is its own. Its time
+        // is this computer's and the thread's settle time its host's, so the bound allows WATCHER_SETTLE_CLOCK_SLACK_MS: a
+        // paired host whose clock ran behind made Watcher's own settle read as the user's (SBB-2994-N2), while a user's
+        // settle well before Watcher's still reads as the user's (SBB-2996-N2).
+        const own = ownSettles.get(key(watch.target))?.some(operation => Date.parse(operation.createdAt) >= Date.parse(watch.createdAt)
+          && Date.parse(operation.createdAt) <= at + WATCHER_SETTLE_CLOCK_SLACK_MS) === true
         const open = own ? [] : watcherOpenPullRequests(watcherThreadPullRequests(thread), this.wakes.evidence.read(watch.target)).map(({ pr }) => pr.number)
         // Saved before the watch goes: the record is saved without the watch, and nothing observes a gone watch again, so
         // a quit before the news went lost it for good (SBB-2994-N1). Forgotten again if the watch stayed. A save that
@@ -1634,8 +1639,9 @@ export class WatcherService implements WatcherControlHooks {
       if (this.closed || this.options.workerHost || !current || sameTarget(current.target, target)) return { status: 'refused', reason: 'no-watcher' }
       const event = this.wakes.readyEvent(target, randomUUID(), ready)
       if (!event) return { status: 'refused', reason: 'no-watcher' }
-      await this.toldSaved.add(event).catch(() => undefined)
       const prKey = pullRequestKey(ready.pullRequest) ?? ready.pullRequest
+      // The record first: after a restart an untold READY TO MERGE takes a place only while the record keeps it, so one
+      // saved without its record entry would come back with no place (SBB-2996-N1).
       await this.options.control.watcherRecords.update(record => {
         const list = [...record.readyPullRequests ?? []]
         const existing = list.findIndex(item => key(item.target) === key(target) && (pullRequestKey(item.url) ?? item.url) === prKey)
@@ -1648,6 +1654,7 @@ export class WatcherService implements WatcherControlHooks {
         }
         record.readyPullRequests = list.length > 200 ? list.slice(-200) : list
       })
+      await this.toldSaved.add(event).catch(() => undefined)
       this.wakes.evidence.noteReady(target, ready.pullRequest, ready.head, event.observedAt)
       this.wakes.tellSaved([event])
       this.publish()
