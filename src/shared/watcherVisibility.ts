@@ -13,6 +13,21 @@ export function visibleWatcherState(state: AgentState | null, enabled: boolean):
   return withoutThreads(state, new Set(state.host.threads.filter(thread => !watcherThreadVisible(thread, enabled)).map(thread => thread.id)))
 }
 
+/** Per-thread auxiliary collections filtered by `withoutThreads` and incremental `visibleState` patching. */
+export const THREAD_FILTERED_KEYS = [
+  'threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts',
+  'followups', 'followupReceipts', 'threadDraftPersistence', 'unconfirmedSettings', 'nextTurnSettings',
+] as const
+
+/** Composer fields cleared when `draftThreadId` points at a hidden thread. */
+export const HIDDEN_THREAD_COMPOSER_RESET = {
+  draft: '',
+  draftThreadId: null,
+  draftRequestId: null,
+  draftAttachments: [],
+  composing: false,
+} as const
+
 /**
  * The state with these threads left out of view: their rows, their drafts and deliveries, and the selection and
  * composer when either names one of them. Main's records are untouched.
@@ -24,9 +39,9 @@ export function withoutThreads(state: AgentState, hidden: ReadonlySet<string>): 
     ...state,
     host: { ...state.host, threads: state.host.threads.filter(thread => !hidden.has(thread.id)) },
     ...(state.activeThreadId !== null && hidden.has(state.activeThreadId) ? { activeThreadId: null, activeProjectId: null } : {}),
-    ...(hiddenDraft ? { draft: '', draftThreadId: null, draftRequestId: null, draftAttachments: [], composing: false } : {}),
+    ...(hiddenDraft ? { ...HIDDEN_THREAD_COMPOSER_RESET, draftAttachments: [] } : {}),
   }
-  for (const key of ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence', 'unconfirmedSettings', 'nextTurnSettings'] as const) {
+  for (const key of THREAD_FILTERED_KEYS) {
     const records = visible[key]
     if (records) (visible as Record<string, unknown>)[key] = records.filter(item => !hidden.has(item.threadId))
   }

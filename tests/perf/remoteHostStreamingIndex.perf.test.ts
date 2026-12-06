@@ -62,6 +62,8 @@ interface MockHost {
   readonly view: () => HostThreadsView
   pushPatched(indices: readonly number[], mutate: (thread: AgentThread, index: number) => AgentThread, hostFields?: Partial<AgentHostSnapshot>, stateFields?: Partial<AgentState>): void
   pushWhole(mutate: (next: AgentState) => void): void
+  /** Mirrors `SocketHostService.notifyState()` re-broadcasting a fresh outer `{ ...cached }` with unchanged `host`. */
+  pushSameHostWrapper(stateFields?: Partial<AgentState>): void
   setAvailable(value: boolean): void
   setSupportsOwlets(value: boolean): void
 }
@@ -151,6 +153,10 @@ function createMockHost(hostId: string, kind: 'local' | 'remote', threadCount: n
       if (kind === 'local') localView = buildLocalView()
       for (const listener of listeners) listener(current)
     },
+    pushSameHostWrapper(stateFields) {
+      current = { ...current, ...stateFields }
+      for (const listener of listeners) listener(current)
+    },
     setAvailable(value) {
       available = value
     },
@@ -160,10 +166,10 @@ function createMockHost(hostId: string, kind: 'local' | 'remote', threadCount: n
   }
 }
 
-/** Counts property reads on all unchanged remote thread records (`index >= 1`) during a streaming burst. */
-function instrumentUnchangedThreads(threads: AgentThread[]): { reads: () => number; reset: () => void } {
+/** Counts property reads on all unchanged remote thread records (`index >= startIndex`) during a streaming burst. */
+function instrumentUnchangedThreads(threads: AgentThread[], startIndex = 1): { reads: () => number; reset: () => void } {
   let count = 0
-  for (let index = 1; index < threads.length; index++) {
+  for (let index = startIndex; index < threads.length; index++) {
     const raw = threads[index]!
     const proxy = new Proxy(raw, {
       get(target, prop, receiver) {
@@ -635,7 +641,7 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
     }
   })
 
-  it('guards against in-place mutable array/row/project edits, capability flips, duplicate-ID owlets, persistent hidden threads, alternating streams, and removed-host retention', () => {
+  it('guards against in-place mutable array/row/project edits, owlet-support flips, duplicate-ID owlets, persistent hidden threads, alternating streams, and removed-host retention', () => {
     // 1. In-place insertion / reversal on a previously published mutable array never crashes or misaligns wrappers.
     {
       const { remote, hosts } = setupWatcherStack(4)
@@ -672,7 +678,7 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
 
       // Disable supportsOwlets with an empty patch: Pi owlet (thread-2) must STAY hidden in both Watcher and window!
       remote.setSupportsOwlets(false)
-      remote.pushPatched([], thread => thread, undefined, { notice: 'Drop owlets capability' })
+      remote.pushPatched([], thread => thread, undefined, { notice: 'Drop owlets support' })
       expect(hosts.index(hosts.snapshot())?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-2' })).toBeUndefined()
       expect(router.view().host.threads.some(t => t.hostId === REMOTE_ID && t.id.endsWith('codex:thread-2'))).toBe(false)
     }
@@ -878,6 +884,138 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
         draftAttachments: freshHidden.draftAttachments,
         composing: freshHidden.composing,
       })
+    }
+
+    // 9. Rotating single-thread updates across 60 distinct threads (>32): strictly O(K) with zero map copies and 0 idle reads.
+    {
+      const N = 120
+      const { remote, hosts } = setupWatcherStack(N)
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads, 60)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime rotate' }))
+      const baseline = hosts.snapshot()
+      void hosts.takeChanges(baseline)
+      const initialPositionMap = (hosts as unknown as { built?: { parts: { list?: { positionById: ReadonlyMap<string, number> } }[] } }).built?.parts[1]?.list?.positionById
+      expect(initialPositionMap).toBeDefined()
+
+      tracker.reset()
+      for (let i = 0; i < 60; i++) {
+        remote.pushPatched([i], thread => ({ ...thread, title: `Rotate ${i}` }))
+        const nextSnap = hosts.snapshot()
+        expect(hosts.index(nextSnap)?.thread({ hostId: REMOTE_ID, threadId: `codex:thread-${i}` })?.title).toBe(`Rotate ${i}`)
+        expect(hosts.touchedSince(nextSnap)?.keys.size).toBe(1)
+        expect(hosts.takeChanges(nextSnap)?.size).toBe(0)
+        const currentPositionMap = (hosts as unknown as { built?: { parts: { list?: { positionById: ReadonlyMap<string, number> } }[] } }).built?.parts[1]?.list?.positionById
+        expect(currentPositionMap).toBe(initialPositionMap)
+      }
+      expect(tracker.reads()).toBe(0)
+    }
+
+    // 10. Unrelated duplicate thread IDs beside a streaming unique thread: stays O(K) with 0 unchanged-row reads.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, router, hosts } = setupWatcherStack(80, { heldProviders: held })
+      remote.pushWhole(next => {
+        next.host.threads[10] = { ...next.host.threads[10]!, id: 'dup-idle', title: 'Dup A' }
+        next.host.threads[11] = { ...next.host.threads[11]!, id: 'dup-idle', title: 'Dup B' }
+      })
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime dup' }))
+      void hosts.takeChanges(hosts.snapshot())
+      expect(router.requestDraftWatcherOwnerIds()).toEqual([])
+
+      tracker.reset()
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Stream beside dup' }))
+      const nextSnap = hosts.snapshot()
+      expect(hosts.index(nextSnap)?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-0' })?.title).toBe('Stream beside dup')
+      expect(hosts.touchedSince(nextSnap)?.keys.size).toBe(1)
+      expect(hosts.takeChanges(nextSnap)?.size).toBe(0)
+      expect(router.requestDraftWatcherOwnerIds()).toEqual([])
+      expect(tracker.reads()).toBe(0)
+      expect(nextSnap.threads).toStrictEqual(freshSnapshotAndIndex(local, remote, { heldProviders: held }).mergedThreads)
+    }
+
+    // 11. Retained drafts (`threadDrafts` new array reference on every push) with a persistent hidden dormant row:
+    //     0 unchanged-row reads while filtering hidden drafts and keeping visible drafts in exact parity.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, router } = setupWatcherStack(80, { heldProviders: held })
+      router.select(REMOTE_ID)
+      remote.pushWhole(next => {
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse', title: 'Hidden muse' }
+      })
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+      const draft = (threadId: string, text: string) => ({ draftId: `d-${threadId}`, threadId, requestId: null, text, attachments: [], updatedAt: '2026-12-06T00:00:00.000Z' })
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime retained draft' }), undefined, {
+        threadDrafts: [draft('codex:thread-0', 'visible 1'), draft('codex:thread-2', 'hidden 1')],
+      })
+
+      tracker.reset()
+      for (let i = 2; i <= 5; i++) {
+        remote.pushPatched([0], thread => ({ ...thread, title: `Stream retained draft ${i}` }), undefined, {
+          threadDrafts: [draft('codex:thread-0', `visible ${i}`), draft('codex:thread-2', `hidden ${i}`)],
+        })
+      }
+      const view = router.view()
+      expect(tracker.reads()).toBe(0)
+      const fresh = freshSnapshotAndIndex(local, remote, { heldProviders: held, selectedHostId: REMOTE_ID }).routerShell
+      expect(view.threadDrafts?.map(item => item.text)).toEqual(['visible 5'])
+      expect(view.threadDrafts).toStrictEqual(fresh.threadDrafts)
+    }
+
+    // 12. Dormant thread gaining an owlet marker with Owlets off removes the now-owlet-only project.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, router } = setupWatcherStack(10, { heldProviders: held, owletsEnabled: false, supportsOwlets: true })
+      const soleProject = { hostId: REMOTE_ID, id: 'codex:project-sole', providerId: 'codex' as const, title: 'Sole Project', path: '/sole' }
+      remote.pushWhole(next => {
+        next.host.projects = [...next.host.projects, soleProject]
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse', projectId: soleProject.id }
+      })
+      expect(router.view().host.projects.some(p => p.id.endsWith(soleProject.id))).toBe(true)
+
+      remote.pushPatched([2], thread => ({ ...thread, owlet: { kind: 'briefing' } as unknown as AgentThread['owlet'] }))
+      const after = router.view()
+      const fresh = freshSnapshotAndIndex(local, remote, { heldProviders: held, owletsEnabled: false }).routerShell
+      expect(after.host.projects.some(p => p.id.endsWith(soleProject.id))).toBe(false)
+      expect(after.host.projects).toStrictEqual(fresh.host.projects)
+    }
+
+    // 13. Shallow-frozen `projects` array with in-place mutated `providerId` to a held provider is hidden on the next push.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, hosts } = setupWatcherStack(10, { heldProviders: held })
+      const mutableProject = { hostId: REMOTE_ID, id: 'codex:project-mutable', providerId: 'codex' as ProviderId, title: 'Mutable Project', path: '/mut' }
+      const frozenProjects = Object.freeze([...remote.state().host.projects, mutableProject]) as AgentState['host']['projects']
+      remote.pushWhole(next => { next.host.projects = frozenProjects })
+      expect(hosts.snapshot().projects.some(p => p.id === mutableProject.id)).toBe(true)
+
+      mutableProject.providerId = 'muse'
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Stream after project provider mutation' }))
+      const after = hosts.snapshot()
+      const fresh = freshSnapshotAndIndex(local, remote, { heldProviders: held })
+      expect(after.projects.some(p => p.id === mutableProject.id)).toBe(false)
+      expect(after.projects).toStrictEqual(fresh.snapshot.projects)
+    }
+
+    // 14. Socket-style `watcher-progress` re-broadcast (fresh outer `state` with unchanged `host` and `host.threads`)
+    //     keeps caches warm with 0 idle-thread reads even when dormant threads are present.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { remote, router, hosts } = setupWatcherStack(80, { heldProviders: held })
+      remote.pushWhole(next => {
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse', title: 'Dormant muse' }
+      })
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime progress' }))
+      void hosts.takeChanges(hosts.snapshot())
+
+      tracker.reset()
+      for (let i = 0; i < 5; i++) {
+        remote.pushSameHostWrapper({ notice: `Progress tick ${i}` })
+        void hosts.snapshot()
+        void router.view()
+      }
+      expect(tracker.reads()).toBe(0)
     }
   })
 

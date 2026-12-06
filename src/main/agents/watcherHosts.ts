@@ -28,10 +28,8 @@ interface IndexedThread {
 }
 /** A thread list's threads by ID, the first a search finds, with where each is and what Watcher looks up among them. */
 interface ListIndex {
-  /** Base map of thread ID -> first entry, shared across patched pushes until `overrides` exceeds `MAX_LIST_OVERRIDES`. */
-  readonly base: ReadonlyMap<string, IndexedThread>
-  /** Patched entries overriding `base` for in-place replaced threads. */
-  readonly overrides: ReadonlyMap<string, IndexedThread>
+  /** Base map of thread ID -> first index in the frozen list, shared across patched pushes with zero map copies. */
+  readonly positionById: ReadonlyMap<string, number>
   /** Look up the first entry for `id` in O(1). */
   get(id: string): IndexedThread | undefined
   /** Watcher's current conversations (kind `watcher`), in list order. */
@@ -40,27 +38,28 @@ interface ListIndex {
   readonly children: ReadonlyMap<string, readonly string[]>
   /** The host IDs the threads name, `undefined` for a thread that names none. */
   readonly hostIds: ReadonlySet<string | undefined>
-  /** Whether two records in the list shared an ID (disables O(K) in-place patching). */
-  readonly hasDuplicates: boolean
+  /** Thread IDs appearing more than once in this list, so O(K) patching falls back only when a duplicate ID is touched. */
+  readonly duplicateIds: ReadonlySet<string>
 }
-const EMPTY_INDEX_OVERRIDES: ReadonlyMap<string, IndexedThread> = new Map()
-const MAX_LIST_OVERRIDES = 32
+const EMPTY_DUPLICATE_IDS: ReadonlySet<string> = new Set()
 function makeListIndex(
-  base: ReadonlyMap<string, IndexedThread>,
-  overrides: ReadonlyMap<string, IndexedThread>,
+  threads: readonly AgentThread[],
+  positionById: ReadonlyMap<string, number>,
   watchers: readonly string[],
   children: ReadonlyMap<string, readonly string[]>,
   hostIds: ReadonlySet<string | undefined>,
-  hasDuplicates: boolean,
+  duplicateIds: ReadonlySet<string>,
 ): ListIndex {
   return {
-    base,
-    overrides,
-    get: overrides.size === 0 ? id => base.get(id) : id => overrides.get(id) ?? base.get(id),
+    positionById,
+    get: id => {
+      const at = positionById.get(id)
+      return at === undefined ? undefined : { thread: threads[at]!, at }
+    },
     watchers,
     children,
     hostIds,
-    hasDuplicates,
+    duplicateIds,
   }
 }
 /**
@@ -122,23 +121,24 @@ function listIndex(threads: readonly AgentThread[]): ListIndex | undefined {
   if (!Object.isFrozen(threads)) return undefined
   let index = listIndexes.get(threads)
   if (index) return index
-  const byId = new Map<string, IndexedThread>(), watchers: string[] = [], children = new Map<string, string[]>(), hostIds = new Set<string | undefined>()
-  let hasDuplicates = false
+  const positionById = new Map<string, number>(), watchers: string[] = [], children = new Map<string, string[]>(), hostIds = new Set<string | undefined>()
+  let duplicateIds: Set<string> | undefined
   threads.forEach((thread, at) => {
     hostIds.add(thread.hostId)
-    if (byId.has(thread.id)) { hasDuplicates = true; return }
-    byId.set(thread.id, { thread, at })
+    if (positionById.has(thread.id)) { (duplicateIds ??= new Set()).add(thread.id); return }
+    positionById.set(thread.id, at)
     if (thread.kind === 'watcher') watchers.push(thread.id)
     if (thread.delegatedBy !== undefined) { const siblings = children.get(thread.delegatedBy); if (siblings) siblings.push(thread.id); else children.set(thread.delegatedBy, [thread.id]) }
   })
-  index = makeListIndex(byId, EMPTY_INDEX_OVERRIDES, watchers, children, hostIds, hasDuplicates)
+  index = makeListIndex(threads, positionById, watchers, children, hostIds, duplicateIds ?? EMPTY_DUPLICATE_IDS)
   listIndexes.set(threads, index)
   return index
 }
 /**
  * Builds an O(K) patched `ListIndex` from `prevIndex` when `nextThreads` was made from `prevThreads` in place
- * (`replaced`) and every replaced position preserves `id`, Watcher kind, delegator, and `hostId`. Returns undefined
- * on any structural change so the caller falls back to a full index build.
+ * (`replaced`) and every replaced position preserves `id`, Watcher kind, delegator, and `hostId` (and does not touch
+ * a duplicated ID). Shares `prevIndex.positionById` directly with zero map copies regardless of how many distinct
+ * threads rotate through updates.
  */
 function patchListIndex(
   prevThreads: readonly AgentThread[],
@@ -146,32 +146,23 @@ function patchListIndex(
   nextThreads: readonly AgentThread[],
   replaced: ReadonlySet<number>,
 ): ListIndex | undefined {
-  if (prevIndex.hasDuplicates || nextThreads.length !== prevThreads.length) return undefined
+  if (nextThreads.length !== prevThreads.length) return undefined
   if (replaced.size === 0) return prevIndex
+  let anyChanged = false
   for (const at of replaced) {
     if (at < 0 || at >= nextThreads.length) return undefined
     const before = prevThreads[at], after = nextThreads[at]
     if (!before || !after) return undefined
     if (before === after) continue
+    anyChanged = true
     if (before.id !== after.id
+      || prevIndex.duplicateIds.has(before.id)
       || (before.kind === 'watcher') !== (after.kind === 'watcher')
       || before.delegatedBy !== after.delegatedBy
       || before.hostId !== after.hostId) return undefined
   }
-  let overrides: Map<string, IndexedThread> | undefined
-  for (const at of replaced) {
-    const before = prevThreads[at]!, after = nextThreads[at]!
-    if (before === after) continue
-    if (!overrides) overrides = new Map(prevIndex.overrides)
-    overrides.set(after.id, { thread: after, at })
-  }
-  if (!overrides) return prevIndex
-  if (overrides.size > MAX_LIST_OVERRIDES) {
-    const folded = new Map(prevIndex.base)
-    for (const [id, entry] of overrides) folded.set(id, entry)
-    return makeListIndex(folded, EMPTY_INDEX_OVERRIDES, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, false)
-  }
-  return makeListIndex(prevIndex.base, overrides, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, false)
+  if (!anyChanged) return prevIndex
+  return makeListIndex(nextThreads, prevIndex.positionById, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, prevIndex.duplicateIds)
 }
 /** Returns the `ListIndex` of `snapshot.threads`, deriving it in O(K) from `previous` (or a recent weak predecessor) when patched in place. */
 function listIndexFor(snapshot: AgentHostSnapshot, previous?: AgentHostSnapshot): ListIndex | undefined {
@@ -485,11 +476,11 @@ export class WatcherHosts implements WatcherHostsReader {
     if (replaced === undefined) return false
     const beforeIndex = listIndex(before.threads)
     const afterIndex = listIndexFor(after, before)
-    if (!beforeIndex || !afterIndex || beforeIndex.hasDuplicates || afterIndex.hasDuplicates) return false
+    if (!beforeIndex || !afterIndex) return false
     for (const at of replaced) {
       if (at < 0 || at >= after.threads.length) return false
       const thenThread = before.threads[at], nowThread = after.threads[at]
-      if (!thenThread || !nowThread || thenThread.id !== nowThread.id) return false
+      if (!thenThread || !nowThread || thenThread.id !== nowThread.id || beforeIndex.duplicateIds.has(thenThread.id)) return false
     }
     const hostId = beforeHostId ?? ''
     for (const at of replaced) {

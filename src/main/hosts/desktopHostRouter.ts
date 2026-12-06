@@ -16,7 +16,7 @@ import { catalogWithoutHeld, modelsWithoutHeld, heldProviderOfCommand, heldProvi
 import { heldProviderRefusal, heldProvidersOption, type HeldProviders } from '../../shared/heldProviders'
 import { watcherRoomInputs } from '../agents/watcherRoomInput'
 import { BABYSITTING_RETIRED } from '../agents/babysitting'
-import { watcherThreadVisible, withoutThreads } from '../../shared/watcherVisibility'
+import { HIDDEN_THREAD_COMPOSER_RESET, THREAD_FILTERED_KEYS, watcherThreadVisible, withoutThreads } from '../../shared/watcherVisibility'
 import { HOST_CANNOT_STAGE_VIDEOS, PROVIDER_RESULT_UNCONFIRMED, mediaTileScale, type AgentAttachmentFileUpload, type AgentAttachmentStageFileRequest, parsePublicProviderEntityId, providerIdSchema } from '../../shared/agents'
 import { modelInForce } from '../../shared/modelLineup'
 import { ProjectAdditionUnconfirmed, type WatcherHostControl, type WatcherHostRead, type WatcherRemoteHosts, type WatcherRoomThreadInput } from '../../shared/watcherHost'
@@ -258,8 +258,8 @@ const EMPTY_THREAD_REPLACEMENTS: ReadonlySet<number> = new Set()
 const EMPTY_HIDDEN_INDICES: readonly number[] = Object.freeze([])
 /** Shared empty hidden-index set when `visibleState` filtered zero threads. */
 const EMPTY_HIDDEN_INDEX_SET: ReadonlySet<number> = new Set()
-/** Auxiliary per-thread arrays filtered by `withoutThreads`. */
-const THREAD_FILTERED_KEYS = ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence', 'unconfirmedSettings', 'nextTurnSettings'] as const
+/** Shared empty string set when no hidden or duplicate IDs are present. */
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 
 /** Wraps one remote host thread for `watcherHosts().snapshot(id)` with host and connection metadata. */
 function wrapWatcherThread(thread: AgentThread, hostId: string, connected: boolean): AgentThread {
@@ -529,9 +529,11 @@ export class DesktopHostRouter {
     readonly inputThreads: readonly AgentThread[]
     readonly dormantSize: number
     readonly supportsOwlets: boolean
-    readonly hasDuplicates: boolean
+    readonly duplicateIds: ReadonlySet<string>
     readonly hiddenIndices: readonly number[]
     readonly hiddenIndexSet: ReadonlySet<number>
+    readonly hiddenRowIds: ReadonlySet<string>
+    readonly hasHiddenDormant: boolean
     readonly filteredState: AgentState
     readonly inputProjectsSnapshot: readonly AgentProject[] | undefined
     readonly visibleModels: AgentHostSnapshot['models']
@@ -544,7 +546,7 @@ export class DesktopHostRouter {
     host: AgentHostSnapshot
     threads: readonly AgentThread[]
     readonly own: string | undefined
-    readonly hasDuplicates: boolean
+    readonly duplicateIds: ReadonlySet<string>
     readonly byThreadId: ReadonlyMap<string, readonly string[]>
     readonly ids: readonly string[]
   }>()
@@ -555,7 +557,7 @@ export class DesktopHostRouter {
     readonly host: AgentHostSnapshot
     readonly threads: readonly AgentThread[]
     readonly models: AgentHostSnapshot['models']
-    readonly hasDuplicates: boolean
+    readonly duplicateIds: ReadonlySet<string>
   }>()
   /** `run` numbers each connection a host was added with, so a rename, which replaces the connection object, keeps it. */
   private readonly hosts = new Map<string, { connection: DesktopHostConnection; off: (() => void)[]; run: number }>()
@@ -860,19 +862,19 @@ export class DesktopHostRouter {
       this.dormantProviderIds.set(hostId, existing)
       return existing
     }
-    const replaced = scanned && !scanned.hasDuplicates && scanned.models === state.host.models && state.host !== scanned.host
+    const replaced = scanned && scanned.models === state.host.models && state.host !== scanned.host
       ? threadsReplacedSince(state.host, scanned.host)
       : undefined
     if (replaced !== undefined && scanned && state.host.threads.length === scanned.threads.length) {
       let valid = true
       for (const index of replaced) {
         const before = scanned.threads[index], after = state.host.threads[index]
-        if (!before || !after || before.id !== after.id) { valid = false; break }
+        if (!before || !after || before.id !== after.id || scanned.duplicateIds.has(before.id)) { valid = false; break }
       }
       if (valid) {
         for (const index of replaced) rememberDormantProviderThread(existing, state.host.threads[index]!, state.host, this.held)
         this.dormantProviderIds.set(hostId, existing)
-        if (updateCache) this.dormantScannedHost.set(hostId, { host: state.host, threads: state.host.threads, models: state.host.models, hasDuplicates: false })
+        if (updateCache) this.dormantScannedHost.set(hostId, { host: state.host, threads: state.host.threads, models: state.host.models, duplicateIds: scanned.duplicateIds })
         return existing
       }
     }
@@ -880,12 +882,12 @@ export class DesktopHostRouter {
     this.dormantProviderIds.set(hostId, hidden)
     if (updateCache) {
       const seen = new Set<string>()
-      let hasDuplicates = false
+      let dupSet: Set<string> | undefined
       for (const thread of state.host.threads) {
-        if (seen.has(thread.id)) { hasDuplicates = true; break }
-        seen.add(thread.id)
+        if (seen.has(thread.id)) (dupSet ??= new Set()).add(thread.id)
+        else seen.add(thread.id)
       }
-      this.dormantScannedHost.set(hostId, { host: state.host, threads: state.host.threads, models: state.host.models, hasDuplicates })
+      this.dormantScannedHost.set(hostId, { host: state.host, threads: state.host.threads, models: state.host.models, duplicateIds: dupSet ?? EMPTY_STRING_SET })
     }
     return hidden
   }
@@ -926,15 +928,17 @@ export class DesktopHostRouter {
       || (hiddenSize > 0 && hidden!.has(thread.id))
 
     // Unified O(K) incremental visibility filter when `state.host` is explicitly patched from `cached.inputHost`,
-    // the raw list has unique IDs, `supportsOwlets` and `dormantSize` did not change, and no replaced position
-    // flips hidden/visible status. Works both with 0 hidden threads and with persistent hidden owlets/dormant threads.
+    // `supportsOwlets` and `dormantSize` did not change, and no replaced position touches a duplicate ID or flips
+    // hidden/visible status. Works both with 0 hidden threads and with persistent hidden owlets/dormant threads.
     let visible: AgentState | undefined
     let hiddenIndices: readonly number[] | undefined
     let hiddenIndexSet: ReadonlySet<number> | undefined
-    let hasDuplicates = false
+    let hiddenRowIds: ReadonlySet<string> | undefined
+    let hasHiddenDormant = false
+    let duplicateIds: ReadonlySet<string> | undefined
     let filteredReplaced: number[] | undefined
 
-    if (cached && !cached.hasDuplicates && inputReplaced !== undefined
+    if (cached && inputReplaced !== undefined
       && cached.supportsOwlets === supportsOwlets && cached.dormantSize === hiddenSize
       && state.host.threads.length === cached.inputThreads.length) {
       let canPatch = true
@@ -952,23 +956,22 @@ export class DesktopHostRouter {
           || projectsChanged) {
           canPatch = false
         }
-        if (canPatch) {
-          for (const key of THREAD_FILTERED_KEYS) {
-            if (state[key] !== cached.input[key]) { canPatch = false; break }
-          }
-        }
       }
       if (canPatch) {
         for (const index of inputReplaced) {
           const prevThread = cached.inputThreads[index], nextThread = state.host.threads[index]
-          if (!prevThread || !nextThread || prevThread.id !== nextThread.id) { canPatch = false; break }
-          if (owletsOff && cached.hiddenIndices.length > 0 && prevThread.projectId !== nextThread.projectId) { canPatch = false; break }
+          if (!prevThread || !nextThread || prevThread.id !== nextThread.id || cached.duplicateIds.has(prevThread.id)) { canPatch = false; break }
+          if (owletsOff && cached.hiddenIndices.length > 0 && (prevThread.projectId !== nextThread.projectId || (prevThread.owlet !== undefined) !== (nextThread.owlet !== undefined))) { canPatch = false; break }
+          if (hiddenSize > 0 && cached.hiddenIndices.length > 0 && watcherOff && watcherThreadVisible(prevThread, false) !== watcherThreadVisible(nextThread, false)) { canPatch = false; break }
           if (cached.hiddenIndexSet.has(index) !== isHiddenRow(nextThread)) { canPatch = false; break }
         }
       }
       if (canPatch) {
         hiddenIndices = cached.hiddenIndices
         hiddenIndexSet = cached.hiddenIndexSet
+        hiddenRowIds = cached.hiddenRowIds
+        hasHiddenDormant = cached.hasHiddenDormant
+        duplicateIds = cached.duplicateIds
         if (hiddenIndices.length === 0) {
           visible = state
           filteredReplaced = [...inputReplaced]
@@ -986,26 +989,29 @@ export class DesktopHostRouter {
           }
           const filtered = cached.filteredState
           const hiddenDraft = state.draftThreadId !== null && filtered.draftThreadId === null
-          visible = {
+          const nextVisible: AgentState = {
             ...state,
             activeThreadId: filtered.activeThreadId,
             activeProjectId: filtered.activeProjectId,
-            ...(hiddenDraft ? { draft: '', draftThreadId: null, draftRequestId: null, draftAttachments: [], composing: false } : {}),
-            ...(filtered.threadDrafts !== undefined ? { threadDrafts: filtered.threadDrafts } : {}),
-            ...(filtered.deliveries !== undefined ? { deliveries: filtered.deliveries } : {}),
-            ...(filtered.deliveredDrafts !== undefined ? { deliveredDrafts: filtered.deliveredDrafts } : {}),
-            ...(filtered.obsoleteDrafts !== undefined ? { obsoleteDrafts: filtered.obsoleteDrafts } : {}),
-            ...(filtered.followups !== undefined ? { followups: filtered.followups } : {}),
-            ...(filtered.followupReceipts !== undefined ? { followupReceipts: filtered.followupReceipts } : {}),
-            ...(filtered.threadDraftPersistence !== undefined ? { threadDraftPersistence: filtered.threadDraftPersistence } : {}),
-            ...(filtered.unconfirmedSettings !== undefined ? { unconfirmedSettings: filtered.unconfirmedSettings } : {}),
-            ...(filtered.nextTurnSettings !== undefined ? { nextTurnSettings: filtered.nextTurnSettings } : {}),
+            ...(hiddenDraft ? { ...HIDDEN_THREAD_COMPOSER_RESET, draftAttachments: [] } : {}),
             host: {
               ...state.host,
               projects: owletsOff ? filtered.host.projects : state.host.projects,
               threads: nextThreads ?? filtered.host.threads,
             },
           }
+          // Reuse unchanged auxiliary collections in O(1); when a caller (e.g. `SocketHostService.view()` with retained
+          // drafts) supplies a fresh array, filter only that small collection instead of walking all host threads.
+          const isHiddenId = (id: string): boolean => hiddenRowIds!.has(id) || (hasHiddenDormant && hiddenSize > 0 && hidden!.has(id))
+          for (const key of THREAD_FILTERED_KEYS) {
+            const current = state[key]
+            if (current === cached.input[key]) {
+              if (filtered[key] !== undefined) (nextVisible as Record<string, unknown>)[key] = filtered[key]
+            } else if (current !== undefined) {
+              (nextVisible as Record<string, unknown>)[key] = current.filter(item => !isHiddenId(item.threadId))
+            }
+          }
+          visible = nextVisible
           filteredReplaced = patched
         }
       }
@@ -1022,25 +1028,60 @@ export class DesktopHostRouter {
       }
       const watched = owletsOff ? this.withoutHeldOwlets(watcherFiltered, hostId) : watcherFiltered
       visible = hiddenSize > 0 ? withoutThreads(watched, new Set(hidden!.keys())) : watched
+      hasHiddenDormant = hiddenSize > 0 && visible !== watched
       if (updateCache) {
         if (!watcherOff && !owletsOff && hiddenSize === 0) {
           hiddenIndices = EMPTY_HIDDEN_INDICES
           hiddenIndexSet = EMPTY_HIDDEN_INDEX_SET
-          hasDuplicates = this.dormantScannedHost.get(hostId)?.hasDuplicates ?? false
+          hiddenRowIds = EMPTY_STRING_SET
+          duplicateIds = this.dormantScannedHost.get(hostId)?.duplicateIds ?? EMPTY_STRING_SET
         } else {
           const seen = new Set<string>()
-          const indices: number[] = []
-          for (let index = 0; index < state.host.threads.length; index++) {
-            const thread = state.host.threads[index]!
-            if (seen.has(thread.id)) hasDuplicates = true
+          let dupSet: Set<string> | undefined
+          for (const thread of state.host.threads) {
+            if (seen.has(thread.id)) (dupSet ??= new Set()).add(thread.id)
             else seen.add(thread.id)
-            if (isHiddenRow(thread)) indices.push(index)
           }
-          // Only enable index-based hidden tracking when IDs are unique (duplicate IDs can hide a non-matching row sharing the same ID).
-          hiddenIndices = hasDuplicates || indices.length === 0 ? EMPTY_HIDDEN_INDICES : indices
-          hiddenIndexSet = hiddenIndices.length === 0 ? EMPTY_HIDDEN_INDEX_SET : new Set(hiddenIndices)
+          duplicateIds = dupSet ?? EMPTY_STRING_SET
+          if (visible.host.threads.length === state.host.threads.length) {
+            hiddenIndices = EMPTY_HIDDEN_INDICES
+            hiddenIndexSet = EMPTY_HIDDEN_INDEX_SET
+            hiddenRowIds = EMPTY_STRING_SET
+          } else {
+            const indices: number[] = []
+            const rowIds = new Set<string>()
+            let keptAt = 0
+            const keptThreads = visible.host.threads
+            for (let index = 0; index < state.host.threads.length; index++) {
+              const thread = state.host.threads[index]!
+              if (keptAt < keptThreads.length && keptThreads[keptAt] === thread) {
+                keptAt++
+              } else {
+                indices.push(index)
+                rowIds.add(thread.id)
+              }
+            }
+            hiddenIndices = indices
+            hiddenIndexSet = new Set(indices)
+            hiddenRowIds = rowIds
+          }
         }
       }
+    }
+
+    const cacheOutput = (output: AgentState, dormantSize: number): void => {
+      if (!updateCache) return
+      const nextHiddenIndices = hiddenIndices ?? EMPTY_HIDDEN_INDICES
+      this.visibleStateCache.set(hostId, {
+        input: state, inputHost: state.host, inputThreads: state.host.threads, dormantSize, supportsOwlets,
+        duplicateIds: duplicateIds ?? EMPTY_STRING_SET,
+        hiddenIndices: nextHiddenIndices, hiddenIndexSet: hiddenIndexSet ?? EMPTY_HIDDEN_INDEX_SET,
+        hiddenRowIds: hiddenRowIds ?? EMPTY_STRING_SET, hasHiddenDormant,
+        filteredState: visible!,
+        inputProjectsSnapshot: owletsOff && nextHiddenIndices.length > 0 && !Object.isFrozen(state.host.projects) ? state.host.projects.slice() : undefined,
+        visibleModels: visible!.host.models, visibleProjects: visible!.host.projects,
+        visibleProviders: visible!.host.providers, output,
+      })
     }
 
     if (!held.size) {
@@ -1049,28 +1090,18 @@ export class DesktopHostRouter {
         // when `visible` built a new filtered host, link it to `cached.output.host` so downstream stays O(K).
         if (visible.host !== state.host) noteThreadsReplaced(visible.host, cached.output.host, filteredReplaced)
       }
-      if (updateCache) {
-        const nextHiddenIndices = hiddenIndices ?? EMPTY_HIDDEN_INDICES
-        this.visibleStateCache.set(hostId, {
-          input: state, inputHost: state.host, inputThreads: state.host.threads, dormantSize: 0, supportsOwlets, hasDuplicates,
-          hiddenIndices: nextHiddenIndices, hiddenIndexSet: hiddenIndexSet ?? EMPTY_HIDDEN_INDEX_SET,
-          filteredState: visible,
-          inputProjectsSnapshot: owletsOff && nextHiddenIndices.length > 0 && !Object.isFrozen(state.host.projects) ? state.host.projects.slice() : undefined,
-          visibleModels: visible.host.models, visibleProjects: visible.host.projects,
-          visibleProviders: visible.host.providers, output: visible,
-        })
-      }
+      cacheOutput(visible, 0)
       return visible
     }
 
     const heldModel = (id: string): boolean => { const provider = parsePublicProviderEntityId(id)?.provider; return provider !== undefined && held.has(provider) }
-    // Reuse frozen/same-host catalog arrays directly; for unfrozen small arrays (projects/providers), filter live
-    // and return the previous filtered reference when the elements are identical so `windowThreads()` stays O(K)
-    // without ever masking in-place mutations on unfrozen arrays.
+    // On an unchanged host, reuse cached catalog arrays directly; on a new host push, filter catalog arrays live
+    // (never touching `threads`) and preserve the prior filtered array reference via `reuseSameElements` when identical
+    // so `windowThreads()` stays O(K) without ever masking in-place mutations on shallow-frozen catalog items.
     const sameHost = cached !== undefined && state.host === cached.inputHost && state.host.threads === cached.inputThreads
-    const reuseModels = cached !== undefined && visible.host.models === cached.visibleModels && (sameHost || Object.isFrozen(visible.host.models))
-    const reuseProjects = cached !== undefined && visible.host.projects === cached.visibleProjects && (sameHost || Object.isFrozen(visible.host.projects))
-    const reuseProviders = cached !== undefined && visible.host.providers === cached.visibleProviders && (sameHost || visible.host.providers === undefined || Object.isFrozen(visible.host.providers))
+    const reuseModels = sameHost && visible.host.models === cached.visibleModels
+    const reuseProjects = sameHost && visible.host.projects === cached.visibleProjects
+    const reuseProviders = sameHost && visible.host.providers === cached.visibleProviders
     let filteredCatalog: Pick<AgentHostSnapshot, 'models' | 'projects' | 'providers'>
     if (reuseModels && reuseProjects && reuseProviders) {
       filteredCatalog = { models: cached.output.host.models, projects: cached.output.host.projects, ...(cached.output.host.providers ? { providers: cached.output.host.providers } : {}) }
@@ -1096,17 +1127,7 @@ export class DesktopHostRouter {
       ...(visible.installedProviders ? { installedProviders: visible.installedProviders.filter(provider => !held.has(provider)) } : {}),
       ...(visible.clientUpdates ? { clientUpdates: visible.clientUpdates.filter(update => !held.has(update.id)) } : {}),
       ...(visible.clientUpdateRun?.line ? { clientUpdateRun: { ...visible.clientUpdateRun, line: visible.clientUpdateRun.line.filter(provider => !held.has(provider)) } } : {}) }
-    if (updateCache) {
-      const nextHiddenIndices = hiddenIndices ?? EMPTY_HIDDEN_INDICES
-      this.visibleStateCache.set(hostId, {
-        input: state, inputHost: state.host, inputThreads: state.host.threads, dormantSize: hiddenSize, supportsOwlets, hasDuplicates,
-        hiddenIndices: nextHiddenIndices, hiddenIndexSet: hiddenIndexSet ?? EMPTY_HIDDEN_INDEX_SET,
-        filteredState: visible,
-        inputProjectsSnapshot: owletsOff && nextHiddenIndices.length > 0 && !Object.isFrozen(state.host.projects) ? state.host.projects.slice() : undefined,
-        visibleModels: visible.host.models, visibleProjects: visible.host.projects,
-        visibleProviders: visible.host.providers, output,
-      })
-    }
+    cacheOutput(output, hiddenSize)
     return output
   }
 
@@ -1130,13 +1151,27 @@ export class DesktopHostRouter {
     let last = signature(initial, false)
     if (this.options.crossMachineWork === true) this.seedObservedSettles(connection.hostId, initial.host)
     const off = [connection.service.subscribe(state => {
-      // A test or legacy host that mutates `state` or `state.host` in place and re-broadcasts the same object
-      // reference must invalidate per-host caches instead of reusing stale output from the previous push.
+      // A test or legacy host that mutates `state` in place and re-broadcasts the exact same `AgentState` object
+      // (or replaces `state.host.threads` on the same `state.host`) must invalidate per-host caches. Do NOT evict when
+      // a live host (e.g. `SocketHostService.notifyState()` for `watcher-progress`) broadcasts a fresh outer `state`
+      // wrapper around the unchanged `state.host` and `state.host.threads`.
       const prevVisible = this.visibleStateCache.get(connection.hostId)
-      if (prevVisible && (prevVisible.input === state || prevVisible.inputHost === state.host)) this.visibleStateCache.delete(connection.hostId)
-      if (this.dormantScannedHost.get(connection.hostId)?.host === state.host) this.dormantScannedHost.delete(connection.hostId)
-      if (this.watcherSnapshots.get(connection.hostId)?.pushed === state.host) this.watcherSnapshots.delete(connection.hostId)
-      if (this.watcherOwnerIdsCache.get(connection.hostId)?.host === state.host) this.watcherOwnerIdsCache.delete(connection.hostId)
+      const sameStateRebroadcast = prevVisible?.input === state
+      if (prevVisible && (sameStateRebroadcast || (prevVisible.inputHost === state.host && prevVisible.inputThreads !== state.host.threads))) {
+        this.visibleStateCache.delete(connection.hostId)
+      }
+      const prevDormant = this.dormantScannedHost.get(connection.hostId)
+      if (prevDormant && prevDormant.host === state.host && (sameStateRebroadcast || prevDormant.threads !== state.host.threads)) {
+        this.dormantScannedHost.delete(connection.hostId)
+      }
+      const prevWatcher = this.watcherSnapshots.get(connection.hostId)
+      if (prevWatcher && prevWatcher.pushed === state.host && (sameStateRebroadcast || prevWatcher.pushedThreads !== state.host.threads)) {
+        this.watcherSnapshots.delete(connection.hostId)
+      }
+      const prevOwners = this.watcherOwnerIdsCache.get(connection.hostId)
+      if (prevOwners && prevOwners.host === state.host && (sameStateRebroadcast || prevOwners.threads !== state.host.threads)) {
+        this.watcherOwnerIdsCache.delete(connection.hostId)
+      }
       this.pushedHosts.add(state.host)
       this.emit(connection.kind === 'local' ? { hostId: connection.hostId, state } : undefined)
       if (this.options.crossMachineWork === true) this.observeHostSettleChanges(connection.hostId, state)
@@ -1824,14 +1859,14 @@ export class DesktopHostRouter {
           for (const id of cached.ids) ids.push(id)
           continue
         }
-        const replaced = !cached.hasDuplicates && state.host !== cached.host && state.host.threads.length === cached.threads.length
+        const replaced = state.host !== cached.host && state.host.threads.length === cached.threads.length
           ? threadsReplacedSince(state.host, cached.host)
           : undefined
         if (replaced !== undefined) {
           let unchanged = true
           for (const index of replaced) {
             const before = cached.threads[index], after = state.host.threads[index]
-            if (!before || !after || before.id !== after.id) { unchanged = false; break }
+            if (!before || !after || before.id !== after.id || cached.duplicateIds.has(before.id)) { unchanged = false; break }
             const prevEntry = cached.byThreadId.get(after.id)
             const nextEntry = ownerIdsFor(connection.hostId, own, after)
             const same = prevEntry === nextEntry
@@ -1849,16 +1884,16 @@ export class DesktopHostRouter {
       const hostIds: string[] = []
       const byThreadId = new Map<string, readonly string[]>()
       const seen = new Set<string>()
-      let hasDuplicates = false
+      let dupSet: Set<string> | undefined
       for (const thread of state.host.threads) {
-        if (seen.has(thread.id)) hasDuplicates = true
+        if (seen.has(thread.id)) (dupSet ??= new Set()).add(thread.id)
         else seen.add(thread.id)
         const entry = ownerIdsFor(connection.hostId, own, thread)
         if (!entry) continue
         byThreadId.set(thread.id, entry)
         for (const id of entry) hostIds.push(id)
       }
-      if (isPushed) this.watcherOwnerIdsCache.set(connection.hostId, { host: state.host, threads: state.host.threads, own, hasDuplicates, byThreadId, ids: hostIds })
+      if (isPushed) this.watcherOwnerIdsCache.set(connection.hostId, { host: state.host, threads: state.host.threads, own, duplicateIds: dupSet ?? EMPTY_STRING_SET, byThreadId, ids: hostIds })
       for (const id of hostIds) ids.push(id)
     }
     return ids
