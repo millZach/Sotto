@@ -16,8 +16,8 @@ const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 
 /** Sotto's runtime with Watcher on, a fake `agy` and a fake Codex for Watcher's workers (ADR-0212). */
-async function fixture() {
-  const antigravity = await antigravityFixture(undefined, 10_000)
+async function fixture(session: { reaperSweepMs?: number; sessionIdleMs?: number } = {}) {
+  const antigravity = await antigravityFixture(undefined, 10_000, session)
   cleanups.push(antigravity.cleanup)
   const directory = join(antigravity.root, 'sotto'), projectPath = join(antigravity.root, 'worker-project')
   await mkdir(projectPath, { recursive: true })
@@ -62,6 +62,28 @@ it('runs Watcher on Antigravity with its own tools and its instructions in agy�
   expect((prompt.params!.prompt as { text: string }[])[0]!.text).toBe(typed + watcherRequestLine(watcherRequestNote(requestId, f.control.hostId()!, true)))
   await f.control.commandShell({ type: 'observe-threads', threadIds: [id] })
   await expect.poll(() => f.control.threadDetail(id)?.messages.find(message => message.role === 'user')?.text).toBe(typed)
+}, 90_000)
+
+// December 5, 2026: Watcher's thread was outside the live-session set, so the session reaper stopped an idle Antigravity
+// Watcher, and the next send started agy again, which stopped every background task Watcher had running.
+it('keeps Watcher’s agy session through the reaper’s sweeps while no window shows it', async () => {
+  const f = await fixture({ reaperSweepMs: 20, sessionIdleMs: 150 })
+  expect(await f.service.open({ provider: 'antigravity', modelId: f.model.id })).toMatchObject({ status: 'ok' })
+  const id = f.service.state().current!.target.threadId
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: 'Synthetic instruction' })).error).toBeNull()
+  const adapterId = f.registry.byThread(id)!.sessionId
+  await f.antigravity.action(adapterId, { type: 'complete', text: 'Synthetic reply' })
+  await expect.poll(() => f.control.watcherSnapshot().threads.find(item => item.id === id)?.lastTurn?.status, { timeout: 30_000 }).toBe('completed')
+  // No window shows Watcher's thread now.
+  await f.control.commandShell({ type: 'observe-threads', threadIds: [] })
+  const live = () => (f.antigravity.adapter as unknown as { connections: Map<string, unknown> }).connections.has(adapterId)
+  expect(live()).toBe(true)
+  const started = (await records(f, 'initialize')).length
+  // Several idle windows and sweeps pass: a reaped session would be gone, and the next send would start agy again.
+  await new Promise(resolve => setTimeout(resolve, 800))
+  expect(live()).toBe(true)
+  expect((await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: 'Synthetic follow-up' })).error).toBeNull()
+  expect((await records(f, 'initialize')).length).toBe(started)
 }, 90_000)
 
 it('admits plugin reads on Ask for approval and shows a card for a tool outside Watcher’s plugin list', async () => {

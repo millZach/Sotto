@@ -40,7 +40,9 @@ function summariesByKey(evidence: readonly WatcherEvidence[]): Map<string, Watch
       if (item.githubAutoMergeEnabled !== undefined) { if (item.githubAutoMergeEnabled) summary.autoMerge = true; else delete summary.autoMerge }
       if (item.bugBotReview !== undefined) { summary.bugBotReview = item.bugBotReview; summary.headId = item.headId }
     }
-    if (facts.some(item => item.freshness !== 'fresh')) summary.stale = true
+    // A link Sotto has not read yet says nothing of the pull request once a read of it, this host's or its owning host's, is here.
+    const read = facts.filter(item => !(item.availability === 'unavailable' && item.reason === 'checks-unavailable'))
+    if ((read.length ? read : facts).some(item => item.freshness !== 'fresh')) summary.stale = true
     return [key, summary]
   }))
 }

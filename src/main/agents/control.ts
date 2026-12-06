@@ -2821,7 +2821,7 @@ export class AgentControl {
    * waiting on its lane to a thread the user moved away from read as unconfirmed although the provider took it.
    */
   private liveSessionIds(extra: readonly string[] = []): string[] {
-    return [...new Set([...this.watcherHooks?.watchedThreadIds?.() ?? [], ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
+    return [...new Set([...this.watcherHooks?.liveThreadIds?.() ?? [], ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
       ...this.outboxEntries.flatMap(item => item.threadId ? [item.threadId] : []), ...this.threadPrompts.keys(), ...this.draftSends.keys(), ...extra])].filter(id => this.threadAvailable(id))
   }
   /**
@@ -2929,7 +2929,7 @@ export class AgentControl {
   private watcherObservedIds = ''
   refreshWatcherObservation(): void {
     if (this.dependencies.watcherEnabled !== true) return
-    const ids = JSON.stringify(this.watcherHooks?.watchedThreadIds?.() ?? [])
+    const ids = JSON.stringify(this.watcherHooks?.liveThreadIds?.() ?? [])
     if (this.watcherObservedIds === ids) return
     this.watcherObservedIds = ids; this.observe()
   }

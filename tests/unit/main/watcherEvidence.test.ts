@@ -1,8 +1,10 @@
 // @vitest-environment node
 import { expect, it } from 'vitest'
 import { type AgentThread } from '../../../src/shared/agents'
+import type { WatcherEvidence } from '../../../src/shared/watcher'
 import { WatcherEvidenceStore } from '../../../src/main/agents/watcherEvidence'
 import { pullRequestObservation, type PullRequestFingerprint } from '../../../src/main/agents/git/githubBabysitReads'
+import { watcherOpenPullRequests } from '../../../src/main/agents/watcherSlimReads'
 import { centerTarget, centerTime } from '../../fixtures/watcher'
 
 const url = 'https://github.com/o/r/pull/1'
@@ -109,15 +111,48 @@ it('keeps approval and auto-merge evidence at their own time across checks-only 
   expect(store.read(centerTarget).some(item => item.githubReviewApproved !== undefined || item.fact === 'auto-merge-observed')).toBe(false)
 })
 
-it('does not refresh check freshness when babysitting carries unrequested known checks forward', () => {
+it('keeps carried-forward checks at their own time, fresh only while a read of the same head is (December 5, 2026)', () => {
   const initial = pullRequestObservation(fingerprint, { head: fingerprint.head, rateLimit: null, requiredChecks: null, checksComplete: true,
     checks: [{ name: 'build', context: 'build', status: 'success', required: true, url: null }], remarks: [] }, centerTime)
   const later = '2026-10-12T10:00:00.000Z'
   const read = pullRequestObservation(fingerprint, { head: fingerprint.head, rateLimit: null, requiredChecks: null, checksComplete: true, checks: null, remarks: [] }, later, initial, false)
   const store = new WatcherEvidenceStore()
   store.pullRequest(centerTarget, initial); store.pullRequest(centerTarget, read)
-  expect(store.read(centerTarget, true, Date.parse(later)).find(item => item.checksState === 'passed'))
-    .toMatchObject({ observedAt: centerTime, freshness: 'stale' })
+  // The pass that carried them forward read the pull request on that head and found its checks' status unmoved, so they
+  // stay as fresh as that read: aged by their own time alone, a merge train lost every pull request five minutes after
+  // its checks finished, and GO MERGE was held for it.
+  const checks = (now: number) => store.read(centerTarget, true, now).find(item => item.checksState === 'passed')
+  expect(checks(Date.parse(later))).toMatchObject({ observedAt: centerTime })
+  expect(checks(Date.parse(later))!.freshness).toBe('fresh')
+  expect(checks(Date.parse(later) + 5 * 60_000 + 1)).toMatchObject({ freshness: 'stale' })
+  // A read that names no head does not keep them fresh either: it does not say the commit is the same.
+  const headless = new WatcherEvidenceStore()
+  headless.pullRequest(centerTarget, { url, head: null, observedAt: centerTime, availability: 'available', state: 'open', checks: 'passed', checkCount: 1 })
+  headless.pullRequest(centerTarget, { url, head: null, observedAt: later, checksObservedAt: centerTime, availability: 'available', state: 'open', checks: 'passed', checkCount: 1 })
+  expect(headless.read(centerTarget, true, Date.parse(later)).some(item => item.checksState === 'passed' && item.freshness === 'fresh')).toBe(false)
+  // A read of another head does not keep them fresh.
+  const other = new WatcherEvidenceStore()
+  other.pullRequest(centerTarget, initial); other.pullRequest(centerTarget, { url, head: 'head-b', observedAt: later, availability: 'available', state: 'open' })
+  expect(other.read(centerTarget, true, Date.parse(later)).some(item => item.checksState === 'passed' && item.freshness === 'fresh')).toBe(false)
+})
+
+it('reads a paired host’s fresh facts of a pull request as fresh beside the link this computer never read (December 5, 2026)', () => {
+  const now = Date.parse(centerTime), iso = (ms: number) => new Date(ms).toISOString(), head = 'head-a'
+  const link = { url, number: 1, title: 'Synthetic', state: 'open' as const, draft: false, source: 'created' as const, linkedAt: iso(now - 3_600_000) }
+  const thread = { id: centerTarget.threadId, projectId: 'p', modelId: 'm', title: 'T', status: 'idle', requests: [], messages: [], pullRequests: [link] } as unknown as AgentThread
+  const store = new WatcherEvidenceStore(() => now)
+  store.observeThread(thread, centerTarget, iso(now))
+  // A link alone is not known fresh.
+  expect(watcherOpenPullRequests([link], store.read(centerTarget, true, now))[0]!.summary.stale).toBe(true)
+  const fact = (id: string, extra: Partial<WatcherEvidence> & Pick<WatcherEvidence, 'fact'>): WatcherEvidence => ({ id, target: centerTarget, source: 'github', observedAt: iso(now - 60_000), freshness: 'fresh',
+    availability: 'available', url, headId: head, ...extra })
+  store.paired(fact('a'.repeat(64), { fact: 'checks-passed', checksState: 'passed', checkCount: 3 }))
+  store.paired(fact('b'.repeat(64), { fact: 'pull-request-observed', pullRequestState: 'open' }))
+  expect(watcherOpenPullRequests([link], store.read(centerTarget, true, now))[0]!.summary.stale).toBeUndefined()
+  expect(watcherOpenPullRequests([link], store.read(centerTarget, true, now + 6 * 60_000))[0]!.summary.stale).toBe(true)
+  // A read that failed still says stale.
+  store.paired(fact('c'.repeat(64), { fact: 'pull-request-observed', availability: 'unavailable', freshness: 'stale', reason: 'read-failed' }))
+  expect(watcherOpenPullRequests([link], store.read(centerTarget, true, now))[0]!.summary.stale).toBe(true)
 })
 
 it('keeps explicit GitHub revocations and rejects late facts for an older head or field', () => {

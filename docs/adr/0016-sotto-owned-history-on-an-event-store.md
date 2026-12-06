@@ -437,7 +437,10 @@ user's (a waiting wake-up alone still keeps none, ADR-0061), threads with an out
 it is sent. (November 14, 2026: and a thread with a prompt of the user's on its way, from Send until it settles. A send
 that waited on its thread's lane while the user opened another thread lost its thread from the watched set before its
 outbox entry existed, so its echo was not among the messages held and the send read as unconfirmed although the provider
-took it.) `CONTEXT.md` has the term. The coordinator names the set to its host (`keepSessionsLive`) each time it names
+took it.) (December 5, 2026: and Watcher's own thread on this computer while Watcher is on. It was in the watched set only
+while a window showed it, so an idle Antigravity Watcher was reaped after half an hour; the next send, a wake-up or the
+user's, started its session again, and Antigravity stopped every background task Watcher had running, which showed as
+"server restart" a second or two after the send.) `CONTEXT.md` has the term. The coordinator names the set to its host (`keepSessionsLive`) each time it names
 the watched set, just before it, and each layer passes it on the way it passes the watched set, by its own IDs; the
 workspace holds back a thread whose stored records are still on their way, as it holds back its observation. Claude
 Code's adapter starts a CLI for each thread in the set, starts only these at connect, four at a time as before, starts
