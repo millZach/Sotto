@@ -127,11 +127,17 @@ function buildRawFrame(
   return Buffer.concat([header, maskBuf, encoded])
 }
 
+/** Four-byte RFC 6455 masking key drawn deterministically from `rng`. */
+function maskingKey(rng: SeededRng): readonly [number, number, number, number] {
+  return [rng.int(0, 255), rng.int(0, 255), rng.int(0, 255), rng.int(0, 255)]
+}
+
 /** Parses all complete frames out of a raw wire buffer for independent verification of outgoing frames. */
 function parseWireFrames(wire: Buffer): ParsedFrame[] {
   const out: ParsedFrame[] = []
   let offset = 0
   while (offset < wire.length) {
+    expect(offset + 2).toBeLessThanOrEqual(wire.length)
     const first = wire[offset]!
     const second = wire[offset + 1]!
     const final = (first & 0x80) !== 0
@@ -140,10 +146,22 @@ function parseWireFrames(wire: Buffer): ParsedFrame[] {
     const masked = (second & 0x80) !== 0
     let length = second & 0x7f
     offset += 2
-    if (length === 126) { length = wire.readUInt16BE(offset); offset += 2 }
-    else if (length === 127) { length = Number(wire.readBigUInt64BE(offset)); offset += 8 }
+    if (length === 126) {
+      expect(offset + 2).toBeLessThanOrEqual(wire.length)
+      length = wire.readUInt16BE(offset)
+      offset += 2
+    } else if (length === 127) {
+      expect(offset + 8).toBeLessThanOrEqual(wire.length)
+      length = Number(wire.readBigUInt64BE(offset))
+      offset += 8
+    }
     let mask: Buffer | undefined
-    if (masked) { mask = wire.subarray(offset, offset + 4); offset += 4 }
+    if (masked) {
+      expect(offset + 4).toBeLessThanOrEqual(wire.length)
+      mask = wire.subarray(offset, offset + 4)
+      offset += 4
+    }
+    expect(offset + length).toBeLessThanOrEqual(wire.length)
     const payload = Buffer.from(wire.subarray(offset, offset + length))
     offset += length
     if (mask) {
@@ -273,7 +291,7 @@ describe('SocketFrames property tests', () => {
           senderIsClient: rng.bool(),
           passKnownByteLength: rng.bool(),
           payloads,
-          seededMask: [rng.int(0, 255), rng.int(0, 255), rng.int(0, 255), rng.int(0, 255)],
+          seededMask: maskingKey(rng),
           splitSeed: rng.int(1, 0x7fff_ffff),
           singleChunkLeadPad: rng.int(0, 3),
         }
@@ -284,8 +302,8 @@ describe('SocketFrames property tests', () => {
       check: ({ senderIsClient, passKnownByteLength, payloads, seededMask, splitSeed, singleChunkLeadPad }) => {
         for (const text of payloads) seenBoundaries.add(Buffer.byteLength(text))
 
-        // 1. Seed-deterministic wire input: verifies `xorMask` unmasking across 0..3 lead offsets
-        //    and single/multi-chunk paths with 100% reproducible mask bytes.
+        // 1. Seed-deterministic wire input: verifies `xorMask` across 6-, 8-, and 14-byte masked headers
+        //    (even destination offsets 0 and 2 in Node's 8-byte-aligned buffers) and 0..3 input subarray offsets.
         const deterministicWire = Buffer.concat(payloads.map(text =>
           buildRawFrame(Buffer.from(text, 'utf8'), {
             opcode: 1,
@@ -373,7 +391,7 @@ describe('SocketFrames property tests', () => {
           text,
           fragmentCount: rng.int(2, 7),
           pings,
-          maskBytes: [rng.int(0, 255), rng.int(0, 255), rng.int(0, 255), rng.int(0, 255)],
+          maskBytes: maskingKey(rng),
         }
       },
       check: ({ receiverIsClient, compressed, text, fragmentCount, pings, maskBytes }) => {
@@ -679,13 +697,21 @@ describe('SocketFrames property tests', () => {
     for (let trial = 0; trial < 14; trial++) {
       const senderIsClient = rng.bool()
       const count = rng.int(3, 7)
-      const entries = Array.from({ length: count }, () => {
-        const shape = rng.pick(['small-plain', 'sync-compressible', 'async-compressible', 'high-entropy'] as const)
-        if (shape === 'small-plain') return { shape, text: rng.stringFrom(UNICODE_TOKENS, 1, 64) }
-        if (shape === 'sync-compressible') return { shape, text: compressibleText(rng, rng.int(DEFLATE_MIN_BYTES + 32, 3_000)) }
-        if (shape === 'async-compressible') return { shape, text: compressibleText(rng, DEFLATE_SYNC_MAX_BYTES + rng.int(128, 4_096)) }
-        return { shape, text: highEntropyAscii(rng, rng.int(DEFLATE_MIN_BYTES + 64, 2_048)) }
-      }) as { readonly shape: PayloadShape; readonly text: string }[]
+      // On trial 0, place a larger async payload ahead of a smaller async payload so the second job
+      // can finish compression first and wait for the head entry in `flush()`.
+      const entries: { readonly shape: PayloadShape; readonly text: string }[] = trial === 0
+        ? [
+          { shape: 'async-compressible', text: compressibleText(rng, DEFLATE_SYNC_MAX_BYTES + 80_000) },
+          { shape: 'async-compressible', text: compressibleText(rng, DEFLATE_SYNC_MAX_BYTES + 256) },
+          { shape: 'small-plain', text: rng.stringFrom(UNICODE_TOKENS, 1, 32) },
+        ]
+        : Array.from({ length: count }, () => {
+          const shape = rng.pick(['small-plain', 'sync-compressible', 'async-compressible', 'high-entropy'] as const)
+          if (shape === 'small-plain') return { shape, text: rng.stringFrom(UNICODE_TOKENS, 1, 64) }
+          if (shape === 'sync-compressible') return { shape, text: compressibleText(rng, rng.int(DEFLATE_MIN_BYTES + 32, 3_000)) }
+          if (shape === 'async-compressible') return { shape, text: compressibleText(rng, DEFLATE_SYNC_MAX_BYTES + rng.int(128, 4_096)) }
+          return { shape, text: highEntropyAscii(rng, rng.int(DEFLATE_MIN_BYTES + 64, 2_048)) }
+        })
       const chunkCount = rng.int(3, 14)
 
       const sender = createHarness(senderIsClient, true)
@@ -693,11 +719,16 @@ describe('SocketFrames property tests', () => {
       try {
         for (const { shape, text } of entries) {
           const wasBacklogged = sender.frames.backlogged
+          const writesBefore = sender.writes.length
           if (wasBacklogged && shape === 'small-plain') queuedBehindAsyncChecked++
           expect(sender.frames.sendText(text), `seed=${seed} trial=${trial}`).toBe(true)
           if (shape === 'async-compressible') {
             // Async off-loop deflate must mark the sender backlogged immediately so later frames queue behind it.
             expect(sender.frames.backlogged, `seed=${seed} trial=${trial}`).toBe(true)
+          } else if (shape === 'sync-compressible' && !wasBacklogged) {
+            // Unqueued medium payloads compress synchronously on the loop and write immediately.
+            expect(sender.writes.length, `seed=${seed} trial=${trial}`).toBe(writesBefore + 1)
+            syncCompressedChecked++
           }
         }
         await sender.frames.drained()
@@ -717,8 +748,7 @@ describe('SocketFrames property tests', () => {
             // Compressible payloads above DEFLATE_MIN_BYTES must actually go out compressed and smaller.
             expect(frame.rsv1, `seed=${seed} trial=${trial} index=${index}`).toBe(true)
             expect(frame.payload.length, `seed=${seed} trial=${trial} index=${index}`).toBeLessThan(byteLen)
-            if (shape === 'sync-compressible') syncCompressedChecked++
-            else asyncCompressedChecked++
+            if (shape === 'async-compressible') asyncCompressedChecked++
           } else if (frame.rsv1) {
             expect(frame.payload.length, `seed=${seed} trial=${trial} index=${index}`).toBeLessThan(byteLen)
           }
@@ -740,67 +770,76 @@ describe('SocketFrames property tests', () => {
     expect(asyncCompressedChecked).toBeGreaterThan(0)
   })
 
-  it('echoes valid RFC 6455 Close frames once, ends without delivering trailing frames, and records close code (9540cc604)', () => {
-    interface CloseCase {
-      readonly receiverIsClient: boolean
-      readonly payload: Buffer
-      readonly expectedCode: string | undefined
-      readonly trailingText: string
+  it('echoes valid RFC 6455 Close frames once, flushes the echo before finishing, and records close code (9540cc604)', async () => {
+    const seed = 0x9540_cc60
+    const rng = createRng(seed)
+
+    for (let trial = 0; trial < 40; trial++) {
+      const receiverIsClient = rng.bool()
+      const hasCode = rng.bool(0.8)
+      let payload: Buffer
+      let expectedCode: string | undefined
+      if (hasCode) {
+        const code = rng.bool(0.5) ? rng.pick(VALID_CLOSE_CODES) : rng.int(3000, 4999)
+        const reason = Buffer.from(rng.stringFrom(['a', 'b', ' ', 'é'], 0, 20), 'utf8')
+        payload = Buffer.alloc(2 + reason.length)
+        payload.writeUInt16BE(code, 0)
+        reason.copy(payload, 2)
+        expectedCode = String(code)
+      } else {
+        payload = Buffer.alloc(0)
+      }
+      const trailingText = rng.stringFrom(UNICODE_TOKENS, 1, 16)
+
+      // Hold the write callback so we prove Close flushes via `stream.end()` rather than `stream.destroy()` (9540cc604).
+      const writes: Buffer[] = []
+      const messages: string[] = []
+      let finishEchoWrite: (() => void) | undefined
+      const stream = new Duplex({
+        read() {},
+        write(chunk, _encoding, callback) {
+          writes.push(Buffer.from(chunk))
+          finishEchoWrite = callback
+        },
+      })
+      const frames = new SocketFrames(stream, receiverIsClient, text => messages.push(text))
+      let closeEvents = 0
+      frames.onClose(() => { closeEvents++ })
+      try {
+        const peerMask = receiverIsClient ? null : ([0x21, 0x43, 0x65, 0x87] as const)
+        const closeFrame = buildRawFrame(payload, { opcode: 8, final: true, mask: peerMask })
+        const trailingFrame = buildRawFrame(Buffer.from(trailingText, 'utf8'), { opcode: 1, final: true, mask: peerMask })
+        frames.feed(Buffer.concat([closeFrame, trailingFrame]))
+
+        expect(frames.isClosed, `seed=${seed} trial=${trial}`).toBe(true)
+        expect(closeEvents, `seed=${seed} trial=${trial}`).toBe(1)
+        expect(frames.lastClose?.reason, `seed=${seed} trial=${trial}`).toBe('close-frame')
+        expect(frames.lastClose?.detail, `seed=${seed} trial=${trial}`).toBe(expectedCode)
+        expect(messages, `seed=${seed} trial=${trial}`).toEqual([])
+        expect(frames.sendText('after-close'), `seed=${seed} trial=${trial}`).toBe(false)
+        // Echo write is still pending: `stream.end()` must let it flush instead of destroying the stream.
+        expect(stream.writableEnded, `seed=${seed} trial=${trial}`).toBe(true)
+        expect(stream.writableFinished, `seed=${seed} trial=${trial}`).toBe(false)
+        expect(stream.destroyed, `seed=${seed} trial=${trial}`).toBe(false)
+        stream.emit('end')
+        expect(stream.destroyed, `seed=${seed} trial=${trial}`).toBe(false)
+        const finished = new Promise<void>(resolve => stream.once('finish', resolve))
+        expect(finishEchoWrite, `seed=${seed} trial=${trial}`).toBeDefined()
+        finishEchoWrite!()
+        await finished
+        expect(stream.writableFinished, `seed=${seed} trial=${trial}`).toBe(true)
+
+        const echoed = parseWireFrames(Buffer.concat(writes))
+        expect(echoed, `seed=${seed} trial=${trial}`).toHaveLength(1)
+        expect(echoed[0]!.opcode, `seed=${seed} trial=${trial}`).toBe(8)
+        expect(echoed[0]!.final, `seed=${seed} trial=${trial}`).toBe(true)
+        expect(echoed[0]!.masked, `seed=${seed} trial=${trial}`).toBe(receiverIsClient)
+        expect(echoed[0]!.payload.equals(payload), `seed=${seed} trial=${trial}`).toBe(true)
+      } finally {
+        stream.destroy()
+        frames.close()
+      }
     }
-
-    assertProperty<CloseCase>({
-      name: 'Close frame echo, close code capture, and trailing-frame suppression',
-      seed: 0x9540_cc60,
-      trials: 80,
-      generate: (rng) => {
-        const hasCode = rng.bool(0.8)
-        let payload: Buffer
-        let expectedCode: string | undefined
-        if (hasCode) {
-          const code = rng.bool(0.5) ? rng.pick(VALID_CLOSE_CODES) : rng.int(3000, 4999)
-          const reason = Buffer.from(rng.stringFrom(['a', 'b', ' ', 'é'], 0, 20), 'utf8')
-          payload = Buffer.alloc(2 + reason.length)
-          payload.writeUInt16BE(code, 0)
-          reason.copy(payload, 2)
-          expectedCode = String(code)
-        } else {
-          payload = Buffer.alloc(0)
-        }
-        return {
-          receiverIsClient: rng.bool(),
-          payload,
-          expectedCode,
-          trailingText: rng.stringFrom(UNICODE_TOKENS, 1, 16),
-        }
-      },
-      check: ({ receiverIsClient, payload, expectedCode, trailingText }) => {
-        const receiver = createHarness(receiverIsClient)
-        let closeEvents = 0
-        receiver.frames.onClose(() => { closeEvents++ })
-        try {
-          const peerMask = receiverIsClient ? null : ([0x21, 0x43, 0x65, 0x87] as const)
-          const closeFrame = buildRawFrame(payload, { opcode: 8, final: true, mask: peerMask })
-          const trailingFrame = buildRawFrame(Buffer.from(trailingText, 'utf8'), { opcode: 1, final: true, mask: peerMask })
-          receiver.frames.feed(Buffer.concat([closeFrame, trailingFrame]))
-
-          expect(receiver.frames.isClosed).toBe(true)
-          expect(closeEvents).toBe(1)
-          expect(receiver.frames.lastClose?.reason).toBe('close-frame')
-          expect(receiver.frames.lastClose?.detail).toBe(expectedCode)
-          expect(receiver.messages).toEqual([])
-          expect(receiver.frames.sendText('after-close')).toBe(false)
-
-          const echoed = parseWireFrames(Buffer.concat(receiver.writes))
-          expect(echoed).toHaveLength(1)
-          expect(echoed[0]!.opcode).toBe(8)
-          expect(echoed[0]!.final).toBe(true)
-          expect(echoed[0]!.masked).toBe(receiverIsClient)
-          expect(echoed[0]!.payload.equals(payload)).toBe(true)
-        } finally {
-          receiver.frames.close()
-        }
-      },
-    })
   })
 
   it('closes silent peers on heartbeat or client-liveness deadlines and keeps active peers open (147bacaae)', () => {
@@ -844,10 +883,17 @@ describe('SocketFrames property tests', () => {
               }
             }
 
-            // Now go completely silent until the 75 s deadline expires.
-            vi.advanceTimersByTime(74_999)
-            expect(server.frames.isClosed).toBe(false)
-            vi.advanceTimersByTime(1)
+            // Now go completely silent until the ADR-0025 deadline expires:
+            // exact 75 s for a completely silent peer, or within 75 s (legacy) / 100 s (client-liveness) after prior traffic.
+            if (keepAliveRounds === 0) {
+              vi.advanceTimersByTime(74_999)
+              expect(server.frames.isClosed).toBe(false)
+              vi.advanceTimersByTime(1)
+            } else {
+              vi.advanceTimersByTime(50_000)
+              expect(server.frames.isClosed).toBe(false)
+              vi.advanceTimersByTime(clientLiveness ? 50_000 : 25_000)
+            }
             expect(server.frames.isClosed).toBe(true)
             expect(server.frames.lastClose?.reason).toBe(clientLiveness ? 'client-liveness-timeout' : 'heartbeat-timeout')
           } finally {
@@ -890,7 +936,15 @@ describe('SocketFrames property tests', () => {
         await flushStalled.waitForWrites(1 + queuedCount)
         expect(flushStalled.frames.isClosed, `seed=${seed} trial=${trial}`).toBe(false)
         expect(flushStalled.stream.destroyed, `seed=${seed} trial=${trial}`).toBe(false)
-        expect(flushStalled.stream.writableLength, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(cap + 14)
+        // ADR-0025 permits at most the final frame's actual wire header beyond `cap` (4 B server / 8 B client for 200-900 B payloads).
+        const finalHeaderBytes = senderIsClient ? 8 : 4
+        expect(flushStalled.stream.writableLength, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(cap + finalHeaderBytes)
+        // Verify `flush()` refunded every queued header reservation in `queuedBytes`:
+        // a follow-up send whose uncompressed byte length exactly equals `cap - writableLength`
+        // passes `overCap` if and only if `queuedBytes === 0`.
+        const remainingRoom = cap - flushStalled.stream.writableLength
+        expect(remainingRoom, `seed=${seed} trial=${trial}`).toBeGreaterThan(0)
+        expect(flushStalled.frames.sendText('p'.repeat(remainingRoom)), `seed=${seed} trial=${trial} remaining=${remainingRoom}`).toBe(true)
       } finally {
         flushStalled.frames.close()
       }
