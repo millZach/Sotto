@@ -18,10 +18,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { startSocketServer } from '../../src/host/socketServer'
-import type { HostService } from '../../src/main/agents/hostService'
+import { ThreadRecordsBroadcast } from '../../src/main/agents/agentStateBroadcast'
+import { LocalHostService, type HostService } from '../../src/main/agents/hostService'
 import { PairedClients } from '../../src/main/agents/pairing'
 import { RetainedDraftStore } from '../../src/main/agents/retainedDraftStore'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
+import { E2EAgentHost } from '../../src/main/e2e/agentEffects'
 import {
   agentStateSchema,
   defaultAgentConfiguration,
@@ -33,6 +35,8 @@ import {
 } from '../../src/shared/agents'
 import { hostPushSchema } from '../../src/shared/hostProtocol'
 import { noteThreadsReplaced } from '../../src/shared/threadListPatches'
+import { startFixtureHeadlessHost } from '../fixtures/desktopHostStack'
+import { SAME_VERSION_HELD } from '../fixtures/socketHostFixture'
 
 const HOST_ID = '5f92f641-6b8b-4d4a-8c3e-2d1a0b9c8e7f'
 const BASE_TIME = '2026-12-06T12:00:00.000Z'
@@ -178,118 +182,127 @@ interface Harness {
   close(): Promise<void>
 }
 
-async function createHarness(): Promise<Harness> {
+async function createHarness(options: { retainedDrafts?: RetainedDraftStore } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'sotto-socket-hotpath-'))
-  const pairing = new PairedClients(root)
-  await pairing.load()
-  const paired = await pairing.redeem(pairing.issuePairingCode().code, 'Desktop')
-  let current = buildForgeScaleShell(200)
-  const streamThreadId = current.host.threads[0]!.id
-  let detail: AgentThreadDetail = {
-    threadId: streamThreadId,
-    revision: 1,
-    messages: [
-      { id: 'msg-user-1', role: 'user', text: 'Benchmark prompt', createdAt: BASE_TIME },
-      { id: 'msg-asst-1', role: 'assistant', text: 'Initial ', createdAt: BASE_TIME },
-    ],
-    activities: [
-      { id: 'act-1', turnId: 'turn-1', sequence: 1, kind: 'command', status: 'running', title: 'Run tests', command: 'npm test', output: 'line 0\n' },
-    ],
+  let server: Awaited<ReturnType<typeof startSocketServer>> | undefined
+  let client: SocketHostService | undefined
+  const close = async (): Promise<void> => {
+    await client?.close().catch(() => undefined)
+    await server?.close().catch(() => undefined)
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined)
   }
-  const stateListeners = new Set<(state: AgentState) => void>()
-  const detailListeners = new Set<(update: AgentThreadDetailUpdate) => void>()
-  const counters = { shellCopies: 0, replyViews: 0 }
-
-  const service: HostService = {
-    shell: () => { counters.shellCopies++; return structuredClone(current) },
-    view: () => current,
-    replyView: () => { counters.replyViews++; return current },
-    state: () => structuredClone(current),
-    threadDetail: id => id === streamThreadId ? structuredClone(detail) : null,
-    command: async command => {
-      if (command.type === 'select-thread') {
-        current = { ...current, activeThreadId: command.threadId }
-      }
-      return current
-    },
-    events: () => [],
-    subscribe: listener => { stateListeners.add(listener); return () => stateListeners.delete(listener) },
-    subscribeThreadDetail: listener => { detailListeners.add(listener); return () => detailListeners.delete(listener) },
-  }
-
-  const server = await startSocketServer({
-    service,
-    pairing,
-    port: 0,
-    watcherDesktops: { refresh: async () => undefined, has: id => id === paired.clientId },
-  })
-  const client = new SocketHostService({
-    url: `http://127.0.0.1:${server.descriptor.port}`,
-    token: paired.token,
-    expectedHostId: HOST_ID,
-    catchUpEvents: false,
-  })
-  await client.connect()
-  await client.observe([streamThreadId])
-
-  const emitShellChunk = (chunkIndex: number): AgentState => {
-    const previous = current
-    const threads = previous.host.threads.slice()
-    const target = threads[0]!
-    threads[0] = {
-      ...target,
-      summary: {
-        ...target.summary!,
-        lastAssistant: { id: 'a-0', text: `Streaming chunk ${chunkIndex} `.repeat(3), createdAt: BASE_TIME },
-      },
-    }
-    const nextHost = { ...previous.host, threads }
-    noteThreadsReplaced(nextHost, previous.host, [0])
-    current = { ...previous, host: nextHost }
-    for (const listener of stateListeners) listener(current)
-    return current
-  }
-
-  const emitDetailDelta = (revision: number, chunkText: string): AgentThreadDetailDelta => {
-    const baseRevision = detail.revision
-    const msg = detail.messages[1]!
-    detail = {
-      ...detail,
-      revision,
-      messages: [detail.messages[0]!, { ...msg, text: msg.text + chunkText }],
-    }
-    const delta: AgentThreadDetailDelta = {
+  try {
+    const pairing = new PairedClients(root)
+    await pairing.load()
+    const paired = await pairing.redeem(pairing.issuePairingCode().code, 'Desktop')
+    let current = buildForgeScaleShell(200)
+    const streamThreadId = current.host.threads[0]!.id
+    let detail: AgentThreadDetail = {
       threadId: streamThreadId,
-      baseRevision,
-      revision,
-      messageDeltas: [{ id: 'msg-asst-1', appendText: chunkText }],
-      activityDeltas: [],
+      revision: 1,
+      messages: [
+        { id: 'msg-user-1', role: 'user', text: 'Benchmark prompt', createdAt: BASE_TIME },
+        { id: 'msg-asst-1', role: 'assistant', text: 'Initial ', createdAt: BASE_TIME },
+      ],
+      activities: [
+        { id: 'act-1', turnId: 'turn-1', sequence: 1, kind: 'command', status: 'running', title: 'Run tests', command: 'npm test', output: 'line 0\n' },
+      ],
     }
-    for (const listener of detailListeners) listener(delta)
-    return delta
-  }
+    const stateListeners = new Set<(state: AgentState) => void>()
+    const detailListeners = new Set<(update: AgentThreadDetailUpdate) => void>()
+    const counters = { shellCopies: 0, replyViews: 0 }
 
-  // Prime first shell push so kept-parts & changed-thread-records base is established.
-  let primed = false
-  const offPrime = client.subscribe(() => { primed = true })
-  emitShellChunk(0)
-  await expect.poll(() => primed).toBe(true)
-  offPrime()
-  // Wait out the 50 ms coalescing window so the measured burst starts cleanly.
-  await new Promise(resolve => setTimeout(resolve, 65))
+    const service: HostService = {
+      shell: () => { counters.shellCopies++; return structuredClone(current) },
+      view: () => current,
+      replyView: () => { counters.replyViews++; return current },
+      state: () => structuredClone(current),
+      threadDetail: id => id === streamThreadId ? structuredClone(detail) : null,
+      command: async command => {
+        if (command.type === 'select-thread') {
+          current = { ...current, activeThreadId: command.threadId }
+        }
+        return current
+      },
+      events: () => [],
+      subscribe: listener => { stateListeners.add(listener); return () => stateListeners.delete(listener) },
+      subscribeThreadDetail: listener => { detailListeners.add(listener); return () => detailListeners.delete(listener) },
+    }
 
-  return {
-    root,
-    server,
-    client,
-    emitShellChunk,
-    emitDetailDelta,
-    counters,
-    close: async () => {
-      await client.close()
-      await server.close()
-      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    },
+    server = await startSocketServer({
+      service,
+      pairing,
+      port: 0,
+      watcherDesktops: { refresh: async () => undefined, has: id => id === paired.clientId },
+    })
+    client = new SocketHostService({
+      url: `http://127.0.0.1:${server.descriptor.port}`,
+      token: paired.token,
+      expectedHostId: HOST_ID,
+      catchUpEvents: false,
+      ...(options.retainedDrafts ? { retainedDrafts: options.retainedDrafts } : {}),
+    })
+    await client.connect()
+    await client.observe([streamThreadId])
+
+    const emitShellChunk = (chunkIndex: number): AgentState => {
+      const previous = current
+      const threads = previous.host.threads.slice()
+      const target = threads[0]!
+      threads[0] = {
+        ...target,
+        summary: {
+          ...target.summary!,
+          lastAssistant: { id: 'a-0', text: `Streaming chunk ${chunkIndex} `.repeat(3), createdAt: BASE_TIME },
+        },
+      }
+      const nextHost = { ...previous.host, threads }
+      noteThreadsReplaced(nextHost, previous.host, [0])
+      current = { ...previous, host: nextHost }
+      for (const listener of stateListeners) listener(current)
+      return current
+    }
+
+    const emitDetailDelta = (revision: number, chunkText: string): AgentThreadDetailDelta => {
+      const baseRevision = detail.revision
+      const msg = detail.messages[1]!
+      detail = {
+        ...detail,
+        revision,
+        messages: [detail.messages[0]!, { ...msg, text: msg.text + chunkText }],
+      }
+      const delta: AgentThreadDetailDelta = {
+        threadId: streamThreadId,
+        baseRevision,
+        revision,
+        messageDeltas: [{ id: 'msg-asst-1', appendText: chunkText }],
+        activityDeltas: [],
+      }
+      for (const listener of detailListeners) listener(delta)
+      return delta
+    }
+
+    // Prime first shell push so kept-parts & changed-thread-records base is established.
+    let primed = false
+    const offPrime = client.subscribe(() => { primed = true })
+    emitShellChunk(0)
+    await expect.poll(() => primed).toBe(true)
+    offPrime()
+    // Wait out the 50 ms coalescing window so the measured burst starts cleanly.
+    await new Promise(resolve => setTimeout(resolve, 65))
+
+    return {
+      root,
+      server,
+      client,
+      emitShellChunk,
+      emitDetailDelta,
+      counters,
+      close,
+    }
+  } catch (error) {
+    await close()
+    throw error
   }
 }
 
@@ -426,10 +439,18 @@ describe('20 Hz socket push hot path', () => {
         capabilities: true,
         models: true,
       })
-      // Certified kept parts on view() are frozen so readers cannot corrupt retained state; shell() stays mutable.
-      expect(Object.isFrozen(h.client.view().skillCatalogs)).toBe(true)
-      expect(Object.isFrozen(h.client.view().host.projects)).toBe(true)
-      expect(Object.isFrozen(h.client.shell().host.projects)).toBe(false)
+      // Certified kept parts on view() are recursively frozen so readers cannot corrupt retained state; shell() stays mutable.
+      const view = h.client.view()
+      expect(Object.isFrozen(view.skillCatalogs)).toBe(true)
+      expect(Object.isFrozen(view.skillCatalogs![0]!.skills[0])).toBe(true)
+      expect(Object.isFrozen(view.host.projects)).toBe(true)
+      expect(Object.isFrozen(view.host.projects[0])).toBe(true)
+      expect(() => { (view.skillCatalogs![0]!.skills[0] as { name: string }).name = 'corrupted' }).toThrow(TypeError)
+      const mutableShell = h.client.shell()
+      expect(Object.isFrozen(mutableShell.host.projects)).toBe(false)
+      expect(Object.isFrozen(mutableShell.skillCatalogs![0]!.skills[0])).toBe(false)
+      mutableShell.skillCatalogs![0]!.skills[0]!.name = 'edited-copy'
+      expect(h.client.view().skillCatalogs![0]!.skills[0]!.name).toBe('skill-0-0')
     } finally {
       stringifySpy.mockRestore()
       cloneSpy.mockRestore()
@@ -737,7 +758,38 @@ describe('20 Hz socket push hot path', () => {
     off1()
     off2()
 
-    // 6. `__proto__` own property on `state.host` cannot satisfy missing required host fields via prototype inheritance.
+    // 6. Whole-shell push without `message.threads` resets `cachedFromPush` so a subsequent empty delta
+    //    rebuilds `threadsById` cleanly instead of leaving the whole-shell push's thread kind in the index.
+    const revWholeBase = 650
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: { ...fullState, host: { ...fullState.host, threads: [] } },
+      threads: { revision: revWholeBase, base: null, changed: fullState.host.threads },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(h.client.threadKind(targetId)).toBeUndefined()
+    const wholeNoThreads = h.client.shell()
+    wholeNoThreads.host.threads[0] = { ...wholeNoThreads.host.threads[0]!, kind: 'watcher' }
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: wholeNoThreads,
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(h.client.view().host.threads[0]!.kind).toBe('watcher')
+    expect(h.client.threadKind(targetId)).toBe('watcher')
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: { ...fullState, host: { ...fullState.host, threads: [] } },
+      threads: { revision: revWholeBase + 1, base: revWholeBase, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(h.client.view().host.threads[0]!.kind).toBeUndefined()
+    expect(h.client.threadKind(targetId)).toBeUndefined()
+
+    // 7. `__proto__` own property on `state.host` cannot satisfy missing required host fields via prototype inheritance.
     const revProto = 700
     realReceive(JSON.stringify({
       v: 1,
@@ -750,6 +802,128 @@ describe('20 Hz socket push hot path', () => {
     realReceive(protoPayload)
     expect(h.client.connected()).toBe(false)
     offState()
+  }, 15_000)
+
+  it('uses O(1) ThreadRecordsBroadcast patchedEncodes on real LocalHostService streaming pushes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-socket-local-patched-'))
+    const native = new E2EAgentHost()
+    let host: Awaited<ReturnType<typeof startFixtureHeadlessHost>> | undefined
+    let client: SocketHostService | undefined
+    const encoders = new Set<ThreadRecordsBroadcast>()
+    const origEncode = ThreadRecordsBroadcast.prototype.encode
+    const encodeSpy = vi.spyOn(ThreadRecordsBroadcast.prototype, 'encode').mockImplementation(function (this: ThreadRecordsBroadcast, ...args) {
+      encoders.add(this)
+      return origEncode.apply(this, args)
+    })
+    const shellSpy = vi.spyOn(LocalHostService.prototype, 'shell')
+    try {
+      host = await startFixtureHeadlessHost({ dataDirectory: root, port: 0, providers: { codex: native } })
+      const url = `http://127.0.0.1:${host.descriptor!.port}`
+      const paired = await SocketHostService.pair(url, host.pairing.issuePairingCode().code, 'Desktop')
+      client = new SocketHostService({ url, token: paired.token, expectedHostId: paired.hostId, heldProviders: SAME_VERSION_HELD, catchUpEvents: false })
+      await client.connect()
+      await expect.poll(() => client!.view().host.threads.length).toBeGreaterThan(0)
+
+      let pushes = 0
+      const off = client.subscribe(() => { pushes++ })
+      // Prime the first streaming push after hello so the encoder commits the coordinator's broadcast host.
+      native.event({
+        type: 'background-work',
+        threadId: 'workshop',
+        text: '',
+        status: 'running',
+        backgroundWork: [{ id: makeUuid(7000), label: 'Prime streaming update', type: 'command' }],
+      })
+      await expect.poll(() => pushes).toBeGreaterThanOrEqual(1)
+      await new Promise(resolve => setTimeout(resolve, 65))
+
+      const patchedBefore = [...encoders].reduce((sum, encoder) => sum + encoder.patchedEncodes, 0)
+      shellSpy.mockClear()
+      for (let i = 0; i < 4; i++) {
+        const target = pushes + 1
+        native.event({
+          type: 'background-work',
+          threadId: 'workshop',
+          text: '',
+          status: 'running',
+          backgroundWork: [{ id: makeUuid(7001 + i), label: `Streaming chunk ${i}`, type: 'command' }],
+        })
+        await expect.poll(() => pushes >= target, { timeout: 5_000 }).toBe(true)
+        await new Promise(resolve => setTimeout(resolve, 60))
+      }
+      off()
+
+      const patchedAfter = [...encoders].reduce((sum, encoder) => sum + encoder.patchedEncodes, 0)
+      expect(patchedAfter - patchedBefore).toBeGreaterThanOrEqual(3)
+      expect(shellSpy).not.toHaveBeenCalled()
+    } finally {
+      encodeSpy.mockRestore()
+      shellSpy.mockRestore()
+      await client?.close().catch(() => undefined)
+      await host?.close().catch(() => undefined)
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined)
+    }
+  }, 20_000)
+
+  it('isolates RetainedDraftStore per-host lookups when an unrelated host has many edited drafts', async () => {
+    const otherHostId = '6a12f641-6b8b-4d4a-8c3e-2d1a0b9c8e7f'
+    const store = new RetainedDraftStore()
+    for (let i = 0; i < 80; i++) {
+      store.put({
+        hostId: otherHostId,
+        providerId: 'codex',
+        draft: {
+          threadId: `codex:other-thread-${i}`,
+          draftId: makeUuid(5000 + i),
+          text: `Unrelated draft ${i}`,
+          attachments: [],
+          requestId: null,
+          updatedAt: BASE_TIME,
+        },
+        questionsDigest: null,
+        saved: false,
+        recovery: false,
+      })
+    }
+    const h = await createHarness({ retainedDrafts: store })
+    harnesses.push(h)
+
+    // Mutate a draft on the unrelated host right before streaming pushes on HOST_ID.
+    store.put({
+      hostId: otherHostId,
+      providerId: 'codex',
+      draft: {
+        threadId: 'codex:other-thread-0',
+        draftId: makeUuid(6000),
+        text: 'Updated unrelated draft 0',
+        attachments: [],
+        requestId: null,
+        updatedAt: BASE_TIME,
+      },
+      questionsDigest: null,
+      saved: false,
+      recovery: false,
+    })
+
+    expect(store.needsThreadIdentification(HOST_ID)).toBe(false)
+    expect(store.needsThreadIdentification(otherHostId)).toBe(true)
+    expect(store.read(HOST_ID)).toEqual([])
+    expect(store.read(otherHostId)).toHaveLength(80)
+
+    const identifySpy = vi.spyOn(store, 'identifyThreads')
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone')
+    let states = 0
+    const off = h.client.subscribe(() => { states++ })
+    try {
+      h.emitShellChunk(90)
+      await expect.poll(() => states).toBe(1)
+      expect(identifySpy).not.toHaveBeenCalled()
+      expect(cloneSpy).not.toHaveBeenCalled()
+    } finally {
+      identifySpy.mockRestore()
+      cloneSpy.mockRestore()
+      off()
+    }
   }, 15_000)
 
   it('delivers the host service state current at send time on a trailing coalesced push', async () => {
@@ -894,18 +1068,40 @@ describe('20 Hz socket push hot path', () => {
     }
     offBenchDetail()
 
-    // Benchmark 5 runs × 50 server-side sendShell pushes synchronously (measuring server push CPU).
-    // Each emit after the 50 ms coalescing window runs sendShell synchronously on the server loop.
-    const serverPushMs: number[] = []
-    for (let run = 0; run < RUNS; run++) {
-      let runTotal = 0
-      for (let i = 0; i < 10; i++) {
-        await new Promise(resolve => setTimeout(resolve, 55))
-        const start = performance.now()
-        h.emitShellChunk(1000 + run * 100 + i)
-        runTotal += performance.now() - start
+    // Benchmark 5 runs × 10 server-side sendShell pushes synchronously on a fresh, cleanly aligned harness
+    // (isolated from the direct-receive loop above so every timed server push is a real kept-parts push with zero resyncs).
+    const serverHarness = await createHarness()
+    harnesses.push(serverHarness)
+    const serverReadShellSpy = vi.spyOn(serverHarness.client, 'readShell')
+    const serverTransport = serverHarness.client as unknown as { receive(text: string): void }
+    const origServerReceive = serverTransport.receive.bind(serverHarness.client)
+    let timedServerShellFrames = 0
+    let timedServerKeptFrames = 0
+    serverTransport.receive = text => {
+      if (text.includes('"event":"shell"')) {
+        timedServerShellFrames++
+        if (text.includes('"kept":')) timedServerKeptFrames++
       }
-      serverPushMs.push(runTotal)
+      origServerReceive(text)
+    }
+    const serverPushMs: number[] = []
+    try {
+      for (let run = 0; run < RUNS; run++) {
+        let runTotal = 0
+        for (let i = 0; i < 10; i++) {
+          await new Promise(resolve => setTimeout(resolve, 55))
+          const start = performance.now()
+          serverHarness.emitShellChunk(1000 + run * 100 + i)
+          runTotal += performance.now() - start
+        }
+        serverPushMs.push(runTotal)
+      }
+      await expect.poll(() => timedServerShellFrames).toBe(RUNS * 10)
+      expect(serverReadShellSpy).not.toHaveBeenCalled()
+      expect(timedServerKeptFrames).toBe(RUNS * 10)
+    } finally {
+      serverTransport.receive = origServerReceive
+      serverReadShellSpy.mockRestore()
     }
 
     console.log('SOCKET-PUSH-BENCH', JSON.stringify({

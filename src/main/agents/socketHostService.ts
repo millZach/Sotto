@@ -733,7 +733,7 @@ export class SocketHostService implements HostService {
           } else {
             this.certifiedParts = null
           }
-          this.publish(state, true, { fromPush: true, ...(replaced !== undefined && matchesPushBase ? { replaced, projectsKept: pushed?.projectsKept === true } : {}) })
+          this.publish(state, true, { fromPush: message.threads !== undefined, ...(replaced !== undefined && matchesPushBase ? { replaced, projectsKept: pushed?.projectsKept === true } : {}) })
         }
         else if (message.event === 'answer-receipt') { if (this.cacheAcceptedAnswer(message.acceptedAnswer) && this.cached) this.notifyState() }
         else if (message.event === 'watcher-state') {
@@ -1199,33 +1199,31 @@ export class SocketHostService implements HostService {
       this.retainedDrafts.identifyThreads(retainedHostId, state.host.threads.map(thread => ({ id: thread.id, kind: thread.kind,
         providerId: requestDraftProvider(state.host, thread, state.configuration.provider) })))
     }
-    if (this.retainedDrafts.read(retainedHostId).length > 0) {
-      for (let edit of this.retainedDrafts.list(retainedHostId)) {
-        const attempt = edit.sendAttempt
-        if (attempt?.packetDigest && state.deliveries?.some(item => item.threadId === edit.draft.threadId
-          && item.draftId === attempt.draftId && item.status === 'failed' && item.packetDigest === attempt.packetDigest)) {
-          const kept = { ...edit }; delete kept.sendAttempt; edit = kept; this.retainedDrafts.put(edit)
-        }
-        const accepted = [...(state.deliveredDrafts ?? []), ...(state.followupReceipts ?? []),
-          ...(state.deliveries ?? []).filter(item => item.status === 'accepted')]
-        if (edit.sendAttempt && accepted.some(item => item.threadId === edit.draft.threadId && item.draftId === edit.sendAttempt!.draftId)
-          && edit.sendAttempt.draftId !== edit.draft.draftId) {
-          const { sendAttempt, ...kept } = edit
-          edit = { ...kept, ...(edit.draft.requestId === sendAttempt.requestId ? {
-            draft: { ...edit.draft, requestId: null }, questionsDigest: null, saved: false, recovery: true,
-          } : {}) }
-          this.retainedDrafts.put(edit)
-        }
-        if ([...accepted, ...(!edit.sendAttempt ? state.obsoleteDrafts ?? [] : [])]
-          .some(delivery => delivery.threadId === edit.draft.threadId && (delivery.draftId === edit.draft.draftId
-            || edit.saved && delivery.draftId === edit.hostDraftId))) {
-          this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
-        } else if (authoritative && edit.saved && !edit.sendAttempt) {
-          const exists = state.host.threads.some(thread => thread.id === edit.draft.threadId)
-          const revision = state.threadDrafts?.find(item => item.threadId === edit.draft.threadId)?.draftId
-            ?? state.threadDraftPersistence?.find(item => item.threadId === edit.draft.threadId)?.draftId
-          if (!exists || revision !== edit.hostDraftId) this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
-        }
+    for (let edit of this.retainedDrafts.list(retainedHostId)) {
+      const attempt = edit.sendAttempt
+      if (attempt?.packetDigest && state.deliveries?.some(item => item.threadId === edit.draft.threadId
+        && item.draftId === attempt.draftId && item.status === 'failed' && item.packetDigest === attempt.packetDigest)) {
+        const kept = { ...edit }; delete kept.sendAttempt; edit = kept; this.retainedDrafts.put(edit)
+      }
+      const accepted = [...(state.deliveredDrafts ?? []), ...(state.followupReceipts ?? []),
+        ...(state.deliveries ?? []).filter(item => item.status === 'accepted')]
+      if (edit.sendAttempt && accepted.some(item => item.threadId === edit.draft.threadId && item.draftId === edit.sendAttempt!.draftId)
+        && edit.sendAttempt.draftId !== edit.draft.draftId) {
+        const { sendAttempt, ...kept } = edit
+        edit = { ...kept, ...(edit.draft.requestId === sendAttempt.requestId ? {
+          draft: { ...edit.draft, requestId: null }, questionsDigest: null, saved: false, recovery: true,
+        } : {}) }
+        this.retainedDrafts.put(edit)
+      }
+      if ([...accepted, ...(!edit.sendAttempt ? state.obsoleteDrafts ?? [] : [])]
+        .some(delivery => delivery.threadId === edit.draft.threadId && (delivery.draftId === edit.draft.draftId
+          || edit.saved && delivery.draftId === edit.hostDraftId))) {
+        this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
+      } else if (authoritative && edit.saved && !edit.sendAttempt) {
+        const exists = state.host.threads.some(thread => thread.id === edit.draft.threadId)
+        const revision = state.threadDrafts?.find(item => item.threadId === edit.draft.threadId)?.draftId
+          ?? state.threadDraftPersistence?.find(item => item.threadId === edit.draft.threadId)?.draftId
+        if (!exists || revision !== edit.hostDraftId) this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
       }
     }
     const previousCached = this.cached

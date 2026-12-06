@@ -16,6 +16,7 @@ import { RequestAnswerCheckRefusal, type HostService, type ClientIdentity } from
 import { PairedClients, originAllowed, SESSION_LIFETIME_MS } from '../main/agents/pairing'
 import { coalesceAgentStatePublishes, coalesceAgentThreadDetailPublishes } from '../main/agents/statePublishers'
 import { ModelCatalogRevisions, samePlainData, ThreadRecordsBroadcast, withKeptParts, withWatcherPhoneParts, type ThreadRecordsSeed } from '../main/agents/agentStateBroadcast'
+import { threadsReplacedSince } from '../shared/threadListPatches'
 import type { HeldParts, KeptPartsShell } from '../shared/keptParts'
 import { shareProviderModes } from './providerModeLists'
 import { usableModels, usableVariant } from './usableModels'
@@ -1221,6 +1222,8 @@ export async function startSocketServer(options: SocketServerOptions) {
     if (!peer.commandThreadRecords || !peer.threadRecords) return state
     return { ...state, host: { ...state.host, threads: [] }, threadRecords: peer.threadRecords.peek(state.host.threads) }
   }
+  /** Most recent broadcast `state.host` seen from `service.subscribe`, so zero-diff `replyView()` reads stay on the broadcast patch chain. */
+  let lastPublishedHost: object | undefined
   /**
    * Reads the service's shell for a push without cloning the whole coordinator state when `replyView` is available
    * (`LocalHostService`): `replyView()` hands back frozen shared parts and unchanged thread records by identity without
@@ -1459,9 +1462,13 @@ export async function startSocketServer(options: SocketServerOptions) {
     const wire = wireShell(peer, shell(peer, source)), eventPage = events(peer, peer.afterSeq)
     // To a client that accepted `changed-thread-records`, the thread records that changed since its last shell push go
     // beside a state whose own list is empty (#996); they become what it holds once the frame is written.
-    // Pass `source.host` when the peer's thread list is the unmodified source list so `ThreadRecordsBroadcast` uses
-    // its O(1) `threadsReplacedSince` path instead of walking every thread on every 20 Hz push.
-    const sourceHost = wire.state.host.threads === source.host.threads ? source.host : undefined
+    // Pass `sourceHost` when the peer's thread list is the unmodified source list so `ThreadRecordsBroadcast` uses
+    // its O(1) `threadsReplacedSince` path instead of walking every thread on every 20 Hz push. When `replyView()`
+    // reports zero replacements relative to the last broadcast host, anchor on that broadcast host so subsequent
+    // broadcasts' patch chains connect directly back to the committed base.
+    const sourceHost = wire.state.host.threads === source.host.threads
+      ? (lastPublishedHost !== undefined && threadsReplacedSince(source.host, lastPublishedHost)?.size === 0 ? lastPublishedHost : source.host)
+      : undefined
     const records = peer.threadRecords?.encode(wire.state.host.threads, sourceHost)
     const listed = records ? { ...wire.state, host: { ...wire.state.host, threads: [] } } : wire.state
     const threadNews = records !== undefined && (records.payload.base === null || records.payload.changed.length > 0 || records.payload.removed !== undefined || records.payload.order !== undefined)
@@ -1699,6 +1706,7 @@ export async function startSocketServer(options: SocketServerOptions) {
       item.requestId === target.requestId && item.questionsDigest === target.questionsDigest
       && item.decisionId === answerDecisionId(peer.client.clientId, decisionId)) ?? false
   const unsubscribe = service.subscribe(state => {
+    lastPublishedHost = state.host
     for (const peer of peers) {
       if (!peer.ready || !peer.answerReceipts) continue
       for (const [decisionId, target] of peer.answerWatches) {
