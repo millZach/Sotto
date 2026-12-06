@@ -360,17 +360,24 @@ describe('limits', () => {
   it('does not put off a wake-up already set when a phone comes and goes', async () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)
+    // Each handler schedules straight after the message or close the test waits for, in storage calls that hold the
+    // object's input gate, so the read below cannot come between them.
     const alarm = () => runInDurableObject(env.RELAY.getByName(key.relayId), (_instance, state) => state.storage.getAlarm())
-    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
-    await settle()
     const due = await alarm()
     expect(due).not.toBeNull()
     const { phone } = await attachPhone(computer, key.relayId)
     phone.socket.close(1000, 'done')
     await phone.closeReason()
     expect((await computer.message())[0]).toBe(TO_COMPUTER.phoneClosed)
-    await settle()
     expect(await alarm()).toBeLessThanOrEqual(due!)
+  })
+
+  it('wakes again after its alarm while a computer is attached', async () => {
+    const key = await makeComputerKey()
+    await attachComputer(key)
+    expect(await runDurableObjectAlarm(env.RELAY.getByName(key.relayId))).toBe(true)
+    const next = await runInDurableObject(env.RELAY.getByName(key.relayId), (_instance, state) => state.storage.getAlarm())
+    expect(next).toBeGreaterThan(Date.now())
   })
 
   it('refuses a proof that comes after the ten seconds, before the alarm has run', async () => {

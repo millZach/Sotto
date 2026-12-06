@@ -48,6 +48,8 @@ const ADDRESS_REPORT_BYTES = 1024 * 1024
 const BUDGET_REPORT_BYTES = 16 * 1024 * 1024
 /** Addresses owed before the relay reports, so the computer's attachment stays far inside its 16 KiB. */
 const ADDRESSES_BEFORE_REPORT = 16
+/** The most addresses a relay keeps owing after failed reports; an address takes about 40 bytes of the attachment. */
+const ADDRESSES_KEPT_OWING = 4 * ADDRESSES_BEFORE_REPORT
 /** While phones are connected the relay wakes this often to report its bytes and check the day's budget. */
 const REPORT_EVERY_MS = 60_000
 /**
@@ -136,7 +138,7 @@ export class Relay extends DurableObject<Env> {
       if (late) this.drop(socket, late)
     }
     await this.report({ addresses: true, budget: true })
-    await this.schedule(true)
+    await this.schedule()
   }
 
   private async fromPhone(phone: Open<PhoneSocket>, record: ArrayBuffer): Promise<void> {
@@ -278,7 +280,14 @@ export class Relay extends DurableObject<Env> {
     if (!computer) return
     const counts = computer.state.counts
     const addresses = { ...counts.addresses }
-    for (const [address, bytes] of Object.entries(owed.addresses)) addresses[address] = (addresses[address] ?? 0) + bytes
+    for (const [address, bytes] of Object.entries(owed.addresses)) {
+      // Past this many the debt is let go rather than grow the attachment toward its 16 KiB; the limits are counted, not ledgered.
+      if (!(address in addresses) && Object.keys(addresses).length >= ADDRESSES_KEPT_OWING) {
+        logEvent('report-dropped')
+        continue
+      }
+      addresses[address] = (addresses[address] ?? 0) + bytes
+    }
     computer.socket.serializeAttachment({ ...computer.state, counts: { ...counts, addresses, budget: counts.budget + owed.budget } } satisfies ComputerSocket)
   }
 
@@ -323,10 +332,10 @@ export class Relay extends DurableObject<Env> {
 
   /**
    * The earliest deadline still waiting, or the next report or hold; no alarm when there is none. An alarm already set
-   * sooner stays, so opens and closes cannot keep putting off a report; one that wakes early only schedules again.
-   * The alarm itself passes `fromAlarm`, since its own wake-up is spent.
+   * sooner stays, so opens and closes cannot keep putting off a report; one that wakes early reports early and
+   * schedules again. A spent wake-up reads as none, so the alarm schedules the next one the same way.
    */
-  private async schedule(fromAlarm = false): Promise<void> {
+  private async schedule(): Promise<void> {
     let next = Infinity
     for (const { state } of this.open()) {
       if (state.role === 'computer') {
@@ -336,7 +345,7 @@ export class Relay extends DurableObject<Env> {
       next = Math.min(next, Date.now() + REPORT_EVERY_MS, state.admitted ? state.lastActive + LIMITS.phoneIdleMs : state.opened + LIMITS.admitWithinMs)
     }
     if (next === Infinity) return this.ctx.storage.deleteAlarm()
-    const current = fromAlarm ? null : await this.ctx.storage.getAlarm()
+    const current = await this.ctx.storage.getAlarm()
     if (current === null || next < current) await this.ctx.storage.setAlarm(next)
   }
 
