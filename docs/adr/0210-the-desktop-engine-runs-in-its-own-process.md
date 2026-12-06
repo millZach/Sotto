@@ -12,7 +12,7 @@ In Electron, the main process runs on the same operating-system thread that rece
 
 Moving only `createAgentRuntime` out of main would leave `DesktopHostRouter`, Watcher's remote bridges, `CouncilService`, plugins, checkpoints and `PhoneAccess` on the UI thread, forcing chatty bidirectional IPC across a dozen internal references while leaving router, plugin and checkpoint work where it can still stall input.
 
-At the same time, Sotto wants a clean path to replace the Node backend with a Rust `sotto-host` (remote machines first, verified by `npm run test:referee`) and then a Rust `sotto-engine` (local desktop) without a feature freeze or lost desktop features.
+At the same time, Sotto wants a clean path to replace the Node backend with a Rust `sotto-host` (remote machines first, verified at the time by the now-retired `npm run test:referee`, last on `main` at `69b932b35`; the Rust port was later stopped in [ADR-0214](0214-rust-sotto-host-for-remote-machines.md)) and then a Rust `sotto-engine` (local desktop) without a feature freeze or lost desktop features.
 
 ## Decision
 

@@ -15,7 +15,7 @@ What the pick had in front of it:
 
 What stays from stage 0:
 
-- **The referee harness** and the adapter contract across the socket (`docs/verification/2026-11-19-referee-harness.md`). `npm run test:referee` still runs in CI. It now holds the TypeScript host to its own recordings, and no other host is planned.
+- **The referee harness** and the adapter contract across the socket (`docs/verification/2026-11-19-referee-harness.md`). Kept briefly after November 19 to hold the TypeScript host to its own recordings, then retired on December 6, 2026 after the Rust host workspace and opt-in wiring were removed (ADR-0214, #3003, #3006). `npm run test:referee` no longer runs in CI; the last revision on `main` carrying the harness is `69b932b35`.
 - **The host faults it found, all fixed:** #2697, #2698, #2699, #2700 and #2720.
 - **Stable.** The 47 Owl features sent to stable on November 18 stay there, and stable takes features again as ADR-0072 says.
 - **The builds and their notes**, on `prototype/native-ui-gpui`, `prototype/native-ui-slint`, `prototype/web-pane-chromium` and `prototype/web-pane-electron-helper`. They never merge.

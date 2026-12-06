@@ -33,7 +33,7 @@ async function fakeClaude() {
   const close = async () => { child.stdin.end(); await exited; lines.close(); await rm(root, { recursive: true, force: true }) }
   child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'initialize', request: { subtype: 'initialize' } }) + '\n')
   await expect.poll(() => frames.some(frame => frame.type === 'control_response')).toBe(true)
-  return { root, session, child, frames, action, saved, close, stderr: () => stderr }
+  return { session, child, frames, action, saved, close, stderr: () => stderr }
 }
 
 it('gives live and saved fake Claude messages identical timestamps, preserving explicit timestamps', async () => {
@@ -64,25 +64,6 @@ it('gives live and saved fake Claude messages identical timestamps, preserving e
       expect(frame.message).toEqual(replay.message)
     }
     expect(live.find(frame => frame.uuid === 'explicit')!.timestamp).toBe(explicit)
-    expect(fake.stderr()).toBe('')
-  } finally { await fake.close() }
-})
-
-// The referee asks for this, so a finished reply's date is never the moment Sotto heard its stream open (#2698). The
-// reply opens on a thinking block, saved once its stream has begun, and finishes only once the test lets it: dated as it
-// finished, the reply would come after the thinking line; dated before its stream began, it comes before.
-it('dates a finished reply before its stream began when asked to', async () => {
-  const fake = await fakeClaude()
-  const { frames, action, root } = fake
-  try {
-    await action({ id: 'dated', type: 'complete', text: 'Synthetic dated-before reply', thinking: 'Weighing it', holdAfterThinking: 'finish', datedBeforeStream: true })
-    await expect.poll(async () => (await fake.saved()).length).toBe(1)
-    const [thinking] = await fake.saved()
-    await writeFile(join(root, 'finish'), '')
-    await expect.poll(() => frames.some(frame => frame.type === 'result')).toBe(true)
-    const finished = frames.find(frame => frame.type === 'assistant' && JSON.stringify(frame.message?.content).includes('Synthetic dated-before reply'))!
-    expect(Date.parse(finished.timestamp!)).toBeLessThan(Date.parse(thinking!.timestamp!))
-    expect((await fake.saved()).at(-1)?.timestamp).toBe(finished.timestamp)
     expect(fake.stderr()).toBe('')
   } finally { await fake.close() }
 })

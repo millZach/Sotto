@@ -77,8 +77,7 @@ const active = new Map()
 const pending = new Map()
 const handled = new Set()
 let serial = 0
-// Unique to this process, as the process ID was, and random on every run, so a recording of what a host shows names it as
-// an ID rather than a number that differs between runs (tests/referee/normalise.ts).
+// Unique to this process, as the process ID was, and random on every run.
 const processToken = randomUUID()
 const nativePath = id => `native-${id}.json`
 const ownerPath = id => `owner-${id}.json`
