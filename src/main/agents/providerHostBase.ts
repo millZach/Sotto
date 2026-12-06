@@ -1,0 +1,123 @@
+import type { AgentHostSnapshot, AgentThread } from '../../shared/agents'
+import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
+import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
+import type { BrowserAgentTools } from './browserAgentServer'
+import { cloneHostSnapshot } from './cloneHostSnapshot'
+import type {
+  ActivitySubscriptionOptions,
+  AgentHostCommand,
+  AgentHostResult,
+  ProviderHost,
+  ThreadHistorySource,
+  ThreadHostEvent,
+  ThreadLaunchProfiles,
+} from './host'
+import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
+import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
+import { ThreadMessageLog } from './threadMessageLog'
+import type { ScopedThreadTools } from './threadToolServer'
+
+export interface ProviderHostBaseOptions {
+  /** Filter `threads` to records carrying `projectId`, for adapters that also hold retained personal chats. */
+  readonly filterProjectThreads?: boolean | undefined
+}
+
+/**
+ * Shared snapshot publishing, activity-change delivery, message log, and dependency-injection plumbing for all of
+ * Sotto's `ProviderHost` adapters (Claude Code, Codex, Devin, Grok, Muse, OpenCode, and `AcpSessionHost` subclasses).
+ */
+export abstract class ProviderHostBase implements ProviderHost {
+  protected state: AgentHostSnapshot
+  protected readonly threads = new Map<string, AgentThread>()
+  protected readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
+  protected readonly activityListeners = new ActivitySubscribers()
+  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
+  protected readonly threadChanges: AdapterThreadChanges
+  protected readonly log: ThreadMessageLog
+  protected readonly publisher: ProviderSnapshotPublisher
+  protected history: ThreadHistorySource | undefined
+  protected launchProfiles: ThreadLaunchProfiles | undefined
+  protected browserTools: BrowserAgentTools | undefined
+  protected threadTools: readonly ScopedThreadTools[] = []
+  private readonly filterProjectThreads: boolean
+
+  protected constructor(state: AgentHostSnapshot, options: ProviderHostBaseOptions = {}) {
+    this.state = state
+    this.filterProjectThreads = options.filterProjectThreads ?? false
+    this.threadChanges = new AdapterThreadChanges({
+      view: historyFromEvents => this.activitySnapshot(historyFromEvents),
+      thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
+      rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
+    })
+    this.log = new ThreadMessageLog(id => this.threadChanges.mark(id))
+    this.publisher = new ProviderSnapshotPublisher(() => {
+      for (const listener of this.listeners) listener(this.current())
+      this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
+      this.threadChanges.publish()
+    }, () => adapterItemCount(this.log, this.threads.values()))
+  }
+
+  abstract connect(): Promise<AgentHostSnapshot>
+  abstract snapshot(): Promise<AgentHostSnapshot>
+  abstract execute(command: AgentHostCommand): Promise<AgentHostResult>
+  abstract disconnect(): void
+
+  /** Optional per-thread decoration when building published snapshots (e.g. Devin's open-session flag). */
+  protected decoratePublishedThread(thread: AgentThread): AgentThread { return thread }
+
+  private isPublishedThread(thread: AgentThread): boolean {
+    return !this.filterProjectThreads || 'projectId' in thread
+  }
+
+  private projectThreads(): AgentThread[] {
+    if (!this.filterProjectThreads) return [...this.threads.values()]
+    return [...this.threads.values()].filter(thread => this.isPublishedThread(thread))
+  }
+
+  protected current(historyFromEvents = false): AgentHostSnapshot {
+    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
+    return cloneHostSnapshot({
+      ...this.state,
+      threads: this.projectThreads().map(thread => this.decoratePublishedThread(this.log.publishedThread(thread))),
+    })
+  }
+
+  protected activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
+    certifyActivityView(this.state, this.threads.values())
+    return {
+      ...this.state,
+      threads: this.projectThreads().map(thread => this.decoratePublishedThread(this.log.activityThread(thread, historyFromEvents))),
+    }
+  }
+
+  protected activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
+    const thread = this.threads.get(id)
+    if (!thread || !this.isPublishedThread(thread)) return undefined
+    certifyActivityView(this.state, [thread])
+    return this.decoratePublishedThread(this.log.activityThread(thread, historyFromEvents))
+  }
+
+  protected changed(id: string): void { this.threadChanges.mark(id) }
+
+  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
+    return this.activityListeners.add(listener, options)
+  }
+
+  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
+    return this.threadChanges.subscribeActivityChanges(listener, options)
+  }
+
+  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void {
+    return this.log.subscribeEvents(listener)
+  }
+
+  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
+  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
+  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
+  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
+}

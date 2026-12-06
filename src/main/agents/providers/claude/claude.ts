@@ -2,12 +2,9 @@ import { assertCouncilJudgeDirectory, COUNCIL_JUDGE_CLAUDE_ARGS } from '../../..
 import { inOwletFolder } from '../../owlets'
 import type { MediaCapture } from '../../threadMedia'
 import { preserveLegacyAliases } from '../../legacyAliases'
-import type { BrowserAgentTools } from '../../browserAgentServer'
 import { scopedThreadServers, type ScopedThreadTools, type ThreadMcpServer } from '../../threadToolServer'
 import { ClaudeHistory } from './claudeHistory'
-import { adapterItemCount, ProviderSnapshotPublisher } from '../../providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from '../../adapterThreadChanges'
-import type { ActivityChangesListener, ActivityChangesSubscription } from '../../threadChanges'
+import { ProviderHostBase } from '../../providerHostBase'
 import { isDeepStrictEqual } from 'node:util'
 import { existingWorkingDirectory } from '../../threadWorktrees'
 import { NativeUsage, type NativeUsageContext } from '../../nativeUsage'
@@ -26,7 +23,7 @@ import { z } from 'zod'
 import { attachmentReferences, agentAttachmentReferenceSchema, agentProjectSchema, agentRuntimeModeSchema, agentSpeedSchema, PROVIDER_LABELS, type AgentHostSnapshot, type AgentMessage, type AgentRuntimeMode, type AgentThread, type ProviderId, type SubscriptionAccount } from '../../../../shared/agents'
 import { AtomicJsonStore, parseEntries } from '../../../storage/atomicJsonStore'
 import { ClaudeOriginJournal } from './claudeOriginJournal'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ThreadLaunchProfiles, RestoredThreadHistory, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadForkRequest, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from '../../host'
+import type { AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, RestoredThreadHistory, ShortTextPrompt, ShortTextTarget, ThreadForkRequest, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from '../../host'
 import { watcherMayWrite } from '../../host'
 import { claudeSubagents, narrowerMode } from '../../subagentRoles'
 import { subagentRoleInstructions } from '../../../../shared/workerRoles'
@@ -39,9 +36,8 @@ import { WATCHER_SYSTEM_PROMPT } from '../../watcherPrompt'
 import { MARKDOWN_LINK_INSTRUCTIONS, questionInstructions } from '../../questionInstructions'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from '../../watcherProviderTools'
 import { SIDE_WRITING_TIMEOUT_MS, sideWritingEffort } from '../../sideWriting'
-import { ThreadMessageLog } from '../../threadMessageLog'
-import { cloneHostSnapshot } from '../../cloneHostSnapshot'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot, immutableActivities, ownBuiltActivities } from '../../activitySnapshots'
+import type { ThreadMessageLog } from '../../threadMessageLog'
+import { immutableActivities, ownBuiltActivities } from '../../activitySnapshots'
 import type { AgentSkillCatalog } from '../../../../shared/agentSkills'
 import type { AgentBackgroundWork } from '../../../../shared/agentMonitoring'
 import { claudeSkillPrompt, discoverClaudeSkills } from './claudeSkills'
@@ -345,7 +341,7 @@ interface Replay {
 }
 
 /** One native coding CLI per thread. Credentials and transcript persistence remain native. */
-export class ClaudeStreamJsonHost implements ProviderHost {
+export class ClaudeStreamJsonHost extends ProviderHostBase {
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   readonly visitUsage?: (id: string, visitor: (record: UsageTokenObservation) => void) => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean) => Promise<UsageQuotaRead>
@@ -356,10 +352,8 @@ export class ClaudeStreamJsonHost implements ProviderHost {
   private readonly initializedRuntimes = new WeakSet<Runtime>()
   private readonly usageGroups = new Map<string, { id: string; startedAt?: string | undefined }>()
   private readonly usageEnabled: boolean
-  private launchProfiles: ThreadLaunchProfiles | undefined
   private readonly resolvedWatcherProfiles = new Map<string, WatcherLaunchProfile>()
   private readonly checkingProfileRequests = new WeakMap<Runtime, Set<string>>()
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   profileRefusalHandler(id: string) {
     const generation = this.generation, runtime = this.runtimes.get(id), spare = this.spares.get(id)
     if (!runtime && !spare) return undefined
@@ -368,10 +362,6 @@ export class ClaudeStreamJsonHost implements ProviderHost {
       return this.stopWatcher(id, this.resolvedWatcherProfiles.get(id), reason, generation, runtime, !history)
     }
   }
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   private workerRoles: WorkerRoleSource | undefined
   useWorkerRoles(roles: WorkerRoleSource): void { this.workerRoles = roles }
   private owletInstructions: ((threadId: string) => string | undefined) | undefined
@@ -457,7 +447,6 @@ export class ClaudeStreamJsonHost implements ProviderHost {
   private aliasesLoaded = false
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
-  private readonly threads = new Map<string, AgentThread>()
   private readonly runtimes = new Map<string, Runtime>()
   private readonly starting = new Map<string, Promise<Runtime>>()
   /** Early-started CLIs for threads whose first send has not happened yet: see `startThreadSession`. */
@@ -468,19 +457,6 @@ export class ClaudeStreamJsonHost implements ProviderHost {
    */
   private readonly closing = new Map<string, Promise<void>>()
   private readonly logs = new Map<string, ClaudeSessionLog>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activityView(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.view())
-    this.activityListeners.publish(historyFromEvents => this.activityView(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.messageLog, this.threads.values()))
   private readonly acknowledgements = new Map<string, (delivered?: boolean) => void>()
   /** For each origin whose send is waiting: records the prompt from what was sent and acknowledges it, for when Claude Code takes it before or without an echo. */
   private readonly recordUnechoed = new Map<string, () => void>()
@@ -547,10 +523,8 @@ export class ClaudeStreamJsonHost implements ProviderHost {
   /** When each thread's own background work or watch last ended, until its CLI ends: see {@link REPORT_HOLD_MS}. */
   private readonly workEndedAt = new Map<string, number>()
   private readonly restoredHistory = new Map<string, RestoredThreadHistory>()
-  /** This adapter's append path: every change to what a thread said leaves through it as an event. */
-  private readonly messageLog = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  /** What the host's event store already holds, asked per thread before its transcript is read. */
-  private history: ThreadHistorySource | undefined
+  /** Alias for `this.log`, preserved for Claude's transcript/replay paths and integration tests. */
+  private get messageLog(): ThreadMessageLog { return this.log }
   /**
    * Threads whose cursor resumed on the store's word that it holds their records, which are not read yet. Whatever first
    * changes such a thread's activity reads them (`ensureActivityHistory`), so a thread nothing changes this run costs nothing (#918).
@@ -587,9 +561,9 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     this.closures.add(work)
     void work.then(() => this.closures.delete(work), () => this.closures.delete(work))
   }
-  private state: AgentHostSnapshot = { connected: false, name: 'Claude Code', version: '', models: [], projects: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, skills: true, steer: true, compact: true } }
   constructor(private readonly options: ClaudeStreamJsonHostOptions) {
+    super({ connected: false, name: 'Claude Code', version: '', models: [], projects: [], threads: [],
+      capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, skills: true, steer: true, compact: true } }, { filterProjectThreads: true })
     this.usageEnabled = options.usageEnabled === true
     this.usage = new NativeUsage(options.userDataPath, 'claude', options.usageEnabled)
     if (options.usageEnabled) {
@@ -740,7 +714,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
       // What a host's provider tile says and offers (ADR-0037), with the installed version where there is one.
       this.state.problem = !executable ? 'not-installed' : account.problem ?? 'cannot-start'
       if (executable) this.state.version = await this.client.version(executable) || this.state.version
-      this.emit(); return this.view()
+      this.emit(); return this.current()
     }
     if (account.account) this.state.account = account.account
     // Without this the version is only known once a session runs, so an idle provider could not be
@@ -792,7 +766,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     await Promise.all(Array.from({ length: Math.min(Math.max(1, this.options.connectStarts ?? CONNECT_STARTS), watched.length) }, startNext))
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     this.pollTimer = setInterval(() => { void this.pollActiveSessionLogs().catch(() => { this.state.error = 'Claude history is unavailable. Check the native client before continuing.'; this.emit() }) }, this.options.pollIntervalMs ?? 1000)
-    this.pollTimer.unref(); this.emit(); return this.view()
+    this.pollTimer.unref(); this.emit(); return this.current()
   }
   /**
    * The client on disk was replaced while Sotto stayed connected (ADR-0042). Every thread runs its own CLI, so
@@ -856,7 +830,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     if (!this.outdated.size || this.outdatedTimer) return
     this.outdatedTimer = setImmediate(() => { this.outdatedTimer = undefined; void Promise.all(this.stopOutdated()) })
   }
-  async snapshot(): Promise<AgentHostSnapshot> { await this.pollSessionLogs(); return this.view() }
+  async snapshot(): Promise<AgentHostSnapshot> { await this.pollSessionLogs(); return this.current() }
   async listThreadSkills(threadId: string, _forceReload = false, scope?: AgentSkillScope): Promise<AgentSkillCatalog> {
     const generation = this.generation
     await this.watcherProfile(threadId)
@@ -903,7 +877,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
   async refreshThread(id: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
     await this.sync(id, purpose)
     this.readsBeforeSend.mark(id, purpose)
-    return this.view(purpose?.historyFromEvents)
+    return this.current(purpose?.historyFromEvents)
   }
   /** How far this thread has been read, as a send's first read compares it with the read the coordinator made for it. */
   private readState(id: string): string { return `${this.generation}:${this.aliases[id]?.sessionId}:${this.messageLog.count(id)}` }
@@ -932,15 +906,6 @@ export class ClaudeStreamJsonHost implements ProviderHost {
       this.changed(id); this.emit()
     }
   }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.messageLog.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   /**
    * The threads a window, Watcher or the coordinator looks at. Each is read from its transcript and starts no CLI: a
    * thread on screen starts its CLI when the user types, sends or acts on it, and one Sotto must keep running is in the
@@ -1471,7 +1436,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     this.options.logEvent?.('claude-settings-applied-live')
     // The CLI runs these whether or not the write landed, and the next write carries them. An unsaved change
     // is not confirmed: the coordinator reconciles it from the thread, which shows what the CLI runs.
-    return saved ? { accepted: true, snapshot: this.view(command.historyFromEvents) } : { accepted: false, uncertain: true }
+    return saved ? { accepted: true, snapshot: this.current(command.historyFromEvents) } : { accepted: false, uncertain: true }
   }
   /**
    * The CLI may be running either set of settings, so it is stopped: nothing runs on settings the thread does
@@ -1515,7 +1480,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
       throw error
     }
     this.options.logEvent?.('claude-settings-applied-restart')
-    return { accepted: true, snapshot: this.view(command.historyFromEvents) }
+    return { accepted: true, snapshot: this.current(command.historyFromEvents) }
   }
   async pollSessionLogs(): Promise<void> {
     if (this.queuedPoll) return this.queuedPoll
@@ -1580,7 +1545,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
    * read found no transcript yet or failed partway, since the next read still starts from where this one stopped,
    * and not when a later connect has put a note of its own in place of the one this read began with.
    */
-  private async readLog(id: string, log = this.log(id)): Promise<void> {
+  private async readLog(id: string, log = this.sessionLog(id)): Promise<void> {
     // A rejected process cannot smuggle turn frames back through its native transcript.
     const replay = this.replays.get(id)
     await log.poll()
@@ -1666,7 +1631,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     const alias = this.aliases[id]!
     if (alias.rollbackPending) throw new Error('Claude rollback is unconfirmed; reconnect to reconcile its native history.')
-    const resume = await this.log(id).exists()
+    const resume = await this.sessionLog(id).exists()
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     if (!resume && alias.origins.length) throw new Error('Claude native history is unavailable. Restore its session before continuing; Sotto will not recreate or resend an uncertain turn.')
     if (resume) {
@@ -2265,7 +2230,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
       ...(typeof frame.timestamp === 'string' && Number.isFinite(Date.parse(frame.timestamp)) ? { at: new Date(frame.timestamp).toISOString() } : {}),
       ...(group ? { groupId: group.id, ...(group.startedAt ? { groupStartedAt: group.startedAt } : {}) } : {}) }
   }
-  private log(id: string): ClaudeSessionLog {
+  private sessionLog(id: string): ClaudeSessionLog {
     let log = this.logs.get(id)
     if (!log) {
       const alias = this.aliases[id]!
@@ -2314,7 +2279,7 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     for (const message of matching?.messages ?? []) if (message.role === 'assistant') this.assistantBlocks.set(`${id}:${message.id}`, new Map([['restored', message.text]]))
     this.logOrigins.set(id, new Set(cursor.consumedOriginIds))
     if (cursor.lastDigest) this.lastLogDigest.set(id, cursor.lastDigest)
-    this.log(id).resume(cursor)
+    this.sessionLog(id).resume(cursor)
   }
   /** Record where this thread's transcript has been read to; the write itself waits for the cadence below. */
   private noteCursor(id: string): void {
@@ -2752,34 +2717,6 @@ export class ClaudeStreamJsonHost implements ProviderHost {
     this.aliasWrites = run.then(() => undefined, () => undefined)
     return run
   }
-  /** The public snapshot: a copy of everything, held threads' messages included. A caller that keeps history
-   * from this adapter's events is handed every thread with its summary and no messages, as an activity
-   * subscriber that asks for it is (#368). */
-  private view(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activityView(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.messageLog.publishedThread(thread)) })
-  }
-  /** What activity subscribers are handed. One that keeps history from this adapter's events gets each
-   * thread's summary and no messages: those already left as events (#322). */
-  private activityView(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.messageLog.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activityView` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread || !('projectId' in thread)) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.messageLog.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. Every path that writes into a thread
-   * record, or into a request it lists, marks the thread once it has; one that writes into many marks them all
-   * (`markAll`). What goes through the message log is marked by the log.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   /**
    * Compare the mode a turn's init frame says Claude Code runs with the one this CLI should run (#657, ADR-0043 amended
    * November 6, 2026). A wrapper script or managed settings can change it on the way. Looser is stopped here, as soon as the

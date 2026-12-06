@@ -5,9 +5,7 @@ import { sameMessageContent } from '../../../../shared/threadEvents'
 import { browserCodexConfig, type BrowserAgentTools } from '../../browserAgentServer'
 import { scopedThreadServers, type ScopedThreadTools } from '../../threadToolServer'
 import { existingWorkingDirectory } from '../../threadWorktrees'
-import { adapterItemCount, ProviderSnapshotPublisher } from '../../providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from '../../adapterThreadChanges'
-import type { ActivityChangesListener, ActivityChangesSubscription } from '../../threadChanges'
+import { ProviderHostBase } from '../../providerHostBase'
 import { randomUUID } from 'node:crypto'
 import { NativeUsage } from '../../nativeUsage'
 import { scanCodexHistory } from '../../usageHistory/codexHistory'
@@ -30,12 +28,9 @@ import type { AgentSkillCatalog, AgentSkillReference } from '../../../../shared/
 import { codexSkillInput, parseCodexSkillCatalog } from './codexSkills'
 import type { AgentFileReference } from '../../../../shared/agentFiles'
 import { verifyFileMentions } from '../../promptFiles'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, PromptImage, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose, ThreadSessionDraft } from '../../host'
+import type { AgentHostCommand, AgentHostResult, AgentSkillScope, PromptImage, ShortTextPrompt, ShortTextTarget, ThreadReadPurpose, ThreadSessionDraft } from '../../host'
 import { watcherMayWrite } from '../../host'
 import { SIDE_WRITING_TIMEOUT_MS, sideWritingEffort } from '../../sideWriting'
-import { ThreadMessageLog } from '../../threadMessageLog'
-import { cloneHostSnapshot } from '../../cloneHostSnapshot'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from '../../activitySnapshots'
 import { findExecutable, nativeEnvironment, writeWithCodexExec } from '../../subscriptionCodex'
 import { withCliPath } from '../../cliLookup'
 import { CodexSessionLogWatcher, promptDigest, RolloutPositionFiles, textOf, wordsOf } from './codexSessionLog'
@@ -53,7 +48,7 @@ import { ReadsBeforeSend } from '../../readsBeforeSend'
 import { CodexProcess, Uncertain, type RpcApply, type RpcFrame, type RpcRejected } from './codexProcess'
 import { codexTurnIdentitySchema, compatibleClient, ensureIdentityTurn, upsertMessageIdentity, messageOrigin, reconcileMessageIdentities, type CodexTurnIdentity, type IdentityItem } from './codexMessageIdentity'
 import { markSendStage } from '../../sendStages'
-import type { WatcherLaunchProfile, ThreadLaunchProfiles, WorkerRoleSource } from '../../host'
+import type { WatcherLaunchProfile, WorkerRoleSource } from '../../host'
 import { CodexRoleFiles, codexTakesRoles, malformedCodexRole, narrowerMode, type CodexRoleFilesEvent } from '../../subagentRoles'
 import { capRuntimeMode, subagentRoleInstructions } from '../../../../shared/workerRoles'
 import { DELEGATE_MCP_SERVER } from '../../../../shared/delegation'
@@ -299,7 +294,7 @@ export interface CodexAppServerHostOptions {
 interface LaunchRoles { instructions: string | undefined; widest: AgentRuntimeMode | undefined }
 
 /** Provider session aliases isolate server-assigned Codex thread IDs from Sotto's thread interface. */
-export class CodexAppServerHost implements ProviderHost {
+export class CodexAppServerHost extends ProviderHostBase {
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   readonly visitUsage?: (id: string, visitor: (record: UsageTokenObservation) => void) => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean) => Promise<UsageQuotaRead>
@@ -311,10 +306,8 @@ export class CodexAppServerHost implements ProviderHost {
   private readonly compactionReadings = new Map<string, string>()
   private readonly usageEnabled: boolean
   private readonly markdownLinks: boolean
-  private launchProfiles: ThreadLaunchProfiles | undefined
   private readonly watcherProfiles = new Map<string, WatcherLaunchProfile>()
   private readonly councilJudges = new Map<string, CodexJudge>()
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   profileRefusalHandler(id: string) {
     const generation = this.generation, runtime = this.runtimes.get(id)
     if (!runtime) return undefined
@@ -401,10 +394,6 @@ export class CodexAppServerHost implements ProviderHost {
     }
     this.emit()
   }
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   private workerRoles: WorkerRoleSource | undefined
   private readonly roleFiles: CodexRoleFiles
   /** The widest permission a thread's role files were written for at its load (#1042). */
@@ -466,7 +455,6 @@ export class CodexAppServerHost implements ProviderHost {
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
   private readonly providerSessionIds = new Map<string, string>()
-  private readonly threads = new Map<string, AgentThread>()
   /** The threads whose provider session is resumed on their own app-server now. */
   private readonly live = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
   /** Threads whose turns have been read on this connection; history is read once per open. */
@@ -502,19 +490,6 @@ export class CodexAppServerHost implements ProviderHost {
   private readonly requests = new Map<string, HeldRequest>()
   private readonly inFlightRequestIds = new Set<string>()
   private readonly settingsConfirmations = new Map<string, { desired: Alias['pendingSettings']; settle: (confirmed: boolean) => void }>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
   private readonly unconfirmedDispatchSessionIds = new Set<string>()
   private readonly creating = new Set<string>()
   /** Forks Sotto gave up on before Codex answered (#1028): a late answer leaves Codex's copy unbound. */
@@ -539,20 +514,16 @@ export class CodexAppServerHost implements ProviderHost {
   private outdatedTimer: ReturnType<typeof setImmediate> | undefined
   private watcher: CodexSessionLogWatcher | undefined
   private readonly pendingLogMessages = new Map<string, AgentMessage[]>()
-  /** This adapter's append path: every change to what a thread said leaves through it as an event. */
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  /** What the host's event store already holds, so a resumed thread appends only its unseen tail. */
-  private history: ThreadHistorySource | undefined
   private stopping: Promise<void> = Promise.resolve()
   private frames: Promise<void> = Promise.resolve()
   private writing: Promise<void> = Promise.resolve()
   private generation = 0
   private skillsRevision = 0
   private readonly loadedSkillCwds = new Set<string>()
-  private state: AgentHostSnapshot = { connected: false, name: 'Codex', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, skills: true, steer: true, compact: true } }
 
   constructor(private readonly options: CodexAppServerHostOptions) {
+    super({ connected: false, name: 'Codex', version: '', projects: [], models: [], threads: [],
+      capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, skills: true, steer: true, compact: true } }, { filterProjectThreads: true })
     this.activity = new CodexActivityProjection(undefined, options.captureMedia, options.captureMediaFile, id => { this.changed(id); this.emit() })
     this.usageEnabled = options.usageEnabled === true
     this.markdownLinks = options.markdownLinks === true
@@ -1189,35 +1160,6 @@ export class CodexAppServerHost implements ProviderHost {
     await judge?.close()
     this.councilJudges.delete(id)
   }
-  /** The public snapshot: a copy of everything, held threads' messages included. A caller that keeps history
-   * from this adapter's events is handed every thread with its summary and no messages, as an activity
-   * subscriber that asks for it is (#368). */
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.log.publishedThread(thread)) })
-  }
-  /** What activity subscribers are handed. One that keeps history from this adapter's events gets each
-   * thread's summary and no messages: those already left as events (#322). */
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread || !('projectId' in thread)) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `ensureThread`, which nearly every
-   * path that writes into a thread takes it from, marks it, and the paths that write after a publication may have gone
-   * mark it again once they have. One that writes into every thread marks them all. What goes through the message log
-   * and the open-session set is marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   private async projectInstructions(cwd: string, id?: string): Promise<string> {
     if (id && this.councilJudges.has(id)) return CODEX_JUDGE_INSTRUCTIONS
     // A thread's developerInstructions replaces Codex's configured value. Resolve
@@ -1237,15 +1179,6 @@ export class CodexAppServerHost implements ProviderHost {
     }
   }
   private emit(streaming = false): void { this.publisher.publish(streaming); this.scheduleOutdatedStop() }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   /**
    * Writes every thread's record as it is when the write starts. Calls made before a queued write starts share it,
    * so a stream of frames costs the write in flight and one more, and each call is durable when its promise is.

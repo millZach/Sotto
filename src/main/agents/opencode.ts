@@ -13,11 +13,8 @@ import { OWN_SERVER_ID_PREFIX, ownServerTurnText, type OwnServer } from '../../s
 import { isHeaderTimeout, ownServerTurnFailure } from '../ownModelServers/turnFailure'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import type { BrowserAgentTools } from './browserAgentServer'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { compareClientVersions } from './clientVersions'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft } from './host'
+import type { AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadReadPurpose, ThreadSessionDraft } from './host'
 import { opencodeReasoningActivity, opencodeStepFilesActivity, opencodeTextMessageId, opencodeToolActivity, opencodeToolOutput, opencodeToolStatus, type OpenCodeTool } from './opencodeActivity'
 import { OpenCodeBackgroundWork } from './opencodeBackgroundWork'
 import { openCodeEffort } from './opencodeEffort'
@@ -33,15 +30,11 @@ import { OpenSessions } from './openSessions'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { providerTakesNoSkills } from './providerSwitch'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
+import { ProviderHostBase } from './providerHostBase'
 import { ReadsBeforeSend } from './readsBeforeSend'
 import { markSendStage } from './sendStages'
 import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { SIDE_WRITING_TIMEOUT_MS, sideWritingEffort } from './sideWriting'
-import type { ScopedThreadTools } from './threadToolServer'
-import { ThreadMessageLog } from './threadMessageLog'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
@@ -328,9 +321,7 @@ export interface OpenCodeHostOptions {
  * spoken to over HTTP with that server's own password, its work followed on its event stream. OpenCode owns its
  * sign-ins, tools and provider sessions; Sotto keeps only which provider session each thread is and what it sent.
  */
-export class OpenCodeHost implements ProviderHost {
-  private launchProfiles: ThreadLaunchProfiles | undefined
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
+export class OpenCodeHost extends ProviderHostBase {
   private readonly folders: OpenCodeFolders
   private readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
   private readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
@@ -339,7 +330,6 @@ export class OpenCodeHost implements ProviderHost {
   private aliasesLoaded = false
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
-  private readonly threads = new Map<string, AgentThread>()
   private readonly pending = new Map<string, Pending>()
   /** When each prompt's answer was lost, by its inbox ID, while that still holds its server. */
   private readonly lostPrompts = new Map<string, number>()
@@ -366,19 +356,6 @@ export class OpenCodeHost implements ProviderHost {
   private knownServers: readonly OwnServer[] = []
   private readonly folds = new Map<string, Fold>()
   private readonly revisions = new Map<string, number>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
   private readonly processes = new Map<string, ThreadServer>()
   private readonly holds = new Map<string, number>()
   /** Each thread's background work on its own server (#2635). */
@@ -392,8 +369,6 @@ export class OpenCodeHost implements ProviderHost {
   /** Aborted when Sotto disconnects, which ends the connect check's requests with its server. */
   private probeClosed = new AbortController()
   private writing = Promise.resolve()
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  private history: ThreadHistorySource | undefined
   private readonly observed = new Set<string>()
   private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
   private readonly loading = new Map<string, Promise<void>>()
@@ -410,14 +385,14 @@ export class OpenCodeHost implements ProviderHost {
   private readonly outdated = new Set<string>()
   /** Signing Sotto's OpenCode in to model sources (#1104), on a short-lived server of its own. */
   readonly signIn: OpenCodeSignIn
-  private state: AgentHostSnapshot = {
-    connected: false, name: 'OpenCode', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: true, skills: false, steer: true, compact: false },
-  }
   /** Present only where Usage is on: each step's tokens, under the thread's own ID. */
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   private readonly observedUsage: ObservedUsage | undefined
   constructor(private readonly userDataDirectory: string, private readonly options: OpenCodeHostOptions = {}) {
+    super({
+      connected: false, name: 'OpenCode', version: '', projects: [], models: [], threads: [],
+      capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: true, skills: false, steer: true, compact: false },
+    })
     if (options.usageEnabled === true) {
       const observed = new ObservedUsage('opencode')
       this.observedUsage = observed
@@ -504,38 +479,7 @@ export class OpenCodeHost implements ProviderHost {
     for (const [inboxId, at] of this.lostPrompts) if (now - at >= UNCONFIRMED_PROMPT_HOLD_MS) this.lostPrompts.delete(inboxId)
     return this.aliases[id]?.origins.some(origin => promptHoldsServer(origin, this.lostPrompts.get(origin.inboxId), now)) ?? false
   }
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
-  }
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `thread`, which most paths that
-   * write into a thread take it from, marks it; an event from the thread's server marks it again once applied; and a
-   * path that writes without it, or after a publication may have gone, marks it where it writes. One that writes into
-   * every thread marks them all. What goes through the message log and the open-session set is marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   private persist(): Promise<void> { this.writing = this.aliasStore.write(structuredClone(this.aliases)); return this.writing }
   /**
    * ADR-0140: stop the thread's own server if it has one, remove its alias and every per-thread record this
@@ -623,10 +567,6 @@ export class OpenCodeHost implements ProviderHost {
     throw new WatcherProfileRefusal(refused)
   }
 
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   /** Threads whose server could not be given every one of Sotto's tool servers it was offered. Never saved. */
   private readonly toolsWithheld = new Set<string>()
   /**

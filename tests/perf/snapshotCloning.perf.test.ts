@@ -2,7 +2,7 @@
 /**
  * What one provider update costs main while Claude sessions are held open (issue #322): the adapter's
  * activity snapshot, the provider switch's two copies, the workspace's acceptance, and beside them the
- * public `view()` a command result carries and the coordinator's `shell()`. It runs the real Claude adapter
+ * public `current()` a command result carries and the coordinator's `shell()`. It runs the real Claude adapter
  * over the fake CLI with 1, 4 and 8 open threads, short and long histories, and a window showing one of them
  * or none, then publishes the same unchanged state repeatedly and times each stage. Then it times a thread
  * refresh and a settings result through the workspace, and counts what the switch hands it (#368). It counts
@@ -87,7 +87,7 @@ function timedAsync<S extends string>(target: object, method: string, stage: S, 
  * never runs, so the test at the end of this file checks each still exists.
  */
 const PRIVATE_MEMBERS = {
-  claudeAdapter: ['emit', 'view'], claudeAdapterFields: ['publisher'], publisher: ['emit'],
+  claudeAdapter: ['emit', 'current'], claudeAdapterFields: ['publisher'], publisher: ['emit'],
   providerSwitch: ['accept', 'publish'], workspace: ['accept'],
 } as const
 
@@ -123,11 +123,11 @@ async function measure(threads: number, history: keyof typeof HISTORIES, window:
     const activityObjects = objects(latest)
     const activityMessageObjects = messageObjects(latest!)
     off()
-    const adapterView = (f.adapter as unknown as { view(): AgentHostSnapshot }).view.bind(f.adapter)
+    const adapterView = (f.adapter as unknown as { current(): AgentHostSnapshot }).current.bind(f.adapter)
     const viewed = adapterView()
     const viewObjects = objects(viewed)
     const viewMessageObjects = messageObjects(viewed)
-    // The same snapshot with every thread's messages emptied: what `view()` would cost if it held no history.
+    // The same snapshot with every thread's messages emptied: what `current()` would cost if it held no history.
     const bare = { ...viewed, threads: viewed.threads.map(thread => ({ ...thread, messages: [] })) }
 
     const totals: Record<Stage, number> = { emit: 0, switchAccept: 0, switchPublish: 0, workspaceAccept: 0 }
@@ -180,7 +180,7 @@ async function measureReads(f: Awaited<ReturnType<typeof claudeFixture>>, sessio
   await expect.poll(() => workspace.workspaceSnapshot().threads.find(thread => thread.id === threadId)?.status, { timeout: 60_000 }).toBe('idle')
   const totals: Record<ReadStage, number> = { view: 0, switchAccept: 0, switchPublish: 0, workspaceAccept: 0, switchCall: 0, provider: 0 }
   let on = false
-  timed(f.adapter, 'view', 'view', totals, () => on)
+  timed(f.adapter, 'current', 'view', totals, () => on)
   timed(providers, 'accept', 'switchAccept', totals, () => on)
   timed(providers, 'publish', 'switchPublish', totals, () => on)
   timed(workspace, 'accept', 'workspaceAccept', totals, () => on)

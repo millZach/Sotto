@@ -8,14 +8,10 @@ import { mergeAgentActivities } from '../../shared/agentActivity'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpProjectListSchema, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
 import { ProviderUnavailable } from './providerProblem'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose } from './host'
-import { ThreadMessageLog } from './threadMessageLog'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf, ThreadMarkingMap } from './adapterThreadChanges'
+import { ProviderHostBase } from './providerHostBase'
+import type { AgentHostCommand, AgentHostResult, ThreadReadPurpose } from './host'
+import { ThreadMarkingMap } from './adapterThreadChanges'
 import type { MediaCapture } from './threadMedia'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
@@ -29,13 +25,11 @@ import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import { devinActionScope, devinPending, devinAnswer, devinDecline, devinMcpToolName, isDevinElicitationMethod, type DevinPending } from './devinRequests'
 import { unreadableRequest } from './nativeRequests'
 import { markSendStage } from './sendStages'
-import type { ThreadLaunchProfiles } from './host'
 import { WatcherProfileRefusal } from './watcherProfile'
 import { prepareDevinPolicy, verifyDevinPolicy, assertDevinIntegrationsAllowed, assertDevinSkillGrantsNothing, settleInOrder, type DevinAllowance, type DevinProfile } from './devinPolicy'
 import { compareClientVersions } from './clientVersions'
 import { DevinRpc, DevinRefusal, DevinRejected, DevinUncertain, DEVIN_CLI_VERSION, DEVIN_ACP_VERSION, devinEnvironment, findDevinExecutable, readDevinVersion, type DevinFrame } from './devinRpc'
-import type { BrowserAgentTools } from './browserAgentServer'
-import { scopedThreadServers, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
+import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
 import { DEVIN_THINKING_OPTION, DevinThinkingLevels, readThinkingLevels, thinkingConfig, withLevels, type DevinLevels } from './devinThinking'
 
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
@@ -233,9 +227,7 @@ export interface DevinAcpOptions {
 }
 
 /** Devin owns its account and tools. Sotto saves only session/dispatch identities in this adapter. */
-export class DevinAcpHost implements ProviderHost {
-  private launchProfiles: ThreadLaunchProfiles | undefined
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
+export class DevinAcpHost extends ProviderHostBase {
   profileRefusalHandler(id: string) {
     const generation = this.generation, connection = this.connections.get(id)
     if (!connection) return undefined
@@ -287,7 +279,6 @@ export class DevinAcpHost implements ProviderHost {
   private aliasesLoaded = false
   /** Threads `forgetThread` removed, kept so a connect racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
-  private readonly threads = new Map<string, AgentThread>()
   /** Read by `withSession`, which shows a thread's session open, so each write marks the thread changed. */
   private readonly connections = new ThreadMarkingMap<Connection>(id => this.threadChanges.mark(id))
   private readonly loading = new ThreadMarkingMap<Promise<Connection>>(id => this.threadChanges.mark(id))
@@ -303,29 +294,8 @@ export class DevinAcpHost implements ProviderHost {
   private readonly pending = new Map<string, { decision: DevinPending; connection: Connection; fingerprint: string }>()
   private readonly dispatching = new Set<string>()
   private readonly observed = new Set<string>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
   private readonly allProcesses = new Set<DevinRpc>()
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  private history: ThreadHistorySource | undefined
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
   private readonly reaper: SessionReaper
-  private state: AgentHostSnapshot = {
-    connected: false, name: 'Devin', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true,
-      permissions: true, interrupt: true, messageOrigin: true, reconcile: true,
-      configureThread: true, configureThreadModel: false, configureThreadEffort: true, skills: false, steer: false, compact: false },
-  }
   private executable = ''
   private generation = 0
   private writing = Promise.resolve()
@@ -339,6 +309,12 @@ export class DevinAcpHost implements ProviderHost {
    */
   private checksStarted = 0
   constructor(private readonly userDataDirectory: string, private readonly options: DevinAcpOptions = {}) {
+    super({
+      connected: false, name: 'Devin', version: '', projects: [], models: [], threads: [],
+      capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true,
+        permissions: true, interrupt: true, messageOrigin: true, reconcile: true,
+        configureThread: true, configureThreadModel: false, configureThreadEffort: true, skills: false, steer: false, compact: false },
+    })
     this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'devin-threads.json'), parseDevinThreadStore, () => ({}))
     this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'devin-projects.json'), acpProjectListSchema.parse, () => [])
     this.levels = new DevinThinkingLevels(join(userDataDirectory, 'devin'))
@@ -411,53 +387,11 @@ export class DevinAcpHost implements ProviderHost {
     this.changed(id)
     return thread
   }
-  /** The public snapshot: a copy of everything, held threads' messages included. A caller that keeps history
-   * from this adapter's events is handed every thread with its summary and no messages, as an activity
-   * subscriber that asks for it is (#368). */
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.withSession(this.log.publishedThread(thread))) })
-  }
   /** A thread whose session is open on its own connection says so, so a window asks for no early start (#769). */
-  private withSession(thread: AgentThread): AgentThread {
+  protected override decoratePublishedThread(thread: AgentThread): AgentThread {
     return this.connections.has(thread.id) && !this.loading.has(thread.id) ? { ...thread, providerSessionOpen: true } : thread
   }
-  /** What activity subscribers are handed. One that keeps history from this adapter's events gets each
-   * thread's summary and no messages: those already left as events (#322). */
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.withSession(this.log.activityThread(thread, historyFromEvents))) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.withSession(this.log.activityThread(thread, historyFromEvents))
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `thread`, which most paths that
-   * write into a thread take it from, marks it, and a path that writes without it, or after a publication may have
-   * gone, marks it where it writes. One that writes into every thread marks them all. What goes through the message
-   * log, and the open sessions `withSession` reads, are marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   private emit(streaming = false): void { this.publisher.publish(streaming) }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {
-    this.listeners.add(listener); return () => this.listeners.delete(listener)
-  }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   /**
    * Sotto's own tool servers for the session a thread's own process makes or loads: the browser's and each scoped
    * server that answers for the thread (ADR-0056), as Claude Code, Codex, Grok Build and Muse get them. Devin attaches
