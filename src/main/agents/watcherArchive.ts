@@ -81,35 +81,13 @@ export function closedWatcherRequests(record: Readonly<WatcherRecord>): number {
 }
 
 /**
- * The closed requests that may leave the live record now, oldest first: every closed request older than the newest
- * `WATCHER_LIVE_CLOSED_REQUESTS`, unless something still names it or its work.
- *
- * Kept in the record whatever their age:
- * - a request a reservation names, or a local takeover's boundary (`localTakeovers[].lastRequestId`), whose order fences
- *   the requests before it;
- * - for each thread the user took over, the newest request that records it: a takeover with no local record, or on a
- *   paired thread, fences later requests by that participation alone;
- * - a request with an instruction still queued for Watcher (a user follow-up with no message yet);
- * - for each thread with a stopped participation, the newest closed request that records one, with no work still under
- *   way and not a paired desktop's: it holds the thread's queue for the user's review (`preserveUserQueue`, which asks only
- *   whether any request does), and only an act on the whole thread, the user's command there, clears it.
- *   Stop watching, and Watcher's Stop until November 29, 2026, mark every request the thread took part in, so keeping
- *   each of them kept nearly every closed request of a record for good: 3,036 of 3,206 in the owner's on November 12, 2026. With it stays the
- *   newest one of each Watcher conversation that is not a standing watch's, which the takeover line of the user's next
- *   send there is drawn from (`watcherTakeovers`): a standing watch's request draws none. A paired desktop's
- *   request (`remoteOrigin`) with one stays whatever its age, as before: it can come back to the record, and one that
- *   came back after the user's review would hold the queue again;
- * - a request with an operation whose delivery is unsettled, that a reservation or an exact read's fence names, or that
- *   `retains` keeps (Watcher's own in-memory work on it: a dispatch in flight, a check holding its place, an outcome still
- *   being observed).
- *
- * A request a paired desktop made here (`remoteOrigin`) goes like any other: that desktop's exact reads of its work are
- * answered from the archive, and a later operation or Stop it sends under the request brings it back to the record first.
- * Its batch is saved whatever Keep local history says (`desktopOnly`), so its retry still gives its first receipt after a restart.
+ * What keeps a closed request in the live record. `withWork` keeps a request with its work; `requestOnly` keeps a request
+ * that holds a thread, as a request alone: its operations and the prompt turns they name may go to the archive (#1759).
  */
-export function archivableWatcherRequests(record: Readonly<WatcherRecord>, retains: (operation: Readonly<WatcherOperation>) => boolean = () => false): string[] {
-  const keep = new Set<string>()
-  for (const reservation of record.reservations) keep.add(reservation.requestId)
+interface WatcherHolds { readonly withWork: ReadonlySet<string>; readonly requestOnly: ReadonlySet<string> }
+function watcherHolds(record: Readonly<WatcherRecord>, retains: (operation: Readonly<WatcherOperation>) => boolean): WatcherHolds {
+  const withWork = new Set<string>(), keep = new Set<string>()
+  for (const reservation of record.reservations) withWork.add(reservation.requestId)
   for (const takeover of record.localTakeovers ?? []) if (takeover.lastRequestId !== null) keep.add(takeover.lastRequestId)
   const fenced = new Set((record.remoteAbsences ?? []).map(item => item.operationId))
   const reserved = new Set(record.reservations.map(item => item.operationId))
@@ -117,7 +95,7 @@ export function archivableWatcherRequests(record: Readonly<WatcherRecord>, retai
   for (const operation of record.operations) {
     const underWay = unsettled(operation) || retains(operation)
     if (underWay) working.add(operation.requestId)
-    if (underWay || fenced.has(operation.id) || reserved.has(operation.id)) keep.add(operation.requestId)
+    if (underWay || fenced.has(operation.id) || reserved.has(operation.id)) withWork.add(operation.requestId)
   }
   const takenOver = new Set<string>(), stopped = new Set<string>(), lined = new Set<string>()
   for (let index = record.requests.length - 1; index >= 0; index--) {
@@ -138,19 +116,72 @@ export function archivableWatcherRequests(record: Readonly<WatcherRecord>, retai
       if (!lined.has(line)) { lined.add(line); keep.add(request.id) }
     }
   }
+  // A paired desktop's request comes back to the record with its work (`returnArchivedWork`), which only a request the
+  // record does not hold can do, so one that holds stays whole.
+  const requestOnly = new Set<string>()
+  for (const request of record.requests) {
+    if (!keep.has(request.id) || withWork.has(request.id)) continue
+    if (request.remoteOrigin) withWork.add(request.id); else requestOnly.add(request.id)
+  }
+  return { withWork, requestOnly }
+}
+
+/**
+ * The closed requests whose work may leave the live record now, oldest first: every closed request older than the newest
+ * `WATCHER_LIVE_CLOSED_REQUESTS`, unless something still names it or its work.
+ *
+ * Kept in the record with their work, whatever their age:
+ * - a request a reservation names;
+ * - a request with an instruction still queued for Watcher (a user follow-up with no message yet);
+ * - a request with an operation whose delivery is unsettled, that a reservation or an exact read's fence names, or that
+ *   `retains` keeps (Watcher's own in-memory work on it: a dispatch in flight, a check holding its place, an outcome still
+ *   being observed);
+ * - a paired desktop's request (`remoteOrigin`) that holds a thread as below, or records a stop: it can come back to the
+ *   record, and one that came back after the user's review would hold the queue again.
+ *
+ * Kept as a request alone (`watcherArchiveChoice`'s `held`), its operations and their prompt turns archived (#1759, December 5, 2026):
+ * - a local takeover's boundary (`localTakeovers[].lastRequestId`), whose order fences the requests before it;
+ * - for each thread the user took over, the newest request that records it: a takeover with no local record, or on a
+ *   paired thread, fences later requests by that participation alone;
+ * - for each thread with a stopped participation, the newest closed request that records one, with no work still under
+ *   way and not a paired desktop's: it holds the thread's queue for the user's review (`preserveUserQueue`, which asks only
+ *   whether any request does), and only an act on the whole thread, the user's command there, clears it.
+ *   Stop watching, and Watcher's Stop until November 29, 2026, mark every request the thread took part in, so keeping
+ *   each of them kept nearly every closed request of a record for good: 3,036 of 3,206 in the owner's on November 12, 2026. With it stays the
+ *   newest one of each Watcher conversation that is not a standing watch's, which the takeover line of the user's next
+ *   send there is drawn from (`watcherTakeovers`): a standing watch's request draws none.
+ * Every rule above reads a request's order, state and participations, never its operations, so each holds as before. A
+ * held request is offered here while it still has operations in the record; once it holds nothing, it goes like any other.
+ *
+ * A request a paired desktop made here (`remoteOrigin`) goes like any other: that desktop's exact reads of its work are
+ * answered from the archive, and a later operation or Stop it sends under the request brings it back to the record first.
+ * Its batch is saved whatever Keep local history says (`desktopOnly`), so its retry still gives its first receipt after a restart.
+ */
+export function archivableWatcherRequests(record: Readonly<WatcherRecord>, retains: (operation: Readonly<WatcherOperation>) => boolean = () => false): readonly string[] {
+  return watcherArchiveChoice(record, retains).archivable
+}
+
+/**
+ * What archiving may take now (`archivableWatcherRequests`), and which of those requests stay in the record without their
+ * work because they hold a thread (`held`), worked out in one pass over the record.
+ */
+export interface WatcherArchiveChoice { readonly archivable: readonly string[]; readonly held: ReadonlySet<string> }
+export function watcherArchiveChoice(record: Readonly<WatcherRecord>, retains: (operation: Readonly<WatcherOperation>) => boolean = () => false): WatcherArchiveChoice {
+  const { withWork, requestOnly: held } = watcherHolds(record, retains)
+  const owning = new Set(record.operations.map(operation => operation.requestId))
   const archivable: string[] = []
   let newer = 0
   for (let index = record.requests.length - 1; index >= 0; index--) {
     const request = record.requests[index]!
     if (!closed(request)) continue
     if (newer < WATCHER_LIVE_CLOSED_REQUESTS) { newer++; continue }
-    if (keep.has(request.id) || request.userFollowups?.some(item => item.messageId === undefined)) continue
+    if (withWork.has(request.id) || held.has(request.id) && !owning.has(request.id) || request.userFollowups?.some(item => item.messageId === undefined)) continue
     // A thread whose automation was stopped holds its own queue for the user's review until the user clears it. The
-    // newest request recording each thread's stop is that hold (`keep`); a paired desktop's may come back, so it stays too.
+    // newest request recording each thread's stop is that hold; a paired desktop's may come back, so it stays too.
     if (request.remoteOrigin && request.participants.some(participant => participant.state === 'participating' && stoppedParticipation(request, participant))) continue
     archivable.push(request.id)
   }
-  return archivable.reverse()
+  return { archivable: archivable.reverse(), held }
 }
 
 /** The batch archiving `ids` writes: those requests, their operations and the prompt turns the operations name. */
@@ -163,10 +194,51 @@ export function watcherArchiveBatch(record: Readonly<WatcherRecord>, ids: readon
   return { requests, operations, promptTurns }
 }
 
-/** Takes `ids` out of a record being changed: the requests and their operations. Prompt turns are left to their own pruning. */
-export function removeArchivedWork(record: WatcherRecord, ids: ReadonlySet<string>): void {
-  record.requests = record.requests.filter(request => !ids.has(request.id))
+/**
+ * Takes `ids` out of a record being changed: their operations, and each request `held` does not name. A held request stays
+ * where it is, so every hold it makes reads as before. Prompt turns are left to their own pruning.
+ */
+export function removeArchivedWork(record: WatcherRecord, ids: ReadonlySet<string>, held: ReadonlySet<string>): void {
+  // A participation that never saw its thread's head is compared with Watcher's newest message there, from the record's
+  // operations (`participationsMoved`). Each one that stays keeps that message as the head it saw when the operation that
+  // named it leaves, so a send the user makes in the provider's own client is still seen as the user's.
+  const before = newestMessages(record.operations)
+  record.requests = record.requests.filter(request => !ids.has(request.id) || held.has(request.id))
   record.operations = record.operations.filter(operation => !ids.has(operation.requestId))
+  const after = newestMessages(record.operations)
+  for (const request of record.requests) for (const participant of request.participants) {
+    if (participant.state !== 'participating' || participant.lastUserMessageId !== undefined) continue
+    const thread = targetKey(participant.target), head = before.get(thread)
+    if (head !== undefined && after.get(thread) !== head) participant.lastUserMessageId = head
+  }
+}
+/** Watcher's newest message in each thread, by thread key, as its operations name them in order. */
+function newestMessages(operations: readonly WatcherOperation[]): Map<string, string> {
+  const heads = new Map<string, string>()
+  for (const operation of operations) if (operation.messageId) heads.set(targetKey(operation.target), operation.messageId)
+  return heads
+}
+
+/**
+ * The IDs of a record's requests, worked out once per record: its request list is only ever replaced, so a read back and
+ * the requests shown with it share one set while the record stands.
+ */
+const requestIds = new WeakMap<readonly WatcherRequest[], ReadonlySet<string>>()
+export function liveRequestIds(requests: readonly WatcherRequest[]): ReadonlySet<string> {
+  let ids = requestIds.get(requests)
+  if (!ids) { ids = new Set(requests.map(request => request.id)); requestIds.set(requests, ids) }
+  return ids
+}
+/**
+ * `work` read back without the requests `record` holds, which are shown as the record has them. A request that holds a
+ * thread stays in the record without its work (#1759), so the archive holds an older copy of it, and a takeover cleared
+ * in the record since must not show again from that copy. Worked out once per read back.
+ */
+export function withoutLive(work: WatcherArchived, record: Readonly<WatcherRecord>): { readonly work: WatcherArchived; readonly hidden: ReadonlySet<string> } {
+  const live = liveRequestIds(record.requests), hidden = new Set(work.requests.flatMap(request => live.has(request.id) ? [request.id] : []))
+  if (!hidden.size) return { work, hidden }
+  const requests = work.requests.filter(request => !hidden.has(request.id))
+  return { work: requests.length || work.operations.length || work.promptTurns.length ? { ...work, requests } : NOTHING_ARCHIVED, hidden }
 }
 
 /** The earliest and latest times a batch's work names, for the index. */
@@ -203,12 +275,14 @@ function placedOn(batches: readonly WatcherArchived[], held: WatcherHeldMessages
   const since = Date.parse(held.from)
   const requests: WatcherRequest[] = [], promptTurns: WatcherPromptTurn[] = [], operations: WatcherOperation[] = []
   const turns = new Set<string>(), seen = new Set<string>()
-  // Newest first, so a request archived again in a later batch is shown as that batch holds it.
+  // Newest first, so a request archived again in a later batch is shown as that batch holds it, or not at all: an older
+  // copy never shows what was cleared since, such as a takeover a watch took back before the request was archived again.
   for (const batch of [...batches].reverse()) {
     for (const request of batch.requests) {
       if (request.watcher.threadId !== held.threadId || seen.has(request.id)) continue
+      seen.add(request.id)
       if (held.ids.has(request.rootUserMessageId) || request.userFollowups?.some(item => item.messageId !== undefined && held.ids.has(item.messageId))
-        || request.participants.some(participant => participant.takeover && Date.parse(participant.takeover.at) >= since)) { requests.push(request); seen.add(request.id) }
+        || request.participants.some(participant => participant.takeover && Date.parse(participant.takeover.at) >= since)) requests.push(request)
     }
     for (const turn of batch.promptTurns) {
       if (turn.watcher.threadId === held.threadId && turn.rootUserMessageId !== undefined && held.ids.has(turn.rootUserMessageId) && !turns.has(turn.id)) {

@@ -1006,7 +1006,7 @@ it('archives a paired desktop\'s closed work on the owning host and answers its 
   const retry = () => worker.service.admitRemote(admitted[0]!, clientId, () => undefined)
   const before = { read: steady(await read()), retry: steady(await retry()) }
   expect(before).toMatchObject({ read: { status: 'ok', receipt: { requestId: request.id } }, retry: { status: 'ok' } })
-  const archive = async () => { expect(await worker.control.watcherRecords.archiveWork([request.id], () => [request.id])).toBe(1); expect(hosted().requests.some(item => item.id === request.id)).toBe(false) }
+  const archive = async () => { expect(await worker.control.watcherRecords.archiveWork([request.id], () => ({ archivable: [request.id], held: new Set<string>() }))).toBe(1); expect(hosted().requests.some(item => item.id === request.id)).toBe(false) }
   await archive()
   // An exact read is answered from the archive, never fenced as unrecorded, and a late retry gives its first receipt.
   expect({ read: steady(await read()), retry: steady(await retry()) }).toEqual(before)
