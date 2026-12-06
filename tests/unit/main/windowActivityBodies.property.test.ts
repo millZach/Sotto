@@ -13,7 +13,7 @@ import { WindowActivityBodies } from '../../../src/main/agents/windowActivityBod
 import { ACTIVITY_BODY_LIMIT, cutActivityBodies, utf8Bytes } from '../../../src/shared/activityBodies'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentThreadDetailDelta } from '../../../src/shared/agents'
-import { UNICODE_TOKENS } from '../shared/activityGenerators'
+import { UNICODE_TOKENS, makeSubagentStep } from '../shared/activityGenerators'
 import { assertProperty } from '../shared/seededProperty'
 
 const CUTTABLE_KINDS = ['command', 'tool', 'plan', 'subagent', 'status', 'turn'] as const
@@ -29,6 +29,7 @@ describe('WindowActivityBodies property tests', () => {
       readonly appendedChunk: string
       readonly seedViaDetail: boolean
       readonly evictingThreads: number
+      readonly childStep: ReturnType<typeof makeSubagentStep>
     }
 
     let detailEvictionsChecked = 0
@@ -58,9 +59,10 @@ describe('WindowActivityBodies property tests', () => {
           seedViaDetail,
           // When seeded via `detail()`, exceed KEPT_THREADS (16) so `thread-main` is actually evicted from `kept`.
           evictingThreads: seedViaDetail ? rng.int(17, 20) : rng.int(0, 3),
+          childStep: makeSubagentStep(rng, 'child-step-1'),
         }
       },
-      check: ({ kind, status, field, initialBody, appendedChunk, seedViaDetail, evictingThreads }) => {
+      check: ({ kind, status, field, initialBody, appendedChunk, seedViaDetail, evictingThreads, childStep }) => {
         const threadId = 'thread-main'
         const activityId = 'act-cut'
         let currentWhole: AgentActivity | null = {
@@ -147,7 +149,7 @@ describe('WindowActivityBodies property tests', () => {
         currentWhole = null
         expect(bodies.update({ ...appendDelta, baseRevision: 3, revision: 4 })).toBeNull()
 
-        // 5. Removing the record clears `held`, so a new running record with the same ID passes appends through.
+        // 5. Removing the record immediately clears `held`, so an append passes through right after removal.
         const removed = bodies.update({
           threadId,
           baseRevision: 4,
@@ -156,6 +158,16 @@ describe('WindowActivityBodies property tests', () => {
           activityDeltas: [{ id: activityId, removed: true }],
         })
         expect(removed).not.toBeNull()
+        const afterRemovePassthrough = bodies.update({
+          threadId,
+          baseRevision: 5,
+          revision: 6,
+          messageDeltas: [],
+          activityDeltas: [{ id: activityId, appendOutput: 'after-remove' }],
+        }) as AgentThreadDetailDelta | null
+        expect(afterRemovePassthrough?.activityDeltas).toEqual([{ id: activityId, appendOutput: 'after-remove' }])
+
+        // 6. A replacement running record sent whole still strips `agents[].steps` (6b26552a0) and keeps appends passing through.
         const replacementRunning: AgentActivity = {
           id: activityId,
           turnId: 'turn-2',
@@ -164,19 +176,25 @@ describe('WindowActivityBodies property tests', () => {
           status: 'running',
           title: 'Live command',
           output: 'started\n',
+          agents: [{ id: 'sub-live', status: 'running', steps: [childStep], stepsTotal: 1 }],
         }
         const replaced = bodies.update({
           threadId,
-          baseRevision: 5,
-          revision: 6,
+          baseRevision: 6,
+          revision: 7,
           messageDeltas: [],
           activityDeltas: [{ record: replacementRunning }],
         }) as AgentThreadDetailDelta | null
-        expect(replaced?.activityDeltas).toEqual([{ record: replacementRunning }])
+        expect(replaced?.activityDeltas).toEqual([{
+          record: {
+            ...replacementRunning,
+            agents: [{ id: 'sub-live', status: 'running', stepsTotal: 1 }],
+          },
+        }])
         const passthrough = bodies.update({
           threadId,
-          baseRevision: 6,
-          revision: 7,
+          baseRevision: 7,
+          revision: 8,
           messageDeltas: [],
           activityDeltas: [{ id: activityId, appendOutput: 'live' }],
         }) as AgentThreadDetailDelta | null

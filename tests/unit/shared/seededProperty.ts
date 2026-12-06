@@ -17,8 +17,8 @@ export interface SeededRng {
   pick<T>(items: readonly T[]): T
   /** New array with elements in a deterministic Fisher-Yates order. */
   shuffle<T>(items: readonly T[]): T[]
-  /** String of length in [minLength, maxLength] drawn from `tokens`. */
-  stringFrom(tokens: readonly string[], minLength: number, maxLength: number): string
+  /** String built by concatenating between `minTokens` and `maxTokens` draws from `tokens`. */
+  stringFrom(tokens: readonly string[], minTokens: number, maxTokens: number): string
 }
 
 /** Deterministic 32-bit PRNG (Mulberry32). */
@@ -49,8 +49,8 @@ export function createRng(seed: number): SeededRng {
     }
     return copy
   }
-  const stringFrom = (tokens: readonly string[], minLength: number, maxLength: number): string => {
-    const count = int(minLength, maxLength)
+  const stringFrom = (tokens: readonly string[], minTokens: number, maxTokens: number): string => {
+    const count = int(minTokens, maxTokens)
     let out = ''
     for (let index = 0; index < count; index++) out += pick(tokens)
     return out

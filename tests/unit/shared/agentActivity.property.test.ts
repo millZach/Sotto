@@ -10,7 +10,6 @@ import { describe, expect, it } from 'vitest'
 import {
   MAX_AGENT_ACTIVITIES,
   MAX_SUBAGENT_STEPS,
-  isTerminalActivity,
   mergeAgentActivities,
   mergeSubagentSteps,
   settleSubagentSteps,
@@ -21,6 +20,7 @@ import {
 } from '../../../src/shared/agentActivity'
 import {
   AGENT_STATUSES,
+  TERMINAL_ACTIVITY_STATUSES,
   TERMINAL_AGENT_STATUSES,
   isoAt,
   makeActivity,
@@ -79,8 +79,8 @@ describe('agentActivity property tests', () => {
             expect(after!.startedAt).toBe(prior.startedAt)
             expect(after!.timingSource).toBe(prior.timingSource)
           }
-          if (isTerminalActivity(prior.status)) {
-            expect(isTerminalActivity(after!.status)).toBe(true)
+          if (TERMINAL_ACTIVITY_STATUSES.has(prior.status)) {
+            expect(TERMINAL_ACTIVITY_STATUSES.has(after!.status)).toBe(true)
             if (prior.completedAt) expect(after!.completedAt).toBe(prior.completedAt)
           }
         }
@@ -100,7 +100,7 @@ describe('agentActivity property tests', () => {
     let reassignmentsChecked = 0
 
     assertProperty<AssignmentCase>({
-      name: 'agent assignment boundaries in mergeAgentActivities',
+      name: 'subagent assignment boundaries in mergeAgentActivities',
       seed: 0xa551_9401,
       trials: 120,
       generate: (rng) => {
@@ -215,6 +215,13 @@ describe('agentActivity property tests', () => {
         for (let index = 1; index < numbers.length; index++) {
           expect(numbers[index]!).toBeGreaterThan(numbers[index - 1]!)
         }
+        // Every fresh step added within the final retention window must survive in `held`.
+        const keptSet = new Set(numbers)
+        const firstFresh = initialCount + 1
+        const windowStart = Math.max(firstFresh, cursor - MAX_AGENT_ACTIVITIES)
+        for (let stepNum = windowStart; stepNum < cursor; stepNum++) {
+          expect(keptSet.has(stepNum)).toBe(true)
+        }
         expect(numbers.at(-1)).toBe(cursor - 1)
         expect(held.length).toBeLessThanOrEqual(MAX_AGENT_ACTIVITIES)
 
@@ -291,8 +298,8 @@ describe('agentActivity property tests', () => {
         for (const step of merged.steps) {
           const prior = firstPreviousById.get(step.id)
           if (!prior) continue
-          if (isTerminalActivity(prior.status)) {
-            expect(isTerminalActivity(step.status)).toBe(true)
+          if (TERMINAL_ACTIVITY_STATUSES.has(prior.status)) {
+            expect(TERMINAL_ACTIVITY_STATUSES.has(step.status)).toBe(true)
             if (prior.completedAt) expect(step.completedAt).toBe(prior.completedAt)
           }
           if (prior.startedAt) expect(step.startedAt).toBe(prior.startedAt)

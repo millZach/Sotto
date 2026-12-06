@@ -80,8 +80,8 @@ function mutateActivity(rng: SeededRng, held: AgentActivity): AgentActivity {
       break
     }
     case 'rewriteOutput':
-      next.output = `${next.output ?? ''}::rewritten-${rng.int(1, 999)}`
-      next.title = `${next.title}!`
+      // Non-prefix, different-length replacement with title preserved so `appendOf` cannot treat it as an append.
+      next.output = `rewritten-${rng.int(1, 999)}:${next.output ?? ''}`
       break
     case 'updateOwnServer':
       if (held.kind === 'turn') {
@@ -422,23 +422,28 @@ describe('agentThreadDetail property tests', () => {
       seed: 0x2159_519a,
       trials: 80,
       generate: (rng) => {
-        const baseRecord = makeActivity(rng, 'meta-1', 0)
         const variant = rng.pick(['denied', 'taskUpdatesExcluded', 'diffForm', 'ownServerFailure'] as const)
+        const baseFields = {
+          id: 'meta-1',
+          turnId: `turn-${rng.int(1, 3)}`,
+          sequence: 0,
+          title: `step ${rng.int(1, 99)}`,
+          ...(rng.bool(0.5) ? { output: rng.stringFrom(UNICODE_TOKENS, 0, 12) } : {}),
+        }
         if (variant === 'denied') {
-          const held: AgentActivity = { ...baseRecord, kind: 'file-change', status: 'failed' }
-          delete held.denied
+          const held: AgentActivity = { ...baseFields, kind: 'file-change', status: 'failed' }
           return { held, next: { ...held, denied: true } }
         }
         if (variant === 'taskUpdatesExcluded') {
-          const held: AgentActivity = { ...baseRecord, kind: 'subagent', status: 'completed' }
-          delete held.taskUpdatesExcluded
+          const held: AgentActivity = { ...baseFields, kind: 'subagent', status: 'completed' }
           return { held, next: { ...held, taskUpdatesExcluded: true } }
         }
         if (variant === 'diffForm') {
           const tail = rng.stringFrom(['a', 'b', 'c', '\n'], 4, 12)
           const held: AgentActivity = {
-            ...baseRecord,
+            ...baseFields,
             kind: 'file-change',
+            status: 'completed',
             changes: [{ path: 'src/a.ts', kind: 'edit', diff: `---${tail}` }],
           }
           const next: AgentActivity = {
@@ -448,7 +453,7 @@ describe('agentThreadDetail property tests', () => {
           return { held, next }
         }
         const server = { name: 'Sparks', model: 'local-model', host: 'spark:8888', attempt: 1, attempts: 5 }
-        const held: AgentActivity = { ...baseRecord, kind: 'turn', status: 'failed', ownServer: { ...server, failure: 'timeout' } }
+        const held: AgentActivity = { ...baseFields, kind: 'turn', status: 'failed', ownServer: { ...server, failure: 'timeout' } }
         const next: AgentActivity = { ...held, ownServer: { ...server, failure: 'unreachable' } }
         return { held, next }
       },

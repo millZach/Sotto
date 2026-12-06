@@ -26,6 +26,7 @@ export const SUBAGENT_STEP_STATUSES: readonly SubagentStepStatus[] = [
 export const AGENT_STATUSES = [
   'running', 'queued', 'completed', 'failed', 'errored', 'interrupted', 'shutdown', 'notFound',
 ] as const
+export const TERMINAL_ACTIVITY_STATUSES = new Set<string>(['completed', 'failed', 'interrupted'])
 export const TERMINAL_AGENT_STATUSES = new Set<string>([
   'completed', 'failed', 'errored', 'interrupted', 'shutdown', 'notFound',
 ])

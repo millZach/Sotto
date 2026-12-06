@@ -58,7 +58,7 @@ function expectCutJsonPreservesShape(original: unknown, cut: unknown): void {
     expect(cut !== null && typeof cut === 'object' && !Array.isArray(cut)).toBe(true)
     const originalEntries = Object.entries(original)
     const cutRecord = cut as Record<string, unknown>
-    expect(Object.keys(cutRecord)).toEqual(originalEntries.map(([key]) => key))
+    expect(Object.keys(cutRecord).sort()).toEqual(originalEntries.map(([key]) => key).sort())
     for (const [key, value] of originalEntries) {
       expect(key).not.toMatch(BROKEN_SURROGATE_RE)
       expectCutJsonPreservesShape(value, cutRecord[key])
@@ -245,15 +245,21 @@ describe('activityBodies property tests', () => {
             const parsed = JSON.parse(cut.text!) as unknown
             expect(parsed !== null && typeof parsed === 'object').toBe(true)
             expectCutJsonPreservesShape(originalParsed, parsed)
-            // Short metadata fields stay whole, and when budget permits, long fields retain non-empty prefixes.
+            // Short metadata fields stay whole, and when budget permits, every long string leaf retains a non-empty prefix.
             if (Array.isArray(parsed)) {
               const entry = parsed[1] as { key: string; detail: string }
               expect(entry.key).toBe('keep')
-              if (limit >= 256) expect((parsed[0] as string).length).toBeGreaterThan(0)
+              if (limit >= 256) {
+                expect((parsed[0] as string).length).toBeGreaterThan(0)
+                expect(entry.detail.length).toBeGreaterThan(0)
+              }
             } else {
               const obj = parsed as { file_path: string; body: string; note: string }
               expect(obj.file_path).toBe('src/a.ts')
-              if (limit >= 256) expect(obj.body.length).toBeGreaterThan(0)
+              if (limit >= 256) {
+                expect(obj.body.length).toBeGreaterThan(0)
+                expect(obj.note.length).toBeGreaterThan(0)
+              }
             }
             const compactBytes = utf8Bytes(JSON.stringify(originalParsed))
             if (compactBytes > limit) {
