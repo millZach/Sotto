@@ -58,7 +58,9 @@ extension ConnectLink {
     /// the desktop reads code units: Swift's `String` and `Character` compare by canonical equivalence, so the Kelvin
     /// sign would otherwise pass for a `K`, and a link would have more than one spelling.
     public init(reading text: String) throws {
-        let link = Array(text.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars)
+        var link = Array(text.unicodeScalars)
+        while let first = link.first, Self.javaScriptWhitespace.contains(first) { link.removeFirst() }
+        while let last = link.last, Self.javaScriptWhitespace.contains(last) { link.removeLast() }
         let prefix = Array(Self.prefix.unicodeScalars)
         guard link.starts(with: prefix) else { throw ConnectLinkError(part: .link, reason: .notALink) }
         var values: [Int: String.UnicodeScalarView] = [:]
@@ -100,6 +102,13 @@ extension ConnectLink {
         }
         self.init(relayAddress: relay, relayID: relayID, handshakeKey: key, linkID: linkID, secret: secret, code: String(code))
     }
+
+    /// What JavaScript's `trim()` removes, which is what the desktop trims from a pasted link: Foundation's whitespace
+    /// differs, keeping a byte order mark and taking U+0085.
+    private static let javaScriptWhitespace: Set<Unicode.Scalar> = {
+        let points: [UInt32] = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF] + Array(0x2000...0x200A)
+        return Set(points.compactMap { Unicode.Scalar($0) })
+    }()
 
     private static let base64URLAlphabet = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".unicodeScalars)
 

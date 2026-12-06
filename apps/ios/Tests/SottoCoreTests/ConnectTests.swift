@@ -204,16 +204,23 @@ final class ConnectTests: XCTestCase {
         let transcript = try fixture("records-transcript.json", as: Transcript.self)
         let ends = try transcriptHandshake(transcript)
         let writers: [ConnectEnd: RecordWriter] = [.phone: RecordWriter(send: ends.phone.send, from: .phone), .computer: RecordWriter(send: ends.computer.send, from: .computer)]
-        // Separate copies of the same transport: one opens the stored records, one ours, and one reads ours back.
-        let stored = openers(try transcriptHandshake(transcript)), mine = openers(try transcriptHandshake(transcript)), ours = openers(try transcriptHandshake(transcript))
-        let readers: [ConnectEnd: RecordReader] = [.phone: RecordReader(receive: ours[.phone]!, from: .phone), .computer: RecordReader(receive: ours[.computer]!, from: .computer)]
+        // Separate copies of the same transport: one opens the stored records for their flags, one opens ours for theirs,
+        // and one reads ours back into messages.
+        let storedFlagOpeners = openers(try transcriptHandshake(transcript)), writtenFlagOpeners = openers(try transcriptHandshake(transcript))
+        let messageOpeners = openers(try transcriptHandshake(transcript))
+        let readers: [ConnectEnd: RecordReader] = [.phone: RecordReader(receive: messageOpeners[.phone]!, from: .phone),
+                                                   .computer: RecordReader(receive: messageOpeners[.computer]!, from: .computer)]
         func flags(_ opener: NoiseReceiver, _ records: [Data]) throws -> [UInt8] { try records.map { try opener.decrypt($0).first! } }
         var deflatedRecords = 0
         for item in transcript.exchange {
             let written = try writers[item.end]!.write(stream: item.stream, message: item.message, call: item.call.flatMap(ControlCall.init(rawValue:)))
-            let storedFlags = try flags(stored[item.end]!, item.records.map(hex))
+            guard written.count == item.records.count else {
+                XCTFail("\(written.count) records where the desktop wrote \(item.records.count)")
+                continue
+            }
+            let storedFlags = try flags(storedFlagOpeners[item.end]!, item.records.map(hex))
             // Each record ends its message and is deflated exactly where the desktop's was.
-            XCTAssertEqual(try flags(mine[item.end]!, written), storedFlags)
+            XCTAssertEqual(try flags(writtenFlagOpeners[item.end]!, written), storedFlags)
             for (index, record) in written.enumerated() {
                 // A deflated record's bytes depend on the deflate implementation; every other record matches byte for byte.
                 if storedFlags[index] & 0x02 != 0 { deflatedRecords += 1 } else { XCTAssertEqual(hexText(record), item.records[index]) }
@@ -332,6 +339,9 @@ final class ConnectTests: XCTestCase {
             XCTAssertEqual(try ConnectLink(reading: link.text), ConnectLink(relayAddress: link.relay, relayID: hex(vectors.key.relayId), handshakeKey: hex(vectors.key.handshakePublic),
                                                                            linkID: hex(link.linkId), secret: hex(link.secret), code: link.code))
             XCTAssertEqual(try ConnectLink(reading: "  \(link.text)\n").code, link.code, "as a paste leaves it")
+            // The desktop trims what JavaScript's trim() does: a byte order mark, but not U+0085.
+            XCTAssertEqual(try ConnectLink(reading: "\u{FEFF}\(link.text)").code, link.code)
+            XCTAssertThrowsError(try ConnectLink(reading: "\u{85}\(link.text)")) { XCTAssertEqual(($0 as? ConnectLinkError)?.part, .link) }
         }
     }
 
