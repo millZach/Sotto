@@ -115,7 +115,8 @@ export function readComputerFrame(data: ArrayBuffer): ComputerFrame | null {
   if (bytes.length < 5) return null
   const body = bytes.subarray(5)
   if (kind !== FROM_COMPUTER.record && body.length > 0) return null
-  if (kind === FROM_COMPUTER.record && (body.length === 0 || body.length > MAX_RECORD)) return null
+  // A record over MAX_RECORD is still read as one, so the relay can refuse it by its own name.
+  if (kind === FROM_COMPUTER.record && body.length === 0) return null
   return { kind, connection: new DataView(data).getUint32(1), body }
 }
 

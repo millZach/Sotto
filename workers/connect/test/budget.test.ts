@@ -7,12 +7,11 @@ it('refuses new attaches and closes open phones once the day is past its budget'
   const key = await makeComputerKey()
   const computer = await attachComputer(key)
   const { phone } = await attachPhone(computer, key.relayId)
-  phone.send(Uint8Array.of(1))
-  await computer.message()
 
+  // Another relay spends the day's budget; this one has moved nothing to report.
   expect(await env.BUDGET.getByName('relay').spend(5 * 1024 * 1024)).toBe(true)
   expect(await (await open(key.relayId, 'phone')).closeReason()).toBe('over-budget')
-  // The relay hears of it at its next report, which the open phone's bytes are part of.
+  // The quiet relay still asks at its next report.
   expect(await runDurableObjectAlarm(env.RELAY.getByName(key.relayId))).toBe(true)
   expect(await phone.closeReason()).toBe('over-budget')
   expect(computer.closed).toBeNull()

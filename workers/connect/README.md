@@ -49,23 +49,25 @@ Every refusal is a WebSocket close with a code and its name as the reason, which
 | 4003 | `over-budget` | The whole relay is past today's `DAILY_BYTE_BUDGET` (UTC). Open phones close at their relay's next report |
 | 4004 | `relay-full` | The relay ID has 8 phones |
 | 4005 | `no-computer` | No computer holds the relay ID |
-| 4006 | `not-admitted` | The computer did not admit the phone within 10 seconds |
+| 4006 | `not-admitted` | The computer did not admit the phone within 10 seconds, or admitted it after them |
 | 4007 | `closed-by-computer` | The computer closed it |
 | 4008 | `idle` | The phone carried nothing for 5 minutes |
 | 4009 | `too-much-data` | Its relay ID moved 64 MiB this minute, or its address 128 MiB |
 | 4010 | `not-proven` | The computer's proof failed, or it did not come within 10 seconds |
 | 4011 | `replaced` | The relay ID's key holder attached again |
 | 4012 | `malformed` | Text, or a frame the relay does not take |
-| 4013 | `record-too-large` | A record over 65,535 bytes |
+| 4013 | `record-too-large` | A record over 65,535 bytes. From the computer it closes the computer, and so its phones |
 | 4014 | `computer-gone` | The phone's computer went away |
 
 ## Limits and what is kept
 
 The numbers are ADR-0224's, to be tuned on the personal stage (`src/wire.ts`, `LIMITS`). Each limit is held three times, since a relay ID costs nothing to make: per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
 
-- The per-relay and per-address counts live in memory, so an object evicted while quiet forgets them, which can only loosen a limit for a moment. A relay reports its bytes to its addresses every MiB and to the budget every 16 MiB, and once a minute while phones are connected.
-- An address's hold on a relay ID lapses after 10 minutes without a word from that relay. A computer's idle socket hibernates and sends no such word, so a computer holds its place only for its first 10 minutes. That loosens the per-address limit for long-lived computers rather than locking an address out after an eviction lost a release.
-- Only the day's byte count is stored, in `RelayBudget`. Nothing keeps a relay ID, an address, a record or a time.
+- A relay ID's 64 MiB a minute is checked before each record is passed on. The address and whole-relay limits are counted in batches: a relay reports its bytes to its addresses every MiB and to the budget every 16 MiB, and once a minute while phones are connected, and closes what is over when the answer comes. So an address can pass its limit by up to a MiB from each relay ID it is on, and the relay its budget by up to 16 MiB from each busy relay ID, before the close. Checking those on every record would cost a call to another object for each one.
+- At each minute's report a relay with phones asks the budget even when it has nothing to add, so a quiet phone closes too once other relays have spent the day.
+- The per-relay and per-address counts live in memory, so an object evicted while quiet forgets them. That can only loosen a limit for a moment, since a relay is evicted only after nothing has moved for a while.
+- An address's hold on a relay ID lapses after 10 minutes without a word from that relay, so a release lost to an eviction cannot lock an address out. A relay with a computer attached wakes every 5 minutes to keep that computer's hold, without touching its hibernating socket, so a waiting computer counts toward its address's 4 relay IDs for as long as it is attached.
+- Only the day's byte count is stored, in `RelayBudget`, so that an eviction cannot hand the day's budget back. It is an aggregate of everyone's bytes; nothing keeps a relay ID, an address, a record or a time.
 - Every attach asks `RelayBudget` first. That is one object for the whole relay, fine for the spike's numbers and worth measuring on the stage.
 - Logs carry event names and counts only (`logEvent`), and Cloudflare's own request logs are off in `wrangler.jsonc`, since they would name relay IDs and addresses.
 

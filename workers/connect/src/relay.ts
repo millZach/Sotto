@@ -33,6 +33,8 @@ const ADDRESS_REPORT_BYTES = 1024 * 1024
 const BUDGET_REPORT_BYTES = 16 * 1024 * 1024
 /** While phones are connected the relay wakes this often to report its bytes and keep its addresses' holds. */
 const REPORT_EVERY_MS = 60_000
+/** While a computer holds the relay ID the relay wakes this often to keep its address's hold, which would lapse. */
+const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
 
 /**
  * One relay ID's relay (ADR-0224, decision 3): the computer that proved it holds the relay ID, and up to eight phone
@@ -150,6 +152,7 @@ export class Relay extends DurableObject<Env> {
       return this.schedule()
     }
     if (received.kind === FROM_COMPUTER.proof) return this.drop(socket, 'malformed')
+    if (received.body.length > MAX_RECORD) return this.drop(socket, 'record-too-large')
     const target = this.phone(received.connection)
     // A phone that has just gone: its phoneClosed is already on the way to the computer.
     if (!target) return
@@ -158,6 +161,8 @@ export class Relay extends DurableObject<Env> {
       target.socket.send(received.body)
       target.socket.serializeAttachment({ ...target.state, lastActive: Date.now() } satisfies PhoneSocket)
     } else if (received.kind === FROM_COMPUTER.admit) {
+      // An admit after the deadline comes too late, even when the alarm has not closed the phone yet.
+      if (Date.now() >= target.state.opened + LIMITS.admitWithinMs) return this.drop(target.socket, 'not-admitted')
       target.socket.serializeAttachment({ ...target.state, admitted: true } satisfies PhoneSocket)
       logEvent('phone-admitted')
       await this.schedule()
@@ -212,9 +217,11 @@ export class Relay extends DurableObject<Env> {
         for (const open of sockets) if (open.state.address === address) this.drop(open.socket, 'too-much-data')
       }
     }
-    if (budgetBytes > 0 && (await this.env.BUDGET.getByName('relay').spend(budgetBytes))) {
-      for (const open of sockets) if (open.state.role === 'phone') this.drop(open.socket, 'over-budget')
-    }
+    // A relay with nothing to add still asks, so a quiet phone closes once other relays have spent the day's budget.
+    const phones = sockets.filter(open => open.state.role === 'phone')
+    const budget = this.env.BUDGET.getByName('relay')
+    const overBudget = budgetBytes > 0 ? await budget.spend(budgetBytes) : phones.length > 0 && (await budget.isOver())
+    if (overBudget) for (const open of phones) this.drop(open.socket, 'over-budget')
   }
 
   /** Closes a socket by name and lets the rest of the relay know it has gone. */
@@ -251,7 +258,7 @@ export class Relay extends DurableObject<Env> {
       const state = stateOf(socket)
       if (!state) continue
       if (state.role === 'computer') {
-        if (state.challenge !== null) next = Math.min(next, state.opened + LIMITS.proveWithinMs)
+        next = Math.min(next, state.challenge !== null ? state.opened + LIMITS.proveWithinMs : Date.now() + HOLD_EVERY_MS)
         continue
       }
       next = Math.min(next, Date.now() + REPORT_EVERY_MS, state.admitted ? state.lastActive + LIMITS.phoneIdleMs : state.opened + LIMITS.admitWithinMs)

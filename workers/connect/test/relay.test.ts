@@ -8,17 +8,21 @@ import { attachComputer, attachPhone, Client, freshAddress, makeComputerKey, ope
 const hex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], pair => parseInt(pair, 16))
 const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 
-/** Moves every socket's clock back by `ms`, as if that much time had passed, then runs the relay's alarm. */
-async function afterMs(relayId: string, ms: number): Promise<void> {
-  const stub = env.RELAY.getByName(relayId)
-  await runInDurableObject(stub, (_instance, state) => {
+/** Moves every socket's clock back by `ms`, as if that much time had passed. */
+async function moveClock(relayId: string, ms: number): Promise<void> {
+  await runInDurableObject(env.RELAY.getByName(relayId), (_instance, state) => {
     for (const socket of state.getWebSockets()) {
       const attachment = socket.deserializeAttachment() as { opened: number; lastActive?: number } | null
       if (!attachment) continue
       socket.serializeAttachment({ ...attachment, opened: attachment.opened - ms, ...(attachment.lastActive === undefined ? {} : { lastActive: attachment.lastActive - ms }) })
     }
   })
-  expect(await runDurableObjectAlarm(stub)).toBe(true)
+}
+
+/** As if `ms` had passed, then the relay's alarm. */
+async function afterMs(relayId: string, ms: number): Promise<void> {
+  await moveClock(relayId, ms)
+  expect(await runDurableObjectAlarm(env.RELAY.getByName(relayId))).toBe(true)
 }
 
 describe('the attach proof', () => {
@@ -71,7 +75,7 @@ describe('forwarding', () => {
     expect(await phone.message()).toEqual(fromComputer)
   })
 
-  it('never takes text from a phone', async () => {
+  it('never takes JSON or any other text from a phone, only bytes it passes on unread', async () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)
     const { phone, connection } = await attachPhone(computer, key.relayId)
@@ -121,6 +125,15 @@ describe('admission and the computer', () => {
     expect(admitted.phone.closed).toBeNull()
   })
 
+  it('refuses an admit that comes after the ten seconds, before the alarm has run', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    await moveClock(key.relayId, LIMITS.admitWithinMs)
+    computer.send(toPhone(FROM_COMPUTER.admit, connection))
+    expect(await phone.closeReason()).toBe('not-admitted')
+  })
+
   it('closes a phone that has carried nothing for five minutes', async () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)
@@ -158,6 +171,14 @@ describe('admission and the computer', () => {
     await attachPhone(second, key.relayId)
   })
 
+  it('refuses a record from the computer longer than one Noise message, by name', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { connection } = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.record, connection, new Uint8Array(MAX_RECORD + 1)))
+    expect(await computer.closeReason()).toBe('record-too-large')
+  })
+
   it('closes a computer that sends what is not a frame', async () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)
@@ -184,6 +205,22 @@ describe('limits', () => {
     held[0].socket.close(1000, 'done')
     await held[0].closeReason()
     await attachComputer(fifth, address)
+  })
+
+  it('keeps counting a computer that waits with no phones toward the four relay IDs of its address', async () => {
+    const address = freshAddress()
+    const keys = [] as Awaited<ReturnType<typeof makeComputerKey>>[]
+    for (let index = 0; index < LIMITS.addressRelaysAtOnce; index++) {
+      keys.push(await makeComputerKey())
+      await attachComputer(keys[index], address)
+    }
+    // Every hold is about to lapse, as after nearly ten quiet minutes; each relay's alarm keeps its computer's.
+    await runInDurableObject(env.ADDRESSES.getByName(address), instance => {
+      for (const held of (instance as unknown as { relays: Map<string, { until: number }> }).relays.values()) held.until = Date.now() + 1
+    })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    for (const key of keys) expect(await runDurableObjectAlarm(env.RELAY.getByName(key.relayId))).toBe(true)
+    expect(await (await open((await makeComputerKey()).relayId, 'computer', address)).closeReason()).toBe('too-many-relays')
   })
 
   it('closes a phone once its relay ID has moved its bytes for the minute', async () => {
