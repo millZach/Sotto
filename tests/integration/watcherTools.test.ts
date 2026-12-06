@@ -33,6 +33,7 @@ import { initializeGitRepository } from '../fixtures/gitRepository'
 import { followupStoreOf, storedFollowups } from '../fixtures/followupQueue'
 import { FollowupStore } from '../../src/main/agents/followups'
 import { watchRoomFixedPoint } from '../fixtures/watcherRoomFixedPoint'
+import { drainWorkspace } from '../fixtures/drainWorkspace'
 import { ManualScheduler } from '../fixtures/manualScheduler'
 
 /** Ordinary news waits as long as a question does here; #1190's production timing has unit tests. */
@@ -1207,7 +1208,7 @@ const waitingEvidence = (f: Awaited<ReturnType<typeof fixture>>): boolean => que
   && (candidate.news ?? []).some(item => isWatcherNews(item) && item.events.some(event => event.kind === 'evidence-changed')))
 
 it.each(['finish', 'question', 'permission', 'failure'] as const)('wakes the master from fake-provider %s through the existing queue without answering', async kind => {
-  const f = await fixture(false), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(false, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const binding = f.workspace.registry.byThread(started.target.threadId)!
   const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === binding.sessionId)!
@@ -1216,6 +1217,8 @@ it.each(['finish', 'question', 'permission', 'failure'] as const)('wakes the mas
   else if (kind === 'permission') native.requests = [{ id: 'private-permission', kind: 'permission', text: 'private_worker_command_91cd', options: [], context: { toolName: 'Bash', command: 'private_worker_command_91cd', summary: 'Runs the build' } }]
   else { native.status = kind === 'failure' ? 'error' : 'idle'; native.lastTurn = { id: 'wake-proof-turn', status: kind === 'failure' ? 'failed' : 'completed' }; if (kind === 'failure') native.activities = [{ id: 'native-error', turnId: 'wake-proof-turn', sequence: 0, kind: 'turn', status: 'failed', title: 'private_worker_error_73ff' }] }
   f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toBeDefined(), { timeout: 15_000 })
   const expected = kind === 'finish' ? 'foreground turn finished' : kind === 'failure' ? 'turn failed' : 'waits on the user to answer'
   expect(waitingNews(f)).toContain(expected)
@@ -1333,7 +1336,7 @@ it('lets a Stop of Watcher hold its wake-up no one is shown without pausing it, 
 }, 40_000)
 
 it('records the request its news says waits on the user with the wake-up, and places its card in the room, without Watcher answering it', async () => {
-  const f = await fixture(), { started, sends } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { started, sends } = await heldQuestion(f, clock)
   const execute = f.workspace.host.execute.bind(f.workspace.host), recorded: unknown[] = []
   vi.spyOn(f.workspace.host, 'execute').mockImplementation(async command => {
     if (command.type === 'send' && command.threadId === f.id && command.wakeUp) recorded.push(command.watcherAsks)
@@ -1360,7 +1363,7 @@ async function savedTold(root: string): Promise<string[]> {
 }
 
 it('saves a refused wake-up’s news as untold before the wake-up leaves the queue, so a crash between loses nothing (review P1)', async () => {
-  const f = await fixture(), { master, hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { master, hidden } = await heldQuestion(f, clock)
   const events = hidden()[0]!.news!.flatMap(news => 'events' in news ? news.events.map(event => event.id) : [])
   await vi.waitFor(async () => expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events)))
   // Were Sotto to stop at the moment the wake-up leaves, what would the next start read?
@@ -1375,7 +1378,7 @@ it('saves a refused wake-up’s news as untold before the wake-up leaves the que
 }, 40_000)
 
 it('settles a hidden wake-up once when two settles overlap, so a crash while the first saves its news as untold loses nothing (review P1)', async () => {
-  const f = await fixture(), { hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { hidden } = await heldQuestion(f, clock)
   const item = hidden()[0]!, events = item.news!.flatMap(news => 'events' in news ? news.events.map(event => event.id) : [])
   await vi.waitFor(async () => expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events)))
   // The save of Watcher's record that forgets the wake-up's news is held open, as a slow disk holds it.
@@ -1383,6 +1386,7 @@ it('settles a hidden wake-up once when two settles overlap, so a crash while the
   const entered = deferred<void>(), release = deferred<void>()
   vi.spyOn(inner, 'writeSerialized').mockImplementation(async (...args) => { entered.resolve(); await release.promise; return write(...args) })
   const settle = (f.control as unknown as { settleWatcherWakeUp: (item: unknown, outcome: string) => Promise<void> }).settleWatcherWakeUp.bind(f.control)
+  const store = followupStoreOf(f.control), removeWakeUp = vi.spyOn(store, 'removeWakeUp')
   try {
     // The pump withdraws the wake-up, and advisory pruning settles it again while the first save is on its way.
     const first = settle(item, 'withdrawn')
@@ -1390,17 +1394,19 @@ it('settles a hidden wake-up once when two settles overlap, so a crash while the
     const second = settle(item, 'withdrawn')
     await Promise.race([second, new Promise(resolve => setTimeout(resolve, 1_000))])
     // Sotto stops here. The next start reads both files: the wake-up is still queued, so its news is dropped and observed afresh.
+    expect(removeWakeUp).not.toHaveBeenCalled()
     const saved = JSON.parse(await readFile(join(f.root, 'followups.json'), 'utf8')) as { items: { id: string }[] }
     expect(saved.items.map(entry => entry.id)).toContain(item.id)
     expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events))
     release.resolve(); await Promise.all([first, second])
+    expect(removeWakeUp).toHaveBeenCalledTimes(1)
   } finally { release.resolve() }
   expect(hidden()).toEqual([])
   for (const id of events) expect(await savedTold(f.root)).not.toContain(id)
 }, 40_000)
 
 it('saves the news of a hidden wake-up as untold again on the next settle when the first save failed, so a crash after loses nothing (review P1)', async () => {
-  const f = await fixture(), { hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { hidden } = await heldQuestion(f, clock)
   const item = hidden()[0]!, events = item.news!.flatMap(news => 'events' in news ? news.events.map(event => event.id) : [])
   await vi.waitFor(async () => expect(await savedTold(f.root)).toEqual(expect.arrayContaining(events)))
   // The save of Watcher's record that forgets the wake-up's news fails once; memory has forgotten it, the disk has not.
@@ -1429,7 +1435,8 @@ it('asks a provider that refused a wake-up no one is shown again only with news 
   expect(refused.count).toBe(1); expect(hidden()).toEqual([])
   // The worker's turn fails, its question still open: news that needs Watcher, and the question goes with it.
   worker.status = 'error'; worker.lastTurn = { id: 'stranded-turn', status: 'failed' }
-  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
   await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(sends().some(command => command.type === 'send' && command.watcherNews!.includes('turn failed')
     && command.watcherNews!.includes('waits on the user to answer'))).toBe(true), { timeout: 15_000 })
@@ -1478,13 +1485,14 @@ it('never makes a wake-up no one is shown of a thread’s own facts, and sends t
   expect(queued(f).filter(item => item.threadId === f.id)).toEqual([])
   expect(sends()).toHaveLength(0)
   f.native(started.target.threadId).requests = [{ id: 'card', kind: 'question', text: 'Synthetic question', options: [] }]
-  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
   await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(sends()).toHaveLength(1), { timeout: 15_000 })
 }, 40_000)
 
 it('publishes nothing for a wake-up no one is shown', async () => {
-  const f = await fixture(), { hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { hidden } = await heldQuestion(f, clock)
   const news = hidden()[0]!.news!.find(item => 'events' in item)!
   if (!('events' in news)) throw new Error('Expected Watcher news')
   await followupStoreOf(f.control).removeWakeUp(hidden()[0]!.id)
@@ -1504,10 +1512,12 @@ it('publishes nothing for a wake-up no one is shown', async () => {
 })
 
 it('lets a hidden wake-up whose send is unknown go, and tells its news afresh rather than losing it', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   f.native(started.target.threadId).requests = [{ id: 'held-card', kind: 'question', text: 'Synthetic question', options: [] }]
   f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('waits on the user to answer'), { timeout: 15_000 })
   // Its send began and Sotto cannot say whether it landed: no outbox entry and no echo are left to reconcile it.
   const store = followupStoreOf(f.control), unknown = queued(f).find(item => item.threadId === f.id && item.wakeUp)!
@@ -1515,6 +1525,7 @@ it('lets a hidden wake-up whose send is unknown go, and tells its news afresh ra
   await f.finish(f.id)
   // It is never sent twice; the question it named, still open, is told in a wake-up of its own.
   await vi.waitFor(() => expect(queued(f).some(item => item.id === unknown.id)).toBe(false), { timeout: 15_000 })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.threadId === master
     && command.watcherNews?.includes('waits on the user to answer'))).toBe(true), { timeout: 15_000 })
@@ -1564,7 +1575,8 @@ it('loses no news that came while a wake-up was sent when saving its acknowledge
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const worker = f.native(started.target.threadId)
   worker.status = 'idle'; worker.lastTurn = { id: 'first-turn', status: 'completed' }
-  f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
   await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('foreground turn finished'), { timeout: 15_000 })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
@@ -1597,23 +1609,27 @@ it('loses no news that came while a wake-up was sent when saving its acknowledge
 }, 40_000)
 
 it('withdraws answered worker news while retaining the user queue before a busy master wake-up', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === f.workspace.registry.byThread(started.target.threadId)!.sessionId)!
-  native.requests = [{ id: 'answer-before-delivery', kind: 'permission', text: 'private args', options: [] }]; f.workspace.adapters.codex.emit()
+  native.requests = [{ id: 'answer-before-delivery', kind: 'permission', text: 'private args', options: [] }]
+  f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('waits on the user to answer'), { timeout: 15_000 })
   await f.control.commandShell({ type: 'queue-followup', threadId: f.id, draftId: randomUUID(), text: 'User continuation first' })
   const items = queued(f).filter(item => item.threadId === f.id)
   expect(items[0]!.text).toBe('User continuation first'); expect(items.at(-1)!.wakeUp).toBe(true)
   // The user's own follow-up shows; Sotto's wake-up behind it does not.
   expect(f.control.shell().followups!.filter(item => item.threadId === f.id).map(item => item.text)).toEqual(['User continuation first'])
-  native.requests = []; f.workspace.adapters.codex.emit()
+  native.requests = []; f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f) ?? '').not.toContain('waits on the user to answer'))
   expect(f.control.shell().followups!.some(item => item.text === 'User continuation first')).toBe(true)
 })
 
 it('starts Watcher’s news afresh after a restart: wake-ups an earlier build saved go, and what is still true is told anew', async () => {
-  const f = await fixture(), { started } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { started } = await heldQuestion(f, clock)
   const saved = queued(f).find(item => item.threadId === f.id && item.wakeUp)!
   const question = saved.news!.flatMap(news => 'events' in news ? news.events : [])
   expect(f.control.watcherRecords.copy().wakeEventIds).toEqual(expect.arrayContaining(question.map(event => event.id)))
@@ -1626,7 +1642,7 @@ it('starts Watcher’s news afresh after a restart: wake-ups an earlier build sa
     { ...item, status: 'uncertain', commandId: randomUUID(), messageId: randomUUID(), text: watcherNewsText(saved.news![0] as Parameters<typeof watcherNewsText>[0]) },
     { ...item, id: randomUUID(), draftId: randomUUID(), news: [{ ...saved.news![0], events: [finish] }] }])
   await writeFile(path, JSON.stringify(file))
-  const restored = f.create(), service = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, control: restored, host: f.workspace.host, historyEnabled: () => true })
+  const restored = f.create(), service = new WatcherService({ ordinaryBatch: SHORT_BATCH, now: clock.now, schedule: clock.schedule, directory: f.root, control: restored, host: f.workspace.host, historyEnabled: () => true })
   f.workspace.host.useWatcherTools(new WatcherToolServer(service))
   cleanups.push(async () => { service.close(); restored.dispose(); await restored.closed() })
   // They leave the queue only once their news is saved as untold, so a crash in between leaves them to be observed afresh.
@@ -1643,6 +1659,7 @@ it('starts Watcher’s news afresh after a restart: wake-ups an earlier build sa
   await restored.commandShell({ type: 'refresh', provider: 'codex' })
   const native = f.native(f.id); native.status = 'idle'; native.lastTurn = { id: randomUUID(), status: 'completed' }
   f.workspace.adapters.codex.emit(); await restored.commandShell({ type: 'refresh', provider: 'codex' })
+  await clock.advance(SHORT_BATCH.maxMs, async () => { await service.wakes.drained(); await restored.followupsSettled() })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
   await vi.waitFor(() => expect(f.workspace.adapters.codex.commands.some(command => command.type === 'send' && command.threadId === master
     && command.watcherNews?.includes('waits on the user to answer'))).toBe(true), { timeout: 20_000 })
@@ -1710,7 +1727,7 @@ it('waits while this computer has no host ID, refusing nothing, and does what it
 })
 
 it('keeps Watcher’s waiting news queued and a stopped thread’s queue held while this computer has no host ID (#1129)', async () => {
-  const f = await fixture(), { started, hidden } = await heldQuestion(f)
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), { started, hidden } = await heldQuestion(f, clock)
   const worker = started.target.threadId
   // As while Sotto starts: no host ID, and a snapshot that names none.
   const hostless = () => {
@@ -1735,10 +1752,13 @@ it('keeps Watcher’s waiting news queued and a stopped thread’s queue held wh
 })
 
 it('rechecks answered news after checkpoint preparation and before the provider writer', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const native = f.workspace.adapters.codex.state.threads.find(thread => thread.id === f.workspace.registry.byThread(started.target.threadId)!.sessionId)!
-  native.requests = [{ id: 'late-answer', kind: 'question', text: 'private question', options: [] }]; f.workspace.adapters.codex.emit()
+  native.requests = [{ id: 'late-answer', kind: 'question', text: 'private question', options: [] }]
+  f.workspace.adapters.codex.emit()
+  await drainWorkspace([f.workspace.host])
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('waits on the user to answer'), { timeout: 15_000 })
   const entered = deferred<void>(), release = deferred<void>()
   f.workspace.host.setCheckpointHooks({ isBlocked: async () => false, beforeTurn: async id => { if (id === f.id) { entered.resolve(); await release.promise } } })
@@ -2358,24 +2378,25 @@ function pullRequestNews(f: Awaited<ReturnType<typeof fixture>>, threadId: strin
 }
 
 it.each(['workspace-settled', 'archived', 'missing-hooks', 'disconnected'] as const)('holds pull request news for a %s master and queues it after recovery', async unavailable => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const target = f.service.state().current!.target
   expect(f.control.canDeliverWatcherNews(target)).toBe(true) // Busy is queueable.
   expect(f.control.canDeliverWatcherNews({ ...target, hostId: randomUUID() })).toBe(false)
-  if (unavailable === 'workspace-settled') reshow(f, f.id, master => ({ ...master, workspaceSettledAt: new Date().toISOString() }))
-  if (unavailable === 'archived') reshow(f, f.id, master => ({ ...master, archivedAt: new Date().toISOString() }))
+  if (unavailable === 'workspace-settled') reshow(f, f.id, master => ({ ...master, workspaceSettledAt: new Date(clock.now()).toISOString() }))
+  if (unavailable === 'archived') reshow(f, f.id, master => ({ ...master, archivedAt: new Date(clock.now()).toISOString() }))
   if (unavailable === 'missing-hooks') f.control.useWatcher(f.service)()
   if (unavailable === 'disconnected') f.control.watcherSnapshot().connected = false
   expect(f.control.canDeliverWatcherNews(target)).toBe(false)
   const deliver = vi.spyOn(f.control, 'deliverWakeUp')
-  f.service.pullRequestObserved(pullRequestNews(f, started.target.threadId).read)
-  await f.service.wakes.drained()
+  f.service.pullRequestObserved({ ...pullRequestNews(f, started.target.threadId).read, observedAt: new Date(clock.now()).toISOString() })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   expect(deliver).not.toHaveBeenCalled()
   reshow(f, f.id, master => { const recovered = { ...master }; delete recovered.workspaceSettledAt; delete recovered.archivedAt; return recovered })
   if (unavailable === 'disconnected') f.control.watcherSnapshot().connected = true
   if (unavailable === 'missing-hooks') f.control.useWatcher(f.service)
   f.service.wakes.observe()
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toBeDefined(), { timeout: 15_000 })
   expect(deliver).toHaveBeenCalledTimes(1)
   await f.service.wakes.drained()
@@ -2387,9 +2408,10 @@ it.each(['workspace-settled', 'archived', 'missing-hooks', 'disconnected'] as co
 })
 
 it('tells pull request news again when the thread’s own facts change while its wake-up is being sent', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
-  f.service.pullRequestObserved(pullRequestNews(f, started.target.threadId).read)
+  f.service.pullRequestObserved({ ...pullRequestNews(f, started.target.threadId).read, observedAt: new Date(clock.now()).toISOString() })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingEvidence(f)).toBe(true), { timeout: 15_000 })
   await f.service.wakes.drained()
   const entered = deferred<void>(), release = deferred<void>()
@@ -2402,31 +2424,33 @@ it('tells pull request news again when the thread’s own facts change while its
     await entered.promise
     // The wake-up is claimed when the worker's working copy moves: the news it carries names evidence that is no longer current.
     expect(queued(f).find(item => item.threadId === f.id && item.wakeUp)).toMatchObject({ status: 'dispatching' })
-    f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date().toISOString(), availability: 'available', changedFiles: 3 })
+    f.service.checkpointObserved({ threadId: started.target.threadId, checkpointId: randomUUID(), observedAt: new Date(clock.now()).toISOString(), availability: 'available', changedFiles: 3 })
     await f.service.wakes.drained()
     release.resolve()
     await finishing
+    await advanceNews(f, clock, SHORT_BATCH.maxMs)
     // The stale copy is withdrawn at the writer, and the pull request's news still reaches Watcher, as it stands now.
     await vi.waitFor(() => expect(told()).not.toHaveLength(0), { timeout: 10_000 })
   } finally { release.resolve() }
 }, 30_000)
 
 it('keeps durably waiting pull request news through Watcher recovery and same-fact replay', async () => {
-  const f = await fixture(), started = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler(), f = await fixture(true, { clock }), started = await f.call('start_thread', f.start())
   if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
   const { read } = pullRequestNews(f, started.target.threadId)
-  f.service.pullRequestObserved(read)
+  f.service.pullRequestObserved({ ...read, observedAt: new Date(clock.now()).toISOString() })
+  await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingEvidence(f)).toBe(true), { timeout: 15_000 })
   await f.service.wakes.drained()
   const waiting = queued(f).find(item => item.threadId === f.id && item.wakeUp)!, news = waitingNews(f)
   const ids = f.control.watcherRecords.copy().wakeEventIds
   f.service.close()
-  const restarted = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, control: f.control, host: f.workspace.host,
+  const restarted = new WatcherService({ ordinaryBatch: SHORT_BATCH, now: clock.now, schedule: clock.schedule, directory: f.root, control: f.control, host: f.workspace.host,
     historyEnabled: () => true })
   cleanups.push(async () => restarted.close())
   await restarted.recover(); await restarted.wakes.drained()
   expect(queued(f).find(item => item.id === waiting.id) && waitingNews(f)).toBe(news)
-  restarted.pullRequestObserved({ ...read, observedAt: new Date().toISOString() }); await restarted.wakes.drained()
+  restarted.pullRequestObserved({ ...read, observedAt: new Date(clock.now()).toISOString() }); await restarted.wakes.drained()
   expect(queued(f).find(item => item.id === waiting.id) && waitingNews(f)).toBe(news)
   expect(f.control.watcherRecords.copy().wakeEventIds).toEqual(ids)
   expect(f.workspace.adapters.codex.commands.filter(command => command.type === 'answer')).toHaveLength(0)

@@ -50,6 +50,7 @@ import { DesktopBranchMoves, foldersOfSnapshot } from '../../src/main/agents/bra
 import { branchMoveWords } from '../../src/shared/branchMoves'
 import { antigravityFixture } from '../fixtures/fakeAntigravityFixture'
 import { FakeProviderHost } from '../fixtures/fakeProviderHost'
+import { ManualScheduler } from '../fixtures/manualScheduler'
 
 /** These tests run on the real clock: ordinary news waits as long as a question does (#1190's timing has unit tests). */
 const SHORT_BATCH = { quietMs: 2_000, maxMs: 5_000 }
@@ -77,7 +78,7 @@ async function pairedDesktop(record = true, gate = true) {
 /** A host whose version holds Work across machines, as stable did until November 17, 2026 (ADR-0072). */
 const HOLDS_CROSS_MACHINE = holding('cross-machine-work')
 
-async function master(native?: CodexAppServerHost, usage = false, machines?: boolean | { setting: () => WorkerMachineSetting }, owlFeatures?: ReturnType<typeof holding>) {
+async function master(native?: CodexAppServerHost, usage = false, machines?: boolean | { setting: () => WorkerMachineSetting }, owlFeatures?: ReturnType<typeof holding>, clock?: ManualScheduler) {
   const crossMachine = machines !== undefined && machines !== false, placing = typeof machines === 'object' ? machines : undefined
   const owl = usage || crossMachine
   if (native || owl || owlFeatures) { await remote.host.close(); remote.host = await startFixtureHeadlessHost({ dataDirectory: remote.root, port: 0, providers: { codex: native ?? remote.native },
@@ -92,7 +93,7 @@ async function master(native?: CodexAppServerHost, usage = false, machines?: boo
   const moving: { watcher?: WatcherService } = {}
   const branchMoves = new DesktopBranchMoves({ bundles: new BranchBundles({ stagingDirectory: join(f.root, 'branch-moves'), recordsPath: join(f.root, 'branch-moves.json') }),
     folders: foldersOfSnapshot(() => f.control.watcherSnapshot()), host: id => moving.watcher?.branchMoveHost(id), hostName: id => moving.watcher?.machineName(id) ?? 'That machine' })
-  const watcher = moving.watcher = new WatcherService({ ordinaryBatch: SHORT_BATCH, directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => false,
+  const watcher = moving.watcher = new WatcherService({ ordinaryBatch: SHORT_BATCH, ...(clock ? { now: clock.now, schedule: clock.schedule } : {}), directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => false,
     machineFacts: () => hostMachineReport(facts, () => ({ threads: f.control.watcherSnapshot().threads, ...f.control.watcherSendRecords() }), crossMachine), crossMachine,
     ...placing ? { workerMachine: placing.setting, projectOrigins: () => readProjectOrigins(f.control.shell().host.projects) } : {}, ...crossMachine ? { branchMoves, checks: new CheckQueue('This computer') } : {} })
   const tools = new WatcherToolServer(watcher, { machines: crossMachine }); workspace.host.useWatcherTools(tools)
@@ -1263,7 +1264,8 @@ it('refuses a remote mutation before transmission when the master closes during 
 })
 
 it('attributes returning paired evidence to its host, queues news after user work and withdraws it on Stop', async () => {
-  const f = await master(), first = await f.call('start_thread', f.start())
+  const clock = new ManualScheduler()
+  const f = await master(undefined, false, undefined, undefined, clock), first = await f.call('start_thread', f.start())
   if (first.status !== 'ok' || !('target' in first)) throw new Error('start-refused')
   let checks: 'failed' | 'passed' = 'failed'
   // The synthetic evidence belongs to a PR the owning roster still links. The router reads the host's state through its
@@ -1272,7 +1274,7 @@ it('attributes returning paired evidence to its host, queues news after user wor
     const state = read()
     return { ...state, host: { ...state.host, threads: state.host.threads.map(thread => thread.id !== first.target.threadId ? thread
       : { ...thread, pullRequests: [{ url: 'https://github.com/synthetic/project/pull/5', number: 5, title: 'Synthetic PR',
-        state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }] }) } }
+        state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date(clock.now()).toISOString() }] }) } }
   }
   // Read the originals before spying: a spy is installed before its implementation's arguments are evaluated.
   const linkedShell = linkedOf(f.socket.shell.bind(f.socket)), linkedView = linkedOf(f.socket.view.bind(f.socket))
@@ -1284,7 +1286,7 @@ it('attributes returning paired evidence to its host, queues news after user wor
     if (packet.call) return result
     const projection = result as WatcherHostProjection
     return { ...projection, evidence: [...projection.evidence, { id: 'synthetic-host-fact', target: first.target,
-      source: 'github', observedAt: new Date().toISOString(), freshness: 'fresh', availability: 'available',
+      source: 'github', observedAt: new Date(clock.now()).toISOString(), freshness: 'fresh', availability: 'available',
       fact: checks === 'failed' ? 'checks-failed' : 'checks-passed', checksState: checks,
       headId: 'synthetic-head', url: 'https://github.com/synthetic/project/pull/5' }] }
   })
@@ -1302,6 +1304,7 @@ it('attributes returning paired evidence to its host, queues news after user wor
     }, { timeout: 15_000 })
     const event = f.watcher.state().news!.find(item => item.kind === 'evidence-changed' && item.target.threadId === first.target.threadId)!
     occurrences.push(event.id)
+    await clock.advance(SHORT_BATCH.maxMs, async () => { await f.watcher.wakes.drained(); await f.control.followupsSettled() })
     await vi.waitFor(() => expect(storedFollowups(f.control).filter(item => item.threadId === f.id).at(-1)?.wakeUp).toBe(true), { timeout: 15_000 })
     expect(storedFollowups(f.control).filter(item => item.threadId === f.id)[0]!.text).toBe('Synthetic user continuation')
     // The user's follow-up shows; Sotto's wake-up for Watcher behind it does not.

@@ -131,7 +131,12 @@ function renderThreads(room: WatcherRoomState, options: { readonly enabled?: boo
   return { bridge, publish }
 }
 
-const watcherPane = () => screen.findByRole('region', { name: 'Watcher' })
+// Wait for WatcherRoomProvider's async bridge.get() to mount the room's composer footer (#2420).
+const watcherPane = async () => waitFor(() => {
+  const pane = screen.getByRole('region', { name: 'Watcher' })
+  expect(pane.querySelector('.thread-prompt__footer')).not.toBeNull()
+  return pane
+})
 
 beforeEach(() => {
   vi.mocked(useAgents).mockReset(); vi.mocked(useOptionalAgents).mockReset(); vi.mocked(useOptionalApp).mockReset()
@@ -294,8 +299,8 @@ describe('Watcher’s permissions chip', () => {
   it('says the mode as a fact where the bridge cannot change it', async () => {
     renderRoom(roomState(), { legacy: true })
     const pane = await watcherPane()
+    expect(await within(pane).findByText('Ask for approval', { selector: '.thread-options__pinned' })).toBeInTheDocument()
     expect(within(pane).queryByRole('combobox', { name: 'Watcher’s permissions' })).toBeNull()
-    expect(within(pane).getByText('Ask for approval', { selector: '.thread-options__pinned' })).toBeInTheDocument()
   })
 })
 

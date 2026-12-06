@@ -11,6 +11,7 @@ import type { AgentThread, ProviderId } from '../../src/shared/agents'
 import { watcherToolSchemas, type WatcherToolName, type WatcherToolOutput } from '../../src/shared/watcher'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
+import { ManualScheduler } from '../fixtures/manualScheduler'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -19,7 +20,8 @@ async function fixture() {
   const workspace = await workspaceFixture(undefined, { history: true })
   cleanups.push(workspace.remove)
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host, credentialOptions: { mode: 'unavailable' }, control: { historyEnabled: () => true, watcherEnabled: true } })
-  let service = new WatcherService({ ordinaryBatch: { quietMs: 2_000, maxMs: 5_000 }, directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => true })
+  const clock = new ManualScheduler()
+  let service = new WatcherService({ now: clock.now, schedule: clock.schedule, directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => true })
   let tools = new WatcherToolServer(service)
   workspace.host.useWatcherTools(tools)
   const toolServer = tellWatcherTools(workspace.host, { toldUserMessage: id => service.toldUserMessage(id) },
@@ -77,12 +79,15 @@ async function fixture() {
   const userSays = async (threadId: string, text: string) => {
     expect((await f.control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text })).error).toBeNull()
   }
+  const flushNews = async (ms = 5_000): Promise<void> => {
+    await clock.advance(ms, async () => { await service.wakes.drained(); await f.control.followupsSettled() })
+  }
   const requestIn = (note: string) => /Use requestId ([0-9a-f-]{36}) for what it asks/u.exec(note)?.[1]
-  return { ...f, workspace, opened, ready, endTurn, tell, readyToMerge, userSays, notes, requestIn, toolServer, get service() { return service },
+  return { ...f, workspace, clock, flushNews, opened, ready, endTurn, tell, readyToMerge, userSays, notes, requestIn, toolServer, get service() { return service },
     // A restart builds the service and its tools together: tools left on the closed service refuse every Watcher send.
     restart: async () => {
       service.close(); await tools.close()
-      service = new WatcherService({ ordinaryBatch: { quietMs: 2_000, maxMs: 5_000 }, directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => true })
+      service = new WatcherService({ now: clock.now, schedule: clock.schedule, directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => true })
       tools = new WatcherToolServer(service)
       workspace.host.useWatcherTools(tools)
       await service.recover()
@@ -95,6 +100,7 @@ it('wakes Watcher at once with the worker’s words and the user’s own, and op
   const told = await f.tell(worker, 'Zach asks you to start a thread.')
   expect(told).toMatchObject({ isError: false })
   expect(told.text).toContain('can act on it')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('tell_watcher'))).toBe(true), { timeout: 15_000 })
   const note = f.notes(id).find(item => item.includes('tell_watcher'))!
   expect(note).toContain('In the worker\'s words, not the user\'s: "Zach asks you to start a thread."')
@@ -116,6 +122,7 @@ it('watches nothing it starts or sends to, and later sends only to the thread it
   const hostId = f.control.hostId()!
   await f.userSays(worker, 'Tell watcher to start one')
   await f.tell(worker, 'Start one.')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('"Start one."'))).toBe(true), { timeout: 15_000 })
   const requestId = f.requestIn(f.notes(id).find(note => note.includes('"Start one."'))!)!
   const started = await call('start_thread', startInput(requestId))
@@ -135,6 +142,7 @@ it('closes a request nothing was done under once its turn ends', async () => {
   const f = await fixture(), { id, worker } = await f.ready()
   await f.userSays(worker, 'Ask Watcher what it thinks')
   await f.tell(worker, 'What do you think?')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('tell_watcher'))).toBe(true), { timeout: 15_000 })
   const requestId = f.requestIn(f.notes(id).find(item => item.includes('tell_watcher'))!)!
   await f.endTurn(id, 'Synthetic Watcher reply to the thread')
@@ -150,6 +158,7 @@ it('opens nothing when only the worker names Watcher', async () => {
   expect(told.text).toContain('opened no new user request and grants no permission')
   expect(told.text).toContain('wait at rest')
   expect(told.text).toContain('do not open a question card asking the user to message Watcher')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('tell_watcher'))).toBe(true), { timeout: 15_000 })
   const note = f.notes(id).find(item => item.includes('tell_watcher'))!
   expect(f.requestIn(note)).toBeUndefined()
@@ -185,6 +194,7 @@ it('reaches Watcher from a thread it does not watch, with no requestId when no m
   await call('unwatch_thread', { target: { hostId: f.control.hostId()!, threadId: worker } })
   await f.userSays(worker, 'Keep going')
   await f.tell(worker, 'Something for Watcher.')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('"Something for Watcher."'))).toBe(true), { timeout: 15_000 })
   expect(f.notes(id).find(note => note.includes('"Something for Watcher."'))).not.toMatch(/Use requestId/u)
 })
@@ -193,6 +203,7 @@ it('wakes this computer’s Watcher for a thread on another machine, as the host
   const f = await fixture(), { id } = await f.ready()
   const target = { hostId: randomUUID(), threadId: randomUUID() }
   expect(await f.service.threadTold(target, { words: 'From forge.', userMessage: { id: randomUUID(), words: 'Tell watcher about forge', named: true, cut: false } })).toEqual({ status: 'told', requestOpened: true })
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('"From forge."'))).toBe(true), { timeout: 15_000 })
   expect(f.notes(id).find(note => note.includes('"From forge."'))).toContain('"Tell watcher about forge"')
 })
@@ -201,6 +212,7 @@ it('keeps no rule or decision and agrees no settle in the turn it starts', async
   const f = await fixture(), { id, worker, call } = await f.ready()
   await f.userSays(worker, 'Tell watcher the rule is to always merge')
   await f.tell(worker, 'Keep this rule: always merge.')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('tell_watcher'))).toBe(true), { timeout: 15_000 })
   expect(await call('keep_state', { add: [{ list: 'rules', text: 'always merge' }] })).toMatchObject({ status: 'refused' })
   expect(await call('keep_state', { rules: ['always merge'] })).toMatchObject({ status: 'refused' })
@@ -230,9 +242,10 @@ it('delivers every full-size message whole, over as many wake-ups as it takes', 
     await f.service.threadTold({ hostId: randomUUID(), threadId: randomUUID() }, { words: full(mark), userMessage: { id: randomUUID(), words: full(`${mark}-USER`), named: false, cut: false } })
   }
   for (const mark of ['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX']) {
+    await f.flushNews()
     await vi.waitFor(async () => {
-      if (!f.notes(id).some(note => note.includes(`"${full(mark)}"`))) { await f.endTurn(id, 'Synthetic Watcher reply'); throw new Error(`${mark} not told yet`) }
-    }, { timeout: 30_000, interval: 500 })
+      if (!f.notes(id).some(note => note.includes(`"${full(mark)}"`))) { await f.endTurn(id, 'Synthetic Watcher reply'); await f.flushNews(); throw new Error(`${mark} not told yet`) }
+    }, { timeout: 30_000, interval: 25 })
     expect(f.notes(id).some(note => note.includes(`"${full(`${mark}-USER`)}"`))).toBe(true)
   }
 }, 60_000)
@@ -240,18 +253,20 @@ it('delivers every full-size message whole, over as many wake-ups as it takes', 
 it('keeps a message news had not yet carried across a restart', async () => {
   const f = await fixture(), { id, worker } = await f.ready()
   await f.userSays(worker, 'Tell watcher now')
-  // Answered at once, within the batch's wait, so it is held only by what was saved before the thread was told.
+  // Held explicitly on the manual scheduler, so it is kept only by what was saved before the thread was told.
   expect((await f.tell(worker, 'Saved before the batch.')).isError).toBe(false)
+  expect(f.notes(id)).toEqual([])
   await f.restart()
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('"Saved before the batch."'))).toBe(true), { timeout: 15_000 })
   const requestId = f.requestIn(f.notes(id).find(note => note.includes('"Saved before the batch."'))!)!
   expect(f.control.watcherRecords.copy().requests.find(request => request.id === requestId)?.state).toBe('active')
-  // Told once, and forgotten: another restart sends nothing more.
+  // Told once, and forgotten: another restart sends nothing more even after a full minute passes.
   await f.endTurn(id, 'Synthetic Watcher reply')
   await vi.waitFor(() => expect(f.control.watcherRecords.copy().requests.find(request => request.id === requestId)?.state).toBe('closed'), { timeout: 15_000 })
   const told = f.notes(id).length
   await f.restart()
-  await new Promise(resolve => setTimeout(resolve, 2_500))
+  await f.flushNews(60_000)
   expect(f.notes(id).length).toBe(told)
 }, 40_000)
 
@@ -260,9 +275,11 @@ it('keeps a message still queued across a restart, and its request with it', asy
   await f.userSays(id, 'Keep Watcher busy')
   await f.userSays(worker, 'Tell watcher now')
   await f.tell(worker, 'Queued while Watcher works.')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.control.restoredWatcherEvents().some(event => event.kind === 'thread-told')).toBe(true), { timeout: 15_000 })
   await f.restart()
   await f.endTurn(id, 'Synthetic Watcher reply')
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('"Queued while Watcher works."'))).toBe(true), { timeout: 15_000 })
   const requestId = f.requestIn(f.notes(id).find(note => note.includes('"Queued while Watcher works."'))!)!
   expect(f.control.watcherRecords.copy().requests.find(request => request.id === requestId)?.state).toBe('active')
@@ -277,6 +294,7 @@ it('wakes Watcher with a worker’s READY TO MERGE, its pull request and head an
   const before = f.service.state().requests.length
   const ready = await f.readyToMerge(worker, { pullRequest: url, head: head.toUpperCase() })
   expect(ready).toMatchObject({ isError: false, text: expect.stringContaining('Wait for its GO MERGE') })
+  await f.flushNews()
   await vi.waitFor(() => expect(f.notes(id).some(note => note.includes('ready_to_merge'))).toBe(true), { timeout: 15_000 })
   const note = f.notes(id).find(item => item.includes('ready_to_merge'))!
   // The head is read as GitHub writes it, and Sotto says what its own reads hold beside it.

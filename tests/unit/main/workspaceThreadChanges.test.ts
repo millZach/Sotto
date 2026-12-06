@@ -21,6 +21,7 @@ import { ThreadChangesDrift, ThreadMap, type AgentHostChanges } from '../../../s
 import { SottoThreadHost, ThreadRegistry } from '../../../src/main/agents/threads'
 import { ThreadStore } from '../../../src/main/agents/threadStore'
 import { WorkspaceHost } from '../../../src/main/agents/workspace'
+import { drainWorkspace } from '../../fixtures/drainWorkspace'
 import { FakeProviderHost } from '../../fixtures/fakeProviderHost'
 import { StreamingAdapter } from '../../fixtures/streamingAdapter'
 
@@ -65,7 +66,7 @@ function watch(workspace: WorkspaceHost) {
     } }
 }
 
-const quiet = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+const drain = (...hosts: WorkspaceHost[]): Promise<void> => drainWorkspace(hosts)
 
 /** The adapter, the identity wrapper and the provider switch as main wires them, with one workspace or more over the switch. */
 async function stack(sessions: readonly string[] = ['s1', 's2', 's3'], workspaces = 1) {
@@ -96,7 +97,7 @@ async function stack(sessions: readonly string[] = ['s1', 's2', 's3'], workspace
     edit(adapter.state.threads.find(item => item.id === session)!)
     adapter.mark(session)
     adapter.publish(false)
-    await quiet()
+    await drain(...hosts)
   }
   return { root, registry, adapter, native, workspace, hosts, sotto, change }
 }
@@ -153,7 +154,7 @@ describe('the workspace\'s thread changes', () => {
     adapter.state.threads.splice(adapter.state.threads.findIndex(item => item.id === 's2'), 1)
     adapter.mark('s2')
     adapter.publish(false)
-    await quiet()
+    await drain(workspace)
     expect(seen.map.has(gone)).toBe(true)
     expect(seen.map.get(gone)!.providerSessionOpen).toBeUndefined()
     expect(workspace.workspaceSnapshot().threads.map(item => item.id)).toEqual([...seen.map.ids()])
@@ -191,7 +192,7 @@ describe('the workspace\'s thread changes', () => {
     await change('s3', item => { item.status = 'running' })
     expect(late[0]).toMatchObject({ whole: true })
     subscription.resync()
-    await quiet()
+    await drain(workspace)
     expect(late.at(-1)).toMatchObject({ whole: true, sequence: late.at(-2)!.sequence })
   })
 
@@ -202,7 +203,7 @@ describe('the workspace\'s thread changes', () => {
     await change('s1', item => { item.providerSessionOpen = true; item.status = 'running' })
     const from = seen.received.length
     workspace.disconnect('claude')
-    await quiet()
+    await drain(workspace)
     const { changes } = seen.since(from)
     expect(changes.some(item => item.rest?.providers?.find(provider => provider.id === 'claude')?.connection === 'disconnected')).toBe(true)
     expect(seen.map.size).toBe(3)
@@ -247,18 +248,18 @@ describe('the workspace\'s thread changes', () => {
     let from = seen.received.length
     workspace.observeThreads([sotto('s2')])
     await workspace.flush()
-    await quiet()
+    await drain(workspace)
     expect(seen.since(from).upserted).toContain(sotto('s1'))
     expect(seen.map.get(sotto('s1'))!.activities).toBeUndefined()
     // Its provider publishing the same list again reads nothing back, and publishes nothing new for it.
     from = seen.received.length
-    adapter.mark('s1'); adapter.publish(false); await quiet()
+    adapter.mark('s1'); adapter.publish(false); await drain(workspace)
     expect(seen.since(from).upserted).not.toContain(sotto('s1'))
     expect(seen.map.get(sotto('s1'))!.activities).toBeUndefined()
     // A window looks at it again: its records come back from the store, and so does the publication.
     from = seen.received.length
     workspace.observeThreads([sotto('s1'), sotto('s2')])
-    await quiet()
+    await drain(workspace)
     expect(seen.since(from).upserted).toContain(sotto('s1'))
     expect(seen.map.get(sotto('s1'))!.activities?.map(item => item.id)).toEqual(['a', 'b'])
   })
@@ -270,7 +271,7 @@ describe('the workspace\'s thread changes', () => {
     await change('s1', item => { item.activities = [record('a', 0)] })
     workspace.observeThreads([sotto('s2')])
     await workspace.flush()
-    await quiet()
+    await drain(workspace)
     expect(seen.map.get(sotto('s1'))!.activities).toBeUndefined()
     const from = seen.received.length
     await change('s1', item => { item.activities = [...adapter.state.threads.find(each => each.id === 's1')!.activities!, record('c', 1)] })
@@ -318,7 +319,7 @@ describe('the workspace taking in changes and taking in everything', () => {
     const takenWhole = vi.spyOn(whole as unknown as { acceptThreads(changes: AgentHostChanges): unknown }, 'acceptThreads')
     // Each workspace saves, and lets idle activity go, on a timer of its own; both save at the same point before each
     // comparison, so what was let go to the store is compared, not when each timer happened to fire.
-    const settle = async (): Promise<void> => { await quiet(); for (const host of [changed, whole]) await host.flush(); await quiet() }
+    const settle = async (): Promise<void> => { await drain(changed, whole); for (const host of [changed, whole]) await host.flush(); await drain(changed, whole) }
     const both = async (work: (host: WorkspaceHost) => unknown): Promise<void> => { for (const host of [changed, whole]) await work(host); await settle() }
     const text = (host: WorkspaceHost, value: unknown): string => {
       const hostId = host.workspaceSnapshot().hostId!
@@ -414,11 +415,11 @@ describe('the workspace taking in changes and taking in everything', () => {
       expect(text(changed, publications.get(changed)), step).toBe(text(whole, publications.get(whole)))
     }
     for (const host of hosts) await host.connect()
-    const emit = async (): Promise<void> => { provider.emit(); await quiet() }
+    const emit = async (): Promise<void> => { provider.emit(); await drain(...hosts) }
     await emit(); same('connecting')
     provider.state.threads[0]!.status = 'running'; await emit(); same('a thread running')
     provider.state.threads[0]!.messages.push({ id: 'm1', role: 'user', text: 'Hello', createdAt: AT }); await emit(); same('a message')
-    for (const host of hosts) await host.renameThread('session-docs', 'Docs by hand'); await quiet(); same('a rename')
+    for (const host of hosts) await host.renameThread('session-docs', 'Docs by hand'); await drain(...hosts); same('a rename')
     provider.state.threads.push(thread('session-new')); await emit(); same('a new thread')
     provider.state.threads.splice(1, 1); await emit(); same('a thread gone')
     provider.state.threads[0]!.status = 'idle'; await emit(); same('a thread idle')
@@ -438,7 +439,7 @@ describe('the workspace\'s work and retries when it takes in only the threads a 
     await host.initialize()
     await host.connect()
     provider.emit()
-    await quiet()
+    await drain(host)
     return { provider, host }
   }
 
@@ -480,12 +481,12 @@ describe('the workspace\'s work and retries when it takes in only the threads a 
     cleanup.push(() => { ingest.mockRestore() })
     a.activities = [{ id: 'spawn', turnId: 'turn', sequence: 0, kind: 'subagent', title: 'Spawn agent', status: 'completed',
       agents: [{ id: 'child', assignmentId: 'assignment-1', title: 'Synthetic child', status: 'running', observedAt: new Date().toISOString() }] }]
-    provider.emit(); await quiet()
+    provider.emit(); await drain(host)
     expect(fail).toBe(false)
     expect(host.workspaceSnapshot().threads.find(item => item.id === a.id)!.subagentSummary?.working ?? 0).toBe(0)
     // Only the other thread changes; the failed thread is tried again all the same.
     b.status = 'running'
-    provider.emit(); await quiet()
+    provider.emit(); await drain(host)
     expect(host.workspaceSnapshot().threads.find(item => item.id === a.id)!.subagentSummary?.working).toBe(1)
   })
 
@@ -499,11 +500,11 @@ describe('the workspace\'s work and retries when it takes in only the threads a 
     })
     cleanup.push(() => { append.mockRestore() })
     a.messages.push({ id: 'kept', role: 'user', text: 'Kept after a failed write', createdAt: AT })
-    provider.emit(); await quiet()
+    provider.emit(); await drain(host)
     expect(fail).toBe(false)
     expect(host.messageIdentities(a.id).map(item => item.id)).not.toContain('kept')
     b.status = 'running'
-    provider.emit(); await quiet()
+    provider.emit(); await drain(host)
     expect(host.messageIdentities(a.id).map(item => item.id)).toContain('kept')
   })
 })

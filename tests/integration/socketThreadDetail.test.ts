@@ -710,20 +710,28 @@ describe('thread detail over the socket', () => {
   })
 
   it('does not send a client a whole detail again at the revision it holds (#2699)', async () => {
-    const { stream, server, session } = await streamingHost()
-    const phone = await rawPeer(server.descriptor.port, session())
-    const wholes = () => phone.messages.filter(item => item.event === 'detail' && item.threadId === 'streaming')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let server: Awaited<ReturnType<typeof streamingHost>>['server'] | undefined
+    let phone: Awaited<ReturnType<typeof rawPeer>> | undefined
     try {
+      const started = await streamingHost()
+      server = started.server
+      phone = await rawPeer(server.descriptor.port, started.session())
+      const wholes = () => phone!.messages.filter(item => item.event === 'detail' && item.threadId === 'streaming')
       await phone.call('hello', { op: 'hello', accepts: ['detail-delta'] })
       await phone.call('observe', { op: 'observe', threadIds: ['streaming'] })
       expect(wholes()).toHaveLength(1)
+      // Close streamingHost()'s initial observe coalescing window so the same-revision whole and delta below do not merge inside it.
+      vi.advanceTimersByTime(AGENT_STATE_PUBLISH_INTERVAL_MS)
       // The service publishes the thread whole at the revision the phone holds, and then a change: only the change goes.
-      stream.emit(structuredClone(stream.current))
-      stream.current = { threadId: 'streaming', revision: 2, messages: [message('Hello, world')] }
-      stream.emit(delta(1, 2, ', world'))
-      await expect.poll(() => phone.messages.some(item => item.event === 'detail-delta' && item.threadId === 'streaming')).toBe(true)
+      started.stream.emit(structuredClone(started.stream.current))
+      started.stream.current = { threadId: 'streaming', revision: 2, messages: [message('Hello, world')] }
+      started.stream.emit(delta(1, 2, ', world'))
+      vi.advanceTimersByTime(AGENT_STATE_PUBLISH_INTERVAL_MS)
+      vi.useRealTimers()
+      await expect.poll(() => phone!.messages.some(item => item.event === 'detail-delta' && item.threadId === 'streaming')).toBe(true)
       expect(wholes()).toHaveLength(1)
-    } finally { phone.frames.close(); await server.close() }
+    } finally { vi.useRealTimers(); phone?.frames.close(); await server?.close() }
   })
 
   it('finishes a reconnect with an observed thread too large to send, reporting the thread instead of failing the connection', async () => {
