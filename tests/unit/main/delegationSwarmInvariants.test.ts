@@ -64,7 +64,6 @@ interface SwarmFixtureOptions {
   readonly deliverWakeUp?: (threadId: string, news: DelegationNews) => Promise<void>
   readonly queuedNews?: DelegationNews[]
   readonly pendingWork?: () => boolean
-  readonly observeOnWakeUp?: boolean
 }
 
 async function swarmFixture(opts: SwarmFixtureOptions = {}) {
@@ -87,7 +86,8 @@ async function swarmFixture(opts: SwarmFixtureOptions = {}) {
     hostId: () => LOCAL_HOST_ID,
     configuration: () => ({}),
     useDelegation: next => { hooks = next; return () => undefined },
-    commandFromDelegation: async (command: AgentCommand) => {
+    commandFromDelegation: async (command: AgentCommand, guard) => {
+      guard()
       if (command.type === 'create-thread') {
         const id = command.threadId ?? randomUUID()
         created.push(id)
@@ -132,7 +132,6 @@ async function swarmFixture(opts: SwarmFixtureOptions = {}) {
       target.lastUserMessageId = messageId
       target.lastTurn = { id: messageId, status: 'running' }
       target.status = 'running'
-      if (opts.observeOnWakeUp) hooks!.observe(snapshot)
     },
   }
 
@@ -743,7 +742,9 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     expect(messageReads).toBe(0)
     expect(f2.delegation.swarmForThread(r2.lead.thread)?.synthesisDone).toBe(false)
 
-    // Even after the queue clears with a non-wakeup head change and no matching wake-up, repeated swarmOutcome() calls scan at most once (memoized).
+    // Even after the queue clears with a non-wakeup head change and no matching wake-up,
+    // appending assistant messages with unchanged head triggers ZERO additional transcript reads,
+    // while marking a hidden wake-up in hiddenWakeUpMessageIds invalidates the cache immediately.
     f2.delivery.queued.length = 0
     rawMessages.pop() // remove unrelated hidden wake-up
     const userMsg2 = randomUUID()
@@ -751,8 +752,16 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     lead2.lastUserMessageId = userMsg2
     f2.delegation.swarmOutcome(r2.lead.thread, lead2)
     const afterFirstScan = messageReads
-    for (let tick = 0; tick < 10; tick++) f2.delegation.swarmOutcome(r2.lead.thread, lead2)
+    for (let tick = 0; tick < 10; tick++) {
+      rawMessages.push({ id: `assistant-stream-${tick}`, role: 'assistant', text: 'Streaming reply', createdAt: AT })
+      f2.delegation.swarmOutcome(r2.lead.thread, lead2)
+    }
     expect(messageReads).toBe(afterFirstScan)
+
+    const markedWakeUp = randomUUID()
+    rawMessages.splice(rawMessages.length - 11, 0, { id: markedWakeUp, role: 'user', text: 'Marked wake-up', createdAt: AT })
+    lead2.hiddenWakeUpMessageIds = [markedWakeUp]
+    expect(f2.delegation.swarmOutcome(r2.lead.thread, lead2)).toMatchObject({ pending: false, messageId: markedWakeUp })
   })
 
   it('does not swallow a genuine retry turn that completed before the failed synthesis was observed', async () => {
@@ -823,5 +832,155 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     restored.observe()
     await vi.waitFor(() => expect(restored.told.filter(item => item.threadId === receipt.lead.thread)).toHaveLength(1))
     expect(restored.admission.reserved(THIS_COMPUTER)).toBe(1)
+  })
+
+  it('enforces Round 2 edge invariants: local swarm vs remote routes, concurrent effort conflicts, remote save rollback, disconnected lead, and close during admission', async () => {
+    // 1. Local swarm retry_key is refused BEFORE remote start AND before remote follow-up send (elsewhereSend).
+    const remoteRoot = await mkdtemp(join(tmpdir(), 'sotto-remote-r2-'))
+    cleanups.push(() => rm(remoteRoot, { recursive: true, force: true }))
+    const remoteCalls: string[] = []
+    const remote = new DesktopRemoteDelegations(remoteRoot, {
+      machineName: () => 'Remote Mac',
+      localHostId: () => LOCAL_HOST_ID,
+    })
+    remote.useHosts({
+      subscribeConnected: () => () => undefined,
+      remoteConnections: () => [{
+        hostId: REMOTE_HOST_ID,
+        kind: 'remote',
+        service: {
+          supportsDelegationRemote: true,
+          delegationRemoteAsk: async ask => {
+            remoteCalls.push(ask.type)
+            return { status: 'ok', delegation: { id: randomUUID(), thread: 'remote-thread-r2', outcome: 'working' } }
+          },
+        },
+      }],
+    })
+    remote.useDelivery(async () => undefined)
+    cleanups.push(() => remote.close())
+    await remote.load()
+
+    let routeRemote = false
+    const machines: DelegationMachines = {
+      setting: () => (routeRemote ? REMOTE_HOST_ID : 'this-computer'),
+      name: id => (id === REMOTE_HOST_ID ? 'Remote Mac' : 'This computer'),
+      place: async () => (routeRemote
+        ? { hostId: REMOTE_HOST_ID, projectId: 'remote-project', receipt: { hostId: REMOTE_HOST_ID, name: 'Remote Mac', awayFromDefault: true } }
+        : { hostId: LOCAL_HOST_ID, projectId: 'project', receipt: { hostId: LOCAL_HOST_ID, name: 'This computer', awayFromDefault: false } }),
+      list: async () => ({ status: 'ok', machines: [] }),
+    }
+    const f = await swarmFixture({ machines, remote })
+    const localSwarmKey = randomUUID()
+    expect((await f.start(['Angle 1', 'Angle 2'], localSwarmKey)).receipt).toMatchObject({ status: 'ok' })
+
+    // Create an ordinary remote thread first so elsewhereSend can target it.
+    routeRemote = true
+    const remoteSingle = await f.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Remote seed', provider: 'codex', model: 'model', permission: 'approval-required',
+      machine: REMOTE_HOST_ID, retry_key: randomUUID(), wait_seconds: 0,
+    }) as { status: string; delegation: { thread: string } }
+    expect(remoteSingle.status).toBe('ok')
+    const callsBeforeConflict = remoteCalls.length
+
+    // Reusing the local swarm key for a remote start OR remote send must be refused locally without contacting the host.
+    expect(await f.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Remote start stealing swarm key', provider: 'codex', model: 'model', permission: 'approval-required',
+      machine: REMOTE_HOST_ID, retry_key: localSwarmKey, wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+    expect(await f.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Remote send stealing swarm key', thread: remoteSingle.delegation.thread,
+      retry_key: localSwarmKey, wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+    expect(remoteCalls.length).toBe(callsBeforeConflict)
+
+    // 2. DesktopRemoteDelegations: blocked save deduplicates identical retry (no premature read) and failed save rolls back cleanly.
+    const originalRemoteSave = (remote as unknown as { save(): Promise<void> }).save.bind(remote)
+    let rejectRemoteSave!: (err: Error) => void
+    let remoteSaveEntered = false
+    const remoteSaveSpy = vi.spyOn(remote as unknown as { save(): Promise<void> }, 'save').mockImplementationOnce(
+      () => new Promise<void>((_, reject) => { remoteSaveEntered = true; rejectRemoteSave = reject }),
+    )
+    const remoteFailKey = randomUUID()
+    const placement = { hostId: REMOTE_HOST_ID, projectId: 'remote-project', receipt: { hostId: REMOTE_HOST_ID, name: 'Remote Mac', awayFromDefault: true } }
+    const askOpts = { levels: 0, rootUserMessageId: 'parent-ask', runtimeMode: 'auto' as const, input: { work: 'code-review', brief: 'X' }, retryKey: remoteFailKey, inputDigest: 'a'.repeat(64), isSwarm: false, waitMs: 0 }
+    const rp1 = remote.start('parent', 'code-review', placement, askOpts)
+    await vi.waitFor(() => expect(remoteSaveEntered).toBe(true))
+    const rp2 = remote.start('parent', 'code-review', placement, askOpts)
+    rejectRemoteSave(new Error('remote-disk-full'))
+    await expect(rp1).rejects.toThrow('remote-disk-full')
+    await expect(rp2).rejects.toThrow('remote-disk-full')
+    remoteSaveSpy.mockImplementation(originalRemoteSave)
+    expect(remote.retried('parent', remoteFailKey)).toBeUndefined()
+    expect(remote.pendingStarts(REMOTE_HOST_ID)).toEqual([])
+    expect(remoteCalls.filter(call => call === 'read')).toHaveLength(0)
+
+    // 3. Live concurrent role-held requests differing only in effort ('high' vs 'low') are rejected (not merged via heldDigest).
+    let releaseEffortPlace!: () => void
+    const effortGate = new Promise<void>(resolve => { releaseEffortPlace = resolve })
+    let gateOnce = true
+    const fEffort = await swarmFixture({
+      machines: {
+        setting: () => 'this-computer',
+        name: () => 'This computer',
+        place: async () => {
+          if (gateOnce) { gateOnce = false; await effortGate }
+          return { hostId: LOCAL_HOST_ID, projectId: 'project', receipt: { hostId: LOCAL_HOST_ID, name: 'This computer', awayFromDefault: false } }
+        },
+        list: async () => ({ status: 'ok', machines: [] }),
+      },
+      roles: () => ({ 'code-review': { providerId: 'codex', modelId: 'model', reasoningEffort: null, speed: null, permission: 'approval-required' } }),
+    })
+    const effortKey = randomUUID()
+    const highReq = fEffort.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Role held effort race', provider: 'codex', model: 'other-model', effort: 'high',
+      permission: 'approval-required', machine: LOCAL_HOST_ID, retry_key: effortKey, wait_seconds: 0,
+    })
+    const lowReq = await fEffort.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Role held effort race', provider: 'codex', model: 'other-model', effort: 'low',
+      permission: 'approval-required', machine: LOCAL_HOST_ID, retry_key: effortKey, wait_seconds: 0,
+    })
+    expect(lowReq).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+    releaseEffortPlace()
+    expect(await highReq).toMatchObject({ status: 'ok' })
+
+    // 4. Disconnected snapshot omitting lead must NOT mark synthesis failed or drop observation.
+    const fDisc = await swarmFixture({ ceiling: 4 })
+    const { receipt: rDisc } = await fDisc.start(['Angle D1', 'Angle D2'])
+    await fDisc.finish(rDisc.lead.thread)
+    await fDisc.finish(rDisc.receipts[0]!.thread!)
+    await fDisc.finish(rDisc.receipts[1]!.thread!)
+    await vi.waitFor(() => expect(fDisc.told.filter(item => item.threadId === rDisc.lead.thread)).toHaveLength(1))
+    const savedThreads = [...fDisc.snapshot.threads]
+    fDisc.snapshot.connected = false
+    fDisc.snapshot.threads = []
+    fDisc.observe()
+    expect(fDisc.delegation.swarmForThread(rDisc.lead.thread)?.synthesisFailed).toBeUndefined()
+    // Reconnect and finish synthesis cleanly.
+    fDisc.snapshot.connected = true
+    fDisc.snapshot.threads = savedThreads
+    await fDisc.finish(rDisc.lead.thread)
+    expect(fDisc.delegation.swarmForThread(rDisc.lead.thread)).toMatchObject({ synthesisDone: true })
+
+    // 5. Closing while admission save is in flight must NOT enqueue a worker after close().
+    const fClose = await swarmFixture({ ceiling: 1 })
+    fClose.snapshot.threads.push(makeThread('busy', { status: 'running' }))
+    let releaseCloseSave!: () => void
+    let closeSaveEntered = false
+    const origCloseSave = (fClose.delegation as unknown as { save(): Promise<void> }).save.bind(fClose.delegation)
+    vi.spyOn(fClose.delegation as unknown as { save(): Promise<void> }, 'save').mockImplementationOnce(async () => {
+      closeSaveEntered = true
+      await new Promise<void>(resolve => { releaseCloseSave = resolve })
+      return await origCloseSave()
+    })
+    const pendingSingle = fClose.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Closing mid-save', provider: 'codex', model: 'model',
+      permission: 'approval-required', retry_key: randomUUID(), wait_seconds: 0,
+    })
+    await vi.waitFor(() => expect(closeSaveEntered).toBe(true))
+    fClose.delegation.close()
+    releaseCloseSave()
+    expect(await pendingSingle).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE' })
+    expect(fClose.admission.reserved(THIS_COMPUTER)).toBe(0)
   })
 })
