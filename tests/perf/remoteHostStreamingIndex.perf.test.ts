@@ -219,7 +219,7 @@ function setupWatcherStack(
 function freshSnapshotAndIndex(
   local: MockHost,
   remote: MockHost,
-  options: { heldProviders?: ReadonlySet<ProviderId>; owletsEnabled?: boolean } = {},
+  options: { heldProviders?: ReadonlySet<ProviderId>; owletsEnabled?: boolean; selectedHostId?: string } = {},
 ) {
   const router = new DesktopHostRouter(emptyDesktopState, {
     watcherEnabled: true,
@@ -230,7 +230,7 @@ function freshSnapshotAndIndex(
   try {
     router.add(local.connection)
     router.add(remote.connection)
-    router.select(LOCAL_ID)
+    router.select(options.selectedHostId ?? LOCAL_ID)
     const watcherRemote = router.watcherHosts()
     const hosts = new WatcherHosts({
       local: () => local.state().host,
@@ -791,6 +791,93 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
       expect(hosts.takeChanges(afterRemove)).toBeUndefined()
       const indexedMap = (hosts as unknown as { lastIndexedRemote: Map<string, AgentHostSnapshot> }).lastIndexedRemote
       expect(indexedMap.has(REMOTE_ID)).toBe(false)
+    }
+
+    // 8. Persistent hidden dormant row with Owlets on: composer updates (visible vs hidden draftThreadId) and
+    //    `host.projects` changes stay 100% identical to a fresh uncached build while preserving 0 idle-thread reads.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, router } = setupWatcherStack(40, { heldProviders: held, owletsEnabled: true, supportsOwlets: true })
+      router.select(REMOTE_ID)
+      // Add a persistent hidden dormant `muse` thread at index 2 and start with visible draftThreadId at index 0.
+      remote.pushWhole(next => {
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse', title: 'Hidden muse' }
+        next.draftThreadId = 'codex:thread-0'
+        next.draft = 'Initial'
+        next.draftRequestId = null
+        next.draftAttachments = []
+        next.composing = true
+      })
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime composer parity' }))
+
+      // A. Visible `draftThreadId`: changing `draft`, `draftRequestId`, `draftAttachments`, and `composing` passes through from `state` with 0 idle reads.
+      tracker.reset()
+      const attachment = { id: 'att-1', name: 'clip.png', mimeType: 'image/png', sizeBytes: 128, digest: 'a'.repeat(64) }
+      remote.pushPatched([], thread => thread, undefined, {
+        draft: 'Updated composer words',
+        draftRequestId: 'req-42',
+        draftAttachments: [attachment],
+        composing: false,
+      })
+      const visibleView = router.view()
+      expect(tracker.reads()).toBe(0)
+      const freshVisible = freshSnapshotAndIndex(local, remote, { heldProviders: held, owletsEnabled: true, selectedHostId: REMOTE_ID }).routerShell
+      expect(visibleView.draft).toBe('Updated composer words')
+      expect(visibleView.draftRequestId).toBe('req-42')
+      expect(visibleView.draftAttachments).toEqual([attachment])
+      expect(visibleView.composing).toBe(false)
+      expect(visibleView.draft).toBe(freshVisible.draft)
+      expect(visibleView.draftRequestId).toBe(freshVisible.draftRequestId)
+      expect(visibleView.draftAttachments).toEqual(freshVisible.draftAttachments)
+      expect(visibleView.composing).toBe(freshVisible.composing)
+
+      // B. `host.projects` update with Owlets on and persistent hidden dormant row: new project appears immediately.
+      const newProject = { hostId: REMOTE_ID, id: 'codex:project-new', providerId: 'codex' as const, title: 'New Project', path: '/new' }
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Stream with new project' }), {
+        projects: [...remote.state().host.projects, newProject],
+      })
+      const projectsView = router.view()
+      const freshProjects = freshSnapshotAndIndex(local, remote, { heldProviders: held, owletsEnabled: true, selectedHostId: REMOTE_ID }).routerShell
+      expect(projectsView.host.projects.some(p => p.id.endsWith('codex:project-new'))).toBe(true)
+      expect(projectsView.host.projects).toStrictEqual(freshProjects.host.projects)
+
+      // C. Hidden `draftThreadId` (targeting the dormant `muse` thread): composer updates remain cleared just like `withoutThreads()`.
+      remote.pushPatched([], thread => thread, undefined, {
+        draftThreadId: 'codex:thread-2',
+        draft: 'Hidden draft 1',
+        draftRequestId: 'req-hidden-1',
+        draftAttachments: [attachment],
+        composing: true,
+      })
+      tracker.reset()
+      remote.pushPatched([], thread => thread, undefined, {
+        draft: 'Hidden draft 2',
+        draftRequestId: 'req-hidden-2',
+        draftAttachments: [attachment],
+        composing: true,
+      })
+      const hiddenView = router.view()
+      expect(tracker.reads()).toBe(0)
+      const freshHidden = freshSnapshotAndIndex(local, remote, { heldProviders: held, owletsEnabled: true, selectedHostId: REMOTE_ID }).routerShell
+      expect(hiddenView.draft).toBe('')
+      expect(hiddenView.draftThreadId).toBeNull()
+      expect(hiddenView.draftRequestId).toBeNull()
+      expect(hiddenView.draftAttachments).toEqual([])
+      expect(hiddenView.composing).toBe(false)
+      expect({
+        draft: hiddenView.draft,
+        draftThreadId: hiddenView.draftThreadId,
+        draftRequestId: hiddenView.draftRequestId,
+        draftAttachments: hiddenView.draftAttachments,
+        composing: hiddenView.composing,
+      }).toEqual({
+        draft: freshHidden.draft,
+        draftThreadId: freshHidden.draftThreadId,
+        draftRequestId: freshHidden.draftRequestId,
+        draftAttachments: freshHidden.draftAttachments,
+        composing: freshHidden.composing,
+      })
     }
   })
 

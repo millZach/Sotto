@@ -389,17 +389,19 @@ export class DesktopHostRouter {
         const view = readView(entry.service), pushed = view.host, connected = !this.reconnecting.has(id) && entry.available?.() !== false
         const supportsOwlets = entry.service.supportsOwlets === true
         const kept = this.watcherSnapshots.get(id)
-        if (kept?.pushed === pushed && kept.connected === connected && kept.supportsOwlets === supportsOwlets && kept.connection === entry) return kept.snapshot
+        if (kept?.pushed === pushed && kept.pushedThreads === pushed.threads && kept.connected === connected && kept.supportsOwlets === supportsOwlets && kept.connection === entry) return kept.snapshot
         const snapshot = this.visibleState(view, id, true).host
         const sameWrapper = kept !== undefined && kept.connected === connected && kept.supportsOwlets === supportsOwlets && kept.connection === entry
-        // Only treat zero-diff when `host` itself is identical or explicitly linked by `threadsReplacedSince`
+        // Only treat zero-diff when `host` itself is identical (with unchanged `threads` ref) or explicitly linked by `threadsReplacedSince`
         // (protecting against unpatched callers that mutate a non-frozen or shallow-frozen array/row in place).
         const replaced = sameWrapper
           ? (snapshot === kept.visibleHost
-            ? EMPTY_THREAD_REPLACEMENTS
+            ? (snapshot.threads === kept.visibleThreads ? EMPTY_THREAD_REPLACEMENTS : undefined)
             : threadsReplacedSince(snapshot, kept.visibleHost)
-              ?? (snapshot.threads === pushed.threads && kept.visibleHost.threads === kept.pushed.threads
-                ? (pushed === kept.pushed ? EMPTY_THREAD_REPLACEMENTS : threadsReplacedSince(pushed, kept.pushed))
+              ?? (snapshot.threads === pushed.threads && kept.visibleThreads === kept.pushedThreads
+                ? (pushed === kept.pushed
+                  ? (pushed.threads === kept.pushedThreads ? EMPTY_THREAD_REPLACEMENTS : undefined)
+                  : threadsReplacedSince(pushed, kept.pushed))
                 : undefined))
           : undefined
         let threads: AgentThread[]
@@ -411,7 +413,7 @@ export class DesktopHostRouter {
           for (const index of replaced) {
             if (index < 0 || index >= snapshot.threads.length) { valid = false; break }
             const rawThread = snapshot.threads[index]!
-            if (rawThread === kept.visibleHost.threads[index]) continue
+            if (rawThread === kept.visibleThreads[index]) continue
             ;(nextThreads ??= kept.snapshot.threads.slice())[index] = wrapWatcherThread(rawThread, id, connected)
             changed.push(index)
           }
@@ -421,17 +423,17 @@ export class DesktopHostRouter {
           } else {
             threads = Object.freeze(snapshot.threads.map(thread => wrapWatcherThread(thread, id, connected))) as AgentThread[]
           }
-        } else if (sameWrapper && Object.isFrozen(kept.visibleHost.threads) && kept.visibleHost.threads.length === kept.snapshot.threads.length && kept.visibleHost.threads.length > 0) {
+        } else if (sameWrapper && Object.isFrozen(kept.visibleThreads) && kept.visibleThreads.length === kept.snapshot.threads.length && kept.visibleThreads.length > 0) {
           // Unpatched push (addition, removal, reorder, or legacy caller): preserve `===` identity only when the previous
           // raw list and raw thread were both frozen so in-place array/row mutations can never return stale or misaligned wrappers.
           let priorByRaw: Map<AgentThread, AgentThread> | undefined
           threads = Object.freeze(snapshot.threads.map((thread, index) => {
             if (Object.isFrozen(thread)) {
-              if (kept.visibleHost.threads[index] === thread) return kept.snapshot.threads[index]!
+              if (kept.visibleThreads[index] === thread) return kept.snapshot.threads[index]!
               if (!priorByRaw) {
                 priorByRaw = new Map()
-                for (let at = 0; at < kept.visibleHost.threads.length; at++) {
-                  const prevRaw = kept.visibleHost.threads[at]!
+                for (let at = 0; at < kept.visibleThreads.length; at++) {
+                  const prevRaw = kept.visibleThreads[at]!
                   if (Object.isFrozen(prevRaw) && !priorByRaw.has(prevRaw)) priorByRaw.set(prevRaw, kept.snapshot.threads[at]!)
                 }
               }
@@ -445,7 +447,7 @@ export class DesktopHostRouter {
         }
         const made: AgentHostSnapshot = { ...snapshot, hostId: id, connected: snapshot.connected && connected, threads }
         if (patched !== undefined && kept) noteThreadsReplaced(made, kept.snapshot, patched)
-        this.watcherSnapshots.set(id, { pushed, visibleHost: snapshot, connected, supportsOwlets, connection: entry, snapshot: made })
+        this.watcherSnapshots.set(id, { pushed, pushedThreads: pushed.threads, visibleHost: snapshot, visibleThreads: snapshot.threads, connected, supportsOwlets, connection: entry, snapshot: made })
         return made
       },
       projection: (id, master) => connection(id).service.cachedWatcherProjection?.(master),
@@ -519,11 +521,12 @@ export class DesktopHostRouter {
    */
   /** Each paired host's room inputs as Watcher's room was last handed them, with what they were made from. */
   private readonly watcherRoomInputs = new Map<string, { readonly pushed: AgentHostSnapshot; readonly connected: boolean; readonly asked: string; readonly connection: DesktopHostConnection; readonly inputs: WatcherRoomThreadInput[] }>()
-  private readonly watcherSnapshots = new Map<string, { readonly pushed: AgentHostSnapshot; readonly visibleHost: AgentHostSnapshot; readonly connected: boolean; readonly supportsOwlets: boolean; readonly connection: DesktopHostConnection; readonly snapshot: AgentHostSnapshot }>()
+  private readonly watcherSnapshots = new Map<string, { readonly pushed: AgentHostSnapshot; readonly pushedThreads: readonly AgentThread[]; readonly visibleHost: AgentHostSnapshot; readonly visibleThreads: readonly AgentThread[]; readonly connected: boolean; readonly supportsOwlets: boolean; readonly connection: DesktopHostConnection; readonly snapshot: AgentHostSnapshot }>()
   /** Last live `visibleState` projection per host so repeated reads reuse filtered state and propagate `noteThreadsReplaced`. */
   private readonly visibleStateCache = new Map<string, {
     readonly input: AgentState
     readonly inputHost: AgentHostSnapshot
+    readonly inputThreads: readonly AgentThread[]
     readonly dormantSize: number
     readonly supportsOwlets: boolean
     readonly hasDuplicates: boolean
@@ -545,6 +548,8 @@ export class DesktopHostRouter {
     readonly byThreadId: ReadonlyMap<string, readonly string[]>
     readonly ids: readonly string[]
   }>()
+  /** Host snapshots delivered through `service.subscribe`, distinguishing live pushes from static mutable mocks. */
+  private readonly pushedHosts = new WeakSet<AgentHostSnapshot>()
   /** Last host snapshot scanned by `rememberDormantProviderThreads` per host so patched pushes inspect only replaced threads. */
   private readonly dormantScannedHost = new Map<string, {
     readonly host: AgentHostSnapshot
@@ -851,11 +856,11 @@ export class DesktopHostRouter {
     const existing = this.dormantProviderIds.get(hostId) ?? new Map<string, DormantProviderThread>()
     if (!this.held.size) { this.dormantProviderIds.set(hostId, existing); return existing }
     const scanned = this.dormantScannedHost.get(hostId)
-    if (scanned && scanned.host === state.host) {
+    if (scanned && scanned.host === state.host && scanned.threads === state.host.threads) {
       this.dormantProviderIds.set(hostId, existing)
       return existing
     }
-    const replaced = scanned && !scanned.hasDuplicates && scanned.models === state.host.models
+    const replaced = scanned && !scanned.hasDuplicates && scanned.models === state.host.models && state.host !== scanned.host
       ? threadsReplacedSince(state.host, scanned.host)
       : undefined
     if (replaced !== undefined && scanned && state.host.threads.length === scanned.threads.length) {
@@ -903,12 +908,15 @@ export class DesktopHostRouter {
     const held = this.held
     if (!watcherOff && !owletsOff && !held.size) return state
     const cached = this.visibleStateCache.get(hostId)
-    if (cached && cached.input === state && cached.supportsOwlets === supportsOwlets
+    if (cached && cached.input === state && cached.inputHost === state.host && cached.inputThreads === state.host.threads
+      && cached.supportsOwlets === supportsOwlets
       && cached.dormantSize === (this.dormantProviderIds.get(hostId)?.size ?? 0)) {
       return cached.output
     }
     const inputReplaced = cached
-      ? (state.host === cached.inputHost ? EMPTY_THREAD_REPLACEMENTS : threadsReplacedSince(state.host, cached.inputHost))
+      ? (state.host === cached.inputHost
+        ? (state.host.threads === cached.inputThreads ? EMPTY_THREAD_REPLACEMENTS : undefined)
+        : threadsReplacedSince(state.host, cached.inputHost))
       : undefined
     const hidden = held.size ? this.rememberDormantProviderThreads(state, hostId, updateCache) : undefined
     const hiddenSize = hidden?.size ?? 0
@@ -928,7 +936,7 @@ export class DesktopHostRouter {
 
     if (cached && !cached.hasDuplicates && inputReplaced !== undefined
       && cached.supportsOwlets === supportsOwlets && cached.dormantSize === hiddenSize
-      && state.host.threads.length === cached.inputHost.threads.length) {
+      && state.host.threads.length === cached.inputThreads.length) {
       let canPatch = true
       if (cached.hiddenIndices.length > 0) {
         const projectsChanged = owletsOff && (
@@ -952,7 +960,7 @@ export class DesktopHostRouter {
       }
       if (canPatch) {
         for (const index of inputReplaced) {
-          const prevThread = cached.inputHost.threads[index], nextThread = state.host.threads[index]
+          const prevThread = cached.inputThreads[index], nextThread = state.host.threads[index]
           if (!prevThread || !nextThread || prevThread.id !== nextThread.id) { canPatch = false; break }
           if (owletsOff && cached.hiddenIndices.length > 0 && prevThread.projectId !== nextThread.projectId) { canPatch = false; break }
           if (cached.hiddenIndexSet.has(index) !== isHiddenRow(nextThread)) { canPatch = false; break }
@@ -977,15 +985,12 @@ export class DesktopHostRouter {
             }
           }
           const filtered = cached.filteredState
+          const hiddenDraft = state.draftThreadId !== null && filtered.draftThreadId === null
           visible = {
             ...state,
             activeThreadId: filtered.activeThreadId,
             activeProjectId: filtered.activeProjectId,
-            draft: filtered.draft,
-            draftThreadId: filtered.draftThreadId,
-            draftRequestId: filtered.draftRequestId,
-            ...(filtered.draftAttachments !== undefined ? { draftAttachments: filtered.draftAttachments } : {}),
-            composing: filtered.composing,
+            ...(hiddenDraft ? { draft: '', draftThreadId: null, draftRequestId: null, draftAttachments: [], composing: false } : {}),
             ...(filtered.threadDrafts !== undefined ? { threadDrafts: filtered.threadDrafts } : {}),
             ...(filtered.deliveries !== undefined ? { deliveries: filtered.deliveries } : {}),
             ...(filtered.deliveredDrafts !== undefined ? { deliveredDrafts: filtered.deliveredDrafts } : {}),
@@ -997,7 +1002,7 @@ export class DesktopHostRouter {
             ...(filtered.nextTurnSettings !== undefined ? { nextTurnSettings: filtered.nextTurnSettings } : {}),
             host: {
               ...state.host,
-              projects: filtered.host.projects,
+              projects: owletsOff ? filtered.host.projects : state.host.projects,
               threads: nextThreads ?? filtered.host.threads,
             },
           }
@@ -1047,7 +1052,7 @@ export class DesktopHostRouter {
       if (updateCache) {
         const nextHiddenIndices = hiddenIndices ?? EMPTY_HIDDEN_INDICES
         this.visibleStateCache.set(hostId, {
-          input: state, inputHost: state.host, dormantSize: 0, supportsOwlets, hasDuplicates,
+          input: state, inputHost: state.host, inputThreads: state.host.threads, dormantSize: 0, supportsOwlets, hasDuplicates,
           hiddenIndices: nextHiddenIndices, hiddenIndexSet: hiddenIndexSet ?? EMPTY_HIDDEN_INDEX_SET,
           filteredState: visible,
           inputProjectsSnapshot: owletsOff && nextHiddenIndices.length > 0 && !Object.isFrozen(state.host.projects) ? state.host.projects.slice() : undefined,
@@ -1062,7 +1067,7 @@ export class DesktopHostRouter {
     // Reuse frozen/same-host catalog arrays directly; for unfrozen small arrays (projects/providers), filter live
     // and return the previous filtered reference when the elements are identical so `windowThreads()` stays O(K)
     // without ever masking in-place mutations on unfrozen arrays.
-    const sameHost = cached !== undefined && state.host === cached.inputHost
+    const sameHost = cached !== undefined && state.host === cached.inputHost && state.host.threads === cached.inputThreads
     const reuseModels = cached !== undefined && visible.host.models === cached.visibleModels && (sameHost || Object.isFrozen(visible.host.models))
     const reuseProjects = cached !== undefined && visible.host.projects === cached.visibleProjects && (sameHost || Object.isFrozen(visible.host.projects))
     const reuseProviders = cached !== undefined && visible.host.providers === cached.visibleProviders && (sameHost || visible.host.providers === undefined || Object.isFrozen(visible.host.providers))
@@ -1094,7 +1099,7 @@ export class DesktopHostRouter {
     if (updateCache) {
       const nextHiddenIndices = hiddenIndices ?? EMPTY_HIDDEN_INDICES
       this.visibleStateCache.set(hostId, {
-        input: state, inputHost: state.host, dormantSize: hiddenSize, supportsOwlets, hasDuplicates,
+        input: state, inputHost: state.host, inputThreads: state.host.threads, dormantSize: hiddenSize, supportsOwlets, hasDuplicates,
         hiddenIndices: nextHiddenIndices, hiddenIndexSet: hiddenIndexSet ?? EMPTY_HIDDEN_INDEX_SET,
         filteredState: visible,
         inputProjectsSnapshot: owletsOff && nextHiddenIndices.length > 0 && !Object.isFrozen(state.host.projects) ? state.host.projects.slice() : undefined,
@@ -1125,6 +1130,14 @@ export class DesktopHostRouter {
     let last = signature(initial, false)
     if (this.options.crossMachineWork === true) this.seedObservedSettles(connection.hostId, initial.host)
     const off = [connection.service.subscribe(state => {
+      // A test or legacy host that mutates `state` or `state.host` in place and re-broadcasts the same object
+      // reference must invalidate per-host caches instead of reusing stale output from the previous push.
+      const prevVisible = this.visibleStateCache.get(connection.hostId)
+      if (prevVisible && (prevVisible.input === state || prevVisible.inputHost === state.host)) this.visibleStateCache.delete(connection.hostId)
+      if (this.dormantScannedHost.get(connection.hostId)?.host === state.host) this.dormantScannedHost.delete(connection.hostId)
+      if (this.watcherSnapshots.get(connection.hostId)?.pushed === state.host) this.watcherSnapshots.delete(connection.hostId)
+      if (this.watcherOwnerIdsCache.get(connection.hostId)?.host === state.host) this.watcherOwnerIdsCache.delete(connection.hostId)
+      this.pushedHosts.add(state.host)
       this.emit(connection.kind === 'local' ? { hostId: connection.hostId, state } : undefined)
       if (this.options.crossMachineWork === true) this.observeHostSettleChanges(connection.hostId, state)
       const next = signature(state, true)
@@ -1804,13 +1817,14 @@ export class DesktopHostRouter {
     for (const { connection } of this.hosts.values()) {
       if (connection.kind === 'local') continue
       const state = readView(connection.service), own = state.hostId ?? state.host.hostId
-      const cached = this.watcherOwnerIdsCache.get(connection.hostId)
+      const isPushed = this.pushedHosts.has(state.host)
+      const cached = isPushed ? this.watcherOwnerIdsCache.get(connection.hostId) : undefined
       if (cached && cached.own === own) {
-        if (cached.host === state.host) {
+        if (cached.host === state.host && cached.threads === state.host.threads) {
           for (const id of cached.ids) ids.push(id)
           continue
         }
-        const replaced = !cached.hasDuplicates && state.host.threads.length === cached.threads.length
+        const replaced = !cached.hasDuplicates && state.host !== cached.host && state.host.threads.length === cached.threads.length
           ? threadsReplacedSince(state.host, cached.host)
           : undefined
         if (replaced !== undefined) {
@@ -1844,7 +1858,7 @@ export class DesktopHostRouter {
         byThreadId.set(thread.id, entry)
         for (const id of entry) hostIds.push(id)
       }
-      this.watcherOwnerIdsCache.set(connection.hostId, { host: state.host, threads: state.host.threads, own, hasDuplicates, byThreadId, ids: hostIds })
+      if (isPushed) this.watcherOwnerIdsCache.set(connection.hostId, { host: state.host, threads: state.host.threads, own, hasDuplicates, byThreadId, ids: hostIds })
       for (const id of hostIds) ids.push(id)
     }
     return ids
