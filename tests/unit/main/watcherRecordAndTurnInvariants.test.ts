@@ -77,6 +77,22 @@ function expectPromptCountBounded(record: WatcherRecord): void {
   expect(watcherRecordSchema.safeParse(record).success).toBe(true)
 }
 
+function addQueuedSend(record: WatcherRecord, requestId: string, target: { hostId: string; threadId: string }, generation: number): string {
+  const id = randomUUID()
+  record.operations.push(makeOperation({
+    id,
+    requestId,
+    action: 'send',
+    target,
+    generation,
+    deliveryState: 'queued',
+    draftId: randomUUID(),
+    messageId: 'msg-send',
+    delivery: 'queue',
+  }))
+  return id
+}
+
 function createHarness(options: {
   directory?: string
   historyEnabled?: boolean
@@ -319,10 +335,10 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
     }
   })
 
-  it('keeps refused stop_thread atomic with zero record, queue, or swarm mutations across stopQueuedCheck and commandFromWatcher awaits', async () => {
+  it('keeps refused stop_thread atomic with zero record, queue, swarm, or stoppedTurn mutations across stopQueuedCheck and commandFromWatcher awaits', async () => {
     for (const stage of ['stopQueuedCheck', 'commandFromWatcher'] as const) {
       const target = { hostId: HOST, threadId: 'worker-1' }
-      const queuedSendId = randomUUID()
+      let queuedSendId = ''
       const triggerTakeover = (recordRef: { current: WatcherRecord }) => {
         const next = structuredClone(recordRef.current)
         next.watches![0]!.generation = 2
@@ -334,7 +350,16 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       }
 
       const h = createHarness({
-        beforeCommandGuard: stage === 'commandFromWatcher' ? () => triggerTakeover(h.recordRef) : undefined,
+        workerThread: makeThread('worker-1', {
+          status: 'running',
+          lastTurn: { id: 'turn-running', status: 'running' },
+          messages: [{ id: 'w-1', role: 'user', text: 'Start work.', createdAt: AT }],
+        }),
+        beforeCommandGuard: stage === 'commandFromWatcher' ? () => {
+          // Concurrent queued send must NOT be permanently failed while stop awaits its provider.
+          expect(() => h.service.guardOperation(queuedSendId)).not.toThrow()
+          triggerTakeover(h.recordRef)
+        } : undefined,
       })
       h.update(record => {
         record.watches = [{ id: randomUUID(), target, generation: 1, createdAt: AT }]
@@ -348,16 +373,17 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
           lastUserMessageId: 'w-1',
         })
         record.operations.push(makeOperation({
-          id: queuedSendId,
+          id: randomUUID(),
           requestId: h.requestId,
           action: 'send',
           target,
           generation: 1,
-          deliveryState: 'queued',
+          deliveryState: 'accepted',
           draftId: randomUUID(),
-          messageId: 'msg-send',
-          delivery: 'queue',
+          messageId: 'w-1',
+          delivery: 'now',
         }))
+        queuedSendId = addQueuedSend(record, h.requestId, target, 1)
       })
 
       if (stage === 'stopQueuedCheck') {
@@ -377,74 +403,67 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       expect(h.stopSwarm).not.toHaveBeenCalled()
       expect(h.cancelWatcherQueue).not.toHaveBeenCalled()
       expect(h.commands).toEqual([])
+      expect(h.service.stoppedTurn('worker-1')).toBeUndefined()
       expect(h.recordRef.current.watches![0]!.generation).toBe(2)
       expect(h.recordRef.current.requests[0]!.participants[0]!.generation).toBe(2)
       expect(h.recordRef.current.operations.find(item => item.id === queuedSendId)?.deliveryState).toBe('queued')
     }
   })
 
-  it('prevents a news-turn stop_thread from interrupting a human turn that starts before local dispatch, even if a user continuation arrives while waiting', async () => {
-    const h = createHarness({
-      watcherMessages: [
-        { id: 'u-root', role: 'user', text: 'Coordinate this.', createdAt: AT },
-        { id: 'wake-1', role: 'user', text: 'Watcher news: worker finished.', createdAt: AT },
-      ],
-      workerThread: makeThread('worker-1', {
-        status: 'idle',
-        messages: [{ id: 'u-human-turn', role: 'user', text: 'I am working here.', createdAt: AT }],
-      }),
-    })
-    const target = { hostId: HOST, threadId: h.workerThread.id }
-    const queuedSendId = randomUUID()
-    h.update(record => {
-      record.requests[0]!.participants.push({
-        requestId: h.requestId,
-        target,
-        startedBy: 'watcher',
-        generation: 0,
-        state: 'participating',
-        promptCount: 1,
-        lastUserMessageId: 'u-human-turn',
+  it('prevents a news-turn stop_thread from interrupting a human turn that starts before local dispatch, even if a user continuation arrives during connection wait or before dispatch', async () => {
+    for (const waitHook of ['waitForLocalTargetConnected', 'stopQueuedCheck'] as const) {
+      const h = createHarness({
+        watcherMessages: [
+          { id: 'u-root', role: 'user', text: 'Coordinate this.', createdAt: AT },
+          { id: 'wake-1', role: 'user', text: 'Watcher news: worker finished.', createdAt: AT },
+        ],
+        workerThread: makeThread('worker-1', {
+          status: 'idle',
+          messages: [{ id: 'u-human-turn', role: 'user', text: 'I am working here.', createdAt: AT }],
+        }),
       })
-      record.operations.push(makeOperation({
-        id: queuedSendId,
-        requestId: h.requestId,
-        action: 'send',
-        target,
-        generation: 0,
-        deliveryState: 'queued',
-        draftId: randomUUID(),
-        messageId: 'msg-send',
-        delivery: 'queue',
-      }))
-    })
-
-    // After news-turn admission, both a human turn in the worker AND a user continuation on the same request arrive
-    // before dispatch. The stop must keep its admission-time `askedNow = false` decision and refuse cleanly.
-    vi.spyOn(h.service as unknown as { stopQueuedCheck: () => Promise<boolean> }, 'stopQueuedCheck').mockImplementation(async () => {
-      h.workerThread.status = 'running'
-      h.watcherThread.messages = [
-        ...h.watcherThread.messages,
-        { id: 'u-continuation', role: 'user', text: 'Continuation on same request.', createdAt: AT },
-      ]
+      const target = { hostId: HOST, threadId: h.workerThread.id }
+      let queuedSendId = ''
       h.update(record => {
-        record.requests[0]!.userFollowups = [{ draftId: randomUUID(), messageId: 'u-continuation' }]
+        record.requests[0]!.participants.push({
+          requestId: h.requestId,
+          target,
+          startedBy: 'watcher',
+          generation: 0,
+          state: 'participating',
+          promptCount: 1,
+          lastUserMessageId: 'u-human-turn',
+        })
+        queuedSendId = addQueuedSend(record, h.requestId, target, 0)
       })
-      return false
-    })
 
-    const res = await h.service.invoke('watcher', 'stop_thread', {
-      requestId: h.requestId,
-      retryKey: randomUUID(),
-      target,
-    })
+      // Both a human turn in the worker AND a user continuation on the same request arrive while waiting.
+      // Because `askedNow` is pinned at invocation time, the news-turn stop must refuse cleanly.
+      vi.spyOn(h.service as unknown as Record<typeof waitHook, () => Promise<unknown>>, waitHook).mockImplementation(async () => {
+        h.workerThread.status = 'running'
+        h.watcherThread.messages = [
+          ...h.watcherThread.messages,
+          { id: 'u-continuation', role: 'user', text: 'Continuation on same request.', createdAt: AT },
+        ]
+        h.update(record => {
+          record.requests[0]!.userFollowups = [{ draftId: randomUUID(), messageId: 'u-continuation' }]
+        })
+        return false
+      })
 
-    expect(res, JSON.stringify(res)).toMatchObject({ status: 'refused', code: 'THREAD_BUSY', retryable: true, message: expect.stringContaining('Nothing was stopped.') })
-    expect(h.stopSwarm).not.toHaveBeenCalled()
-    expect(h.cancelWatcherQueue).not.toHaveBeenCalled()
-    expect(h.commands).toEqual([])
-    expect(h.recordRef.current.requests[0]!.participants[0]!.generation).toBe(0)
-    expect(h.recordRef.current.operations.find(item => item.id === queuedSendId)?.deliveryState).toBe('queued')
+      const res = await h.service.invoke('watcher', 'stop_thread', {
+        requestId: h.requestId,
+        retryKey: randomUUID(),
+        target,
+      })
+
+      expect(res, `${waitHook}: ${JSON.stringify(res)}`).toMatchObject({ status: 'refused', code: 'THREAD_BUSY', retryable: true, message: expect.stringContaining('Nothing was stopped.') })
+      expect(h.stopSwarm).not.toHaveBeenCalled()
+      expect(h.cancelWatcherQueue).not.toHaveBeenCalled()
+      expect(h.commands).toEqual([])
+      expect(h.recordRef.current.requests[0]!.participants[0]!.generation).toBe(0)
+      expect(h.recordRef.current.operations.find(item => item.id === queuedSendId)?.deliveryState).toBe('queued')
+    }
   })
 
   it('prevents a news-turn stop_thread from interrupting a human turn that starts before remote dispatch', async () => {
@@ -545,10 +564,11 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
     })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY' })
     expect(h.commands).toEqual([])
 
-    // 2. A user steer into that running news turn restores stop authority for the steered request.
+    // 2. A user steer into that running news turn restores stop authority while Watcher is running that turn.
     const internal = h.service as unknown as {
       lastSteer: { readonly threadId: string; readonly requestId: string; readonly messageId: string; readonly headBefore: string | null } | undefined
     }
+    h.watcherThread.status = 'running'
     internal.lastSteer = { threadId: 'watcher', requestId: h.requestId, messageId: 'u-steer', headBefore: 'u-root' }
     expect(await h.service.invoke('watcher', 'stop_thread', {
       requestId: h.requestId,
@@ -556,9 +576,29 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       target,
     })).toMatchObject({ status: 'ok', stopRequested: true })
     expect(h.commands).toEqual([{ type: 'interrupt', threadId: 'worker-1' }])
-    internal.lastSteer = undefined
-    h.setWakeUpTurnActive(false)
     h.commands.length = 0
+
+    // 2b. Once that steered turn ends (Watcher idle) and a new wake-up begins dispatching, the previous steer must NOT authorize it.
+    h.watcherThread.status = 'idle'
+    expect(await h.service.invoke('watcher', 'stop_thread', {
+      requestId: h.requestId,
+      retryKey: randomUUID(),
+      target,
+    })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY' })
+    expect(h.commands).toEqual([])
+
+    // And beforeDispatch of the new wake-up clears lastSteer even if Watcher starts running before provider ack.
+    h.service.beforeDispatch({ type: 'send', commandId: 'cmd-next-wake', threadId: 'watcher', messageId: 'wake-2', text: 'news', wakeUp: true }, undefined)
+    h.watcherThread.status = 'running'
+    expect(internal.lastSteer).toBeUndefined()
+    expect(await h.service.invoke('watcher', 'stop_thread', {
+      requestId: h.requestId,
+      retryKey: randomUUID(),
+      target,
+    })).toMatchObject({ status: 'refused', code: 'THREAD_BUSY' })
+    expect(h.commands).toEqual([])
+    h.watcherThread.status = 'idle'
+    h.setWakeUpTurnActive(false)
 
     // 3. Pre-echo wake-up turn (`dispatched({ wakeUp: true })` while nativeHead is still u-root) refuses.
     h.service.dispatched({ type: 'send', commandId: 'cmd-wake', threadId: 'watcher', messageId: 'wake-pre-echo', text: 'news', wakeUp: true })
@@ -613,12 +653,19 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       }
       internal.toldNews.set(eventId, { requestId: toldRequestId })
 
-      // 1. newsDetail stamps sentHead before dispatch.
+      // 1. newsDetail composes without stamping sentHead yet, so early dispatch rejection (before beforeDispatch) never sets inToldTurn.
       h.service.newsDetail()(event)
+      expect(internal.toldNews.get(eventId)?.sentHead).toBeUndefined()
+      expect(internal.inToldTurn()).toBe(false)
+      h.service.wakeUpSettled([event], outcome)
+      expect(h.recordRef.current.requests.find(item => item.id === toldRequestId)?.state).toBe('active')
+
+      // 2. Once pre-dispatch checks pass, beforeDispatch stamps sentHead; dispatchAborted clears it synchronously before settlement persistence.
+      h.service.newsDetail()(event)
+      h.service.beforeDispatch({ type: 'send', commandId: 'cmd-wake-fail', threadId: 'watcher', messageId: 'm-wake-fail', text: 'news', wakeUp: true }, undefined)
       expect(internal.toldNews.get(eventId)?.sentHead).toBe('u-1')
       expect(internal.inToldTurn()).toBe(true)
 
-      // 2. dispatchAborted fires synchronously before async settlement persistence -> sentHead and inToldTurn clear immediately.
       h.service.dispatchAborted({ type: 'send', commandId: 'cmd-wake-fail', threadId: 'watcher', messageId: 'm-wake-fail', text: 'news', wakeUp: true })
       expect(internal.toldNews.get(eventId)?.sentHead).toBeUndefined()
       expect(internal.inToldTurn()).toBe(false)
@@ -636,6 +683,7 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
 
       // 4. Event is re-composed and delivered; even if unrelated news is queued in followupStore, completing the told turn closes the request.
       h.service.newsDetail()(event)
+      h.service.beforeDispatch({ type: 'send', commandId: 'cmd-wake-ok', threadId: 'watcher', messageId: 'm-wake-ok', text: 'news', wakeUp: true }, undefined)
       expect(internal.toldNews.get(eventId)?.sentHead).toBe('u-2')
       expect(internal.inToldTurn()).toBe(true)
       h.service.dispatched({ type: 'send', commandId: 'cmd-wake-ok', threadId: 'watcher', messageId: 'm-wake-ok', text: 'news', wakeUp: true })
@@ -688,6 +736,7 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
     await firstInternal.toldSaved.add(event)
     firstInternal.toldNews.set(eventId, { requestId: toldRequestId })
     first.service.newsDetail()(event)
+    first.service.beforeDispatch({ type: 'send', commandId: 'cmd-fail', threadId: 'watcher', messageId: 'm-fail', text: 'news', wakeUp: true }, undefined)
     first.service.dispatchAborted({ type: 'send', commandId: 'cmd-fail', threadId: 'watcher', messageId: 'm-fail', text: 'news', wakeUp: true })
     first.service.wakeUpSettled([event], 'failed')
 
@@ -728,6 +777,7 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       endToldTurns(): void
     }
     second.service.newsDetail()(delivered!)
+    second.service.beforeDispatch({ type: 'send', commandId: 'cmd-ok', threadId: 'watcher', messageId: 'm-ok', text: 'news', wakeUp: true }, undefined)
     expect(secondInternal.inToldTurn()).toBe(true)
     second.service.dispatched({ type: 'send', commandId: 'cmd-ok', threadId: 'watcher', messageId: 'm-ok', text: 'news', wakeUp: true })
     second.service.wakeUpSettled([delivered!], 'told')
