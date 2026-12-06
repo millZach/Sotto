@@ -1,14 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { agentProjectSchema, attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, settleSubagentSteps, type AgentActivity } from '../../shared/agentActivity'
 import { BACKGROUND_WORK_LABELS, type AgentBackgroundWork } from '../../shared/agentMonitoring'
 import { compactionPending, idleMark } from '../../shared/compaction'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import { antigravityActivities, antigravityReadCallInfo, antigravityReadImagePath, antigravityToolCallSignal, antigravityToolId, ANTIGRAVITY_THINKING_ID_PREFIX, parseAntigravitySystemWakeup, type AntigravityReadCallInfo } from './antigravityActivity'
@@ -71,14 +72,7 @@ import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
  * its own, in `_meta.antigravity.systemPrompt.append` when a session starts, never into the user's words.
  */
 
-const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-const attachmentSchema = z.object({ id: z.string(), name: z.string(), mimeType: z.string(), sizeBytes: z.number() })
-/** One message Sotto sent: its identities, the digest of what `agy` was given, and its turn's place. */
-const originSchema = z.object({ messageId: z.string(), commandId: z.string(), digest: z.string(), createdAt: z.string(), turn: z.number().int().nonnegative(),
-  attachments: z.array(attachmentSchema).default([]) })
-type Origin = z.infer<typeof originSchema>
+type Origin = AcpOrigin
 const childWatchSchema = z.object({
   rowId: z.string().min(1).max(256),
   turnId: z.string().min(1).max(256),
@@ -97,53 +91,18 @@ const childWatchSchema = z.object({
 })
 type SavedChildWatch = z.infer<typeof childWatchSchema>
 const aliasSchema = z.object({
-  antigravitySessionId: z.string().min(1).max(512).optional(), projectId: z.string(), cwd: z.string(), title: z.string(), createdAt: z.string(),
-  modelId: z.string(), reasoningEffort: z.string().optional(), runtimeMode: z.enum(ANTIGRAVITY_RUNTIME_MODES).default('approval-required'),
-  /** How many user turns the session holds, as Sotto last counted them: the place the next prompt takes. */
-  turns: z.number().int().nonnegative().default(0),
-  origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
+  antigravitySessionId: z.string().min(1).max(512).optional(),
+  ...acpAliasBaseShape,
+  runtimeMode: z.enum(ANTIGRAVITY_RUNTIME_MODES).default('approval-required'),
+  origins: z.array(acpOriginSchema).default([]),
   childWatches: z.array(childWatchSchema).max(64).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
 /** Reads `antigravity-threads.json`. */
 export const parseAntigravityThreadStore = parseEntries(aliasSchema)
-const projectsSchema = z.array(agentProjectSchema)
-/** How many origins and answered request IDs a thread keeps: enough for every retry and every open request, no more. */
+/** How many origins a thread keeps: enough for every retry, no more. */
 const KEPT = 128
-/** A thread's saved origins and answered requests, indexed once, so a send or an answer never scans the thread's history. */
-class ThreadIndex {
-  private readonly byCommand = new Map<string, Origin>()
-  private readonly byMessage = new Map<string, Origin>()
-  private readonly answered: Set<string>
-  constructor(readonly alias: Alias) {
-    if (alias.origins.length > KEPT) alias.origins = alias.origins.slice(-KEPT)
-    for (const origin of alias.origins) { this.byCommand.set(origin.commandId, origin); this.byMessage.set(origin.messageId, origin) }
-    if (alias.answeredRequestIds.length > KEPT) alias.answeredRequestIds = alias.answeredRequestIds.slice(-KEPT)
-    this.answered = new Set(alias.answeredRequestIds)
-  }
-  sent(commandId: string, messageId: string): Origin | undefined { return this.byCommand.get(commandId) ?? this.byMessage.get(messageId) }
-  add(origin: Origin): void {
-    this.alias.origins.push(origin); this.byCommand.set(origin.commandId, origin); this.byMessage.set(origin.messageId, origin)
-    while (this.alias.origins.length > KEPT) { const gone = this.alias.origins.shift()!; this.byCommand.delete(gone.commandId); this.byMessage.delete(gone.messageId) }
-  }
-  remove(origin: Origin): void {
-    const at = this.alias.origins.lastIndexOf(origin)
-    if (at >= 0) this.alias.origins.splice(at, 1)
-    if (this.byCommand.get(origin.commandId) === origin) this.byCommand.delete(origin.commandId)
-    if (this.byMessage.get(origin.messageId) === origin) this.byMessage.delete(origin.messageId)
-  }
-  wasAnswered(requestId: string): boolean { return this.answered.has(requestId) }
-  answer(requestId: string): void {
-    if (this.answered.has(requestId)) return
-    this.answered.add(requestId); this.alias.answeredRequestIds.push(requestId)
-    while (this.alias.answeredRequestIds.length > KEPT) this.answered.delete(this.alias.answeredRequestIds.shift()!)
-  }
-  unanswer(requestId: string): void {
-    if (!this.answered.delete(requestId)) return
-    const at = this.alias.answeredRequestIds.lastIndexOf(requestId)
-    if (at >= 0) this.alias.answeredRequestIds.splice(at, 1)
-  }
-}
+type ThreadIndex = AcpThreadIndex<Origin, Alias>
 const initializeSchema = z.object({ protocolVersion: z.number(),
   agentCapabilities: z.object({
     mcpCapabilities: z.object({ http: z.boolean().optional() }).passthrough().optional(),
@@ -155,7 +114,6 @@ const initializeSchema = z.object({ protocolVersion: z.number(),
 }).passthrough()
 type AntigravityClient = z.infer<typeof initializeSchema>
 const sessionNewSchema = antigravitySessionSettingsSchema.extend({ sessionId: z.string().min(1).max(512) })
-const promptAnswerSchema = z.object({ stopReason: z.string() }).passthrough()
 const commandsSchema = z.array(z.object({ name: z.string().min(1).max(256), description: z.string().max(4096).nullish() }).passthrough()).max(500)
 
 /** Google's terms allow other makers' models only in its own apps (ADR-0212), so a thread on one is not sent. */
@@ -238,57 +196,34 @@ const MAX_INHERITED_TOOL_KEYS = 256
 const ANTIGRAVITY_QUESTIONS = questionInstructions('ask_question', false)
 
 /**
- * Where each update of one turn belongs. Replies are counted by segment: a reply runs on until a tool or a thought breaks
- * it. Tools and thoughts are counted in order. A turn is keyed by its user message.
+ * Extends `AcpTurnPlaces` with cross-turn tool inheritance so late `tool_call_update` frames from a prior turn still
+ * settle under their original turn key.
  */
-class TurnPlaces {
-  private replies = 0; private thoughts = 0; private tools = 0
-  private readonly toolKeys = new Map<string, string>()
+class TurnPlaces extends AcpTurnPlaces {
   private readonly toolTurns = new Map<string, string>()
-  private current: 'reply' | 'thought' | undefined
-  constructor(readonly key: string, inherited?: TurnPlaces) {
+  constructor(key: string, inherited?: TurnPlaces) {
+    super('antigravity', key)
     if (inherited) {
       const entries = [...inherited.toolKeys].slice(-MAX_INHERITED_TOOL_KEYS)
-      for (const [nativeId, key] of entries) {
-        this.toolKeys.set(nativeId, key)
+      for (const [nativeId, toolKey] of entries) {
+        this.toolKeys.set(nativeId, toolKey)
         this.toolTurns.set(nativeId, inherited.toolTurn(nativeId))
       }
     }
   }
-  reply(): { id: string; opened: boolean } {
-    const opened = this.current !== 'reply'
-    if (opened) { this.current = 'reply'; this.replies++ }
-    return { id: `antigravity-reply-${this.key}-${this.replies - 1}`, opened }
-  }
-  /** A steered user message breaks any open assistant reply so the next reply opens after the user's words (#2840). */
-  user(): void { this.current = undefined }
-  thought(): string {
-    if (this.current !== 'thought') { this.current = 'thought'; this.thoughts++ }
-    return `${this.key}-${this.thoughts - 1}`
-  }
-  peekTool(nativeId: string): string | undefined { return this.toolKeys.get(nativeId) }
   toolTurn(nativeId: string): string { return this.toolTurns.get(nativeId) ?? this.key }
-  tool(nativeId: string, opens: boolean): string {
-    let key = this.toolKeys.get(nativeId)
-    if (!key) {
-      key = `${this.key}-${this.tools++}`
-      this.toolKeys.set(nativeId, key)
-      this.toolTurns.set(nativeId, this.key)
-    }
-    if (opens) this.current = undefined
+  override tool(nativeId: string, opens: boolean): string {
+    const existed = this.toolKeys.has(nativeId)
+    const key = super.tool(nativeId, opens)
+    if (!existed) this.toolTurns.set(nativeId, this.key)
     return key
   }
 }
 /** The turn a thread is on. `taken` once `agy` showed it is working on a prompt Sotto sent; `prompts` the prompts it holds, steers included. */
-interface LiveTurn {
-  readonly places: TurnPlaces
-  readonly origin: Origin | undefined
+interface LiveTurn extends AcpLiveTurn<Origin, TurnPlaces> {
   /** Pending echo counts for prompts Sotto sent in this turn (initial and steers) so each echo is consumed once. */
   readonly originDigests: Map<string, number>
-  taken: boolean
-  ended: boolean
   prompts: number
-  wake: (() => void) | undefined
   readonly outcome: AntigravityOutcomeWatcher
   reactive: boolean
   ranCommand: boolean
@@ -428,7 +363,7 @@ export class AntigravityAcpHost implements ProviderHost {
     this.usage = options.usageEnabled ? antigravityUsageHooks({ directory, owned: () => new Map(Object.entries(this.aliases).flatMap(([id, alias]) => alias.antigravitySessionId ? [[alias.antigravitySessionId, id] as const] : [])) }) : undefined
     if (this.usage) { const usage = this.usage; this.scanUsageHistory = (sink, signal) => usage.scanUsageHistory(sink, signal) }
     this.aliasStore = new AtomicJsonStore(join(directory, 'antigravity-threads.json'), parseAntigravityThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(directory, 'antigravity-projects.json'), projectsSchema.parse, () => [])
+    this.projectStore = new AtomicJsonStore(join(directory, 'antigravity-projects.json'), acpProjectListSchema.parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
       ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
@@ -484,11 +419,7 @@ export class AntigravityAcpHost implements ProviderHost {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      const current = await this.aliasStore.read()
-      if (!(id in current)) return
-      const next = { ...current }
-      delete next[id]
-      await this.aliasStore.write(next)
+      await forgetUnloadedAcpAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return
@@ -517,7 +448,7 @@ export class AntigravityAcpHost implements ProviderHost {
   }
   private indexOf(id: string, alias: Alias): ThreadIndex {
     let index = this.indexes.get(id)
-    if (!index || index.alias !== alias) { index = new ThreadIndex(alias); this.indexes.set(id, index) }
+    if (!index || index.alias !== alias) { index = new AcpThreadIndex(alias, KEPT); this.indexes.set(id, index) }
     return index
   }
   private thread(id: string): AgentThread {
@@ -1269,7 +1200,7 @@ export class AntigravityAcpHost implements ProviderHost {
     if (wasEnded) {
       if (kind === 'tool_call_update' && isTool && turn) {
         const toolCallId = update.toolCallId as string
-        const priorKey = turn.places.peekTool(toolCallId)
+        const priorKey = turn.places.knownTool(toolCallId)
         if (priorKey !== undefined) {
           const priorTurnId = turn.places.toolTurn(toolCallId)
           const priorOld = thread.activities?.find(item => item.id === antigravityToolId(priorKey))
@@ -1816,7 +1747,7 @@ export class AntigravityAcpHost implements ProviderHost {
         if (counted) this.emit(true)
         return
       }
-      const stop = promptAnswerSchema.parse(value).stopReason
+      const stop = acpPromptAnswerSchema.parse(value).stopReason
       const settled = await turn.outcome.check(stop).catch(() => classifyAntigravityTurnOutcome(stop))
       if (superseded() || turn.ended) return
       const bgChanged = settled.status === 'completed' ? await this.lookBeforeEnd(id, turn) : false
@@ -1903,7 +1834,7 @@ export class AntigravityAcpHost implements ProviderHost {
       if (generation !== this.generation || this.compactions.get(id) !== command.commandId) return
       // Its tokens were spent, so they count toward the thread's total, but the last turn's stay the latest.
       countAntigravityAnswer(this.thread(id), value, false)
-      const stop = promptAnswerSchema.parse(value).stopReason
+      const stop = acpPromptAnswerSchema.parse(value).stopReason
       if (stop === 'end_turn') this.settleCompaction(id, command.commandId, before, this.compactionAnswered.has(id) ? COMPACTION_ANSWERED : undefined)
       else this.settleCompaction(id, command.commandId, before, stop === 'cancelled' ? 'The compaction was stopped. Nothing was lost. Compact the thread again when you want to.'
         : 'Antigravity did not compact this thread. Nothing was lost. Try again later.')
@@ -2049,7 +1980,7 @@ export class AntigravityAcpHost implements ProviderHost {
       await writer.request('session/new', { cwd, mcpServers: [] }, value => { const answer = sessionNewSchema.parse(value); sessionId = answer.sessionId; this.readSettings(side, answer) })
       await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)), 'approval-required')
       let ended = ''
-      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = promptAnswerSchema.parse(value).stopReason }, true)
+      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = acpPromptAnswerSchema.parse(value).stopReason }, true)
       if (tooled || ended !== 'end_turn') return null
       return text.trim() || null
     } catch (error) {

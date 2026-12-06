@@ -1,12 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { agentProjectSchema, attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
@@ -54,13 +55,8 @@ import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote
  * replayed: a thread read back after a restart keeps the messages and rows it showed.
  */
 
-const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-const attachmentSchema = z.object({ id: z.string(), name: z.string(), mimeType: z.string(), sizeBytes: z.number() })
 /** One message Sotto sent: its identities, the digest of what Cursor was given, and its turn's place in the session. */
-const originSchema = z.object({ messageId: z.string(), commandId: z.string(), digest: z.string(), createdAt: z.string(), turn: z.number().int().nonnegative(),
-  attachments: z.array(attachmentSchema).default([]),
+const originSchema = acpOriginSchema.extend({
   /**
    * How many characters Sotto put before and after the user's words on the wire, for a message to Watcher: its
    * instructions ahead and its request note's line after (ADR-0128). Counts only, never the words, so a message Cursor
@@ -68,83 +64,25 @@ const originSchema = z.object({ messageId: z.string(), commandId: z.string(), di
    */
   sottoHead: z.number().int().nonnegative().optional(), sottoTail: z.number().int().nonnegative().optional(),
   /** Where Sotto's part ahead of the words starts: after the skills the user typed at the start, which Cursor reads only there. */
-  sottoAt: z.number().int().nonnegative().optional() })
+  sottoAt: z.number().int().nonnegative().optional(),
+})
 type Origin = z.infer<typeof originSchema>
 const aliasSchema = z.object({
-  cursorSessionId: z.string().min(1).max(256).optional(), projectId: z.string(), cwd: z.string(), title: z.string(), createdAt: z.string(),
-  modelId: z.string(), reasoningEffort: z.string().optional(), runtimeMode: z.enum(CURSOR_RUNTIME_MODES).default('approval-required'),
-  /** How many user turns the session holds, as Sotto last counted them: the place the next prompt takes. */
-  turns: z.number().int().nonnegative().default(0),
-  origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
+  cursorSessionId: z.string().min(1).max(256).optional(),
+  ...acpAliasBaseShape,
+  runtimeMode: z.enum(CURSOR_RUNTIME_MODES).default('approval-required'),
+  origins: z.array(originSchema).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
 /** Reads `cursor-threads.json`. */
 export const parseCursorThreadStore = parseEntries(aliasSchema)
-/**
- * How many answered request IDs a thread keeps. A request's ID carries the nonce of the process that asked, so one from
- * a process that has ended can never come again; the window covers every request a running process can hold open
- * (`pending` takes at most 128), and the rest are let go so a thread's record does not grow with its history.
- */
-const ANSWERED_KEPT = 128
-/**
- * A thread's saved origins and answered requests, indexed when the thread's record is read and kept beside the saved
- * arrays, so a send, an answer or a replayed message looks one up by its key rather than scanning the thread's history
- * (AGENTS.md: work per action must not grow with the user's history).
- */
-class ThreadIndex {
-  private readonly byCommand = new Map<string, Origin>()
-  private readonly byMessage = new Map<string, Origin>()
-  private readonly byTurn = new Map<string, Origin>()
-  private readonly byDigest = new Map<string, Origin[]>()
-  private readonly answered: Set<string>
-  constructor(readonly alias: Alias) {
-    for (const origin of alias.origins) this.index(origin)
-    if (alias.answeredRequestIds.length > ANSWERED_KEPT) alias.answeredRequestIds = alias.answeredRequestIds.slice(-ANSWERED_KEPT)
-    this.answered = new Set(alias.answeredRequestIds)
-  }
-  private index(origin: Origin): void {
-    this.byCommand.set(origin.commandId, origin); this.byMessage.set(origin.messageId, origin)
-    const turn = `${origin.turn}:${origin.digest}`
-    if (!this.byTurn.has(turn)) this.byTurn.set(turn, origin)
-    const same = this.byDigest.get(origin.digest)
-    if (same) same.push(origin); else this.byDigest.set(origin.digest, [origin])
-  }
-  /** The origin a send names by its command or its message, if either was sent before. */
-  sent(commandId: string, messageId: string): Origin | undefined { return this.byCommand.get(commandId) ?? this.byMessage.get(messageId) }
-  /** The origin of a replayed user message: the one sent at that turn with that digest, else the first with that digest not yet placed. */
-  replayed(turn: number, hash: string, placed: { has(messageId: string): boolean }): Origin | undefined {
-    return this.byTurn.get(`${turn}:${hash}`) ?? this.byDigest.get(hash)?.find(origin => !placed.has(origin.messageId))
-  }
-  add(origin: Origin): void { this.alias.origins.push(origin); this.index(origin) }
-  remove(origin: Origin): void {
-    const at = this.alias.origins.lastIndexOf(origin)
-    if (at >= 0) this.alias.origins.splice(at, 1)
-    if (this.byCommand.get(origin.commandId) === origin) this.byCommand.delete(origin.commandId)
-    if (this.byMessage.get(origin.messageId) === origin) this.byMessage.delete(origin.messageId)
-    const turn = `${origin.turn}:${origin.digest}`
-    if (this.byTurn.get(turn) === origin) this.byTurn.delete(turn)
-    const same = this.byDigest.get(origin.digest)?.filter(item => item !== origin)
-    if (same?.length) this.byDigest.set(origin.digest, same); else this.byDigest.delete(origin.digest)
-  }
-  wasAnswered(requestId: string): boolean { return this.answered.has(requestId) }
-  answer(requestId: string): void {
-    if (this.answered.has(requestId)) return
-    this.answered.add(requestId); this.alias.answeredRequestIds.push(requestId)
-    while (this.alias.answeredRequestIds.length > ANSWERED_KEPT) this.answered.delete(this.alias.answeredRequestIds.shift()!)
-  }
-  unanswer(requestId: string): void {
-    if (!this.answered.delete(requestId)) return
-    const at = this.alias.answeredRequestIds.lastIndexOf(requestId)
-    if (at >= 0) this.alias.answeredRequestIds.splice(at, 1)
-  }
-}
+type ThreadIndex = ReplayableAcpThreadIndex<Origin, Alias>
 const initializeSchema = z.object({ protocolVersion: z.number(), agentCapabilities: z.object({ loadSession: z.literal(true),
   mcpCapabilities: z.object({ http: z.boolean().optional() }).passthrough().optional(),
   promptCapabilities: z.object({ image: z.boolean().optional() }).passthrough().optional() }).passthrough() }).passthrough()
 type CursorClient = z.infer<typeof initializeSchema>
 const configOptionsSchema = z.object({ configOptions: z.array(z.object({ id: z.string(), category: z.string().optional(), currentValue: z.unknown().optional() }).passthrough()).optional() }).passthrough()
 const sessionNewSchema = configOptionsSchema.extend({ sessionId: z.string().min(1).max(256) })
-const promptAnswerSchema = z.object({ stopReason: z.string() }).passthrough()
 const commandsSchema = z.array(z.object({ name: z.string().min(1).max(256), description: z.string().max(4096).optional() }).passthrough()).max(500)
 
 /** What Sotto says once to a thread that came with Allow edits, which Cursor has not (ADR-0128). */
@@ -169,46 +107,14 @@ const WATCHER_SERVER = 'sotto_threads'
 const WATCHER_WITHOUT_TOOLS = 'This Cursor client cannot give Watcher its Sotto tools, so Watcher did not start. Nothing was sent. Update Cursor’s CLI and connect it again, or choose a Codex, Claude Code or Grok Build model for Watcher.'
 
 /**
- * Where each update of one turn belongs (`CursorPlace`). Replies are counted by segment: a reply runs on until a tool or
- * a thought breaks it, live and replayed alike. Tools and thoughts are counted in order. A turn is keyed by its user message.
- */
-class TurnPlaces {
-  private replies = 0; private thoughts = 0; private tools = 0
-  private readonly toolKeys = new Map<string, string>()
-  private current: 'reply' | 'thought' | undefined
-  constructor(readonly key: string) {}
-  reply(): { id: string; opened: boolean } {
-    const opened = this.current !== 'reply'
-    if (opened) { this.current = 'reply'; this.replies++ }
-    return { id: `cursor-reply-${this.key}-${this.replies - 1}`, opened }
-  }
-  thought(): string {
-    if (this.current !== 'thought') { this.current = 'thought'; this.thoughts++ }
-    return `${this.key}-${this.thoughts - 1}`
-  }
-  /** The key a tool call already has in this turn, without giving it one. */
-  known(nativeId: string): string | undefined { return this.toolKeys.get(nativeId) }
-  tool(nativeId: string, opens: boolean): string {
-    let key = this.toolKeys.get(nativeId)
-    if (!key) { key = `${this.key}-${this.tools++}`; this.toolKeys.set(nativeId, key) }
-    if (opens) this.current = undefined
-    return key
-  }
-}
-/**
  * A thread's conversation as `session/load` replays it, built before it is handed to the log. `byId` holds the same
  * messages by ID, so a reply's next chunk finds its message without scanning the conversation.
  */
-interface Replay { messages: AgentMessage[]; byId: Map<string, AgentMessage>; activities: AgentActivity[]; turns: number; turn: TurnPlaces | undefined; createdAt: string; userCreatedAt: string }
+interface Replay { messages: AgentMessage[]; byId: Map<string, AgentMessage>; activities: AgentActivity[]; turns: number; turn: AcpTurnPlaces | undefined; createdAt: string; userCreatedAt: string }
 /** The turn a thread is on, as its own stream reports it. `taken` once Cursor showed it is working on a prompt Sotto sent. */
-interface LiveTurn {
-  readonly places: TurnPlaces
-  readonly origin: Origin | undefined
+interface LiveTurn extends AcpLiveTurn<Origin> {
   /** The process whose session this prompt gives Watcher's instructions: it holds them once Cursor shows it took the prompt. */
   readonly instructs?: Connection
-  taken: boolean
-  ended: boolean
-  wake: (() => void) | undefined
 }
 /** One thread's own Cursor process. `clientRevision` is the client it started from; `closing` a close Sotto asked for. */
 interface Connection {
@@ -322,7 +228,7 @@ export class CursorAcpHost implements ProviderHost {
   constructor(private readonly userDataDirectory: string, private readonly options: CursorAcpOptions = {}) {
     this.configDirectory = options.configDirectory ?? join(userDataDirectory, 'cursor', 'config')
     this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-threads.json'), parseCursorThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-projects.json'), z.array(agentProjectSchema).parse, () => [])
+    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-projects.json'), acpProjectListSchema.parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
       ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
@@ -385,11 +291,7 @@ export class CursorAcpHost implements ProviderHost {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      const current = await this.aliasStore.read()
-      if (!(id in current)) return
-      const next = { ...current }
-      delete next[id]
-      await this.aliasStore.write(next)
+      await forgetUnloadedAcpAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return
@@ -415,7 +317,7 @@ export class CursorAcpHost implements ProviderHost {
   /** The thread's origins and answered requests by key, indexed from its saved record the first time they are needed. */
   private indexOf(id: string, alias: Alias): ThreadIndex {
     let index = this.indexes.get(id)
-    if (!index || index.alias !== alias) { index = new ThreadIndex(alias); this.indexes.set(id, index) }
+    if (!index || index.alias !== alias) { index = new ReplayableAcpThreadIndex(alias); this.indexes.set(id, index) }
     return index
   }
   private thread(id: string): AgentThread {
@@ -888,7 +790,7 @@ export class CursorAcpHost implements ProviderHost {
       const key = `cursor-user-${index}-${digest(words).slice(0, 16)}`
       this.log.add(id, { id: key, role: 'user', text: words, createdAt: new Date().toISOString() })
       // Sotto never sees that turn's prompt answered, so it holds nothing open: its work is placed under it as it comes.
-      this.turns.set(id, { places: new TurnPlaces(key), origin: undefined, taken: true, ended: true, wake: undefined })
+      this.turns.set(id, { places: new AcpTurnPlaces('cursor', key), origin: undefined, taken: true, ended: true, wake: undefined })
       this.emit()
       return
     }
@@ -896,7 +798,7 @@ export class CursorAcpHost implements ProviderHost {
     let turn = this.turns.get(id)
     if (!turn) {
       // Work with no turn Sotto knows of belongs to the newest user message.
-      turn = { places: new TurnPlaces(this.log.lastUserMessageId(id) ?? 'cursor-history'), origin: undefined, taken: true, ended: true, wake: undefined }
+      turn = { places: new AcpTurnPlaces('cursor', this.log.lastUserMessageId(id) ?? 'cursor-history'), origin: undefined, taken: true, ended: true, wake: undefined }
       this.turns.set(id, turn)
     }
     const thread = this.thread(id)
@@ -923,7 +825,7 @@ export class CursorAcpHost implements ProviderHost {
   private subagentChanged(id: string, connection: Connection, change: ReturnType<CursorSubagents['apply']>): void {
     if (!change) return
     if (typeof change === 'object' && change.toolCallId) {
-      const thread = this.thread(id), key = this.turns.get(id)?.places.known(change.toolCallId)
+      const thread = this.thread(id), key = this.turns.get(id)?.places.knownTool(change.toolCallId)
       const row = key ? thread.activities?.find(item => item.id === `cursor-agent-${key}`) : undefined
       if (row && row.status === 'running') thread.activities = mergeAgentActivities(thread.activities, [cursorTaskEnded(row, change.ended)])
       if (row) this.emit()
@@ -958,10 +860,10 @@ export class CursorAcpHost implements ProviderHost {
       const message: AgentMessage = { id: key, role: 'user', text: typed, createdAt, ...(origin ? { commandId: origin.commandId } : {}),
         ...(origin?.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}) }
       replay.messages.push(message); replay.byId.set(key, message)
-      replay.turn = new TurnPlaces(key)
+      replay.turn = new AcpTurnPlaces('cursor', key)
       return
     }
-    const turn = replay.turn ?? (replay.turn = new TurnPlaces('cursor-history'))
+    const turn = replay.turn ?? (replay.turn = new AcpTurnPlaces('cursor', 'cursor-history'))
     if (kind === 'agent_message_chunk') {
       if (words === undefined) return
       const reply = turn.reply()
@@ -1228,7 +1130,7 @@ export class CursorAcpHost implements ProviderHost {
     const thread = this.thread(id)
     delete thread.requestNotice
     // A prompt Cursor did not take keeps the instructions owed.
-    const turn: LiveTurn = { places: new TurnPlaces(origin.messageId), origin, ...(instructing ? { instructs: connection } : {}), taken: false, ended: false, wake: undefined }
+    const turn: LiveTurn = { places: new AcpTurnPlaces('cursor', origin.messageId), origin, ...(instructing ? { instructs: connection } : {}), taken: false, ended: false, wake: undefined }
     this.turns.set(id, turn)
     // Running goes out before the prompt's own message. The workspace publishes that message as soon as it hears of it,
     // and the coordinator takes the send it settles as answered and reads nothing after (#765), so a thread published
@@ -1243,7 +1145,7 @@ export class CursorAcpHost implements ProviderHost {
     const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
     void connection.rpc.request('session/prompt', { sessionId: alias.cursorSessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
       if (superseded()) return
-      const stop = promptAnswerSchema.parse(value).stopReason
+      const stop = acpPromptAnswerSchema.parse(value).stopReason
       // Cursor answered the prompt, so its session holds what the prompt carried.
       if (instructing) connection.instructed = true
       this.endTurn(id, stop === 'end_turn' ? 'completed' : stop === 'cancelled' ? 'interrupted' : stop === 'refusal' ? 'failed' : 'completed',
@@ -1380,7 +1282,7 @@ export class CursorAcpHost implements ProviderHost {
       await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)))
       await writer.request('session/set_config_option', { sessionId, configId: 'mode', value: 'ask' })
       let ended = ''
-      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = promptAnswerSchema.parse(value).stopReason }, true)
+      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = acpPromptAnswerSchema.parse(value).stopReason }, true)
       if (tooled || ended !== 'end_turn') return null
       return text.trim() || null
     } catch (error) {

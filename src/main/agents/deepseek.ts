@@ -1,14 +1,15 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { agentProjectSchema, attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, type OwnServerTurn } from '../../shared/agentActivity'
 import type { MediaCapture } from './threadMedia'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -53,100 +54,22 @@ import { heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
  * the messages and rows it showed.
  */
 
-const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
-const attachmentSchema = z.object({ id: z.string(), name: z.string(), mimeType: z.string(), sizeBytes: z.number() })
-/** One message Sotto sent: its identities, the digest of what the harness was given, and its turn's place. */
-const originSchema = z.object({ messageId: z.string(), commandId: z.string(), digest: z.string(), createdAt: z.string(), turn: z.number().int().nonnegative(),
-  attachments: z.array(attachmentSchema).default([]) })
-type Origin = z.infer<typeof originSchema>
+type Origin = AcpOrigin
 const aliasSchema = z.object({
-  deepseekSessionId: z.string().min(1).max(512).optional(), projectId: z.string(), cwd: z.string(), title: z.string(), createdAt: z.string(),
-  modelId: z.string(), reasoningEffort: z.string().optional(), runtimeMode: z.enum(DEEPSEEK_RUNTIME_MODES).default('auto-accept-edits'),
-  /** How many user turns the session holds, as Sotto last counted them: the place the next prompt takes. */
-  turns: z.number().int().nonnegative().default(0),
-  origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
+  deepseekSessionId: z.string().min(1).max(512).optional(),
+  ...acpAliasBaseShape,
+  runtimeMode: z.enum(DEEPSEEK_RUNTIME_MODES).default('auto-accept-edits'),
+  origins: z.array(acpOriginSchema).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
-const ANSWERED_KEPT = 128
-/** A thread's saved origins and answered requests, indexed from its record once, the way Cursor's are. */
-class ThreadIndex {
-  private readonly byCommand = new Map<string, Origin>()
-  private readonly byMessage = new Map<string, Origin>()
-  private readonly answered: Set<string>
-  constructor(readonly alias: Alias) {
-    for (const origin of alias.origins) this.index(origin)
-    if (alias.answeredRequestIds.length > ANSWERED_KEPT) alias.answeredRequestIds = alias.answeredRequestIds.slice(-ANSWERED_KEPT)
-    this.answered = new Set(alias.answeredRequestIds)
-  }
-  private index(origin: Origin): void { this.byCommand.set(origin.commandId, origin); this.byMessage.set(origin.messageId, origin) }
-  sent(commandId: string, messageId: string): Origin | undefined { return this.byCommand.get(commandId) ?? this.byMessage.get(messageId) }
-  add(origin: Origin): void { this.alias.origins.push(origin); this.index(origin) }
-  remove(origin: Origin): void {
-    const at = this.alias.origins.lastIndexOf(origin)
-    if (at >= 0) this.alias.origins.splice(at, 1)
-    if (this.byCommand.get(origin.commandId) === origin) this.byCommand.delete(origin.commandId)
-    if (this.byMessage.get(origin.messageId) === origin) this.byMessage.delete(origin.messageId)
-  }
-  wasAnswered(requestId: string): boolean { return this.answered.has(requestId) }
-  answer(requestId: string): void {
-    if (this.answered.has(requestId)) return
-    this.answered.add(requestId); this.alias.answeredRequestIds.push(requestId)
-    while (this.alias.answeredRequestIds.length > ANSWERED_KEPT) this.answered.delete(this.alias.answeredRequestIds.shift()!)
-  }
-  unanswer(requestId: string): void {
-    if (!this.answered.delete(requestId)) return
-    const at = this.alias.answeredRequestIds.lastIndexOf(requestId)
-    if (at >= 0) this.alias.answeredRequestIds.splice(at, 1)
-  }
-}
-const initializeSchema = z.object({ protocolVersion: z.number(), agentCapabilities: z.object({
-  mcpCapabilities: z.object({ http: z.boolean().optional() }).passthrough().optional(),
-  promptCapabilities: z.object({ image: z.boolean().optional() }).passthrough().optional(),
-  sessionCapabilities: z.object({ resume: z.unknown().optional(), close: z.unknown().optional() }).passthrough().optional(),
-}).passthrough() }).passthrough()
-const sessionNewSchema = z.object({ sessionId: z.string().min(1).max(512) }).passthrough()
-const promptAnswerSchema = z.object({ stopReason: z.string() }).passthrough()
+type ThreadIndex = AcpThreadIndex<Origin, Alias>
 const PROCESS_LOST = 'DeepSeek stopped before this reply finished, so it may be cut short. Send a message to carry on.'
 /** What Sotto says once to a thread that comes with Auto-accept edits, whose asking stops at the sandbox boundary (ADR-0138). */
 export const DEEPSEEK_ALLOW_EDITS_NOTICE = 'On DeepSeek, Auto-accept edits runs commands and network inside the workspace sandbox without asking. It asks before anything crosses that boundary.'
 /** What Sotto says once to a thread that comes with Ask for approval on DeepSeek (ADR-0138). */
 export const DEEPSEEK_ASK_NOTICE = 'On DeepSeek, Ask for approval denies a first attempt and the model then asks to retry it. A model that does not ask simply fails the write.'
 
-/**
- * Where each update of one turn belongs. Replies are counted by segment, broken by a tool or a thought; tools and
- * thoughts in order. A turn is keyed by its user message.
- */
-class TurnPlaces {
-  private replies = 0; private thoughts = 0; private tools = 0
-  private readonly toolKeys = new Map<string, string>()
-  private current: 'reply' | 'thought' | undefined
-  constructor(readonly key: string) {}
-  reply(): { id: string; opened: boolean } {
-    const opened = this.current !== 'reply'
-    if (opened) { this.current = 'reply'; this.replies++ }
-    return { id: `deepseek-reply-${this.key}-${this.replies - 1}`, opened }
-  }
-  thought(): string {
-    if (this.current !== 'thought') { this.current = 'thought'; this.thoughts++ }
-    return `${this.key}-${this.thoughts - 1}`
-  }
-  tool(nativeId: string, opens: boolean): string {
-    let key = this.toolKeys.get(nativeId)
-    if (!key) { key = `${this.key}-${this.tools++}`; this.toolKeys.set(nativeId, key) }
-    if (opens) this.current = undefined
-    return key
-  }
-}
-/** The turn a thread is on, as its own stream reports it. `taken` once the harness showed it is working on a prompt Sotto sent. */
-interface LiveTurn {
-  readonly places: TurnPlaces
-  readonly origin: Origin | undefined
-  taken: boolean
-  ended: boolean
-  wake: (() => void) | undefined
-}
+type LiveTurn = AcpLiveTurn<Origin>
 /** One thread's own harness process: its patch and client revisions, its mode, and what its session last said. */
 interface Connection {
   readonly rpc: DeepSeekRpc
@@ -243,7 +166,7 @@ export class DeepSeekAcpHost implements ProviderHost {
     this.homeDirectory = options.homeDirectory ?? join(userDataDirectory, 'deepseek')
     this.patchPath = join(this.homeDirectory, 'sotto-acp.patch.yml')
     this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'deepseek-threads.json'), parseEntries(aliasSchema), () => ({}))
-    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'deepseek-projects.json'), z.array(agentProjectSchema).parse, () => [])
+    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'deepseek-projects.json'), acpProjectListSchema.parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
       ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
@@ -303,11 +226,7 @@ export class DeepSeekAcpHost implements ProviderHost {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      const current = await this.aliasStore.read()
-      if (!(id in current)) return
-      const next = { ...current }
-      delete next[id]
-      await this.aliasStore.write(next)
+      await forgetUnloadedAcpAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return
@@ -331,7 +250,7 @@ export class DeepSeekAcpHost implements ProviderHost {
   }
   private indexOf(id: string, alias: Alias): ThreadIndex {
     let index = this.indexes.get(id)
-    if (!index || index.alias !== alias) { index = new ThreadIndex(alias); this.indexes.set(id, index) }
+    if (!index || index.alias !== alias) { index = new AcpThreadIndex(alias); this.indexes.set(id, index) }
     return index
   }
   private thread(id: string): AgentThread {
@@ -394,7 +313,7 @@ export class DeepSeekAcpHost implements ProviderHost {
     let protocol: number | undefined, images = false
     await rpc.request('initialize', { protocolVersion: DEEPSEEK_ACP_VERSION, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'sotto', version: appVersion } }, value => {
-      const client = initializeSchema.parse(value)
+      const client = acpInitializeSchema.parse(value)
       protocol = client.protocolVersion
       this.httpToolServers = client.agentCapabilities.mcpCapabilities?.http === true
       images = client.agentCapabilities.promptCapabilities?.image === true
@@ -747,14 +666,14 @@ export class DeepSeekAcpHost implements ProviderHost {
       const key = `deepseek-user-${index}-${digest(words).slice(0, 16)}`
       this.log.add(id, { id: key, role: 'user', text: words, createdAt: new Date().toISOString() })
       // A turn still running keeps its place, so its prompt's answer still ends it.
-      if (!turn || turn.ended) this.turns.set(id, { places: new TurnPlaces(key), origin: undefined, taken: true, ended: true, wake: undefined })
+      if (!turn || turn.ended) this.turns.set(id, { places: new AcpTurnPlaces('deepseek', key), origin: undefined, taken: true, ended: true, wake: undefined })
       this.emit()
       return
     }
     this.taken(id)
     let turn = this.turns.get(id)
     if (!turn) {
-      turn = { places: new TurnPlaces(this.log.lastUserMessageId(id) ?? 'deepseek-history'), origin: undefined, taken: true, ended: true, wake: undefined }
+      turn = { places: new AcpTurnPlaces('deepseek', this.log.lastUserMessageId(id) ?? 'deepseek-history'), origin: undefined, taken: true, ended: true, wake: undefined }
       this.turns.set(id, turn)
     }
     const thread = this.thread(id)
@@ -879,7 +798,7 @@ export class DeepSeekAcpHost implements ProviderHost {
       this.assertGeneration(generation)
       watcherGuard?.()
       await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
-        alias.deepseekSessionId = sessionNewSchema.parse(value).sessionId; this.readSettings(connection, value); await this.persist()
+        alias.deepseekSessionId = acpSessionIdSchema.parse(value).sessionId; this.readSettings(connection, value); await this.persist()
       })
       this.assertGeneration(generation)
       await this.applySettings(alias, connection)
@@ -984,7 +903,7 @@ export class DeepSeekAcpHost implements ProviderHost {
     try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
     const thread = this.thread(id)
     delete thread.requestNotice
-    const turn: LiveTurn = { places: new TurnPlaces(origin.messageId), origin, taken: false, ended: false, wake: undefined }
+    const turn: LiveTurn = { places: new AcpTurnPlaces('deepseek', origin.messageId), origin, taken: false, ended: false, wake: undefined }
     this.turns.set(id, turn)
     thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
     const ownServer = this.ownServerTurn(alias)
@@ -997,7 +916,7 @@ export class DeepSeekAcpHost implements ProviderHost {
     const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
     void connection.rpc.request('session/prompt', { sessionId: alias.deepseekSessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
       if (superseded()) return
-      const stop = promptAnswerSchema.parse(value).stopReason
+      const stop = acpPromptAnswerSchema.parse(value).stopReason
       this.endTurn(id, stop === 'end_turn' ? 'completed' : stop === 'cancelled' ? 'interrupted' : stop === 'refusal' ? 'failed' : 'completed',
         stop === 'refusal' ? 'DeepSeek refused this turn. Nothing else was lost.' : undefined)
       this.emit()
