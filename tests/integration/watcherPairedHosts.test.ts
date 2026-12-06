@@ -465,11 +465,14 @@ it('talks only to parent threads on a paired host, and the host that owns them h
   vi.spyOn(f.watcher as unknown as { checkNotDelegated(): void }, 'checkNotDelegated').mockImplementation(() => undefined)
   expect(await f.call('send_to_thread', send())).toMatchObject({ status: 'refused', code: 'RESERVED_THREAD', message: expect.stringContaining(parent.target.threadId) })
   expect(writes).toHaveBeenCalledOnce()
-  // That send gave the thread the automatic watch an older build gives, which the host did not take either.
-  expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === child.threadId)).toBe(true)
+  // Refusal rolls back the provisional watch created for the refused remote send, and the host refuses Watch too.
+  expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === child.threadId)).toBe(false)
   expect(await f.watcher.watchThread({ target: child })).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
   vi.restoreAllMocks()
-  // Back on this build, Watcher's next look lets that watch go quietly; the parent's stays.
+  // If an older build left a watch on the delegated child, Watcher's next look lets that watch go quietly; the parent's stays.
+  await f.control.watcherRecords.update(record => {
+    ;(record.watches ??= []).push({ id: randomUUID(), target: child, createdAt: new Date().toISOString(), generation: 0, lastUserMessageId: null, pausedByUserMessageId: null })
+  })
   ;(f.watcher as unknown as { publish(): void }).publish()
   await expect.poll(() => f.watcher.state().standingWatches?.some(watch => watch.target.threadId === child.threadId), { timeout: 15_000 }).toBe(false)
   expect(f.watcher.state().standingWatches?.some(watch => watch.target.threadId === parent.target.threadId)).toBe(true)

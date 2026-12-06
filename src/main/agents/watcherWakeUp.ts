@@ -919,7 +919,8 @@ export class WatcherWakeUp {
    * A pull request's change still needs Watcher: evidence that replaced it carries it, and so does its retelling.
    */
   private returned(events: readonly WatcherEvent[]): void {
-    const later = new Map(this.pending.map(event => [eventSlot(event), event])), again = new Map<string, { target: WatcherThreadTarget; wakes: boolean }>()
+    const later = new Map(this.pending.map(event => [eventSlot(event), event]))
+    const again = new Map<string, { target: WatcherThreadTarget; wakes: boolean; scopes: Set<string> }>()
     for (const event of events) {
       if (event.kind !== 'evidence-changed') continue
       const replaced = later.get(eventSlot(event)), wakes = this.waking.has(event.id)
@@ -927,12 +928,20 @@ export class WatcherWakeUp {
       this.toldLocal.delete(targetKey(event.target))
       if (replaced?.kind === 'evidence-changed') { if (wakes) this.wake(replaced.id) }
       else if (!this.due(event)) {
-        again.set(targetKey(event.target), { target: event.target, wakes: wakes || again.get(targetKey(event.target))?.wakes === true })
+        const key = targetKey(event.target)
+        const entry = again.get(key) ?? { target: event.target, wakes: false, scopes: new Set<string>() }
+        entry.wakes = entry.wakes || wakes
+        entry.scopes.add(observationDigest([event.kind, event.requestId, event.target, event.generation]))
+        again.set(key, entry)
       }
     }
     this.pending = this.stillDue(foldWatcherEvents(events, this.pending))
-    for (const [key, { target, wakes }] of again) {
-      if (!this.pending.some(event => event.kind === 'evidence-changed' && targetKey(event.target) === key)) this.evidenceChanged(target, [], false, wakes ? 'again' : false)
+    for (const [key, { target, wakes, scopes }] of again) {
+      if (!this.pending.some(event => event.kind === 'evidence-changed' && targetKey(event.target) === key)) {
+        // Clear superseded latestEvidence when a concurrent flush popped a newer non-waking event so waking PR news is not deduplicated away.
+        if (wakes && this.attentionUntold(target)) for (const scope of scopes) this.latestEvidence.delete(scope)
+        this.evidenceChanged(target, [], false, wakes ? 'again' : false)
+      }
     }
   }
   /** Watcher is told this evidence's thread's own facts: a wake-up was made with it. */
@@ -1208,16 +1217,31 @@ export class WatcherWakeUp {
     if (this.retryAt && this.cancelBatch) return
     if (!this.cancelBatch) this.firstPending = this.now()
     this.cancelBatch?.()
-    // A turn end waiting for its Git read holds only its own thread's news; everything else keeps the batch's own limits.
-    const held = this.heldForGitRead(), free = this.pending.some(event => !this.waitsForGitRead(event, held))
-    const now = this.now(), gitRead = held.size ? Math.min(...held.values()) - now : 0
-    // A question, a permission request or a failure goes within seconds, and takes what waits with it. Ordinary news waits
-    // for more to come close behind it (#1190), and still for its thread's Git read.
-    const urgent = this.pending.some(event => WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event))
+    // A turn end waiting for its Git read holds only its own thread's turn end and riding evidence; waking PR news and other threads keep the batch's own limits.
+    const held = this.heldForGitRead(), now = this.now(), gitRead = held.size ? Math.min(...held.values()) - now : 0
+    // Single pass over pending events with zero array allocations; waking PR news never stretches to a Git read,
+    // and an arriving urgent event never pushes a held urgent turn end past its Git-read deadline.
+    let urgent = false, heldUrgent = false, wakingPr = false, unheldAttention = false
+    for (const event of this.pending) {
+      const isUrgent = WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event)
+      if (held.size && this.waitsForGitRead(event, held)) {
+        if (isUrgent) heldUrgent = true
+      } else {
+        if (isUrgent) urgent = true
+        if (held.size && this.attends(event)) {
+          unheldAttention = true
+          if (event.kind === 'evidence-changed') wakingPr = true
+        }
+      }
+    }
+    const free = held.size > 0 && unheldAttention && (this.misses === 0 || this.retries > this.consumedRetries) && this.options.wakeUpQueued?.() !== true
+    const ordinaryWindow = Math.min(Math.max(this.lastNewsAt, this.firstPending) + this.ordinary.quietMs, this.firstPending + this.ordinary.maxMs) - now
+    const ordinary = !held.size || wakingPr ? ordinaryWindow : Math.max(ordinaryWindow, free ? Math.min(gitRead, this.firstPending + this.ordinary.maxMs - now) : gitRead)
+    const urgentDelay = Math.min(WATCHER_BATCH_MS, this.firstPending + WATCHER_BATCH_MAX_MS - now)
     const delay = this.retryAt ? this.retryAt - now
-      : urgent ? free || !held.size ? Math.min(WATCHER_BATCH_MS, this.firstPending + WATCHER_BATCH_MAX_MS - now) : gitRead
-        : Math.max(Math.min(Math.max(this.lastNewsAt, this.firstPending) + this.ordinary.quietMs, this.firstPending + this.ordinary.maxMs) - now,
-          free ? Math.min(gitRead, this.firstPending + this.ordinary.maxMs - now) : gitRead)
+      : urgent ? (heldUrgent ? Math.min(urgentDelay, gitRead) : urgentDelay)
+        : heldUrgent ? Math.min(gitRead, ordinary)
+          : ordinary
     this.cancelBatch = this.schedule(() => { this.cancelBatch = undefined; this.flush() }, Math.max(0, delay))
   }
   /**
@@ -1245,9 +1269,9 @@ export class WatcherWakeUp {
   private worthTelling(events: readonly WatcherEvent[]): boolean {
     return events.length > 0 && this.needsAttention(events) && (this.misses === 0 || this.retries > this.consumedRetries) && this.options.wakeUpQueued?.() !== true
   }
-  /** A turn end, and the thread's own facts that ride with it, wait for that thread's Git read; nothing else does. */
+  /** A turn end, and the thread's own riding facts that wait with it, wait for that thread's Git read; waking pull request news does not. */
   private waitsForGitRead(event: WatcherEvent, held: ReadonlyMap<string, number>): boolean {
-    return held.has(targetKey(event.target)) && (TURN_ENDS.has(event.kind) || event.kind === 'evidence-changed')
+    return held.has(targetKey(event.target)) && (TURN_ENDS.has(event.kind) || event.kind === 'evidence-changed' && !this.attends(event))
   }
   /**
    * The threads whose waiting turn end still holds their own news for its Git read, and until when: none once the read
@@ -1265,9 +1289,9 @@ export class WatcherWakeUp {
     const { held, due, watcher } = this.withPassReads(() => ({ held: this.heldForGitRead(), due: this.canDeliver() ? this.stillDue(this.pending) : [], watcher: this.record().current?.target }))
     // A finish still waiting on its work goes with that work's news, a question or a failure, or once ripe; other
     // ordinary news going now does not take it along. One whose thread has moved on waits on nothing, and goes with any (#2434).
-    const urgent = due.some(event => WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event))
     const settling = new Set(due.filter(event => event.kind === 'work-settled').map(event => JSON.stringify([targetKey(event.target), event.turnId ?? null])))
     const toldLater = toldEventsForLater(due)
+    const urgent = due.some(event => !toldLater.has(event.id) && !this.waitsForGitRead(event, held) && (WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event)))
     const stays = (event: WatcherEvent) => toldLater.has(event.id) || this.waitsForGitRead(event, held)
       || !urgent && busyFinish(event) && !this.attends(event) && !this.movedOn(event) && !settling.has(JSON.stringify([targetKey(event.target), event.turnId ?? null]))
     const ready = due.filter(event => !stays(event))
@@ -1283,7 +1307,16 @@ export class WatcherWakeUp {
       if (this.closed) return
       let failed = false
       // A fresh pass after the wait: the state may have moved, but one recheck reads it once for every event.
-      const valid = news && { ...news, events: this.withPassReads(() => this.stillDue(news.events)) }
+      // Waking pull request evidence whose local revision went stale while waiting in the lane is retold afresh via `returned`.
+      const valid = news && { ...news, events: this.withPassReads(() => {
+        const kept = this.stillDue(news.events)
+        if (kept.length < news.events.length) {
+          const keptIds = new Set(kept.map(event => event.id))
+          const droppedWaking = news.events.filter(event => event.kind === 'evidence-changed' && !keptIds.has(event.id) && this.attends(event))
+          if (droppedWaking.length) this.returned(droppedWaking)
+        }
+        return kept
+      }) }
       // What went stale while it waited may leave a thread's own facts alone, which wake no one: they wait with the rest.
       if (valid?.events.length && !this.needsAttention(valid.events)) {
         const kept = valid.events; valid.events = []
@@ -1300,11 +1333,11 @@ export class WatcherWakeUp {
             this.carrying(valid.events)
             for (const event of valid.events) this.rememberPending.add(event.id)
             while (this.rememberPending.size > 1_000) this.rememberPending.delete(this.rememberPending.values().next().value!)
-          } else this.pending = this.withPassReads(() => this.stillDue(foldWatcherEvents(events, this.pending)))
+          } else this.withPassReads(() => this.returned(valid.events))
         } catch {
           if (this.closed) return
-          // Keep the full batch behind the delivery limit; later observations and withdrawal still win.
-          this.pending = this.withPassReads(() => this.stillDue(foldWatcherEvents(events, this.pending)))
+          // Keep the full batch behind the delivery limit; later observations and withdrawal still win, and waking PR facts stay waking.
+          this.withPassReads(() => this.returned(valid.events))
           failed = this.canDeliver()
         }
       }
