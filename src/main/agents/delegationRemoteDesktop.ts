@@ -40,6 +40,10 @@ export interface RemoteAsk {
   readonly input: Record<string, unknown>
   /** The caller's own retry key, when it gave one: a second call with it reads the first call's delegation. */
   readonly retryKey?: string | undefined
+  /** Digest of the caller's request for retry conflict checks, never the brief text. */
+  readonly inputDigest?: string | undefined
+  /** Whether the request asked for a worker swarm rather than a single delegation. */
+  readonly isSwarm?: boolean | undefined
   /** How long the call waits here for the outcome. */
   readonly waitMs: number
   /** The caller's branch, which this computer already landed in the host's project for this start (#1316 part 2). */
@@ -61,6 +65,10 @@ const recordSchema = z.object({
   projectId: id,
   /** The caller's own retry key, when it gave one. The host is asked under `id`. */
   callerRetryKey: z.uuid().optional(),
+  /** Digest of the caller's request, used to refuse changed retries under the same key. */
+  inputDigest: z.string().length(64).optional(),
+  /** Present when the request started a worker swarm rather than a single delegation. */
+  isSwarm: z.literal(true).optional(),
   /** The host's delegation ID, once its answer named one. */
   delegation: z.uuid().optional(),
   swarmId: z.uuid().optional(),
@@ -153,6 +161,8 @@ export class DesktopRemoteDelegations {
   private readonly byRemoteThread = new Map<string, string>()
   private ownedThreadsVersion = 0
   private readonly byRetry = new Map<string, RemoteRecord>()
+  /** Single-flight remote admission per `(callerId, retryKey)` across `save()` and initial host RPC. */
+  private readonly askingByRetry = new Map<string, { readonly inputDigest?: string | undefined; readonly isSwarm?: boolean | undefined; readonly promise: Promise<Record<string, unknown>> }>()
   /**
    * Each host's live records: open, untold, or never matched to the host's own ID. Only these are in
    * `delegation-remote.json`, written whole on a change; the rest are history, appended once to
@@ -282,6 +292,23 @@ export class DesktopRemoteDelegations {
   retried(callerId: string, retryKey: string): string | undefined {
     return this.byRetry.get(retryIndex(callerId, retryKey))?.id
   }
+  private recordIsSwarm(record: RemoteRecord): boolean | undefined {
+    return record.isSwarm === true || record.swarmId !== undefined ? true
+      : record.delegation !== undefined || record.inputDigest !== undefined ? false : undefined
+  }
+  /** Retry metadata for `callerId`'s `retryKey`, so callers can reject changed or cross-kind retries before reading. */
+  retriedEntry(callerId: string, retryKey: string): { readonly id: string; readonly inputDigest?: string | undefined; readonly isSwarm?: boolean | undefined } | undefined {
+    const record = this.byRetry.get(retryIndex(callerId, retryKey))
+    if (!record) return undefined
+    const isSwarm = this.recordIsSwarm(record)
+    return { id: record.id, ...(record.inputDigest !== undefined ? { inputDigest: record.inputDigest } : {}), ...(isSwarm !== undefined ? { isSwarm } : {}) }
+  }
+  private retryConflicts(existing: { readonly inputDigest?: string | undefined; readonly isSwarm?: boolean | undefined },
+    ask: Pick<RemoteAsk, 'inputDigest' | 'isSwarm'>): boolean {
+    if (existing.isSwarm !== undefined && ask.isSwarm !== undefined && existing.isSwarm !== ask.isSwarm) return true
+    if (existing.inputDigest !== undefined && ask.inputDigest !== undefined && existing.inputDigest !== ask.inputDigest) return true
+    return false
+  }
   isOpen(delegationId: string): boolean { const record = this.byId.get(delegationId); return record !== undefined && this.open(record) }
   hasOpen(callerId: string): boolean { return (this.byCaller.get(callerId) ?? []).some(record => this.open(record)) }
   /** An answered delegation's reply for the wake-up that tells it, as the host sent it; none once worded or never sent. */
@@ -302,16 +329,34 @@ export class DesktopRemoteDelegations {
    * when the host is not connected, since then nothing was asked.
    */
   async start(callerId: string, work: DelegationWork, placement: { readonly hostId: string; readonly projectId: string; readonly receipt: WorkerPlacementReceipt }, ask: RemoteAsk): Promise<Record<string, unknown>> {
-    const retried = ask.retryKey ? this.byRetry.get(retryIndex(callerId, ask.retryKey)) : undefined
+    const slot = ask.retryKey ? retryIndex(callerId, ask.retryKey) : undefined
+    const inFlight = slot ? this.askingByRetry.get(slot) : undefined
+    if (inFlight) {
+      if (ask.branch) await this.options.letGo?.({ hostId: placement.hostId, projectId: placement.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
+      if (ask.reservation) await this.releasePlace(callerId, placement.hostId, ask.reservation)
+      if (this.retryConflicts(inFlight, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${inFlight.isSwarm ? 'swarm' : 'delegation'}. Nothing was started.` }
+      }
+      return await inFlight.promise
+    }
+    const retried = slot ? this.byRetry.get(slot) : undefined
     if (retried) {
       // A call that raced the first one with the same retry key landed a branch of its own, and held a place, which no thread will use.
       if (ask.branch) await this.options.letGo?.({ hostId: placement.hostId, projectId: placement.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
       if (ask.reservation) await this.releasePlace(callerId, placement.hostId, ask.reservation)
+      if (this.retryConflicts({ inputDigest: retried.inputDigest, isSwarm: this.recordIsSwarm(retried) }, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${retried.isSwarm || retried.swarmId ? 'swarm' : 'delegation'}. Nothing was started.` }
+      }
       return await this.read(callerId, retried.id)
     }
     const wireCaller = this.wireCallerFor(callerId)
-    return await this.ask({ callerId, ...(wireCaller !== callerId ? { wireCaller } : {}), hostId: placement.hostId, projectId: placement.projectId, machine: placement.receipt.name, action: 'start', work }, ask,
+    const pending = this.ask({ callerId, ...(wireCaller !== callerId ? { wireCaller } : {}), hostId: placement.hostId, projectId: placement.projectId, machine: placement.receipt.name, action: 'start', work }, ask,
       answer => ({ ...answer, placement: { ...placement.receipt, awayFromDefault: placement.receipt.awayFromDefault } }))
+    if (!slot) return await pending
+    this.askingByRetry.set(slot, { inputDigest: ask.inputDigest, isSwarm: ask.isSwarm, promise: pending })
+    try { return await pending } finally {
+      if (this.askingByRetry.get(slot)?.promise === pending) this.askingByRetry.delete(slot)
+    }
   }
   /**
    * Holds a place at the end of `hostId`'s check queue for a check `callerId` is about to start there, before its branch
@@ -337,11 +382,29 @@ export class DesktopRemoteDelegations {
   async send(callerId: string, work: DelegationWork, threadKey: string, ask: RemoteAsk): Promise<Record<string, unknown>> {
     const key = parseHostEntityKey(threadKey)!
     const first = this.byThread.get(threadIndex(callerId, key.hostId, key.id))!
-    const retried = ask.retryKey ? this.byRetry.get(retryIndex(callerId, ask.retryKey)) : undefined
-    if (retried) return await this.read(callerId, retried.id)
+    const slot = ask.retryKey ? retryIndex(callerId, ask.retryKey) : undefined
+    const inFlight = slot ? this.askingByRetry.get(slot) : undefined
+    if (inFlight) {
+      if (this.retryConflicts(inFlight, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${inFlight.isSwarm ? 'swarm' : 'delegation'}. Nothing was sent.` }
+      }
+      return await inFlight.promise
+    }
+    const retried = slot ? this.byRetry.get(slot) : undefined
+    if (retried) {
+      if (this.retryConflicts({ inputDigest: retried.inputDigest, isSwarm: this.recordIsSwarm(retried) }, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${retried.isSwarm || retried.swarmId ? 'swarm' : 'delegation'}. Nothing was sent.` }
+      }
+      return await this.read(callerId, retried.id)
+    }
     if (!this.connection(first.hostId)) return { status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: REMOTE_SEND_AWAY(this.name(first)) }
-    return await this.ask({ callerId, ...(first.wireCaller ? { wireCaller: first.wireCaller } : {}), hostId: first.hostId, projectId: first.projectId, machine: first.machine, action: 'send', work, thread: key.id },
+    const pending = this.ask({ callerId, ...(first.wireCaller ? { wireCaller: first.wireCaller } : {}), hostId: first.hostId, projectId: first.projectId, machine: first.machine, action: 'send', work, thread: key.id },
       { ...ask, input: { ...ask.input, thread: key.id } }, answer => answer)
+    if (!slot) return await pending
+    this.askingByRetry.set(slot, { inputDigest: ask.inputDigest, isSwarm: ask.isSwarm, promise: pending })
+    try { return await pending } finally {
+      if (this.askingByRetry.get(slot)?.promise === pending) this.askingByRetry.delete(slot)
+    }
   }
 
   private async ask(base: Pick<RemoteRecord, 'callerId' | 'wireCaller' | 'hostId' | 'projectId' | 'machine' | 'action' | 'work'> & { readonly thread?: string }, ask: RemoteAsk,
@@ -349,12 +412,20 @@ export class DesktopRemoteDelegations {
     const connection = this.connection(base.hostId)
     if (!connection || this.closed) throw new RelayUnanswered('away')
     const time = now()
-    const record: RemoteRecord = { id: randomUUID(), ...base, ...ask.retryKey ? { callerRetryKey: ask.retryKey } : {}, ...ask.branch ? { moveId: ask.branch.moveId } : {},
+    const record: RemoteRecord = { id: randomUUID(), ...base, ...ask.retryKey ? { callerRetryKey: ask.retryKey } : {},
+      ...ask.inputDigest ? { inputDigest: ask.inputDigest } : {}, ...ask.isSwarm === true ? { isSwarm: true as const } : {},
+      ...ask.branch ? { moveId: ask.branch.moveId } : {},
       ...ask.reservation ? { reservation: ask.reservation } : {},
       outcome: 'working', createdAt: time, updatedAt: time }
     this.add(record); this.dirty.add(record)
     if (record.action === 'start') this.reserve(record)
-    await this.save()
+    try { await this.save() } catch (error) {
+      this.forget(record)
+      this.release(record)
+      if (ask.branch) await this.options.letGo?.({ hostId: base.hostId, projectId: base.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
+      if (ask.reservation) await this.releasePlace(base.callerId, base.hostId, ask.reservation, record.wireCaller).catch(() => undefined)
+      throw error
+    }
     let answer: unknown
     try {
       // The host answers at once: a call that waits for its outcome waits here, on the news, so nothing stays open there.
@@ -397,6 +468,10 @@ export class DesktopRemoteDelegations {
   /** Reads one exactly from its host, or, while the host is away, as Sotto last read it, said as such. */
   async read(callerId: string, delegationId: string): Promise<Record<string, unknown>> {
     const record = this.find(callerId, delegationId)!
+    if (record.delegation === undefined && record.unread !== true && record.callerRetryKey) {
+      const inFlight = this.askingByRetry.get(retryIndex(callerId, record.callerRetryKey))
+      if (inFlight) return await inFlight.promise
+    }
     const connection = this.connection(record.hostId)
     try {
       if (!connection) throw new RelayUnanswered('away')
