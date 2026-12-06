@@ -330,6 +330,20 @@ export class WatcherHosts implements WatcherHostsReader {
   }
 
   /**
+   * Like `index()`, except returns `undefined` when any host part has duplicate thread IDs so callers whose
+   * legacy map semantics select the last duplicate row fall back to a scan while unique-ID snapshots stay O(1).
+   */
+  phoneIndex(snapshot: AgentHostSnapshot): WatcherHostsIndex | undefined {
+    const built = this.built
+    if (!built || built.snapshot !== snapshot || !built.index) return undefined
+    for (let i = 0; i < built.parts.length; i++) {
+      const part = built.parts[i]!
+      if (i === 0 ? part.view?.duplicates === true : (part.list?.duplicateIds.size ?? 0) > 0) return undefined
+    }
+    return built.index
+  }
+
+  /**
    * A thread of the host that owns it, by its ID, as a search of that host's own snapshot finds it: the first with that
    * ID, whatever host it names. Undefined when the host is not known here.
    */

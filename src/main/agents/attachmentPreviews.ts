@@ -40,6 +40,10 @@ export class AttachmentPreviews {
   private serial: Promise<unknown> = Promise.resolve()
   private enabled: boolean
   private dirty = false
+  private entryVersion = 0
+  private entriesByThreadVersion = -1
+  private readonly entriesByThread = new Map<string, Cached[]>()
+  private readonly threadStampCache = new Map<string, { readonly version: number; readonly history: boolean; readonly prevBoundaryAt: number; readonly nextBoundaryAt: number; readonly stamp: string }>()
   private readonly store: AtomicJsonStore<Read>
   constructor(private readonly directory: string, private readonly content: Pick<AttachmentStore, 'read' | 'readPart'>,
     private readonly historyEnabled: () => boolean = () => true, private readonly now: () => number = Date.now,
@@ -54,6 +58,26 @@ export class AttachmentPreviews {
     const pending = this.serial.then(work)
     this.serial = pending.catch(() => undefined)
     return pending
+  }
+  private invalidateStampCache(onlyThreadId?: string): void {
+    if (onlyThreadId !== undefined && this.entriesByThreadVersion === this.entryVersion) {
+      this.threadStampCache.delete(onlyThreadId)
+      return
+    }
+    this.entryVersion++
+    if (this.threadStampCache.size) this.threadStampCache.clear()
+  }
+  private threadEntries(threadId: string): readonly Cached[] | undefined {
+    if (this.entriesByThreadVersion !== this.entryVersion) {
+      this.entriesByThread.clear()
+      for (const entry of this.entries) {
+        const list = this.entriesByThread.get(entry.threadId)
+        if (list) list.push(entry)
+        else this.entriesByThread.set(entry.threadId, [entry])
+      }
+      this.entriesByThreadVersion = this.entryVersion
+    }
+    return this.entriesByThread.get(threadId)
   }
   private preserveThread(threadId: string): boolean { return this.dormantThreadIds?.has(threadId) === true }
   private async maintainRecoveryCopies(): Promise<void> {
@@ -122,6 +146,7 @@ export class AttachmentPreviews {
         if (seen.has(key)) return false
         seen.add(key); return true
       }).map(entry => ({ ...entry, retain: true }))
+      this.invalidateStampCache()
       this.dirty = saved.version !== 2
       this.prune()
       await this.write()
@@ -142,6 +167,7 @@ export class AttachmentPreviews {
       if (index < 0) break
       bytes -= this.size(this.entries.splice(index, 1)[0]!)
     }
+    if (before !== this.entries.length) this.invalidateStampCache()
     this.dirty ||= before !== this.entries.length
     return this.dirty
   }
@@ -167,6 +193,7 @@ export class AttachmentPreviews {
       const before = this.entries.length
       this.entries = this.entries.filter(entry => !threadIds.has(entry.threadId))
       if (this.entries.length === before) return
+      this.invalidateStampCache()
       this.dirty = true
       await this.write()
     })
@@ -213,6 +240,14 @@ export class AttachmentPreviews {
     if (!attachments.length) return Promise.resolve()
     const cached: Cached = { ...entry, retain: this.enabled }
     this.entries = [...this.entries, cached]
+    if (this.entriesByThreadVersion === this.entryVersion) {
+      const list = this.entriesByThread.get(threadId)
+      if (list) list.push(cached)
+      else this.entriesByThread.set(threadId, [cached])
+      this.invalidateStampCache(threadId)
+    } else {
+      this.invalidateStampCache()
+    }
     this.dirty = true
     this.prune()
     return this.enqueue(async () => {
@@ -221,6 +256,7 @@ export class AttachmentPreviews {
         // Only this preview goes. What it pushed out under the size limit stays out: restoring entries here
         // could bring back ones a privacy change has since cleared.
         this.entries = this.entries.filter(item => item !== cached)
+        this.invalidateStampCache()
         throw new Error('Could not save the previews of the screenshots in this message. The message was sent; only its previews are unavailable. Check access to local storage.', { cause })
       }
     })
@@ -232,11 +268,50 @@ export class AttachmentPreviews {
   messages(): Map<string, { readonly threadId: string; readonly messageId: string }> {
     return new Map(this.entries.map(entry => [JSON.stringify([entry.threadId, entry.messageId]), { threadId: entry.threadId, messageId: entry.messageId }]))
   }
+  /** Single visibility predicate shared by `live()` and `threadStamp()` so expiry and privacy rules never drift. */
+  private isLiveEntry(entry: Cached, now: number, history: boolean): boolean {
+    return !this.preserveThread?.(entry.threadId) && entry.storedAt > now - ATTACHMENT_PREVIEW_RETENTION_MS
+      && entry.storedAt <= now && (history || !entry.retain)
+  }
+  /**
+   * O(1)-cached stamp of live preview entries for `threadId` so cached phone conversation reads stay exact across
+   * preview loads, saves, expiries, clock jumps, and history-privacy toggles without scanning entries or serializing
+   * when nothing changed.
+   */
+  threadStamp(threadId: string): string {
+    const now = this.now(), history = this.historyEnabled()
+    const cached = this.threadStampCache.get(threadId)
+    if (cached && cached.version === this.entryVersion && cached.history === history
+      && now >= cached.prevBoundaryAt && now < cached.nextBoundaryAt) {
+      return cached.stamp
+    }
+    let parts: string[] | undefined
+    let prevBoundaryAt = Number.NEGATIVE_INFINITY
+    let nextBoundaryAt = Number.POSITIVE_INFINITY
+    const list = this.threadEntries(threadId)
+    if (list) {
+      for (const entry of list) {
+        if (this.preserveThread?.(entry.threadId) || (!history && entry.retain)) continue
+        const expiresAt = entry.storedAt + ATTACHMENT_PREVIEW_RETENTION_MS
+        if (!this.isLiveEntry(entry, now, history)) {
+          if (entry.storedAt > now) { if (entry.storedAt < nextBoundaryAt) nextBoundaryAt = entry.storedAt }
+          else if (expiresAt > prevBoundaryAt) prevBoundaryAt = expiresAt
+          continue
+        }
+        if (entry.storedAt > prevBoundaryAt) prevBoundaryAt = entry.storedAt
+        if (expiresAt < nextBoundaryAt) nextBoundaryAt = expiresAt
+        ;(parts ??= []).push(JSON.stringify([entry.messageId, entry.commandId, entry.storedAt,
+          entry.attachments.map(attachment => [attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes])]))
+      }
+    }
+    const stamp = parts ? parts.join('\n') : ''
+    this.threadStampCache.set(threadId, { version: this.entryVersion, history, prevBoundaryAt, nextBoundaryAt, stamp })
+    return stamp
+  }
   /** Entries retention and the privacy setting still allow, keyed by thread and message. */
   private live(): Map<string, Entry> {
-    const now = this.now()
-    return new Map(this.entries.filter(entry => !this.preserveThread?.(entry.threadId) && entry.storedAt > now - ATTACHMENT_PREVIEW_RETENTION_MS
-      && entry.storedAt <= now && (this.historyEnabled() || !entry.retain))
+    const now = this.now(), history = this.historyEnabled()
+    return new Map(this.entries.filter(entry => this.isLiveEntry(entry, now, history))
       .map(entry => [JSON.stringify([entry.threadId, entry.messageId]), entry]))
   }
   /** Only the exact user message that submitted these bytes may show them. */

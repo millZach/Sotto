@@ -31,7 +31,12 @@ export class DetailRevisions {
    * that moves whenever one of them did. A publish hands every message over as a new copy, so they are compared by value,
    * in place, rather than written into a history-sized signature on every broadcast. Kept and dropped with the revisions.
    */
-  private readonly detailMessageKeys = new Map<string, { epoch: string; ids: string[]; lengths: number[]; version: number }>()
+  private readonly detailMessageKeys = new Map<string, {
+    epoch: string; ids: string[]; lengths: number[]; version: number
+    messagesRef?: readonly AgentMessage[] | undefined
+    shownLengthRef?: ((message: AgentMessage) => number) | undefined
+    allFrozen?: boolean | undefined
+  }>()
   private detailMessageVersions = 0
   /** Clients may retain a closed pane's detail. Releasing its words never resets their revision. */
   private readonly certifiedDetailCounters = new Map<string, number>()
@@ -124,10 +129,15 @@ export class DetailRevisions {
     const shownLength = this.context.shownLength(thread)
     const messages = thread.messages, epoch = thread.historyEpoch ?? ''
     let key = this.detailMessageKeys.get(thread.id), changed = false
+    if (key && key.epoch === epoch && key.messagesRef === messages && key.shownLengthRef === shownLength && key.allFrozen === true) {
+      return key.version
+    }
     if (!key || key.epoch !== epoch) { key = { epoch, ids: [], lengths: [], version: 0 }; this.detailMessageKeys.set(thread.id, key); changed = true }
     const { ids, lengths } = key
+    let allFrozen = Object.isFrozen(messages)
     for (let index = 0; index < messages.length; index++) {
       const message = messages[index]!, at = index * 3
+      if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
       const text = message.text.length, shown = shownLength ? shownLength(message) : text, attachments = message.attachments?.length ?? 0
       if (index >= ids.length) { ids.push(message.id); lengths.push(text, shown, attachments); changed = true; continue }
       if (ids[index] !== message.id) { ids[index] = message.id; changed = true }
@@ -137,6 +147,9 @@ export class DetailRevisions {
     }
     if (ids.length !== messages.length) { ids.length = messages.length; lengths.length = messages.length * 3; changed = true }
     if (changed) key.version = ++this.detailMessageVersions
+    key.messagesRef = allFrozen ? messages : undefined
+    key.shownLengthRef = allFrozen ? shownLength : undefined
+    key.allFrozen = allFrozen
     return key.version
   }
   /** One certified record's signature, kept by record; a diff of a certified pane compares by it. */

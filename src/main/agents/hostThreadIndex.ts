@@ -16,6 +16,8 @@ export interface HostThreadsView {
   readonly watcherKinds: ReadonlySet<string>
   /** Whether a thread names a host other than this one, which a look-up by this host's ID would not find as a search does. */
   readonly foreign: boolean
+  /** Whether two threads in the snapshot share an ID, so last-row-wins callers must fall back to a scan. */
+  readonly duplicates?: boolean
 }
 
 /**
@@ -53,6 +55,7 @@ export class HostThreadIndex implements HostThreadsView {
    */
   constructor(public list: readonly AgentThread[], public raw: AgentThread[], readonly hostId: string | undefined) {}
   get foreign(): boolean { return this.elsewhere.size > 0 }
+  get duplicates(): boolean { return this.byId.size < this.list.length }
   thread(id: string): AgentThread | undefined { return this.byId.get(id) }
   position(id: string): number | undefined { return this.at.get(id) }
   delegatedFrom(parentId: string): ReadonlySet<string> | undefined { return this.children.get(parentId) }

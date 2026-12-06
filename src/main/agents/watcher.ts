@@ -40,7 +40,7 @@ import { takesPartInActiveRequest, watcherContinueHandoverRequestSchema, watcher
 import type { AgentHostCommand } from './host'
 import type { AgentControl, HostThreadsChange, HostThreadsView } from './control'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
-import { threadsById, WatcherHosts } from './watcherHosts'
+import { threadsById, WatcherHosts, type WatcherHostsIndex } from './watcherHosts'
 import type { WorkspaceHost } from './workspace'
 import { WatcherWakeUp, watcherBackgroundWorkCount, watcherRosterWork, watcherProgressFingerprint, type WatcherWakeOptions } from './watcherWakeUp'
 import { watcherEndedPullRequests, watcherHostInput, watcherOpenPullRequests, watcherPullRequestSummaries, watcherSlimRead, watcherThreadPullRequests } from './watcherSlimReads'
@@ -530,6 +530,14 @@ function definitelyFailedStart(result: unknown): boolean {
   return (result as { receipt?: { deliveryState?: unknown } }).receipt?.deliveryState === 'failed'
 }
 
+/** Room lists built as immutable projections by `WatcherService` (never mutated in place), so `WatcherPhoneService` can trust them in O(1). */
+const watcherImmutableRoomLists = new WeakSet<readonly unknown[]>()
+export function isWatcherImmutableRoomList(list: readonly unknown[]): boolean { return watcherImmutableRoomLists.has(list) }
+function markWatcherImmutableRoomList<T extends readonly unknown[]>(list: T): T {
+  watcherImmutableRoomLists.add(list)
+  return list
+}
+
 export class WatcherService implements WatcherControlHooks {
   readonly wakes: WatcherWakeUp
   private tail: Promise<unknown> = Promise.resolve()
@@ -1011,7 +1019,7 @@ export class WatcherService implements WatcherControlHooks {
   private roomKeys(record: Readonly<WatcherRecord>): RoomKeys {
     if (this.roomKeyed?.record === record) return this.roomKeyed
     return this.roomKeyed = { record, participants: record.requests.map(request => request.participants.map(item => key(item.target))),
-      watches: (record.watches ?? []).map(watch => key(watch.target)), hostless: new Map(), requests: Object.freeze(record.requests.map(withoutPhoneOrigin)) }
+      watches: (record.watches ?? []).map(watch => key(watch.target)), hostless: new Map(), requests: markWatcherImmutableRoomList(Object.freeze(record.requests.map(withoutPhoneOrigin))) }
   }
   /** Whether `record` holds an operation with this request and retry key: one pass per record, not one per start. */
   private recorded(record: Readonly<WatcherRecord>, requestId: string, retryKey: string): boolean {
@@ -1021,6 +1029,8 @@ export class WatcherService implements WatcherControlHooks {
   private hostId(): string { const id = this.options.control.hostId(); if (!id) refuse('HOST_DISCONNECTED', 'This computer is not ready. Reconnect its provider.', true); return id }
   private target(threadId: string): WatcherThreadTarget { return { hostId: this.hostId(), threadId } }
   phoneSnapshot(): AgentHostSnapshot { return this.snapshot() }
+  /** O(1) indexed look-up for a `phoneSnapshot()` without materializing its lazy merged `threads` array (falls back on duplicate IDs). */
+  phoneSnapshotIndex(snapshot: AgentHostSnapshot): WatcherHostsIndex | undefined { return this.hosts.phoneIndex(snapshot) }
   /** Whether the thread is in its owning host's last snapshot, so a start that failed may still have made it. */
   private madeThread(target: WatcherThreadTarget): boolean {
     return this.owningSnapshot(target.hostId)?.threads.some(item => item.id === target.threadId) === true
@@ -1692,7 +1702,7 @@ export class WatcherService implements WatcherControlHooks {
   currentQuestions(threadId: string | undefined = this.view().current?.target.threadId): readonly WatcherQuestion[] {
     const all = this.questions.all(), kept = this.roomQuestions
     if (kept?.all === all && kept.threadId === threadId) return kept.shown
-    const shown = threadId === undefined ? [] : all.filter(question => question.watcherThreadId === threadId && question.state !== 'closed')
+    const shown = markWatcherImmutableRoomList(Object.freeze(threadId === undefined ? [] : all.filter(question => question.watcherThreadId === threadId && question.state !== 'closed')))
     this.roomQuestions = { all, threadId, shown }
     return shown
   }
@@ -3192,10 +3202,10 @@ export class WatcherService implements WatcherControlHooks {
     const asked = (id: string) => { let answer = reports.get(id); if (answer === undefined) reports.set(id, answer = reportsOutcomes(id)); return answer }
     // Shared by every room built until it changes, so no reader may edit it.
     const pending: WatcherOperation[] = []
-    const receipts = Object.freeze(operations.map(operation => {
+    const receipts = markWatcherImmutableRoomList(Object.freeze(operations.map(operation => {
       if (operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain') pending.push(operation)
       const outcome = this.outcomeOf(operation, asked); return outcome ? { ...operation, outcome } : operation
-    })) as WatcherRoomState['receipts']
+    }))) as WatcherRoomState['receipts']
     this.roomReceipted = { operations, hostId, reports, receipts, pending }
     return receipts
   }

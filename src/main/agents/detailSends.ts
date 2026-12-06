@@ -3,6 +3,9 @@ import type { AgentHostSnapshot, AgentMessage, AgentState, AgentThread, AgentThr
 import { applyAgentThreadDetailDelta, diffAgentThreadDetail, isAgentThreadDetailDelta, withAppendsWhole } from '../../shared/agentThreadDetail'
 import { immutableActivities, isImmutableActivities } from './activitySnapshots'
 import { clonePlainData } from './cloneHostSnapshot'
+import { PhoneDetailCache, type PhoneDetailResult } from './phoneDetailCache'
+
+export type { PhoneDetailResult }
 
 /** What detail sends need from the coordinator, which owns the threads and how their messages are presented. */
 export interface DetailSendsContext {
@@ -16,8 +19,16 @@ export interface DetailSendsContext {
   revision(thread: AgentThread, activities: readonly AgentActivity[] | undefined): number
   /** Read at each diff, so a signature swapped in later is the one used. */
   certifiedActivitySignature(): (record: AgentActivity) => string
-  /** Puts the preview markers on a history's images. */
-  decorate(snapshot: AgentHostSnapshot): void
+  /** Puts the preview markers on a history's images (for legacy callers without a stampable `previews` source). */
+  decorate?(snapshot: AgentHostSnapshot): void
+  /** Combined preview decorator and thread stamp source, preferred over separate callbacks when available. */
+  previews?(): {
+    decorate(snapshot: AgentHostSnapshot): void
+    threadStamp(threadId: string): string
+    messages(): Map<string, { readonly threadId: string; readonly messageId: string }>
+  }
+  /** Whether a window or phone still observes this thread, so projected Watcher text may be cached (ADR-0073). */
+  isRetained?(threadId: string): boolean
   /** Read at each use, as the coordinator reads it. */
   readonly dependencies: { readonly streamingPublishCost?: boolean }
 }
@@ -39,30 +50,59 @@ export class DetailSends {
   private readonly detailSnapshots = new Map<string, AgentThreadDetail>()
   /** Per thread, the messages whose preview markers moved since its listeners were sent them: each goes whole in the next delta. */
   private readonly redecorated = new Map<string, Set<string>>()
+  /** Bounded phone detail cache for `WatcherPhoneService`, avoiding activity cloning and `detailSnapshots` side-effects at 20 Hz. */
+  private readonly phoneCache = new PhoneDetailCache()
 
   constructor(private readonly context: DetailSendsContext) {}
 
   private get state(): ReturnType<DetailSendsContext['state']> { return this.context.state() }
+  private decorateHost(snapshot: AgentHostSnapshot): void {
+    const previews = this.context.previews?.()
+    if (previews) previews.decorate(snapshot)
+    else this.context.decorate?.(snapshot)
+  }
 
   /** Whether anything listens for detail now. */
   get listening(): boolean { return this.detailListeners.size > 0 }
+  /** Subscribes to phone cache releases so `WatcherPhoneService` drops projected Watcher text when observation ends (ADR-0073). */
+  onPhoneReleased(listener: () => void): () => void { return this.phoneCache.onReleased(listener) }
+  /** Releases cached phone Watcher text whenever its thread is no longer observed (ADR-0073). */
+  keepPhoneOnly(targets: readonly string[]): void { this.phoneCache.keepOnly(targets) }
   /** Keeps what was sent only for the threads shown now. */
   keepOnly(targets: readonly string[]): void {
     for (const threadId of this.publishedDetail.keys()) if (!targets.includes(threadId)) this.publishedDetail.delete(threadId)
     for (const threadId of this.detailSnapshots.keys()) if (!targets.includes(threadId)) this.detailSnapshots.delete(threadId)
     for (const threadId of this.redecorated.keys()) if (!targets.includes(threadId)) this.redecorated.delete(threadId)
+    this.keepPhoneOnly(targets)
   }
   /**
    * The preview markers one message of a thread is shown with now, as text to compare, or undefined when the thread does
    * not hold it. Only that message's attachments are copied, and only for a send that carried some. The message is looked
    * for from the end, where a send's own is.
    */
-  markersOf(threadId: string, messageId: string): string | undefined {
+  private markersOf(threadId: string, messageId: string): string | undefined {
     const thread = this.context.threadById(threadId), message = thread?.messages.findLast(item => item.id === messageId)
     if (!thread || !message) return undefined
     const shown = { ...message, ...(message.attachments ? { attachments: message.attachments.map(attachment => ({ ...attachment })) } : {}) }
-    this.context.decorate({ ...this.state.host, threads: [{ ...thread, messages: [shown] }] })
+    this.decorateHost({ ...this.state.host, threads: [{ ...thread, messages: [shown] }] })
     return JSON.stringify(shown.attachments ?? null)
+  }
+  /**
+   * Runs `remember` against the preview store and marks every message whose preview markers changed — either this
+   * message or an older one evicted under the size limit — for re-decoration on the next delta (#2699). Returns true
+   * when any message moved so the coordinator publishes the change.
+   */
+  rememberPreviews(threadId: string, messageId: string, remember: () => void, onMoved: (threadId: string) => void): boolean {
+    const previews = this.context.previews?.()
+    const before = this.markersOf(threadId, messageId), kept = previews?.messages()
+    remember()
+    const moved: { readonly threadId: string; readonly messageId: string }[] = before !== undefined && this.markersOf(threadId, messageId) !== before ? [{ threadId, messageId }] : []
+    if (kept && previews) {
+      const still = previews.messages()
+      for (const [key, gone] of kept) if (!still.has(key)) moved.push(gone)
+    }
+    for (const message of moved) { onMoved(message.threadId); this.redecorate(message.threadId, message.messageId) }
+    return moved.length > 0
   }
   /**
    * A message's preview markers moved (#2699): the next delta carries it whole, decorated as it is then, at the new
@@ -70,6 +110,7 @@ export class DetailSends {
    * other change, rather than the thread whole again at the revision it holds.
    */
   redecorate(threadId: string, messageId: string): void {
+    this.phoneCache.invalidateThread(threadId)
     if (!this.detailSnapshots.has(threadId)) return
     let messages = this.redecorated.get(threadId)
     if (!messages) this.redecorated.set(threadId, messages = new Set())
@@ -80,12 +121,36 @@ export class DetailSends {
     this.publishedDetail.clear()
     this.detailSnapshots.clear()
     this.redecorated.clear()
+    this.phoneCache.release()
   }
   /** Lets go of every listener and what was sent, on dispose. */
   close(): void {
     this.detailListeners.clear()
     this.detailSnapshots.clear()
     this.redecorated.clear()
+    this.phoneCache.release()
+  }
+  /**
+   * Message-only bounded phone detail for `WatcherPhoneService.state()` at 20 Hz: delegates to `PhoneDetailCache`
+   * without cloning `activities`, calling `clonePlainData`, or resetting window `detailSnapshots` (ADR-0073).
+   */
+  phoneDetail(threadId: string): PhoneDetailResult | null {
+    const thread = this.context.threadById(threadId)
+    if (!thread) return null
+    const retained = this.context.isRetained ? this.context.isRetained(threadId) : true
+    const previews = this.context.previews?.()
+    const hasPreviewSource = previews !== undefined
+    const pane = this.context.paneActivities(thread)
+    return this.phoneCache.read({
+      thread,
+      revision: this.context.revision(thread, pane),
+      presented: this.context.presentedMessages(thread),
+      retained,
+      canCache: retained && (hasPreviewSource || this.context.decorate === undefined),
+      previewStamp: hasPreviewSource ? previews.threadStamp(threadId) : '',
+      forceDecorate: !hasPreviewSource && this.context.decorate !== undefined,
+      decorateMessages: messages => this.decorateHost({ ...this.state.host, threads: [{ ...thread, messages }] }),
+    })
   }
   /**
    * One thread's history — its messages and the activity beside them — for a window looking at it.
@@ -127,7 +192,7 @@ export class DetailSends {
         ? immutableActivities(pane!) : activities }) })
     this.publishedDetail.set(threadId, revision)
     this.redecorated.delete(threadId)
-    this.context.decorate({ ...this.state.host, threads: [{ ...thread, messages }] })
+    this.decorateHost({ ...this.state.host, threads: [{ ...thread, messages }] })
     return { threadId, revision, messages, ...(activities === undefined ? {} : { activities }),
       ...(thread.earlierAvailable ? { earlierAvailable: true } : {}) }
   }
@@ -212,7 +277,7 @@ export class DetailSends {
   private decorateDetailDelta(thread: AgentThread, delta: AgentThreadDetailDelta): AgentThreadDetailDelta {
     const messageDeltas = delta.messageDeltas.map(item => 'appendText' in item ? item : { message: structuredClone(item.message) })
     const messages = messageDeltas.flatMap(item => 'appendText' in item ? [] : [item.message])
-    if (messages.length > 0) this.context.decorate({ ...this.state.host, threads: [{ ...thread, messages }] })
+    if (messages.length > 0) this.decorateHost({ ...this.state.host, threads: [{ ...thread, messages }] })
     return { ...delta, messageDeltas }
   }
   /** Sends each target thread whose revision moved what changed since the revision its listeners hold. */
