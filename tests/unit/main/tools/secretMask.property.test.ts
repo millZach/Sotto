@@ -20,7 +20,7 @@ import {
   type Tidy,
 } from '../../../../src/main/tools/secretMask'
 import { BROKEN_SURROGATE_RE } from '../../shared/activityGenerators'
-import { assertProperty, type SeededRng } from '../../shared/seededProperty'
+import { assertProperty } from '../../shared/seededProperty'
 
 const UNICODE_ATOMS = [
   'a', 'b', 'Z', '0', '9', '_', '-', '.', ' ',
@@ -67,13 +67,6 @@ function jsonUnicodeEscape(text: string, lowerCase: boolean): string {
     const hex = text.charCodeAt(index).toString(16).padStart(4, '0')
     out += `\\u${lowerCase ? hex : hex.toUpperCase()}`
   }
-  return out
-}
-
-/** Generates a valid Unicode string of exact `codePointCount` code points from `atoms`. */
-function exactCodePoints(rng: SeededRng, atoms: readonly string[], codePointCount: number): string {
-  let out = ''
-  for (let index = 0; index < codePointCount; index++) out += rng.pick(atoms)
   return out
 }
 
@@ -139,10 +132,10 @@ describe('secretMask property tests', () => {
         const shortCount = rng.int(0, MASK_MINIMUM - 1)
         // Frequently draw astral pairs so 2 code points = 4 UTF-16 code units.
         const shortSecret = rng.bool(0.6)
-          ? exactCodePoints(rng, ['😀', '🚀', '𝄞', 'é', 'a'], shortCount)
-          : exactCodePoints(rng, SECRET_ATOMS, shortCount)
-        const left = exactCodePoints(rng, ['a', 'b', 'c', 'd', 'e', 'é', '😀'], rng.int(2, 4))
-        const right = exactCodePoints(rng, ['f', 'g', 'h', 'j', 'n', 'ö', '🚀'], rng.int(2, 4))
+          ? rng.stringFrom(['😀', '🚀', '𝄞', 'é', 'a'], shortCount, shortCount)
+          : rng.stringFrom(SECRET_ATOMS, shortCount, shortCount)
+        const left = rng.stringFrom(['a', 'b', 'c', 'd', 'e', 'é', '😀'], 2, 4)
+        const right = rng.stringFrom(['f', 'g', 'h', 'j', 'n', 'ö', '🚀'], 2, 4)
         const whitespaceGap = rng.pick(['  ', '\t', '\n', ' \t ', '   \n  '] as const)
         const unsafeChar = rng.pick(FILE_UNSAFE_CHARS)
         return { shortSecret, left, right, whitespaceGap, unsafeChar }
@@ -190,39 +183,41 @@ describe('secretMask property tests', () => {
     })
   })
 
-  it('masks secrets across raw, JSON, single/double percent, form, and overlapping encodings with zero false positives (66a927015)', () => {
+  it('masks secrets across raw, JSON, single/double percent, form, overlap, and KMP-mismatch encodings with zero false positives (66a927015)', () => {
     interface EncodingCase {
       readonly secret: string
       readonly prefix: string
       readonly suffix: string
+      readonly unrelated: string
       readonly lowerHex: boolean
       readonly overlapBase: string
       readonly overlapMid: string
     }
 
     assertProperty<EncodingCase>({
-      name: 'maskSecrets across all four KMP readings and true overlapping matches',
+      name: 'maskSecrets across all four KMP readings, partial-mismatch recovery, and overlapping matches',
       seed: 0x66a9_2701,
       trials: 140,
       generate: (rng) => {
-        const secret = exactCodePoints(rng, SECRET_ATOMS, rng.int(MASK_MINIMUM, 10))
+        const secret = rng.stringFrom(SECRET_ATOMS, MASK_MINIMUM, 10)
         // Strictly disjoint alphabet guarantees unrelated prose never contains `secret` by coincidence.
-        const rawPrefix = exactCodePoints(rng, DISJOINT_PROSE_ATOMS, rng.int(0, 8))
-        const rawSuffix = exactCodePoints(rng, DISJOINT_PROSE_ATOMS, rng.int(0, 8))
+        const rawPrefix = rng.stringFrom(DISJOINT_PROSE_ATOMS, 0, 8)
+        const rawSuffix = rng.stringFrom(DISJOINT_PROSE_ATOMS, 0, 8)
         // Optionally place stray `%` or `\` right before the secret to exercise parser fallbacks.
         const stray = rng.pick(['', '100%', '%2', '\\', '\\x', '%25'] as const)
-        const overlapBase = exactCodePoints(rng, ['a', 'b', 'é', '😀'], rng.int(1, 2))
-        const overlapMid = exactCodePoints(rng, ['c', 'd', 'ö', '🚀'], rng.int(1, 2))
+        const overlapBase = rng.stringFrom(['a', 'b', 'é', '😀'], 1, 2)
+        const overlapMid = rng.stringFrom(['c', 'd', 'ö', '🚀'], 1, 2)
         return {
           secret,
           prefix: `${rawPrefix}${stray}`,
           suffix: rawSuffix,
+          unrelated: `${DISJOINT_PROSE_ATOMS.join('')}${rng.stringFrom(DISJOINT_PROSE_ATOMS, 2, 12)}`,
           lowerHex: rng.bool(),
           overlapBase,
           overlapMid,
         }
       },
-      check: ({ secret, prefix, suffix, lowerHex, overlapBase, overlapMid }) => {
+      check: ({ secret, prefix, suffix, unrelated, lowerHex, overlapBase, overlapMid }) => {
         const matcher = secretMatcher(secret)
         expect(matcher).not.toBeNull()
 
@@ -244,19 +239,27 @@ describe('secretMask property tests', () => {
         }
 
         // Unrelated text built exclusively from `DISJOINT_PROSE_ATOMS` stays verbatim.
-        const unrelated = `${DISJOINT_PROSE_ATOMS.join('')}q${prefix.replace(/[^qwrypkmv3856]/gu, 'q')}5${suffix}`
         expect(maskSecrets(unrelated, [matcher])).toBe(unrelated)
 
         // Adjacent copies coalesce into a single MASK without doubling.
         expect(maskSecrets(`(${secret}${secret})`, [matcher])).toBe(`(${MASK})`)
 
-        // True overlapping occurrences (e.g. `ababa` in `abababa`): KMP fallback must catch the
-        // second overlapping match and coalesce the entire overlapping span into one MASK.
+        // True overlapping occurrences (e.g. `ababa` in `abababa`): KMP fallback after a complete match
+        // must catch the second overlapping match and coalesce the entire overlapping span into one MASK.
         const overlapSecret = `${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}`
         const overlapText = `${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}`
         const overlapMatcher = secretMatcher(overlapSecret)
         expect(overlapMatcher).not.toBeNull()
         expect(maskSecrets(`(${overlapText})`, [overlapMatcher])).toBe(`(${MASK})`)
+
+        // Partial-mismatch recovery (e.g. `aab` in `aaab`): when the third `a` mismatches `b`,
+        // KMP must fall back along `fallback[matched - 1]` rather than resetting to 0.
+        const mismatchSecret = `${overlapBase}${overlapBase}${overlapMid}`
+        const mismatchMatcher = secretMatcher(mismatchSecret)
+        expect(mismatchMatcher).not.toBeNull()
+        expect(maskSecrets(`(${overlapBase}${overlapBase}${overlapBase}${overlapMid})`, [mismatchMatcher])).toBe(
+          `(${overlapBase}${MASK})`,
+        )
       },
     })
   })
@@ -274,9 +277,9 @@ describe('secretMask property tests', () => {
       seed: 0xa060_b429,
       trials: 100,
       generate: (rng) => {
-        const hostLabel = exactCodePoints(rng, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], rng.int(4, 7))
+        const hostLabel = rng.stringFrom(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], 4, 7)
         const port = String(rng.int(1000, 9999))
-        const pathSegment = exactCodePoints(rng, ['x', 'y', 'z', 'm', 'n', 'p'], rng.int(4, 7))
+        const pathSegment = rng.stringFrom(['x', 'y', 'z', 'm', 'n', 'p'], 4, 7)
         return { hostLabel, port, pathSegment, secretInsideHost: rng.bool() }
       },
       check: ({ hostLabel, port, pathSegment, secretInsideHost }) => {
@@ -326,8 +329,8 @@ describe('secretMask property tests', () => {
       trials: 120,
       generate: (rng) => ({
         tidy: rng.pick(TIDY_MODES),
-        tokenA: exactCodePoints(rng, ['a', 'b', 'c', 'd', 'e', 'f'], rng.int(3, 5)),
-        tokenB: exactCodePoints(rng, ['g', 'h', 'j', 'k', 'm', 'n'], rng.int(3, 5)),
+        tokenA: rng.stringFrom(['a', 'b', 'c', 'd', 'e', 'f'], 3, 5),
+        tokenB: rng.stringFrom(['g', 'h', 'j', 'k', 'm', 'n'], 3, 5),
         mark: rng.pick(CONTROL_AND_BIDI_MARKS),
         padLength: rng.int(2, 16),
         leakCharsBeforeCut: rng.int(1, 4),

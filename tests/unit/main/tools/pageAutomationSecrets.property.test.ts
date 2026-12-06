@@ -42,6 +42,7 @@ const SELECTOR_KINDS = [
   'blocked-non-naming',
   'blocked-chained-non-naming',
   'blocked-comment-split',
+  'blocked-comment-hides-backslash',
   'blocked-namespace',
   'blocked-css-escape',
   'blocked-backslash-bracket',
@@ -51,6 +52,18 @@ type SelectorKind = (typeof SELECTOR_KINDS)[number]
 
 function randomCase(rng: SeededRng, word: string): string {
   return [...word].map(ch => (rng.bool(0.35) ? ch.toUpperCase() : ch.toLowerCase())).join('')
+}
+
+function describeAction(action: PageInput): string {
+  if (action.type === 'key') {
+    const mods = action.modifiers?.length ? `${action.modifiers.join('+')}+` : ''
+    return `key:${mods}${action.key}`
+  }
+  if (action.type === 'click') {
+    const mods = action.modifiers?.length ? `${action.modifiers.join('+')}+` : ''
+    return `click:${mods}${action.button ?? 'left'}x${action.clickCount ?? 1}`
+  }
+  return action.type
 }
 
 /** Minimal synchronous in-memory debugger for pure PageAutomation secret/markup checks (no browser). */
@@ -200,6 +213,17 @@ describe('pageAutomation guard and secret boundary property tests', () => {
               expectValue: true,
             }
           }
+          case 'blocked-comment-hides-backslash': {
+            // As written, `/*gap*/` sits between `\` and `[`, so `(?<!\\)\[name=` matches;
+            // only the comment-stripped `unnamed(...)` pass reveals `\[name=` and rejects it.
+            const comment = rng.pick(['/**/', '/*gap*/'] as const)
+            return {
+              kind,
+              selector: `[data-x\\${comment}[${naming}="${val}"]`,
+              expectPartial: false,
+              expectValue: true,
+            }
+          }
           case 'blocked-namespace': {
             const ns = rng.pick(['*', 'svg', 'x'] as const)
             const attr = rng.bool() ? naming : nonNaming
@@ -245,7 +269,6 @@ describe('pageAutomation guard and secret boundary property tests', () => {
 
   it('refuses every text-exfiltration chord, selection click, and drag while allowing benign inputs (e90ad294a)', () => {
     interface MovesTextCase {
-      readonly label: string
       readonly action: PageInput
       readonly expectedBlocked: boolean
     }
@@ -259,50 +282,56 @@ describe('pageAutomation guard and secret boundary property tests', () => {
     }
 
     // Enumerate every protected chord/gesture deterministically so none can be skipped by PRNG luck.
-    const protectedBuilders: readonly { readonly label: string; readonly build: (rng: SeededRng) => PageInput }[] = [
+    const protectedBuilders: readonly ((rng: SeededRng) => PageInput)[] = [
       ...(['a', 'A', 'c', 'C', 'x', 'X'] as const).flatMap(letter => ([
-        { label: `Control+${letter}`, build: (rng: SeededRng): PageInput => ({ type: 'key', key: letter, modifiers: withExtraModifiers(rng, ['Control']) }) },
-        { label: `Meta+${letter}`, build: (rng: SeededRng): PageInput => ({ type: 'key', key: letter, modifiers: withExtraModifiers(rng, ['Meta']) }) },
+        (rng: SeededRng): PageInput => ({ type: 'key', key: letter, modifiers: withExtraModifiers(rng, ['Control']) }),
+        (rng: SeededRng): PageInput => ({ type: 'key', key: letter, modifiers: withExtraModifiers(rng, ['Meta']) }),
       ])),
-      { label: 'Control+Insert', build: (rng: SeededRng): PageInput => ({ type: 'key', key: 'Insert', modifiers: withExtraModifiers(rng, ['Control']) }) },
-      { label: 'Shift+Delete', build: (rng: SeededRng): PageInput => ({ type: 'key', key: 'Delete', modifiers: withExtraModifiers(rng, ['Shift']) }) },
-      ...CARET_KEYS.map(caret => ({
-        label: `Shift+${caret}`,
-        build: (rng: SeededRng): PageInput => ({ type: 'key', key: caret, modifiers: withExtraModifiers(rng, ['Shift']) }),
-      })),
-      { label: 'multi-click', build: (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), clickCount: rng.pick([2, 3] as const) }) },
-      { label: 'Shift+click', build: (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), modifiers: withExtraModifiers(rng, ['Shift']) }) },
-      { label: 'middle-click', build: (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), button: 'middle' }) },
-      { label: 'drag', build: (rng: SeededRng): PageInput => ({ type: 'drag', from: { x: rng.int(0, 200), y: rng.int(0, 200) }, to: { x: rng.int(201, 400), y: rng.int(201, 400) } }) },
+      (rng: SeededRng): PageInput => ({ type: 'key', key: 'Insert', modifiers: withExtraModifiers(rng, ['Control']) }),
+      (rng: SeededRng): PageInput => ({ type: 'key', key: 'Delete', modifiers: withExtraModifiers(rng, ['Shift']) }),
+      ...CARET_KEYS.map(caret =>
+        (rng: SeededRng): PageInput => ({ type: 'key', key: caret, modifiers: withExtraModifiers(rng, ['Shift']) }),
+      ),
+      (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), clickCount: rng.pick([2, 3] as const) }),
+      (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), modifiers: withExtraModifiers(rng, ['Shift']) }),
+      (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), button: 'middle' }),
+      (rng: SeededRng): PageInput => ({ type: 'drag', from: { x: rng.int(0, 200), y: rng.int(0, 200) }, to: { x: rng.int(201, 400), y: rng.int(201, 400) } }),
     ]
 
-    const allowedBuilders: readonly { readonly label: string; readonly build: (rng: SeededRng) => PageInput }[] = [
-      { label: 'plain-letter', build: (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(['a', 'c', 'x', ...BENIGN_KEYS] as const), modifiers: rng.bool() ? ['Alt'] : [] }) },
-      { label: 'unshifted-caret', build: (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(CARET_KEYS), modifiers: (['Alt', 'Control', 'Meta'] as const).filter(() => rng.bool(0.35)) }) },
-      { label: 'unmodified-insert-or-delete', build: (rng: SeededRng): PageInput => rng.bool() ? { type: 'key', key: 'Insert', modifiers: rng.bool() ? ['Shift'] : [] } : { type: 'key', key: 'Delete', modifiers: rng.bool() ? ['Control'] : [] } },
-      { label: 'single-click', build: (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), button: rng.pick([undefined, 'left', 'right'] as const), clickCount: rng.pick([undefined, 1] as const), modifiers: (['Alt', 'Control', 'Meta'] as const).filter(() => rng.bool(0.25)) }) },
-      { label: 'type', build: (): PageInput => ({ type: 'type', text: 'hello' }) },
-      { label: 'scroll', build: (): PageInput => ({ type: 'scroll', deltaX: 0, deltaY: 120 }) },
-      { label: 'tap', build: (): PageInput => ({ type: 'tap', x: 10, y: 20 }) },
-      { label: 'hover', build: (): PageInput => ({ type: 'hover', x: 10, y: 20 }) },
-      { label: 'select', build: (): PageInput => ({ type: 'select', selector: '#s', values: ['a'] }) },
+    // Include benign Control/Meta shortcuts so an over-broad guard rejecting all Control/Meta chords fails.
+    const allowedBuilders: readonly ((rng: SeededRng) => PageInput)[] = [
+      (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(['b', 'd', 'z'] as const), modifiers: ['Control'] }),
+      (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(['b', 'd', 'z'] as const), modifiers: ['Meta'] }),
+      (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(['a', 'c', 'x', ...BENIGN_KEYS] as const), modifiers: rng.bool() ? ['Alt'] : [] }),
+      (rng: SeededRng): PageInput => ({ type: 'key', key: rng.pick(CARET_KEYS), modifiers: (['Alt', 'Control', 'Meta'] as const).filter(() => rng.bool(0.35)) }),
+      (rng: SeededRng): PageInput => rng.bool() ? { type: 'key', key: 'Insert', modifiers: rng.bool() ? ['Shift'] : [] } : { type: 'key', key: 'Delete', modifiers: rng.bool() ? ['Control'] : [] },
+      (rng: SeededRng): PageInput => ({ type: 'click', x: rng.int(0, 400), y: rng.int(0, 400), button: rng.pick([undefined, 'left', 'right'] as const), clickCount: rng.pick([undefined, 1] as const), modifiers: (['Alt', 'Control', 'Meta'] as const).filter(() => rng.bool(0.25)) }),
+      (): PageInput => ({ type: 'type', text: 'hello' }),
+      (): PageInput => ({ type: 'scroll', deltaX: 0, deltaY: 120 }),
+      (): PageInput => ({ type: 'tap', x: 10, y: 20 }),
+      (): PageInput => ({ type: 'hover', x: 10, y: 20 }),
+      (): PageInput => ({ type: 'select', selector: '#s', values: ['a'] }),
     ]
 
     let cursor = 0
+    const deterministicCount = protectedBuilders.length + allowedBuilders.length
     assertProperty<MovesTextCase>({
       name: 'movesText blocks every protected chord/gesture and allows benign actions',
       seed: 0xe90a_d294,
       trials: 160,
       generate: (rng) => {
         if (cursor < protectedBuilders.length) {
-          const spec = protectedBuilders[cursor++]!
-          return { label: spec.label, action: spec.build(rng), expectedBlocked: true }
+          return { action: protectedBuilders[cursor++]!(rng), expectedBlocked: true }
+        }
+        if (cursor < deterministicCount) {
+          return { action: allowedBuilders[cursor++ - protectedBuilders.length]!(rng), expectedBlocked: false }
         }
         const blocked = rng.bool()
-        const spec = rng.pick(blocked ? protectedBuilders : allowedBuilders)
-        return { label: spec.label, action: spec.build(rng), expectedBlocked: blocked }
+        const build = rng.pick(blocked ? protectedBuilders : allowedBuilders)
+        return { action: build(rng), expectedBlocked: blocked }
       },
-      check: ({ label, action, expectedBlocked }) => {
+      check: ({ action, expectedBlocked }) => {
+        const label = describeAction(action)
         const reason = movesText(action)
         expect(reason !== null, label).toBe(expectedBlocked)
         if (expectedBlocked) expect(reason!.length, label).toBeGreaterThan(0)
@@ -313,78 +342,129 @@ describe('pageAutomation guard and secret boundary property tests', () => {
   it('keeps PageAutomation.told and maskedUrl within window caps, origin-preserving, retained-prefix-masked, and surrogate-safe (022e5d3c7, 4c531a8d0, 8aaf6b9be, b90aeaaf8)', async () => {
     const seed = 0x022e_5d3c
     const rng = createRng(seed)
-    const urlModes = ['normal', 'many-masks', 'straddle-origin'] as const
+    const urlModes = ['normal', 'many-masks', 'emoji-boundary', 'straddle-origin'] as const
+    type UrlMode = (typeof urlModes)[number]
+
+    interface UrlScenario {
+      readonly mode: UrlMode
+      readonly origin: string
+      readonly secret: string
+      readonly retainedValue: string
+      readonly url: string
+      readonly checkExtra: (automation: MemoryAutomation, masked: string, label: string) => void
+    }
+
+    function buildUrlScenario(mode: UrlMode): UrlScenario {
+      const pin = String(rng.int(1000, 9999))
+      const origin = `https://shop${rng.int(1, 9)}.example:${rng.int(3000, 8999)}`
+      switch (mode) {
+        case 'normal': {
+          const longSecret = `pw${pin}-${rng.stringFrom(['a', 'b', 'c', 'd', 'e', 'f'], 6, 10)}`
+          const retainedPrefix = longSecret.slice(0, rng.int(4, longSecret.length - 2))
+          return {
+            mode,
+            origin,
+            secret: longSecret,
+            retainedValue: retainedPrefix,
+            url: `${origin}/done?pin=${longSecret}&host=${origin}`,
+            checkExtra: (automation, masked, label) => {
+              // Retained field prefix (`8aaf6b9be`) and short-URL exact path/query preservation.
+              expect(automation.masked(`kept=${retainedPrefix}`), label).toBe(`kept=${MASK}`)
+              expect(masked, label).toBe(`${origin}/done?pin=${MASK}&host=${origin}`)
+            },
+          }
+        }
+        case 'many-masks': {
+          const repeatCount = rng.int(120, 180)
+          const url = `${origin}/?q=${`${pin}/`.repeat(repeatCount)}`
+          return {
+            mode,
+            origin,
+            secret: pin,
+            retainedValue: pin,
+            url,
+            checkExtra: (automation, masked, label) => {
+              const fullMasked = automation.masked(url, origin)
+              expect(masked.startsWith(`${origin}/?q=${MASK}/`), label).toBe(true)
+              expect(fullMasked.startsWith(masked), label).toBe(true)
+              expect(masked.length, label).toBeGreaterThan(origin.length + 1 + MASK.length)
+              if (masked.length < fullMasked.length) {
+                const oneLonger = cutWhole(fullMasked, masked.length + 1)
+                const extended = oneLonger.length > masked.length ? oneLonger : cutWhole(fullMasked, masked.length + 2)
+                const extendedSafe = safeBrowserUrl(extended)
+                expect(extendedSafe === null || extendedSafe.length > BROWSER_URL_MAX, label).toBe(true)
+              }
+            },
+          }
+        }
+        case 'emoji-boundary': {
+          // Place astral `😀` (12 encoded URL bytes; lone high surrogate would encode as 9 bytes `%EF%BF%BD`)
+          // right across `BROWSER_URL_MAX` so leaving 10 encoded bytes forces `cutWhole` to avoid splitting a pair.
+          const prefixEncoded = `${origin}/?q=${encodeURIComponent(MASK)}&t=`
+          const padLength = ((BROWSER_URL_MAX - prefixEncoded.length - 10) % 12 + 12) % 12
+          const url = `${origin}/?q=${pin}&t=${'a'.repeat(padLength)}${'😀'.repeat(700)}`
+          return {
+            mode,
+            origin,
+            secret: pin,
+            retainedValue: pin,
+            url,
+            checkExtra: (automation, masked, label) => {
+              const fullMasked = automation.masked(url, origin)
+              expect(masked.startsWith(`${origin}/?q=${MASK}&t=${'a'.repeat(padLength)}😀`), label).toBe(true)
+              expect(masked.length, label).toBeLessThan(fullMasked.length)
+              expect(masked, label).not.toMatch(BROKEN_SURROGATE_RE)
+            },
+          }
+        }
+        case 'straddle-origin': {
+          const secret = `${origin.slice(-5)}/secret`
+          return {
+            mode,
+            origin,
+            secret,
+            retainedValue: secret,
+            url: `${origin}/secret?next=1`,
+            checkExtra: (_automation, masked, label) => {
+              expect(masked, label).toBe(`${origin}/${MASK}`)
+            },
+          }
+        }
+      }
+    }
 
     for (let trial = 0; trial < 36; trial++) {
-      const pin = String(rng.int(1000, 9999))
-      const longSecret = `pw${pin}-${rng.stringFrom(['a', 'b', 'c', 'd', 'e', 'f'], 6, 10)}`
-      const retainedPrefix = longSecret.slice(0, rng.int(4, longSecret.length - 2))
-      const origin = `https://shop${rng.int(1, 9)}.example:${rng.int(3000, 8999)}`
       const max = rng.int(16, 48)
       const tidy: Tidy | undefined = rng.pick([undefined, 'words', 'line', 'title'] as const)
-      const urlMode = trial < urlModes.length ? urlModes[trial]! : rng.pick(urlModes)
-      const repeatCount = rng.int(120, 180)
-      const secret = urlMode === 'straddle-origin'
-        ? `${origin.slice(-5)}/secret`
-        : urlMode === 'many-masks'
-          ? pin
-          : longSecret
-      const retainedValue = urlMode === 'normal' ? retainedPrefix : secret
-      const automation = await createTypedAutomation(`${origin}/checkout`, secret, { retainedValue })
+      const mode = trial < urlModes.length ? urlModes[trial]! : rng.pick(urlModes)
+      const scenario = buildUrlScenario(mode)
+      const label = `seed=${seed} trial=${trial} mode=${mode}`
+      const automation = await createTypedAutomation(`${scenario.origin}/checkout`, scenario.secret, {
+        retainedValue: scenario.retainedValue,
+      })
       try {
         // 1. `told`: when MASK (8 chars) is longer than a 4-char PIN, an emoji right before `max`
         //    is pushed across the cut and must never be split into a lone surrogate (4c531a8d0).
         const padToEmoji = Math.max(0, max - MASK.length - 1)
-        const textWithEmoji = `${secret}${'a'.repeat(padToEmoji)}😀tail`
-        const toldEmoji = automation.told(textWithEmoji, max, tidy)
-        expect(toldEmoji.length, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(max)
-        expect(toldEmoji, `seed=${seed} trial=${trial}`).not.toMatch(BROKEN_SURROGATE_RE)
-        expect(toldEmoji.includes(secret), `seed=${seed} trial=${trial}`).toBe(false)
+        const toldEmoji = automation.told(`${scenario.secret}${'a'.repeat(padToEmoji)}😀tail`, max, tidy)
+        expect(toldEmoji.length, label).toBeLessThanOrEqual(max)
+        expect(toldEmoji, label).not.toMatch(BROKEN_SURROGATE_RE)
+        expect(toldEmoji.includes(scenario.secret), label).toBe(false)
 
-        // Secret straddling the `max` cut must not leak any prefix of the secret.
+        // Secret straddling the `max` cut must disclose zero characters: exact padding + two mask bullets.
         const straddlePad = 'b'.repeat(Math.max(0, max - 2))
-        const toldStraddle = automation.told(`${straddlePad}${secret}after`, max, tidy)
-        expect(toldStraddle.length, `seed=${seed} trial=${trial}`).toBeLessThanOrEqual(max)
-        expect(toldStraddle, `seed=${seed} trial=${trial}`).not.toMatch(BROKEN_SURROGATE_RE)
-        expect(toldStraddle.includes(secret.slice(0, 2)), `seed=${seed} trial=${trial}`).toBe(false)
-
-        // Retained field prefix (`8aaf6b9be`): a shorter value kept by a maxlength field must be masked too.
-        if (urlMode === 'normal') {
-          expect(automation.masked(`kept=${retainedPrefix}`), `seed=${seed} trial=${trial}`).toBe(`kept=${MASK}`)
-        }
+        const toldStraddle = automation.told(`${straddlePad}${scenario.secret}after`, max, tidy)
+        expect(toldStraddle, label).toBe(`${straddlePad}${MASK.slice(0, 2)}`)
 
         // 2. `maskedUrl`: always fits BROWSER_URL_MAX after URL encoding, keeps exact origin, and preserves the longest fitting prefix.
-        const url = urlMode === 'straddle-origin'
-          ? `${origin}/secret?next=1`
-          : urlMode === 'many-masks'
-            ? `${origin}/?q=${`${pin}/`.repeat(repeatCount)}`
-            : `${origin}/done?pin=${secret}&host=${origin}`
-        const masked = automation.maskedUrl(url)
+        const masked = automation.maskedUrl(scenario.url)
         const safe = safeBrowserUrl(masked)
-        expect(safe, `seed=${seed} trial=${trial} mode=${urlMode}`).not.toBeNull()
-        expect(safe!.length, `seed=${seed} trial=${trial} mode=${urlMode}`).toBeLessThanOrEqual(BROWSER_URL_MAX)
-        expect(new URL(safe!).origin, `seed=${seed} trial=${trial} mode=${urlMode}`).toBe(origin)
-        expect(masked, `seed=${seed} trial=${trial} mode=${urlMode}`).not.toMatch(BROKEN_SURROGATE_RE)
-        expect(masked.slice(origin.length).includes(secret), `seed=${seed} trial=${trial} mode=${urlMode}`).toBe(false)
-
-        if (urlMode === 'normal') {
-          // Short URL must preserve path, query, and origin intact rather than collapsing to `${origin}/${MASK}`.
-          expect(masked, `seed=${seed} trial=${trial}`).toBe(`${origin}/done?pin=${MASK}&host=${origin}`)
-        } else if (urlMode === 'many-masks') {
-          // Oversized masked URL must keep the longest fitting prefix (not collapse to `${origin}/${MASK}`).
-          const fullMasked = automation.masked(url, origin)
-          expect(masked.startsWith(`${origin}/?q=${MASK}/`), `seed=${seed} trial=${trial}`).toBe(true)
-          expect(fullMasked.startsWith(masked), `seed=${seed} trial=${trial}`).toBe(true)
-          expect(masked.length, `seed=${seed} trial=${trial}`).toBeGreaterThan(origin.length + 1 + MASK.length)
-          if (masked.length < fullMasked.length) {
-            const oneLonger = cutWhole(fullMasked, masked.length + 1)
-            const extended = oneLonger.length > masked.length ? oneLonger : cutWhole(fullMasked, masked.length + 2)
-            const extendedSafe = safeBrowserUrl(extended)
-            expect(extendedSafe === null || extendedSafe.length > BROWSER_URL_MAX, `seed=${seed} trial=${trial}`).toBe(true)
-          }
-        } else {
-          expect(masked, `seed=${seed} trial=${trial}`).toBe(`${origin}/${MASK}`)
-        }
+        expect(safe, label).not.toBeNull()
+        expect(safe!.length, label).toBeLessThanOrEqual(BROWSER_URL_MAX)
+        expect(new URL(safe!).origin, label).toBe(scenario.origin)
+        expect(masked, label).not.toMatch(BROKEN_SURROGATE_RE)
+        expect(masked.slice(scenario.origin.length).includes(scenario.secret), label).toBe(false)
+        scenario.checkExtra(automation, masked, label)
       } finally {
         automation.dispose()
       }
