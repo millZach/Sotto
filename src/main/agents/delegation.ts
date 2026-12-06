@@ -2046,24 +2046,26 @@ export class DelegationService {
    * new-thread default, compared as Watcher compares (decision 4). A provider profile that allows more than nothing
    * cannot be compared, so it is refused rather than guessed.
    */
-  private permission(model: AgentModel, caller: DelegationCaller, models: readonly AgentModel[], explicit?: AgentRuntimeMode): { runtimeMode?: AgentRuntimeMode; providerMode?: string } {
-    const index = (mode: AgentRuntimeMode) => RUNTIME_MODE_ORDER.indexOf(mode)
+  private permission(model: AgentModel, caller: DelegationCaller, models: readonly AgentModel[], explicit?: AgentRuntimeMode, action: 'start' | 'send' = 'start'): { runtimeMode?: AgentRuntimeMode; providerMode?: string } {
+    const nothing = action === 'send' ? 'Nothing was sent.' : 'Nothing was started.'
     const ceiling = this.ceiling(model, caller, models)
     if (ceiling.providerMode !== undefined) {
       const mode = model.providerModes?.find(item => item.id === ceiling.providerMode)
-      if (mode?.allows !== 'nothing' || explicit) refuse('PERMISSION_NOT_COMPARABLE', 'This provider\'s permission profile cannot be compared safely. Choose a provider with an asking mode. Nothing was started.')
+      if (mode?.allows !== 'nothing' || explicit) refuse('PERMISSION_NOT_COMPARABLE', `This provider's permission profile cannot be compared safely. Choose a provider with an asking mode. ${nothing}`)
       return { providerMode: ceiling.providerMode }
     }
-    if (!ceiling.runtimeMode) refuse('PERMISSION_NOT_COMPARABLE', 'This model has no permission mode Sotto can compare. Choose another model. Nothing was started.')
+    if (!ceiling.runtimeMode) refuse('PERMISSION_NOT_COMPARABLE', `This model has no permission mode Sotto can compare. Choose another model. ${nothing}`)
     const mode = explicit ?? ceiling.runtimeMode
-    if (!model.runtimeModes?.includes(mode)) refuse('PERMISSION_NOT_COMPARABLE', 'This model does not offer that permission mode. Nothing was started.')
+    if (!model.runtimeModes?.includes(mode)) refuse('PERMISSION_NOT_COMPARABLE', `This model does not offer that permission mode. ${nothing}`)
     // A model offering no mode at or under the ceiling fits upward in `resolveNewThreadPermission`; never widen past the ceiling.
     const noAllowedMode = runtimeModeExceeds(ceiling.runtimeMode, ceiling.limit)
     if (noAllowedMode || runtimeModeExceeds(mode, ceiling.runtimeMode)) {
-      // On a host that holds starts to Ask for approval, the refusal says why when that, not the calling thread, held it.
-      const held = this.newThreadDefault().held, own = !('rootUserMessageId' in caller) && caller.providerMode ? 'approval-required' : caller.runtimeMode ?? 'approval-required'
-      const tail = noAllowedMode ? ' This model offers no mode at or under that limit. Nothing was started. Choose another model, or widen the permission limit first.' : ' Nothing was started.'
-      refuse('PERMISSION_TOO_WIDE', `A delegated thread cannot have more permission than this thread has, or than the user's new-thread default.${held && index(own) > 0 ? ` ${HOST_CEILING_HOLD_WORDS[held]}` : ''}${tail}`)
+      const held = this.newThreadDefault().held
+      const detail = noAllowedMode ? ' This model offers no mode at or under that limit.' : ''
+      const nextStep = noAllowedMode
+        ? action === 'send' ? 'Start a new thread on another model, or widen the permission limit first.' : 'Choose another model, or widen the permission limit first.'
+        : action === 'send' ? 'Start a new thread within the current permission limit, or widen the limit first.' : `Try ${ceiling.runtimeMode} instead, or widen the permission limit first.`
+      refuse('PERMISSION_TOO_WIDE', `A delegated thread cannot have more permission than this thread has, or than the user's new-thread default.${held ? ` ${HOST_CEILING_HOLD_WORDS[held]}` : ''}${detail} ${nothing} ${nextStep}`)
     }
     return { runtimeMode: mode }
   }
@@ -2181,7 +2183,7 @@ export class DelegationService {
         if (thread.reasoningEffort && heldEffort(thread.reasoningEffort, withoutUltracode(model.reasoningEfforts ?? []), underLimits.settings.highestEffort) !== thread.reasoningEffort) refuse('INVALID_INPUT', `That thread works at ${thread.reasoningEffort}, above the most the user's Settings allow now. Start a new worker instead. Nothing was sent.`)
         if (underLimits.overseeing) this.checkWorkersAtOnce(caller, underLimits.settings, thread.id)
       }
-      const current = this.permission(model, caller, snapshot.models, thread.providerMode ? undefined : thread.runtimeMode ?? 'approval-required')
+      const current = this.permission(model, caller, snapshot.models, thread.providerMode ? undefined : thread.runtimeMode ?? 'approval-required', 'send')
       if (thread.providerMode && current.providerMode !== thread.providerMode) refuse('PERMISSION_NOT_COMPARABLE', 'That delegated thread\'s permission cannot be compared safely. Nothing was sent.')
       if (this.prompts(caller.id, root, thread.id) >= DELEGATION_PROMPTS_PER_THREAD) refuse('PROMPT_LIMIT', `That thread has had ${DELEGATION_PROMPTS_PER_THREAD} briefs in this turn of this thread. Retries, reads and wake-ups do not renew the limit; the user's next message does. Nothing was sent.`)
       const record: DelegationRecord = recordSchema.parse({ ...base, delegatedThreadId: thread.id, action: 'send', expectedLastUserMessageId: link.seenHead })

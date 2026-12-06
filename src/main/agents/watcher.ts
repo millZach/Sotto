@@ -2069,11 +2069,10 @@ export class WatcherService implements WatcherControlHooks {
   private ceiling(model: AgentModel | undefined, limits: PermissionLimits = {}) {
     const configured = limits.base ?? this.options.control.configuration().newThreadRuntimeMode ?? 'approval-required'
     const paired = limits.paired !== undefined && runtimeModeExceeds(configured, limits.paired)
-    const pairedHold = limits.paired !== undefined && !runtimeModeExceeds(limits.paired, configured)
     const desired = paired ? limits.paired! : configured
     // Which limit this is, for a receipt that says what held a role's permission back.
     const by: NonNullable<HeldPermission['by']> = paired ? 'paired-host' : 'new-thread-default'
-    return { ...resolveNewThreadPermission(model, desired), by, limit: desired, pairedHold }
+    return { ...resolveNewThreadPermission(model, desired), by, limit: desired, configured, pairedLimit: limits.paired }
   }
   private permission(model: AgentModel | undefined, explicit?: WatcherToolInput<'start_thread'>['permission'], limits?: PermissionLimits) {
     const ceiling = this.ceiling(model, limits)
@@ -2088,21 +2087,24 @@ export class WatcherService implements WatcherControlHooks {
     if (explicit?.kind === 'provider') refuse('PERMISSION_NOT_COMPARABLE', 'This permission choice cannot be compared with the new-thread default.')
     const mode = explicit?.mode ?? ceiling.runtimeMode
     if (!model?.runtimeModes?.includes(mode)) refuse('PERMISSION_NOT_COMPARABLE', 'This model does not offer that permission mode.')
-    const bothLimits = ceiling.pairedHold && ceiling.by !== 'paired-host'
-    const tooWide = (noAllowedMode: boolean) => refuse('PERMISSION_TOO_WIDE', ceiling.by === 'paired-host'
-      ? noAllowedMode
-        ? 'That host does not let this computer answer there, so Watcher can give a thread on it no more than Ask for approval, and this model offers no mode at or under that limit. Nothing was sent or started. Choose a model that offers Ask for approval, or let this computer answer on that host first.'
-        : 'That host does not let this computer answer there, so Watcher can give a thread on it no more than Ask for approval. Nothing was sent or started. To give it more, let this computer answer on that host first.'
-      : bothLimits
+    const tooWide = (noAllowedMode: boolean, required: AgentRuntimeMode) => {
+      const blockedByHost = ceiling.pairedLimit !== undefined && runtimeModeExceeds(required, ceiling.pairedLimit)
+      const blockedByDefault = runtimeModeExceeds(required, ceiling.configured)
+      refuse('PERMISSION_TOO_WIDE', blockedByHost && blockedByDefault
         ? noAllowedMode
-          ? 'Both your new-thread default and that host’s answer limit hold threads to Ask for approval, and this model offers no mode at or under that limit. Nothing was sent or started. Choose a model that offers Ask for approval, or widen New threads start with in Settings → Threads and let this computer answer on that host.'
-          : 'Both your new-thread default and that host’s answer limit hold threads to Ask for approval. Nothing was sent or started. Widen New threads start with in Settings → Threads and let this computer answer on that host first.'
-        : noAllowedMode
-          ? 'Watcher cannot give a thread more permission than your new-thread default, and this model offers no mode at or under that limit. Nothing was sent or started. Choose another model, or widen New threads start with in Settings → Threads first.'
-          : 'Watcher cannot give a thread more permission than your new-thread default. Nothing was sent or started. To give it more, widen New threads start with in Settings → Threads first.')
+          ? 'Both your new-thread default and that host’s answer limit hold threads below what this model offers. Nothing was sent or started. Choose a model that offers Ask for approval, or widen New threads start with in Settings → Threads and let this computer answer on that host.'
+          : 'Both your new-thread default and that host’s answer limit hold this start back. Nothing was sent or started. Widen New threads start with in Settings → Threads and let this computer answer on that host first.'
+        : blockedByHost
+          ? noAllowedMode
+            ? 'That host does not let this computer answer there, so Watcher can give a thread on it no more than Ask for approval, and this model offers no mode at or under that limit. Nothing was sent or started. Choose a model that offers Ask for approval, or let this computer answer on that host first.'
+            : 'That host does not let this computer answer there, so Watcher can give a thread on it no more than Ask for approval. Nothing was sent or started. To give it more, let this computer answer on that host first.'
+          : noAllowedMode
+            ? 'Watcher cannot give a thread more permission than your new-thread default, and this model offers no mode at or under that limit. Nothing was sent or started. Choose another model, or widen New threads start with in Settings → Threads first.'
+            : 'Watcher cannot give a thread more permission than your new-thread default. Nothing was sent or started. To give it more, widen New threads start with in Settings → Threads first.')
+    }
     // A model offering no mode at or under the ceiling fits upward in `resolveNewThreadPermission`; never widen past the ceiling.
-    if (runtimeModeExceeds(ceiling.runtimeMode, ceiling.limit)) tooWide(true)
-    if (runtimeModeExceeds(mode, ceiling.runtimeMode)) tooWide(false)
+    if (runtimeModeExceeds(ceiling.runtimeMode, ceiling.limit)) tooWide(true, ceiling.runtimeMode)
+    if (runtimeModeExceeds(mode, ceiling.runtimeMode)) tooWide(false, mode)
     return { kind: 'runtime' as const, mode }
   }
   /** A thread a start made, checked again before its first prompt goes. A send checks nothing here: it gives no permission. */
