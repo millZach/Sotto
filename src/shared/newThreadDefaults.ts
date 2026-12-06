@@ -4,6 +4,11 @@ import { ULTRACODE, withoutUltracode } from './ultracode'
 /** Sotto's four runtime modes, least to most permissive (issue #347's nearest fit reads positions in this order). */
 export const RUNTIME_MODE_ORDER: readonly AgentRuntimeMode[] = agentRuntimeModeSchema.options
 
+/** Whether `mode` grants more permission than `limit`. */
+export function runtimeModeExceeds(mode: AgentRuntimeMode, limit: AgentRuntimeMode): boolean {
+  return RUNTIME_MODE_ORDER.indexOf(mode) > RUNTIME_MODE_ORDER.indexOf(limit)
+}
+
 /**
  * The settings that make up the new-thread defaults. On the desktop they are this computer's own and apply to a new thread
  * on every host it opens one on, so the router keeps them on the local host whichever host is selected (ADR-0074).

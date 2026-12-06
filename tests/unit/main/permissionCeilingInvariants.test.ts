@@ -4,9 +4,10 @@
  * Watcher (`WatcherService`) and Delegation (`DelegationService`).
  *
  * Invariants verified exhaustively over every combination of `newThreadRuntimeMode`, caller mode, paired-host hold,
- * non-empty `model.runtimeModes` subset, and explicit requested permission:
+ * `model.runtimeModes` subset (including empty and omitted), and explicit requested permission:
  * 1. Safety: no admitted runtime mode is ever wider than the effective ceiling, and every admitted mode is offered by the model.
- * 2. Completeness: admission succeeds if and only if an offered mode satisfies the ceiling (and matches any explicit ask).
+ * 2. Completeness: admission succeeds if and only if an offered mode satisfies the ceiling (and matches any explicit ask),
+ *    and refusals produce the exact expected permission refusal code rather than swallowing unexpected errors.
  * 3. Monotonicity: narrowing `newThreadRuntimeMode`, narrowing the caller's mode, or adding a paired-host hold never turns a
  *    refusal into an admission and never widens the admitted mode.
  */
@@ -31,18 +32,39 @@ const REMOTE = '22222222-2222-4222-8222-222222222222'
 const AT = '2026-12-05T20:00:00.000Z'
 const CONFIGURED_MODES: readonly (AgentRuntimeMode | undefined)[] = [undefined, ...RUNTIME_MODE_ORDER]
 const EXPLICIT_MODES: readonly (AgentRuntimeMode | undefined)[] = [undefined, ...RUNTIME_MODE_ORDER]
-const MODE_SUBSETS: readonly (readonly AgentRuntimeMode[])[] = (() => {
-  const subsets: AgentRuntimeMode[][] = []
+type ModeShape = { readonly key: string; readonly runtimeModes: readonly AgentRuntimeMode[] | undefined; readonly offered: readonly AgentRuntimeMode[] }
+const MODEL_MODE_SHAPES: readonly ModeShape[] = (() => {
+  const shapes: ModeShape[] = [
+    { key: 'omitted', runtimeModes: undefined, offered: [] },
+    { key: 'empty', runtimeModes: [], offered: [] },
+  ]
   for (let mask = 1; mask < 1 << RUNTIME_MODE_ORDER.length; mask++) {
-    subsets.push(RUNTIME_MODE_ORDER.filter((_, bit) => (mask & (1 << bit)) !== 0))
+    const offered = RUNTIME_MODE_ORDER.filter((_, bit) => (mask & (1 << bit)) !== 0)
+    shapes.push({ key: offered.join(','), runtimeModes: offered, offered })
   }
-  return subsets
+  return shapes
 })()
 
+type PermissionOutcome = { readonly kind: 'admitted'; readonly mode: AgentRuntimeMode } | { readonly kind: 'refused'; readonly code: 'PERMISSION_TOO_WIDE' | 'PERMISSION_NOT_COMPARABLE' }
+
+function runPermissionCheck<T>(invoke: () => T, extract: (result: T) => AgentRuntimeMode): PermissionOutcome {
+  let returned: T
+  try {
+    returned = invoke()
+  } catch (error) {
+    const result = error && typeof error === 'object' && 'result' in error ? (error as { result?: { status?: unknown; code?: unknown } }).result : undefined
+    if (result?.status === 'refused' && (result.code === 'PERMISSION_TOO_WIDE' || result.code === 'PERMISSION_NOT_COMPARABLE')) {
+      return { kind: 'refused', code: result.code }
+    }
+    throw error
+  }
+  return { kind: 'admitted', mode: extract(returned) }
+}
+
 const rank = (mode: AgentRuntimeMode): number => RUNTIME_MODE_ORDER.indexOf(mode)
-const modelWith = (runtimeModes: readonly AgentRuntimeMode[], patch: Partial<AgentModel> = {}): AgentModel => ({
+const modelWith = (runtimeModes: readonly AgentRuntimeMode[] | undefined, patch: Partial<AgentModel> = {}): AgentModel => ({
   id: 'hermes:model', provider: 'Hermes', providerId: 'hermes', name: 'Synthetic model', ready: true,
-  reasoningEfforts: [], runtimeModes: [...runtimeModes], ...patch,
+  reasoningEfforts: [], ...(runtimeModes !== undefined ? { runtimeModes: [...runtimeModes] } : {}), ...patch,
 })
 
 const roots: string[] = []
@@ -183,66 +205,66 @@ async function delegationHarness(options: {
 }
 
 describe('ADR-0004 permission ceiling formal invariants', () => {
-  it('proves safety, completeness, and monotonicity exhaustively for WatcherService across all 750 states', () => {
+  it('proves safety, completeness, and monotonicity exhaustively for WatcherService across all 850 states', () => {
     const h = watcherHarness()
     const internal = h.service as unknown as WatcherPermissionInternal
     const outcomes = new Map<string, AgentRuntimeMode | null>()
-    const stateKey = (configured: AgentRuntimeMode | undefined, paired: 'approval-required' | undefined, subsetKey: string, explicit: AgentRuntimeMode | undefined) =>
-      `${configured ?? 'unset'}|${paired ?? 'none'}|${subsetKey}|${explicit ?? 'default'}`
+    const stateKey = (configured: AgentRuntimeMode | undefined, paired: 'approval-required' | undefined, shapeKey: string, explicit: AgentRuntimeMode | undefined) =>
+      `${configured ?? 'unset'}|${paired ?? 'none'}|${shapeKey}|${explicit ?? 'default'}`
 
     let checked = 0
     for (const configured of CONFIGURED_MODES) {
       h.setConfigured(configured)
       for (const paired of [undefined, 'approval-required'] as const) {
         const effectiveRank = Math.min(rank(configured ?? 'approval-required'), paired ? rank(paired) : rank('full-access'))
-        for (const subset of MODE_SUBSETS) {
-          const subsetKey = subset.join(',')
-          const model = modelWith(subset)
-          const bestAllowed = subset.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
+        for (const shape of MODEL_MODE_SHAPES) {
+          const model = modelWith(shape.runtimeModes)
+          const bestAllowed = shape.offered.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
           for (const explicit of EXPLICIT_MODES) {
             checked++
-            let admitted: AgentRuntimeMode | null
-            try {
-              const result = internal.permission(model, explicit ? { kind: 'runtime', mode: explicit } : undefined, paired ? { paired } : {})
-              if (result.kind !== 'runtime') throw new Error('Expected runtime permission')
-              admitted = result.mode
-            } catch {
-              admitted = null
-            }
-            outcomes.set(stateKey(configured, paired, subsetKey, explicit), admitted)
+            const outcome = runPermissionCheck(
+              () => internal.permission(model, explicit ? { kind: 'runtime', mode: explicit } : undefined, paired ? { paired } : {}),
+              result => {
+                if (result.kind !== 'runtime') throw new Error(`Expected runtime permission, got ${result.kind}`)
+                return result.mode
+              },
+            )
+            const admitted = outcome.kind === 'admitted' ? outcome.mode : null
+            outcomes.set(stateKey(configured, paired, shape.key, explicit), admitted)
 
-            const expected: AgentRuntimeMode | null = explicit === undefined
-              ? bestAllowed
-              : subset.includes(explicit) && rank(explicit) <= effectiveRank ? explicit : null
+            const expected: PermissionOutcome = shape.offered.length === 0 || (explicit !== undefined && !shape.offered.includes(explicit))
+              ? { kind: 'refused', code: 'PERMISSION_NOT_COMPARABLE' }
+              : explicit === undefined
+                ? bestAllowed ? { kind: 'admitted', mode: bestAllowed } : { kind: 'refused', code: 'PERMISSION_TOO_WIDE' }
+                : rank(explicit) <= effectiveRank ? { kind: 'admitted', mode: explicit } : { kind: 'refused', code: 'PERMISSION_TOO_WIDE' }
 
-            // Safety + completeness: never wider than effective ceiling, exact iff admission.
-            expect(admitted, `Watcher state ${stateKey(configured, paired, subsetKey, explicit)}`).toBe(expected)
+            // Safety + completeness: exact admission or exact refusal code, never wider than effective ceiling.
+            expect(outcome, `Watcher state ${stateKey(configured, paired, shape.key, explicit)}`).toEqual(expected)
             if (admitted !== null) {
-              expect(subset).toContain(admitted)
+              expect(shape.offered).toContain(admitted)
               expect(rank(admitted)).toBeLessThanOrEqual(effectiveRank)
             }
           }
         }
       }
     }
-    expect(checked).toBe(750)
+    expect(checked).toBe(850)
 
     // Monotonicity: tightening configured default or adding a paired-host hold never turns refusal into admission or widens mode.
-    for (const subset of MODE_SUBSETS) {
-      const subsetKey = subset.join(',')
+    for (const shape of MODEL_MODE_SHAPES) {
       for (const explicit of EXPLICIT_MODES) {
         for (const wide of RUNTIME_MODE_ORDER) {
           for (const narrow of RUNTIME_MODE_ORDER) {
             if (rank(narrow) > rank(wide)) continue
             for (const paired of [undefined, 'approval-required'] as const) {
-              const a = outcomes.get(stateKey(narrow, paired, subsetKey, explicit))!
-              const b = outcomes.get(stateKey(wide, paired, subsetKey, explicit))!
+              const a = outcomes.get(stateKey(narrow, paired, shape.key, explicit))!
+              const b = outcomes.get(stateKey(wide, paired, shape.key, explicit))!
               if (b === null) expect(a, `Tightening default ${wide}->${narrow} must not admit`).toBeNull()
               else if (a !== null) expect(rank(a)).toBeLessThanOrEqual(rank(b))
             }
           }
-          const withHold = outcomes.get(stateKey(wide, 'approval-required', subsetKey, explicit))!
-          const withoutHold = outcomes.get(stateKey(wide, undefined, subsetKey, explicit))!
+          const withHold = outcomes.get(stateKey(wide, 'approval-required', shape.key, explicit))!
+          const withoutHold = outcomes.get(stateKey(wide, undefined, shape.key, explicit))!
           if (withoutHold === null) expect(withHold, `Adding paired hold under ${wide} must not admit`).toBeNull()
           else if (withHold !== null) expect(rank(withHold)).toBeLessThanOrEqual(rank(withoutHold))
         }
@@ -250,12 +272,12 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
     }
   })
 
-  it('proves safety, completeness, monotonicity, and role-cap agreement exhaustively for DelegationService across all 1,500 states', async () => {
+  it('proves safety, completeness, monotonicity, and role-cap agreement exhaustively for DelegationService across all 1,700 states', async () => {
     const h = await delegationHarness()
     const internal = h.service as unknown as DelegationPermissionInternal
     const outcomes = new Map<string, AgentRuntimeMode | null>()
-    const stateKey = (configured: AgentRuntimeMode | undefined, callerMode: AgentRuntimeMode, subsetKey: string, explicit: AgentRuntimeMode | undefined) =>
-      `${configured ?? 'unset'}|${callerMode}|${subsetKey}|${explicit ?? 'default'}`
+    const stateKey = (configured: AgentRuntimeMode | undefined, callerMode: AgentRuntimeMode, shapeKey: string, explicit: AgentRuntimeMode | undefined) =>
+      `${configured ?? 'unset'}|${callerMode}|${shapeKey}|${explicit ?? 'default'}`
 
     let checked = 0
     for (const configured of CONFIGURED_MODES) {
@@ -263,36 +285,43 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
       for (const callerMode of RUNTIME_MODE_ORDER) {
         h.setCallerMode(callerMode)
         const effectiveRank = Math.min(rank(configured ?? 'approval-required'), rank(callerMode))
-        for (const subset of MODE_SUBSETS) {
-          const subsetKey = subset.join(',')
-          const model = modelWith(subset)
-          const bestAllowed = subset.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
+        for (const shape of MODEL_MODE_SHAPES) {
+          const model = modelWith(shape.runtimeModes)
+          const bestAllowed = shape.offered.filter(mode => rank(mode) <= effectiveRank).at(-1) ?? null
           for (const explicit of EXPLICIT_MODES) {
             checked++
-            let admitted: AgentRuntimeMode | null
-            try {
-              admitted = internal.permission(model, h.parent, [model], explicit).runtimeMode ?? null
-            } catch {
-              admitted = null
-            }
-            outcomes.set(stateKey(configured, callerMode, subsetKey, explicit), admitted)
+            const outcome = runPermissionCheck(
+              () => internal.permission(model, h.parent, [model], explicit),
+              result => {
+                if (!result.runtimeMode || result.providerMode !== undefined) {
+                  throw new Error(`Expected runtime permission, got ${JSON.stringify(result)}`)
+                }
+                return result.runtimeMode
+              },
+            )
+            const admitted = outcome.kind === 'admitted' ? outcome.mode : null
+            outcomes.set(stateKey(configured, callerMode, shape.key, explicit), admitted)
 
-            const expected: AgentRuntimeMode | null = explicit === undefined
-              ? bestAllowed
-              : subset.includes(explicit) && rank(explicit) <= effectiveRank ? explicit : null
+            const expected: PermissionOutcome = shape.offered.length === 0 || (explicit !== undefined && !shape.offered.includes(explicit))
+              ? { kind: 'refused', code: 'PERMISSION_NOT_COMPARABLE' }
+              : explicit === undefined
+                ? bestAllowed ? { kind: 'admitted', mode: bestAllowed } : { kind: 'refused', code: 'PERMISSION_TOO_WIDE' }
+                : rank(explicit) <= effectiveRank ? { kind: 'admitted', mode: explicit } : { kind: 'refused', code: 'PERMISSION_TOO_WIDE' }
 
-            expect(admitted, `Delegation state ${stateKey(configured, callerMode, subsetKey, explicit)}`).toBe(expected)
+            expect(outcome, `Delegation state ${stateKey(configured, callerMode, shape.key, explicit)}`).toEqual(expected)
             if (admitted !== null) {
-              expect(subset).toContain(admitted)
+              expect(shape.offered).toContain(admitted)
               expect(rank(admitted)).toBeLessThanOrEqual(effectiveRank)
             }
           }
 
-          // Role capping (`heldToCeiling`) must agree with the same effective ceiling for every offered role permission (`fitRuntimeMode`).
-          for (const wanted of subset) {
+          // Role capping (`heldToCeiling`) must return undefined when no mode fits (including empty/omitted runtimeModes),
+          // and agree with the effective ceiling for every offered role permission (`fitRuntimeMode`).
+          const wantedModes = shape.offered.length > 0 ? shape.offered : RUNTIME_MODE_ORDER
+          for (const wanted of wantedModes) {
             const held = internal.heldToCeiling(wanted, model, h.parent, [model])
             if (bestAllowed === null) {
-              expect(held, `heldToCeiling must return undefined when no mode fits (${configured ?? 'unset'}|${callerMode}|${subsetKey}|${wanted})`).toBeUndefined()
+              expect(held, `heldToCeiling must return undefined when no mode fits (${configured ?? 'unset'}|${callerMode}|${shape.key}|${wanted})`).toBeUndefined()
             } else {
               expect(held).toBeDefined()
               expect(rank(held!.mode)).toBeLessThanOrEqual(Math.min(rank(wanted), effectiveRank))
@@ -302,11 +331,10 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
         }
       }
     }
-    expect(checked).toBe(1500)
+    expect(checked).toBe(1700)
 
     // Monotonicity across both configured default and caller permission narrowing.
-    for (const subset of MODE_SUBSETS) {
-      const subsetKey = subset.join(',')
+    for (const shape of MODEL_MODE_SHAPES) {
       for (const explicit of EXPLICIT_MODES) {
         for (const wideDefault of RUNTIME_MODE_ORDER) {
           for (const narrowDefault of RUNTIME_MODE_ORDER) {
@@ -314,8 +342,8 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
             for (const wideCaller of RUNTIME_MODE_ORDER) {
               for (const narrowCaller of RUNTIME_MODE_ORDER) {
                 if (rank(narrowCaller) > rank(wideCaller)) continue
-                const a = outcomes.get(stateKey(narrowDefault, narrowCaller, subsetKey, explicit))!
-                const b = outcomes.get(stateKey(wideDefault, wideCaller, subsetKey, explicit))!
+                const a = outcomes.get(stateKey(narrowDefault, narrowCaller, shape.key, explicit))!
+                const b = outcomes.get(stateKey(wideDefault, wideCaller, shape.key, explicit))!
                 if (b === null) expect(a).toBeNull()
                 else if (a !== null) expect(rank(a)).toBeLessThanOrEqual(rank(b))
               }
@@ -402,7 +430,14 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
         project: { hostId: REMOTE, projectId: 'remote-project' }, modelId: remoteModel.id,
         title: 'Remote worker', workingCopy: { kind: 'new-worktree' }, firstPrompt: 'Run task.',
       })
-      expect(refused, `Under newThreadRuntimeMode=${defaultMode}`).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+      expect(refused, `Under newThreadRuntimeMode=${defaultMode}`).toMatchObject({
+        status: 'refused',
+        code: 'PERMISSION_TOO_WIDE',
+        message: expect.stringContaining('Choose a model that offers Ask for approval'),
+      })
+      if (defaultMode === 'approval-required') {
+        expect(refused).toMatchObject({ message: expect.stringContaining('Both your new-thread default and that host') })
+      }
     }
     expect(remoteControl).not.toHaveBeenCalled()
   })
@@ -417,10 +452,14 @@ describe('ADR-0004 permission ceiling formal invariants', () => {
       serviceOptions: { roles: () => roles },
     })
 
-    // Explicit delegate to Hermes is refused.
+    // Explicit delegate to Hermes is refused with recovery advice.
     expect(await h.service.delegate('parent', {
       work: 'building', brief: 'Build it.', provider: 'hermes', model: 'hermes:model', permission: 'full-access', wait_seconds: 0,
-    })).toMatchObject({ status: 'refused', code: 'PERMISSION_TOO_WIDE' })
+    })).toMatchObject({
+      status: 'refused',
+      code: 'PERMISSION_TOO_WIDE',
+      message: expect.stringContaining('Choose another model'),
+    })
 
     // Role-based delegate (permission omitted) to Hermes is also refused.
     expect(await h.service.delegate('parent', {

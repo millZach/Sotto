@@ -6,7 +6,7 @@ import { isThreadProviderConnected, lastUserMessageIdOf, PROVIDER_LABELS, provid
   type AgentCommand, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentRuntimeMode, type AgentSpeed, type AgentThread, type ProviderId } from '../../shared/agents'
 import { resolveModel } from '../../shared/modelCatalog'
 import { withoutUltracode } from '../../shared/ultracode'
-import { resolveNewThreadPermission, RUNTIME_MODE_ORDER } from '../../shared/newThreadDefaults'
+import { resolveNewThreadPermission, RUNTIME_MODE_ORDER, runtimeModeExceeds } from '../../shared/newThreadDefaults'
 import { capRuntimeMode, fitSpeed, messageNamesModel, roleHold, roleInForce, roleStartNote, startFromRole, workerCounts, WORKER_KINDS, type HeldPermission, type RoleField, type RoleStart, type WorkerRoleChoices } from '../../shared/workerRoles'
 import { dynamicRecordTokens, type DynamicRecord } from './dynamicRecord'
 import { allowedProviders, DYNAMIC_WHY_MAX, isDynamicThread, providerAbilities, WORKERS_AT_ONCE_MAX, type DynamicEffort, type DynamicThreadSettings } from '../../shared/dynamicThreads'
@@ -2058,10 +2058,12 @@ export class DelegationService {
     const mode = explicit ?? ceiling.runtimeMode
     if (!model.runtimeModes?.includes(mode)) refuse('PERMISSION_NOT_COMPARABLE', 'This model does not offer that permission mode. Nothing was started.')
     // A model offering no mode at or under the ceiling fits upward in `resolveNewThreadPermission`; never widen past the ceiling.
-    if (index(ceiling.runtimeMode) > index(ceiling.limit) || index(mode) > index(ceiling.runtimeMode)) {
+    const noAllowedMode = runtimeModeExceeds(ceiling.runtimeMode, ceiling.limit)
+    if (noAllowedMode || runtimeModeExceeds(mode, ceiling.runtimeMode)) {
       // On a host that holds starts to Ask for approval, the refusal says why when that, not the calling thread, held it.
       const held = this.newThreadDefault().held, own = !('rootUserMessageId' in caller) && caller.providerMode ? 'approval-required' : caller.runtimeMode ?? 'approval-required'
-      refuse('PERMISSION_TOO_WIDE', `A delegated thread cannot have more permission than this thread has, or than the user's new-thread default.${held && index(own) > 0 ? ` ${HOST_CEILING_HOLD_WORDS[held]}` : ''} Nothing was started.`)
+      const tail = noAllowedMode ? ' This model offers no mode at or under that limit. Nothing was started. Choose another model, or widen the permission limit first.' : ' Nothing was started.'
+      refuse('PERMISSION_TOO_WIDE', `A delegated thread cannot have more permission than this thread has, or than the user's new-thread default.${held && index(own) > 0 ? ` ${HOST_CEILING_HOLD_WORDS[held]}` : ''}${tail}`)
     }
     return { runtimeMode: mode }
   }
@@ -2088,7 +2090,7 @@ export class DelegationService {
    */
   private heldToCeiling(wanted: AgentRuntimeMode, model: AgentModel, caller: DelegationCaller, models: readonly AgentModel[]): { mode: AgentRuntimeMode; held?: HeldPermission } | undefined {
     const ceiling = this.ceiling(model, caller, models)
-    if (ceiling.providerMode !== undefined || !ceiling.runtimeMode || RUNTIME_MODE_ORDER.indexOf(ceiling.runtimeMode) > RUNTIME_MODE_ORDER.indexOf(ceiling.limit)) return undefined
+    if (ceiling.providerMode !== undefined || !ceiling.runtimeMode || runtimeModeExceeds(ceiling.runtimeMode, ceiling.limit)) return undefined
     const mode = capRuntimeMode(wanted, ceiling.runtimeMode)
     if (mode === wanted) return { mode }
     const index = (value: AgentRuntimeMode) => RUNTIME_MODE_ORDER.indexOf(value)
