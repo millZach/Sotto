@@ -40,6 +40,12 @@ export interface RemoteAsk {
   readonly input: Record<string, unknown>
   /** The caller's own retry key, when it gave one: a second call with it reads the first call's delegation. */
   readonly retryKey?: string | undefined
+  /** Digest of the caller's request for retry conflict checks, never the brief text. */
+  readonly inputDigest?: string | undefined
+  /** Digest after role holding, accepted beside `inputDigest` for upgrade compatibility. */
+  readonly heldDigest?: string | undefined
+  /** Whether the request asked for a worker swarm rather than a single delegation. */
+  readonly isSwarm?: boolean | undefined
   /** How long the call waits here for the outcome. */
   readonly waitMs: number
   /** The caller's branch, which this computer already landed in the host's project for this start (#1316 part 2). */
@@ -61,6 +67,10 @@ const recordSchema = z.object({
   projectId: id,
   /** The caller's own retry key, when it gave one. The host is asked under `id`. */
   callerRetryKey: z.uuid().optional(),
+  /** Digest of the caller's request, used to refuse changed retries under the same key. */
+  inputDigest: z.string().length(64).optional(),
+  /** Present when the request started a worker swarm rather than a single delegation. */
+  isSwarm: z.literal(true).optional(),
   /** The host's delegation ID, once its answer named one. */
   delegation: z.uuid().optional(),
   swarmId: z.uuid().optional(),
@@ -282,6 +292,22 @@ export class DesktopRemoteDelegations {
   retried(callerId: string, retryKey: string): string | undefined {
     return this.byRetry.get(retryIndex(callerId, retryKey))?.id
   }
+  /** Retry metadata for `callerId`'s `retryKey`, so callers can reject changed or cross-kind retries before reading. */
+  retriedEntry(callerId: string, retryKey: string): { readonly id: string; readonly inputDigest?: string | undefined; readonly isSwarm?: boolean | undefined } | undefined {
+    const record = this.byRetry.get(retryIndex(callerId, retryKey))
+    if (!record) return undefined
+    const isSwarm = record.isSwarm === true || record.swarmId !== undefined ? true
+      : record.delegation !== undefined || record.inputDigest !== undefined ? false : undefined
+    return { id: record.id, ...(record.inputDigest !== undefined ? { inputDigest: record.inputDigest } : {}), ...(isSwarm !== undefined ? { isSwarm } : {}) }
+  }
+  private retryConflicts(record: RemoteRecord, ask: Pick<RemoteAsk, 'inputDigest' | 'heldDigest' | 'isSwarm'>): boolean {
+    const existingSwarm = record.isSwarm === true || record.swarmId !== undefined ? true
+      : record.delegation !== undefined || record.inputDigest !== undefined ? false : undefined
+    if (existingSwarm !== undefined && ask.isSwarm !== undefined && existingSwarm !== ask.isSwarm) return true
+    if (record.inputDigest !== undefined && ask.inputDigest !== undefined
+      && record.inputDigest !== ask.inputDigest && record.inputDigest !== ask.heldDigest) return true
+    return false
+  }
   isOpen(delegationId: string): boolean { const record = this.byId.get(delegationId); return record !== undefined && this.open(record) }
   hasOpen(callerId: string): boolean { return (this.byCaller.get(callerId) ?? []).some(record => this.open(record)) }
   /** An answered delegation's reply for the wake-up that tells it, as the host sent it; none once worded or never sent. */
@@ -307,6 +333,9 @@ export class DesktopRemoteDelegations {
       // A call that raced the first one with the same retry key landed a branch of its own, and held a place, which no thread will use.
       if (ask.branch) await this.options.letGo?.({ hostId: placement.hostId, projectId: placement.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
       if (ask.reservation) await this.releasePlace(callerId, placement.hostId, ask.reservation)
+      if (this.retryConflicts(retried, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${retried.isSwarm || retried.swarmId ? 'swarm' : 'delegation'}. Nothing was started.` }
+      }
       return await this.read(callerId, retried.id)
     }
     const wireCaller = this.wireCallerFor(callerId)
@@ -338,7 +367,12 @@ export class DesktopRemoteDelegations {
     const key = parseHostEntityKey(threadKey)!
     const first = this.byThread.get(threadIndex(callerId, key.hostId, key.id))!
     const retried = ask.retryKey ? this.byRetry.get(retryIndex(callerId, ask.retryKey)) : undefined
-    if (retried) return await this.read(callerId, retried.id)
+    if (retried) {
+      if (this.retryConflicts(retried, ask)) {
+        return { status: 'refused', code: 'RETRY_KEY_CONFLICT', message: `This retry key belongs to another ${retried.isSwarm || retried.swarmId ? 'swarm' : 'delegation'}. Nothing was sent.` }
+      }
+      return await this.read(callerId, retried.id)
+    }
     if (!this.connection(first.hostId)) return { status: 'refused', code: 'PROVIDER_UNAVAILABLE', message: REMOTE_SEND_AWAY(this.name(first)) }
     return await this.ask({ callerId, ...(first.wireCaller ? { wireCaller: first.wireCaller } : {}), hostId: first.hostId, projectId: first.projectId, machine: first.machine, action: 'send', work, thread: key.id },
       { ...ask, input: { ...ask.input, thread: key.id } }, answer => answer)
@@ -349,7 +383,9 @@ export class DesktopRemoteDelegations {
     const connection = this.connection(base.hostId)
     if (!connection || this.closed) throw new RelayUnanswered('away')
     const time = now()
-    const record: RemoteRecord = { id: randomUUID(), ...base, ...ask.retryKey ? { callerRetryKey: ask.retryKey } : {}, ...ask.branch ? { moveId: ask.branch.moveId } : {},
+    const record: RemoteRecord = { id: randomUUID(), ...base, ...ask.retryKey ? { callerRetryKey: ask.retryKey } : {},
+      ...ask.inputDigest ? { inputDigest: ask.inputDigest } : {}, ...ask.isSwarm === true ? { isSwarm: true as const } : {},
+      ...ask.branch ? { moveId: ask.branch.moveId } : {},
       ...ask.reservation ? { reservation: ask.reservation } : {},
       outcome: 'working', createdAt: time, updatedAt: time }
     this.add(record); this.dirty.add(record)
