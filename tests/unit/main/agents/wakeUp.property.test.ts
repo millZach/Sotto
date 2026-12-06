@@ -13,20 +13,21 @@ import { z } from 'zod'
 import { AGENT_TEXT_MAX } from '../../../../src/shared/agents'
 import type { BabysitChange, BabysitCheckNews, BabysitNews, BabysitRemarkNews } from '../../../../src/main/agents/babysitNews'
 import { pullRequestKey } from '../../../../src/shared/gitPullRequests'
+import { WORK_LEFT_RESTART_NOTE } from '../../../../src/shared/limitRestart'
+import { RESUME_NOTE } from '../../../../src/shared/restartResume'
 import { WATCHER_WAKE_UP_PROMPT } from '../../../../src/main/agents/watcherNews'
 import {
   WAKE_UP_NEWS_MAX,
+  babysitNewsSchema,
   foldNews,
   foldWakeUpNews,
   isAnyRestartNews,
   isBabysitNews,
   isCoordinationNews,
-  isCoordinationOnlyWakeUp,
   isDelegationNews,
-  isDelegationOnlyWakeUp,
   isHiddenWakeUp,
   isWatcherNews,
-  isWatcherOnlyWakeUp,
+  limitRestartNoteFor,
   queuedWakeUpText,
   wakeUpNewsSchema,
   wakeUpText,
@@ -46,56 +47,44 @@ function prUrlVariant(rng: SeededRng, owner: string, repo: string, number: numbe
   return `https://${host}/${casedOwner}/${casedRepo}/pull/${number}${suffix}`
 }
 
-function makeBabysitNews(
-  rng: SeededRng,
-  options: {
-    readonly prNumber?: number
-    readonly head?: string | null
-    readonly title?: string | null
-    readonly ended?: BabysitNews['ended']
-    readonly unreadable?: BabysitNews['unreadable']
-    readonly changes?: readonly BabysitChange[]
-  } = {},
-): BabysitNews {
-  const prNumber = options.prNumber ?? rng.int(1, 12)
-  const changes: BabysitChange[] = options.changes ? [...options.changes] : []
-  if (!options.changes) {
-    if (rng.bool(0.6)) {
-      const checks: BabysitCheckNews[] = Array.from({ length: rng.int(1, 3) }, () => ({
-        name: `check-${rng.int(1, 6)}`,
-        status: rng.pick(['failure', 'cancelled', 'action-required'] as const),
-        url: rng.bool(0.5) ? `https://github.com/millZach/Sotto/runs/${rng.int(1, 999)}` : null,
-      }))
-      changes.push({ kind: 'checks-failed', checks })
-    }
-    if (rng.bool(0.4)) {
-      changes.push({ kind: 'checks-passed', count: rng.int(1, 10), required: rng.bool() })
-    }
-    if (rng.bool(0.5)) {
-      const remarks: BabysitRemarkNews[] = Array.from({ length: rng.int(1, 3) }, () => ({
-        kind: rng.pick(['comment', 'review', 'review-comment'] as const),
-        author: rng.bool(0.85) ? `user-${rng.int(1, 5)}` : null,
-        review: rng.pick(['approved', 'changes-requested', 'commented', 'dismissed', null] as const),
-        path: rng.bool(0.5) ? `src/file-${rng.int(1, 4)}.ts` : null,
-        url: rng.bool(0.5) ? `https://github.com/millZach/Sotto/pull/${prNumber}#r${rng.int(1, 99)}` : null,
-        edited: rng.bool(),
-      }))
-      changes.push({ kind: 'remarks', remarks })
-    }
-    if (rng.bool(0.35)) {
-      changes.push({ kind: 'conflicting', base: rng.pick(['main', 'release'] as const) })
-    }
+function makeBabysitNews(rng: SeededRng): BabysitNews {
+  const prNumber = rng.int(1, 12)
+  const changes: BabysitChange[] = []
+  if (rng.bool(0.6)) {
+    const checks: BabysitCheckNews[] = Array.from({ length: rng.int(1, 3) }, () => ({
+      name: `check-${rng.int(1, 6)}`,
+      status: rng.pick(['failure', 'cancelled', 'action-required'] as const),
+      url: rng.bool(0.5) ? `https://github.com/millZach/Sotto/runs/${rng.int(1, 999)}` : null,
+    }))
+    changes.push({ kind: 'checks-failed', checks })
   }
-  const ended = options.ended !== undefined ? options.ended : rng.pick([null, null, null, 'merged', 'closed', 'comment-limit', 'unreadable'] as const)
-  const unreadable = ended === 'unreadable' ? (options.unreadable ?? rng.pick(['sign-in', 'not-found', 'no-answer', 'answer'] as const)) : undefined
+  if (rng.bool(0.4)) {
+    changes.push({ kind: 'checks-passed', count: rng.int(1, 10), required: rng.bool() })
+  }
+  if (rng.bool(0.5)) {
+    const remarks: BabysitRemarkNews[] = Array.from({ length: rng.int(1, 3) }, () => ({
+      kind: rng.pick(['comment', 'review', 'review-comment'] as const),
+      author: rng.bool(0.85) ? `user-${rng.int(1, 5)}` : null,
+      review: rng.pick(['approved', 'changes-requested', 'commented', 'dismissed', null] as const),
+      path: rng.bool(0.5) ? `src/file-${rng.int(1, 4)}.ts` : null,
+      url: rng.bool(0.5) ? `https://github.com/millZach/Sotto/pull/${prNumber}#r${rng.int(1, 99)}` : null,
+      edited: rng.bool(),
+    }))
+    changes.push({ kind: 'remarks', remarks })
+  }
+  if (rng.bool(0.35)) {
+    changes.push({ kind: 'conflicting', base: rng.pick(['main', 'release'] as const) })
+  }
+  const ended = rng.pick([null, null, null, 'merged', 'closed', 'comment-limit', 'unreadable'] as const)
+  const unreadable = ended === 'unreadable' ? rng.pick(['sign-in', 'not-found', 'no-answer', 'answer'] as const) : undefined
   return {
     pullRequest: {
       url: prUrlVariant(rng, 'millZach', 'Sotto', prNumber),
       number: prNumber,
-      title: options.title !== undefined ? options.title : rng.bool(0.8) ? `PR ${prNumber} title` : null,
+      title: rng.bool(0.8) ? `PR ${prNumber} title` : null,
     },
     startedBy: rng.pick(['agent', 'user'] as const),
-    head: options.head !== undefined ? options.head : rng.pick(['aaaa1111', 'bbbb2222', null] as const),
+    head: rng.pick(['aaaa1111', 'bbbb2222', null] as const),
     changes,
     ended,
     ...(unreadable ? { unreadable } : {}),
@@ -176,9 +165,31 @@ describe('wakeUp property tests', () => {
       check: ({ sequence }) => {
         let folded: WakeUpNews[] = []
         let lastRestart: WakeUpNews | undefined
+        let seenWatcher = false
+        let seenDelegation = false
+        let seenCoordination = false
+        const seenSources = new Set<'restart' | 'pull-request' | 'watcher' | 'delegation' | 'coordination'>()
+        const expectedPrKeys: string[] = []
+
         for (const incoming of sequence) {
           folded = foldWakeUpNews(folded, incoming)
-          if (isAnyRestartNews(incoming)) lastRestart = incoming
+          if (isAnyRestartNews(incoming)) {
+            lastRestart = incoming
+            seenSources.add('restart')
+          } else if (isWatcherNews(incoming)) {
+            seenWatcher = true
+            seenSources.add('watcher')
+          } else if (isDelegationNews(incoming)) {
+            seenDelegation = true
+            seenSources.add('delegation')
+          } else if (isCoordinationNews(incoming)) {
+            seenCoordination = true
+            seenSources.add('coordination')
+          } else {
+            seenSources.add('pull-request')
+            const key = pullRequestKey(incoming.pullRequest.url) ?? incoming.pullRequest.url
+            if (!expectedPrKeys.includes(key)) expectedPrKeys.push(key)
+          }
 
           // 1. Always schema-valid so followups.json can always reload it.
           expect(wakeUpNewsArraySchema.safeParse(folded).success).toBe(true)
@@ -188,28 +199,27 @@ describe('wakeUp property tests', () => {
             expect(sectionIndex(folded[index - 1]!)).toBeLessThanOrEqual(sectionIndex(folded[index]!))
           }
 
-          // 3. At most 1 restart (always the newest), at most 1 watcher, 1 delegation, 1 coordination, and <= WAKE_UP_NEWS_MAX unique PRs.
+          // 3. Exact cardinality for every source: single newest restart, exact 0/1 hidden buckets, exact unique PR order.
           const restarts = folded.filter(isAnyRestartNews)
           const prs = folded.filter(isBabysitNews)
           const watchers = folded.filter(isWatcherNews)
           const delegations = folded.filter(isDelegationNews)
           const coordinations = folded.filter(isCoordinationNews)
 
-          expect(restarts.length).toBeLessThanOrEqual(1)
+          expect(restarts).toHaveLength(lastRestart ? 1 : 0)
           if (lastRestart) expect(restarts[0]).toEqual(lastRestart)
-          expect(watchers.length).toBeLessThanOrEqual(1)
-          expect(delegations.length).toBeLessThanOrEqual(1)
-          expect(coordinations.length).toBeLessThanOrEqual(1)
-          expect(prs.length).toBeLessThanOrEqual(WAKE_UP_NEWS_MAX)
+          expect(watchers).toHaveLength(seenWatcher ? 1 : 0)
+          expect(delegations).toHaveLength(seenDelegation ? 1 : 0)
+          expect(coordinations).toHaveLength(seenCoordination ? 1 : 0)
           const prKeys = prs.map(pr => pullRequestKey(pr.pullRequest.url) ?? pr.pullRequest.url)
-          expect(new Set(prKeys).size).toBe(prKeys.length)
+          expect(prKeys).toEqual(expectedPrKeys.slice(-WAKE_UP_NEWS_MAX))
 
-          // 4. Hidden wake-up classifier agrees with sole-source predicates.
+          // 4. Hidden wake-up classifier derived directly from the generated source set (no predicate duplication).
           const wakeItem = { wakeUp: true as const, news: folded }
-          expect(isHiddenWakeUp(wakeItem)).toBe(
-            isWatcherOnlyWakeUp(wakeItem) || isDelegationOnlyWakeUp(wakeItem) || isCoordinationOnlyWakeUp(wakeItem),
-          )
-          if (isWatcherOnlyWakeUp(wakeItem)) {
+          const expectedHidden = seenSources.size === 1
+            && (seenSources.has('watcher') || seenSources.has('delegation') || seenSources.has('coordination'))
+          expect(isHiddenWakeUp(wakeItem)).toBe(expectedHidden)
+          if (seenSources.size === 1 && seenSources.has('watcher')) {
             expect(queuedWakeUpText(folded, { tool: true })).toBe(WATCHER_WAKE_UP_PROMPT)
           }
         }
@@ -327,6 +337,33 @@ describe('wakeUp property tests', () => {
         expect(many.at(-1)!.pullRequest.number).toBe(totalDistinctPrs)
       },
     })
+
+    // Per-PR check (CHECKS_MAX = 200) and remark (REMARKS_MAX = 1_200) caps keep the newest entries and stay schema-valid.
+    const basePr = (changes: BabysitChange[]): BabysitNews => ({
+      pullRequest: { url: 'https://github.com/millZach/Sotto/pull/99', number: 99, title: 'Cap check' },
+      startedBy: 'agent',
+      head: 'aaaa1111',
+      changes,
+      ended: null,
+    })
+    const firstChecks: BabysitCheckNews[] = Array.from({ length: 150 }, (_, i) => ({ name: `c-${i}`, status: 'failure', url: null }))
+    const moreChecks: BabysitCheckNews[] = Array.from({ length: 80 }, (_, i) => ({ name: `c-${150 + i}`, status: 'failure', url: null }))
+    const cappedChecks = foldNews([basePr([{ kind: 'checks-failed', checks: firstChecks }])], basePr([{ kind: 'checks-failed', checks: moreChecks }]))[0]!
+    expect(babysitNewsSchema.safeParse(cappedChecks).success).toBe(true)
+    const keptChecks = cappedChecks.changes.find(c => c.kind === 'checks-failed')
+    expect(keptChecks?.kind === 'checks-failed' ? keptChecks.checks.length : 0).toBe(200)
+    expect(keptChecks?.kind === 'checks-failed' ? keptChecks.checks[0]?.name : '').toBe('c-30')
+    expect(keptChecks?.kind === 'checks-failed' ? keptChecks.checks.at(-1)?.name : '').toBe('c-229')
+
+    const makeRemark = (i: number): BabysitRemarkNews => ({ kind: 'comment', author: `u-${i}`, review: null, path: null, url: null, edited: false })
+    const firstRemarks = Array.from({ length: 700 }, (_, i) => makeRemark(i))
+    const moreRemarks = Array.from({ length: 600 }, (_, i) => makeRemark(700 + i))
+    const cappedRemarks = foldNews([basePr([{ kind: 'remarks', remarks: firstRemarks }])], basePr([{ kind: 'remarks', remarks: moreRemarks }]))[0]!
+    expect(babysitNewsSchema.safeParse(cappedRemarks).success).toBe(true)
+    const keptRemarks = cappedRemarks.changes.find(c => c.kind === 'remarks')
+    expect(keptRemarks?.kind === 'remarks' ? keptRemarks.remarks.length : 0).toBe(1_200)
+    expect(keptRemarks?.kind === 'remarks' ? keptRemarks.remarks[0]?.author : '').toBe('u-100')
+    expect(keptRemarks?.kind === 'remarks' ? keptRemarks.remarks.at(-1)?.author : '').toBe('u-1299')
   })
 
   it('bounds wakeUpText and queuedWakeUpText to maxChars and strips control/newline injection from untrusted fields', () => {
@@ -401,10 +438,21 @@ describe('wakeUp property tests', () => {
         expect(titleLine).toBeDefined()
         expect(titleLine).toContain('https://github.com/millZach/Sotto/pull/1')
 
-        // queuedWakeUpText with restart + PRs never exceeds AGENT_TEXT_MAX.
+        // queuedWakeUpText with restart / limit-restart / work-left-restart never exceeds AGENT_TEXT_MAX and uses the exact opening note.
         const withRestart: WakeUpNews[] = [{ source: 'restart', since: ISO, resumes: 1 }, ...items]
-        const queued = queuedWakeUpText(withRestart, { tool })
-        expect(queued.length).toBeLessThanOrEqual(AGENT_TEXT_MAX)
+        const queuedRestart = queuedWakeUpText(withRestart, { tool })
+        expect(queuedRestart.length).toBeLessThanOrEqual(AGENT_TEXT_MAX)
+        expect(queuedRestart.startsWith(RESUME_NOTE)).toBe(true)
+
+        const withLimit: WakeUpNews[] = [{ source: 'limit-restart', provider: 'claude', since: ISO, restarts: 1 }, ...items]
+        const queuedLimit = queuedWakeUpText(withLimit, { tool })
+        expect(queuedLimit.length).toBeLessThanOrEqual(AGENT_TEXT_MAX)
+        expect(queuedLimit.startsWith(limitRestartNoteFor('claude'))).toBe(true)
+
+        const withWorkLeft: WakeUpNews[] = [{ source: 'limit-restart', provider: 'claude', since: ISO, restarts: 1, cause: 'work-left' }, ...items]
+        const queuedWorkLeft = queuedWakeUpText(withWorkLeft, { tool })
+        expect(queuedWorkLeft.length).toBeLessThanOrEqual(AGENT_TEXT_MAX)
+        expect(queuedWorkLeft.startsWith(WORK_LEFT_RESTART_NOTE)).toBe(true)
       },
     })
   })

@@ -23,9 +23,12 @@ import {
 } from '../../../../src/main/agents/followups'
 import {
   isAnyRestartNews,
+  isCoordinationNews,
   isCoordinationOnlyWakeUp,
+  isDelegationNews,
   isDelegationOnlyWakeUp,
   isHiddenWakeUp,
+  isWatcherNews,
   isWatcherOnlyWakeUp,
   queuedWakeUpText,
   type WakeUpNews,
@@ -59,10 +62,18 @@ function makePrNews(prNumber: number): WakeUpNews {
   }
 }
 
-function assertQueueOrderingInvariants(items: readonly Readonly<QueuedFollowup>[], threadId: string, label: string): void {
+const isWaitingRestart = (item: Pick<QueuedFollowup, 'wakeUp' | 'status' | 'news'>): boolean =>
+  isWaitingWakeUp(item) && (item.news ?? []).some(isAnyRestartNews)
+
+function assertQueueOrderingInvariants(
+  items: readonly Readonly<QueuedFollowup>[],
+  threadId: string,
+  label: string,
+  expectedHidden: { readonly delegation?: boolean; readonly coordination?: boolean } = {},
+): void {
   const mine = items.filter(item => item.threadId === threadId)
   const restartIndices = mine
-    .map((item, index) => (isWaitingWakeUp(item) && (item.news ?? []).some(isAnyRestartNews) ? index : -1))
+    .map((item, index) => (isWaitingRestart(item) ? index : -1))
     .filter(index => index >= 0)
   // At most one waiting restart wake-up per thread, and if present it must lead the thread's queue.
   expect(restartIndices.length, `${label}: single restart wake-up`).toBeLessThanOrEqual(1)
@@ -73,8 +84,7 @@ function assertQueueOrderingInvariants(items: readonly Readonly<QueuedFollowup>[
   // Every waiting non-restart wake-up sits after every user/non-wake-up item in the thread's queue.
   let seenTrailingWakeUp = false
   for (const item of mine) {
-    const isLeadingRestart = isWaitingWakeUp(item) && (item.news ?? []).some(isAnyRestartNews)
-    if (isLeadingRestart) continue
+    if (isWaitingRestart(item)) continue
     if (isWaitingWakeUp(item)) {
       seenTrailingWakeUp = true
     } else {
@@ -82,10 +92,20 @@ function assertQueueOrderingInvariants(items: readonly Readonly<QueuedFollowup>[
     }
   }
 
-  // Hidden wake-up buckets stay isolated: watcher-only, delegation-only, and coordination-only never mix.
+  // Hidden wake-up buckets stay isolated: watcher-only, delegation-only, and coordination-only never mix with visible news.
   expect(mine.filter(isWatcherOnlyWakeUp).length, `${label}: <= 1 watcher wake-up`).toBeLessThanOrEqual(1)
-  expect(mine.filter(isDelegationOnlyWakeUp).length, `${label}: <= 1 delegation wake-up`).toBeLessThanOrEqual(1)
-  expect(mine.filter(isCoordinationOnlyWakeUp).length, `${label}: <= 1 coordination wake-up`).toBeLessThanOrEqual(1)
+  if (expectedHidden.delegation !== undefined) {
+    expect(mine.filter(isDelegationOnlyWakeUp).length, `${label}: exact delegation bucket`).toBe(expectedHidden.delegation ? 1 : 0)
+  }
+  if (expectedHidden.coordination !== undefined) {
+    expect(mine.filter(isCoordinationOnlyWakeUp).length, `${label}: exact coordination bucket`).toBe(expectedHidden.coordination ? 1 : 0)
+  }
+  for (const item of mine.filter(candidate => !isHiddenWakeUp(candidate))) {
+    expect(
+      (item.news ?? []).some(news => isWatcherNews(news) || isDelegationNews(news) || isCoordinationNews(news)),
+      `${label}: visible wake-up must not absorb hidden news`,
+    ).toBe(false)
+  }
 }
 
 describe('followups property tests', () => {
@@ -93,7 +113,7 @@ describe('followups property tests', () => {
     interface StoredCase {
       readonly raw: unknown
       readonly expectedItemIds: readonly string[]
-      readonly expectedEventIdsByItem: ReadonlyMap<string, readonly string[]>
+      readonly expectedWatcherByItem: ReadonlyMap<string, { readonly eventIds: readonly string[]; readonly omitted: number }>
     }
 
     assertProperty<StoredCase>({
@@ -104,7 +124,7 @@ describe('followups property tests', () => {
         const itemCount = rng.int(1, 5)
         const items: unknown[] = []
         const expectedItemIds: string[] = []
-        const expectedEventIdsByItem = new Map<string, string[]>()
+        const expectedWatcherByItem = new Map<string, { readonly eventIds: readonly string[]; readonly omitted: number }>()
 
         for (let index = 0; index < itemCount; index++) {
           const id = seededUuid(rng, index + 1)
@@ -128,11 +148,10 @@ describe('followups property tests', () => {
             items.push({ ...base, wakeUp: true, news: [{ source: 'to-do', ids: ['t1'] }, makePrNews(index + 10)] })
             expectedItemIds.push(id)
           } else {
-            const omitted = rng.pick([0, 0, 3] as const)
+            const omitted = rng.pick([0, 0, 3, 7] as const)
             const retiredCount = rng.int(1, 3)
             const activeCount = kind === 'watcher-all-retired' ? 0 : rng.int(1, 3)
-            const events: unknown[] = []
-            const keptEventIds: string[] = []
+            const events: { id: string; kind: string; requestId: string; target: { hostId: string; threadId: string }; generation: number; observedAt: string }[] = []
             for (let r = 0; r < retiredCount; r++) {
               events.push({
                 id: `ret-${index}-${r}`,
@@ -144,10 +163,8 @@ describe('followups property tests', () => {
               })
             }
             for (let a = 0; a < activeCount; a++) {
-              const eventId = `act-${index}-${a}`
-              keptEventIds.push(eventId)
               events.push({
-                id: eventId,
+                id: `act-${index}-${a}`,
                 kind: rng.pick(ACTIVE_WATCHER_KINDS),
                 requestId: seededUuid(rng, 200 + a),
                 target: { hostId: HOST_ID, threadId: 't-1' },
@@ -155,34 +172,40 @@ describe('followups property tests', () => {
                 observedAt: ISO,
               })
             }
+            const shuffled = rng.shuffle(events)
+            const keptEventIds = shuffled
+              .filter(event => !(RETIRED_WATCHER_KINDS as readonly string[]).includes(event.kind))
+              .map(event => event.id)
             items.push({
               ...base,
               wakeUp: true,
               news: [{
                 source: 'watcher',
                 watcher: { hostId: HOST_ID, threadId: 'watcher-1' },
-                events: rng.shuffle(events),
+                events: shuffled,
                 omitted,
               }],
             })
             if (activeCount > 0 || omitted > 0) {
               expectedItemIds.push(id)
-              expectedEventIdsByItem.set(id, keptEventIds)
+              expectedWatcherByItem.set(id, { eventIds: keptEventIds, omitted })
             }
           }
         }
-        return { raw: { items, receipts: [] }, expectedItemIds, expectedEventIdsByItem }
+        return { raw: { items, receipts: [] }, expectedItemIds, expectedWatcherByItem }
       },
-      check: ({ raw, expectedItemIds, expectedEventIdsByItem }) => {
+      check: ({ raw, expectedItemIds, expectedWatcherByItem }) => {
         const parsed = parseFollowupStore(raw)
         expect(parsed.items.map(item => item.id)).toEqual(expectedItemIds)
         for (const item of parsed.items) {
-          const expectedEvents = expectedEventIdsByItem.get(item.id)
-          if (!expectedEvents) continue
+          const expectedWatcher = expectedWatcherByItem.get(item.id)
+          if (!expectedWatcher) continue
           const watcherPart = item.news?.find(part => 'source' in part && part.source === 'watcher')
           expect(watcherPart).toBeDefined()
-          const actualIds = watcherPart && 'events' in watcherPart ? watcherPart.events.map(e => e.id).sort() : []
-          expect(actualIds).toEqual([...expectedEvents].sort())
+          // Surviving events preserve their original relative order and `omitted` count verbatim.
+          const actualIds = watcherPart && 'events' in watcherPart ? watcherPart.events.map(e => e.id) : []
+          expect(actualIds).toEqual(expectedWatcher.eventIds)
+          expect(watcherPart && 'omitted' in watcherPart ? watcherPart.omitted : -1).toBe(expectedWatcher.omitted)
         }
       },
     })
@@ -245,13 +268,15 @@ describe('followups property tests', () => {
         await store.enqueue({ threadId, draftId: seededUuid(rng, 1000 + trial * 100 + ++draftCounter), text: `user-${u}`, attachments: [] })
       }
       await store.queueWakeUp(threadId, makePrNews(rng.int(1, 3)), wordWakeUp)
-      if (rng.bool(0.7)) {
+      const hasDelegation = rng.bool(0.75)
+      if (hasDelegation) {
         await store.queueWakeUp(threadId, {
           source: 'delegation',
           items: [{ delegationId: seededUuid(rng, 10 + trial), threadId: 'sub-1', outcome: 'answered' }],
         }, wordWakeUp)
       }
-      if (rng.bool(0.7)) {
+      const hasCoordination = rng.bool(0.75)
+      if (hasCoordination) {
         await store.queueWakeUp(threadId, {
           source: 'coordination',
           items: [{ exchangeId: seededUuid(rng, 30 + trial), threadId: 'peer-1', outcome: 'answered' }],
@@ -260,7 +285,8 @@ describe('followups property tests', () => {
       if (rng.bool(0.8)) {
         await store.queueWakeUp(threadId, { source: 'restart', since: ISO, resumes: 1 }, wordWakeUp)
       }
-      assertQueueOrderingInvariants(store.peek().items, threadId, `seed=${seed} trial=${trial} init`)
+      const expectedHidden = { delegation: hasDelegation, coordination: hasCoordination }
+      assertQueueOrderingInvariants(store.peek().items, threadId, `seed=${seed} trial=${trial} init`, expectedHidden)
 
       // Run randomized operations checking invariants after every step.
       for (let step = 0; step < 9; step++) {
@@ -296,15 +322,22 @@ describe('followups property tests', () => {
         } else if (op === 'reorder-without-hidden') {
           const visible = current.filter(item => !isHiddenWakeUp(item))
           const hiddenIds = current.filter(isHiddenWakeUp).map(item => item.id)
+          const nonWaitingIds = new Set(visible.filter(item => !isWaitingWakeUp(item)).map(item => item.id))
           const shuffledIds = rng.shuffle(visible.map(item => item.id))
           await store.reorder(threadId, shuffledIds)
           const after = store.peek().items.filter(item => item.threadId === threadId)
           for (const hiddenId of hiddenIds) {
             expect(after.some(item => item.id === hiddenId), `${label}: hidden preserved`).toBe(true)
           }
+          // Non-wake-up items must appear in the exact relative order requested by `shuffledIds`.
+          expect(
+            after.filter(item => nonWaitingIds.has(item.id)).map(item => item.id),
+            `${label}: requested user order applied`,
+          ).toEqual(shuffledIds.filter(id => nonWaitingIds.has(id)))
         } else if (op === 'claim-and-requeue') {
           // Pick a non-head user item (if any) to verify `claim(..., 'send')` rejects non-head sends,
-          // then steer-claim it and verify `#1408` stale commandId no-op + valid commandId requeue behind leading restart.
+          // then steer-claim it (and on half the steps settle to 'uncertain') to verify `#1408` stale commandId no-op
+          // + valid commandId requeue behind leading restart from both 'dispatching' and 'uncertain'.
           const userItems = current.filter(item => !item.wakeUp && item.status === 'queued')
           const nonHead = userItems.find(item => item.id !== current[0]?.id)
           if (nonHead) {
@@ -313,21 +346,30 @@ describe('followups property tests', () => {
             const claimed = store.peek().items.find(item => item.id === nonHead.id)!
             expect(claimed.status, label).toBe('dispatching')
             const commandId = claimed.commandId!
-            // Stale commandId must leave the dispatching item untouched (#1408).
+            const testUncertain = rng.bool()
+            if (testUncertain) {
+              await store.settle(nonHead.id, 'uncertain', 'Uncertain steer delivery')
+            }
+            const expectedBefore = testUncertain ? 'uncertain' : 'dispatching'
+            // Stale commandId must leave the dispatching/uncertain item untouched (#1408).
             await store.requeueAtHead(nonHead.id, seededUuid(rng, 999))
-            expect(store.peek().items.find(item => item.id === nonHead.id)?.status, `${label}: stale commandId no-op`).toBe('dispatching')
+            expect(store.peek().items.find(item => item.id === nonHead.id)?.status, `${label}: stale commandId no-op`).toBe(expectedBefore)
             // Matching commandId moves it to head behind only a leading restart wake-up.
             await store.requeueAtHead(nonHead.id, commandId)
             const after = store.peek().items.filter(item => item.threadId === threadId)
-            const hasLeadingRestart = isWaitingWakeUp(after[0]!) && (after[0]!.news ?? []).some(isAnyRestartNews)
+            const hasLeadingRestart = isWaitingRestart(after[0]!)
             expect(after[hasLeadingRestart ? 1 : 0]?.id, `${label}: requeued at head`).toBe(nonHead.id)
             expect(after[hasLeadingRestart ? 1 : 0]?.status, label).toBe('queued')
           }
         } else {
-          // `#1187`: dropFailedResume removes restart-only wake-up or moves remaining PR news to the end as 'failed'.
-          const restartItem = current.find(item => isWaitingWakeUp(item) && (item.news ?? []).some(isAnyRestartNews))
+          // `#1187`: dropFailedResume removes restart-only wake-up or moves remaining PR news to the end as 'failed',
+          // both while waiting and after dispatch has claimed it.
+          const restartItem = current.find(isWaitingRestart)
           if (restartItem) {
             const hadNonRestart = (restartItem.news ?? []).some(news => !isAnyRestartNews(news))
+            if (current[0]?.id === restartItem.id && restartItem.status === 'queued' && rng.bool()) {
+              await store.claim(restartItem.id, 'send')
+            }
             await store.dropFailedResume(restartItem.id, wordWakeUp, 'Provider failed')
             const after = store.peek().items.filter(item => item.threadId === threadId)
             const remaining = after.find(item => item.id === restartItem.id)
@@ -341,38 +383,50 @@ describe('followups property tests', () => {
           }
         }
 
-        assertQueueOrderingInvariants(store.peek().items, threadId, label)
+        assertQueueOrderingInvariants(store.peek().items, threadId, label, expectedHidden)
       }
     }
   })
 
-  it('enforces pause/releaseWatcherPause isolation (b74320ce4, SBB-2950-L1) and moveUserPrompts transfer/unconfirmed retention (#1735)', async () => {
+  it('enforces pause/releaseWatcherPause cross-thread isolation (b74320ce4, SBB-2950-L1) and moveUserPrompts order, cap bypass, and unconfirmed retention (#1735)', async () => {
     const seed = 0x2950_1735
     const rng = createRng(seed)
 
-    for (let trial = 0; trial < 10; trial++) {
+    // Vary queue shapes (extra user prompt count, pre-existing destination prompts, and sibling Watcher pauses).
+    for (let trial = 0; trial < 4; trial++) {
       const store = new FollowupStore(makeTempDir())
       const fromThread = 'watcher-old'
       const toThread = 'watcher-new'
       const thirdThread = 'watcher-third'
+      const siblingThread = 'watcher-sibling'
       const label = `seed=${seed} trial=${trial}`
       const stopTurnId = `turn-${trial}`
 
-      const dU1 = seededUuid(rng, 300 + trial * 10 + 1)
-      const dU2 = seededUuid(rng, 300 + trial * 10 + 2)
-      const dU3 = seededUuid(rng, 300 + trial * 10 + 3)
-      const dDispatch = seededUuid(rng, 300 + trial * 10 + 4)
-      const dWSame = seededUuid(rng, 300 + trial * 10 + 5)
-      const dWOther = seededUuid(rng, 300 + trial * 10 + 6)
+      const manualPausedDraftId = seededUuid(rng, 300 + trial * 20 + 1)
+      const secondUserDraftId = seededUuid(rng, 300 + trial * 20 + 2)
+      const watcherPausedDraftId = seededUuid(rng, 300 + trial * 20 + 3)
+      const delegationHeldDraftId = seededUuid(rng, 300 + trial * 20 + 4)
+      const dispatchingDraftId = seededUuid(rng, 300 + trial * 20 + 5)
+      const stoppedTurnWatcherDraftId = seededUuid(rng, 300 + trial * 20 + 6)
+      const otherTurnWatcherDraftId = seededUuid(rng, 300 + trial * 20 + 7)
+      const siblingWatcherPausedDraftId = seededUuid(rng, 300 + trial * 20 + 8)
+
+      // Pre-populate destination with 0..2 existing prompts to verify moved items append in order.
+      const existingDestDraftIds = Array.from({ length: trial % 3 }, (_, i) => seededUuid(rng, 700 + trial * 10 + i))
+      for (const [idx, draftId] of existingDestDraftIds.entries()) {
+        await store.enqueue({ threadId: toThread, draftId, text: `existing-dest-${idx}`, attachments: [] })
+      }
+
+      // Seed a sibling thread paused by Watcher to verify `releaseWatcherPause(fromThread)` never touches other threads.
+      await store.enqueue({ threadId: siblingThread, draftId: siblingWatcherPausedDraftId, text: 'sibling-user', attachments: [] })
+      await store.pause(siblingThread, 'Sibling watcher stop', 'watcher')
 
       // 1. Pause & releaseWatcherPause isolation (`b74320ce4`, `SBB-2950-L1`):
-      //    Seed a user prompt, a visible PR wake-up, a hidden delegation wake-up,
-      //    a Watcher send for `stopTurnId`, and a Watcher send for another turn.
-      await store.enqueue({ threadId: fromThread, draftId: dU1, text: 'user-one', attachments: [] })
-      await store.enqueue({ threadId: fromThread, draftId: dU2, text: 'user-two', attachments: [] })
+      await store.enqueue({ threadId: fromThread, draftId: manualPausedDraftId, text: 'user-one', attachments: [] })
+      await store.enqueue({ threadId: fromThread, draftId: secondUserDraftId, text: 'user-two', attachments: [] })
       await store.enqueue({
         threadId: fromThread,
-        draftId: dWSame,
+        draftId: stoppedTurnWatcherDraftId,
         text: 'watcher-after-stop',
         attachments: [],
         watcherOperationId: seededUuid(rng, 400 + trial),
@@ -380,7 +434,7 @@ describe('followups property tests', () => {
       })
       await store.enqueue({
         threadId: fromThread,
-        draftId: dWOther,
+        draftId: otherTurnWatcherDraftId,
         text: 'watcher-other',
         attachments: [],
         watcherOperationId: seededUuid(rng, 500 + trial),
@@ -396,56 +450,85 @@ describe('followups property tests', () => {
       // but NEVER pauses hidden wake-ups OR Watcher sends targeting `resumeAfterTurnId === stopTurnId` (SBB-2950-L1).
       await store.pause(fromThread, 'Paused after turn', undefined, stopTurnId)
       const afterManualPause = store.peek().items.filter(item => item.threadId === fromThread)
-      expect(afterManualPause.find(i => i.draftId === dU1)?.status, label).toBe('paused')
-      expect(afterManualPause.find(i => i.draftId === dWSame)?.status, `${label}: SBB-2950-L1`).toBe('queued')
-      expect(afterManualPause.find(i => i.draftId === dWOther)?.status, label).toBe('paused')
+      expect(afterManualPause.find(i => i.draftId === manualPausedDraftId)?.status, label).toBe('paused')
+      expect(afterManualPause.find(i => i.draftId === stoppedTurnWatcherDraftId)?.status, `${label}: SBB-2950-L1`).toBe('queued')
+      expect(afterManualPause.find(i => i.draftId === otherTurnWatcherDraftId)?.status, label).toBe('paused')
       expect(afterManualPause.find(isDelegationOnlyWakeUp)?.status, `${label}: hidden never pauses`).toBe('queued')
 
-      // Enqueue fresh u-3 and u-4, then Watcher-pause: pauseUserPrompts converts only held user prompts to manual pause,
-      // and releaseWatcherPause releases ONLY remaining watcher-paused items, not manual pauses.
-      const dU4 = seededUuid(rng, 300 + trial * 10 + 7)
-      await store.enqueue({ threadId: fromThread, draftId: dU3, text: 'user-three', attachments: [] })
-      await store.enqueue({ threadId: fromThread, draftId: dU4, text: 'user-four', attachments: [] })
+      // Enqueue fresh user prompts, then Watcher-pause: pauseUserPrompts converts only held watcher-paused prompts to
+      // manual pause (leaving existing manual pauses' errors untouched), and releaseWatcherPause releases ONLY this
+      // thread's remaining watcher-paused items.
+      await store.enqueue({ threadId: fromThread, draftId: watcherPausedDraftId, text: 'user-three', attachments: [] })
+      await store.enqueue({ threadId: fromThread, draftId: delegationHeldDraftId, text: 'user-four', attachments: [] })
       await store.pause(fromThread, 'Watcher stop', 'watcher')
-      expect(store.peek().items.find(i => i.draftId === dU3)?.pausedBy, label).toBe('watcher')
-      expect(store.peek().items.find(i => i.draftId === dU4)?.pausedBy, label).toBe('watcher')
-      expect(store.peek().items.find(i => i.draftId === dWSame)?.status, `${label}: watcher pause skips watcherOperationId`).toBe('queued')
-      await store.pauseUserPrompts(fromThread, 'Delegation went ahead', item => item.draftId === dU1 || item.draftId === dU4)
-      expect(store.peek().items.find(i => i.draftId === dU4)?.pausedBy, `${label}: pauseUserPrompts clears pausedBy`).toBeUndefined()
-      expect(store.peek().items.find(i => i.draftId === dU4)?.error, `${label}: pauseUserPrompts rewrites watcher pause error`).toBe('Delegation went ahead')
-      expect(store.peek().items.find(i => i.draftId === dU1)?.error, `${label}: pauseUserPrompts preserves manual pause error`).toBe('Paused after turn')
+      expect(store.peek().items.find(i => i.draftId === watcherPausedDraftId)?.pausedBy, label).toBe('watcher')
+      expect(store.peek().items.find(i => i.draftId === delegationHeldDraftId)?.pausedBy, label).toBe('watcher')
+      expect(store.peek().items.find(i => i.draftId === stoppedTurnWatcherDraftId)?.status, `${label}: watcher pause skips watcherOperationId`).toBe('queued')
+      await store.pauseUserPrompts(fromThread, 'Delegation went ahead', item => item.draftId === manualPausedDraftId || item.draftId === delegationHeldDraftId)
+      expect(store.peek().items.find(i => i.draftId === delegationHeldDraftId)?.pausedBy, `${label}: pauseUserPrompts clears pausedBy`).toBeUndefined()
+      expect(store.peek().items.find(i => i.draftId === delegationHeldDraftId)?.error, `${label}: pauseUserPrompts rewrites watcher pause error`).toBe('Delegation went ahead')
+      expect(store.peek().items.find(i => i.draftId === manualPausedDraftId)?.error, `${label}: pauseUserPrompts preserves manual pause error`).toBe('Paused after turn')
+
       await store.releaseWatcherPause(fromThread)
       const afterRelease = store.peek().items.filter(item => item.threadId === fromThread)
-      expect(afterRelease.find(i => i.draftId === dU3)?.status, `${label}: watcher-paused released`).toBe('queued')
-      expect(afterRelease.find(i => i.draftId === dU4)?.status, `${label}: converted manual pause stays paused`).toBe('paused')
-      expect(afterRelease.find(i => i.draftId === dU1)?.status, `${label}: manual pause stays paused`).toBe('paused')
+      expect(afterRelease.find(i => i.draftId === watcherPausedDraftId)?.status, `${label}: watcher-paused released`).toBe('queued')
+      expect(afterRelease.find(i => i.draftId === delegationHeldDraftId)?.status, `${label}: converted manual pause stays paused`).toBe('paused')
+      expect(afterRelease.find(i => i.draftId === manualPausedDraftId)?.status, `${label}: manual pause stays paused`).toBe('paused')
+      const siblingAfterRelease = store.peek().items.find(i => i.draftId === siblingWatcherPausedDraftId)
+      expect(siblingAfterRelease?.status, `${label}: sibling thread watcher pause untouched`).toBe('paused')
+      expect(siblingAfterRelease?.pausedBy, `${label}: sibling pausedBy preserved`).toBe('watcher')
 
-      // 2. `moveUserPrompts` (`#1735`): moves ONLY non-dispatching user prompts in order, preserves `unconfirmed` across two moves,
-      //    leaves wake-ups, Watcher sends, and dispatching items behind.
-      const u3Id = afterRelease.find(i => i.draftId === dU3)!.id
-      await store.claim(u3Id, 'steer')
-      await store.settle(u3Id, 'uncertain', 'Uncertain send')
-      await store.enqueue({ threadId: fromThread, draftId: dDispatch, text: 'sending', attachments: [] })
-      const dispatchingId = store.peek().items.find(i => i.draftId === dDispatch)!.id
+      // 2. `moveUserPrompts` (`#1735`): appends ONLY non-dispatching user prompts in order after destination's existing items,
+      //    preserves `unconfirmed` across two moves, and leaves wake-ups, Watcher sends, and dispatching items behind.
+      const watcherPausedId = afterRelease.find(i => i.draftId === watcherPausedDraftId)!.id
+      await store.claim(watcherPausedId, 'steer')
+      await store.settle(watcherPausedId, 'uncertain', 'Uncertain send')
+      await store.enqueue({ threadId: fromThread, draftId: dispatchingDraftId, text: 'sending', attachments: [] })
+      const dispatchingId = store.peek().items.find(i => i.draftId === dispatchingDraftId)!.id
       await store.claim(dispatchingId, 'steer')
 
+      const expectedMovedDrafts = [manualPausedDraftId, secondUserDraftId, watcherPausedDraftId, delegationHeldDraftId]
       const moved1 = await store.moveUserPrompts(fromThread, toThread, 'Moved to new Watcher', 'May have arrived')
-      expect(moved1.map(m => m.draftId), label).toEqual([dU1, dU2, dU3, dU4])
-      expect(moved1.find(m => m.draftId === dU3)?.unconfirmed, `${label}: uncertain marked unconfirmed`).toBe(true)
-      expect(moved1.find(m => m.draftId === dU1)?.unconfirmed, label).toBe(false)
+      expect(moved1.map(m => m.draftId), label).toEqual(expectedMovedDrafts)
+      expect(moved1.find(m => m.draftId === watcherPausedDraftId)?.unconfirmed, `${label}: uncertain marked unconfirmed`).toBe(true)
+      expect(moved1.find(m => m.draftId === manualPausedDraftId)?.unconfirmed, label).toBe(false)
+      expect(
+        store.peek().items.filter(i => i.threadId === toThread).map(i => i.draftId),
+        `${label}: moved prompts append after existing destination items`,
+      ).toEqual([...existingDestDraftIds, ...expectedMovedDrafts])
 
       // Wake-ups, Watcher sends, and dispatching item stayed on `fromThread`.
       const remainingOnOld = store.peek().items.filter(i => i.threadId === fromThread)
-      expect(remainingOnOld.some(i => i.draftId === dDispatch), label).toBe(true)
-      expect(remainingOnOld.some(i => i.draftId === dWSame), label).toBe(true)
+      expect(remainingOnOld.some(i => i.draftId === dispatchingDraftId), label).toBe(true)
+      expect(remainingOnOld.some(i => i.draftId === stoppedTurnWatcherDraftId), label).toBe(true)
       expect(remainingOnOld.some(isDelegationOnlyWakeUp), label).toBe(true)
-      expect(remainingOnOld.some(i => i.draftId === dU1 || i.draftId === dU2 || i.draftId === dU3 || i.draftId === dU4), label).toBe(false)
+      expect(remainingOnOld.some(i => expectedMovedDrafts.includes(i.draftId)), label).toBe(false)
 
-      // Second replacement (`toThread -> thirdThread`) still preserves `unconfirmed` on `u-3` (#1735).
+      // Second replacement (`toThread -> thirdThread`) still preserves `unconfirmed` (#1735).
       const moved2 = await store.moveUserPrompts(toThread, thirdThread, 'Moved again', 'May have arrived')
-      expect(moved2.map(m => m.draftId), label).toEqual([dU1, dU2, dU3, dU4])
-      expect(moved2.find(m => m.draftId === dU3)?.unconfirmed, `${label}: unconfirmed survives second move`).toBe(true)
+      expect(moved2.map(m => m.draftId), label).toEqual([...existingDestDraftIds, ...expectedMovedDrafts])
+      expect(moved2.find(m => m.draftId === watcherPausedDraftId)?.unconfirmed, `${label}: unconfirmed survives second move`).toBe(true)
       expect(store.peek().items.filter(i => i.threadId === thirdThread).every(i => i.status === 'paused'), label).toBe(true)
     }
+
+    // 3. `#1735` past-100-item cap bypass: normal `enqueue` refuses item 101, while `moveUserPrompts` moves all user prompts past 100.
+    const capStore = new FollowupStore(makeTempDir())
+    const capDest = 'cap-dest'
+    const capSource = 'cap-source'
+    for (let i = 0; i < 100; i++) {
+      await capStore.enqueue({ threadId: capDest, draftId: seededUuid(rng, 2000 + i), text: `dest-${i}`, attachments: [] })
+    }
+    await expect(
+      capStore.enqueue({ threadId: capDest, draftId: seededUuid(rng, 2999), text: 'over-cap', attachments: [] }),
+    ).rejects.toThrow(/100 follow-ups/u)
+    const overflowDrafts = [seededUuid(rng, 3001), seededUuid(rng, 3002), seededUuid(rng, 3003)]
+    for (const [idx, draftId] of overflowDrafts.entries()) {
+      await capStore.enqueue({ threadId: capSource, draftId, text: `src-${idx}`, attachments: [] })
+    }
+    const movedPastCap = await capStore.moveUserPrompts(capSource, capDest, 'Moved past cap', 'May have arrived')
+    expect(movedPastCap.map(m => m.draftId)).toEqual(overflowDrafts)
+    const destAfterCapMove = capStore.peek().items.filter(i => i.threadId === capDest)
+    expect(destAfterCapMove).toHaveLength(103)
+    expect(destAfterCapMove.slice(-3).map(i => i.draftId)).toEqual(overflowDrafts)
   })
 })

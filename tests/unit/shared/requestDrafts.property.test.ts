@@ -7,7 +7,7 @@
  * canonical draft keys / question signatures, and legacy question normalization.
  */
 import { describe, expect, it } from 'vitest'
-import type { AgentRequest, ProviderId } from '../../../src/shared/agents'
+import { providerIdSchema, type AgentRequest } from '../../../src/shared/agents'
 import {
   requestDraftKey,
   requestDraftQuestions,
@@ -22,7 +22,7 @@ import {
 import { UNICODE_TOKENS } from './activityGenerators'
 import { assertProperty, type SeededRng } from './seededProperty'
 
-const PROVIDERS: readonly ProviderId[] = ['claude', 'codex', 'grok', 'devin', 'muse', 'opencode', 'cursor', 'deepseek', 'hermes', 'antigravity']
+const PROVIDERS = providerIdSchema.options
 
 const INVALID_DRAFT_MUTATIONS = [
   'duplicate-question-id',
@@ -35,6 +35,7 @@ const INVALID_DRAFT_MUTATIONS = [
   'single-select-option-and-other',
   'disallowed-free-text-other',
   'disallowed-free-text-words',
+  'skipped-false',
   'skipped-non-skippable',
   'skipped-with-option',
   'skipped-with-other',
@@ -130,7 +131,7 @@ describe('requestDrafts property tests', () => {
     const seenMutations = new Set<InvalidDraftMutation>()
 
     assertProperty<ValidationCase>({
-      name: 'requestDraftSchema superRefine acceptance and all 14 rejection branches',
+      name: 'requestDraftSchema superRefine acceptance and all 15 rejection branches',
       seed: 0x430c_1755,
       trials: 160,
       generate: (rng) => {
@@ -191,6 +192,9 @@ describe('requestDrafts property tests', () => {
           case 'disallowed-free-text-words':
             clone.selections[qSingleNoFree.id] = { optionIds: [], other: false, text: 'typed' }
             break
+          case 'skipped-false':
+            clone.selections[qSingleFree.id] = { optionIds: [], other: false, text: '', skipped: false as unknown as true }
+            break
           case 'skipped-non-skippable':
             clone.selections[qSingleNoFree.id] = { optionIds: [], other: false, text: '', skipped: true }
             break
@@ -207,7 +211,13 @@ describe('requestDrafts property tests', () => {
         return { mutation, validDraft, invalidDraft: clone }
       },
       check: ({ mutation, validDraft, invalidDraft }) => {
-        expect(requestDraftSchema.safeParse(validDraft).success, `valid before ${mutation}`).toBe(true)
+        const parsedValid = requestDraftSchema.safeParse(validDraft)
+        expect(parsedValid.success, `valid before ${mutation}`).toBe(true)
+        if (parsedValid.success) {
+          for (const [qId, sel] of Object.entries(validDraft.selections)) {
+            expect(parsedValid.data.selections[qId]?.skipped).toBe(sel.skipped)
+          }
+        }
         expect(requestDraftSchema.safeParse(invalidDraft).success, `invalid ${mutation}`).toBe(false)
       },
     })
@@ -301,6 +311,16 @@ describe('requestDrafts property tests', () => {
         expect(withoutSecretWords(draft.target.questions, stripped)).toBe(stripped)
         // Stripped draft still passes full requestDraftSchema validation.
         expect(requestDraftSchema.safeParse({ ...draft, selections: stripped }).success).toBe(true)
+
+        // Main combines `[...draft.target.questions, ...liveQuestions]` (`src/main/agents/requestDrafts.ts`),
+        // so an unmarked draft question followed by a later `secret: true` copy of the same ID must still strip.
+        const unmarkedDraftQuestions = draft.target.questions.map(question => {
+          const copy = { ...question }
+          delete copy.secret
+          return copy
+        })
+        const combined = [...unmarkedDraftQuestions, ...draft.target.questions]
+        expect(withoutSecretWords(combined, draft.selections)).toEqual(stripped)
       },
     })
     expect(changedSeen).toBeGreaterThan(0)
