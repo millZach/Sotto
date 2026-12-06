@@ -77,7 +77,12 @@ func noiseNonce(_ n: UInt64) throws -> ChaChaPoly.Nonce {
 
 func noiseSeal(_ key: Data, _ n: UInt64, _ ad: Data, _ plaintext: Data) throws -> Data {
     let box = try ChaChaPoly.seal(plaintext, using: SymmetricKey(data: key), nonce: noiseNonce(n), authenticating: ad)
-    return box.ciphertext + box.tag
+    // A new Data indexed from zero: `box.ciphertext` may be a slice of the sealed box, and `+` would keep its indices,
+    // which `subdata(in: 0..<32)` on rekey would then run past.
+    var sealed = Data(capacity: box.ciphertext.count + box.tag.count)
+    sealed.append(box.ciphertext)
+    sealed.append(box.tag)
+    return sealed
 }
 
 func noiseOpen(_ key: Data, _ n: UInt64, _ ad: Data, _ ciphertext: Data) throws -> Data {

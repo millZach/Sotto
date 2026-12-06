@@ -192,7 +192,14 @@ func inflated(_ body: Data) throws -> Data {
             stream.pointee.src_size = body.count
             stream.pointee.dst_ptr = destination.bindMemory(to: UInt8.self).baseAddress!
             stream.pointee.dst_size = capacity
-            let status = compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+            // Compression may stop with OK before it has used all it was given, so it is called again while it has
+            // room to write and is still moving. Once the room is full the body is too large, and OK is refused below.
+            var status: compression_status
+            repeat {
+                let (unread, room) = (stream.pointee.src_size, stream.pointee.dst_size)
+                status = compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                if stream.pointee.src_size == unread, stream.pointee.dst_size == room { break }
+            } while status == COMPRESSION_STATUS_OK && stream.pointee.dst_size > 0
             return (status, capacity - stream.pointee.dst_size)
         }
     }

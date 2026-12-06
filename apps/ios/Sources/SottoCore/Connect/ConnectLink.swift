@@ -88,10 +88,11 @@ extension ConnectLink {
         }
         // Each binary part is checked in the desktop's order, and the computer key's use after them all, so a link
         // with two damaged parts names the same one on both.
-        let relayID = try Self.base64URL(value(.relayID), length: Self.relayIDLength, part: .relayID)
-        let key = try Self.base64URL(value(.computerKey), length: NoiseLimits.keyLength, part: .computerKey)
-        let linkID = try Self.base64URL(value(.linkID), length: Self.linkIDLength, part: .linkID)
-        let secret = try Self.base64URL(value(.secret), length: NoiseLimits.keyLength, part: .secret)
+        func binary(_ part: ConnectLinkPart, length: Int) throws -> Data { try Self.base64URL(value(part), length: length, part: part) }
+        let relayID = try binary(.relayID, length: Self.relayIDLength)
+        let key = try binary(.computerKey, length: NoiseLimits.keyLength)
+        let linkID = try binary(.linkID, length: Self.linkIDLength)
+        let secret = try binary(.secret, length: NoiseLimits.keyLength)
         guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .computerKey, reason: .damaged) }
         let code = try value(.pairingCode)
         guard code.count == PairingCode.length, code.allSatisfy({ $0.isASCII && PairingCode.alphabet.contains(Character($0)) }) else {
