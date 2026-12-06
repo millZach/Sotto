@@ -96,7 +96,7 @@ interface Progress { swarm?: string; fingerprint: string; connected: boolean; co
     readonly quietEligible: boolean
     readonly fromExternalProgress: boolean
     readonly hasFinishedTurn: boolean
-    readonly evidenceVersion: number
+    evidenceVersion: number
     readonly seenDeleteVersion: number
     readonly owedVersion: number
     readonly answersVersion: number
@@ -264,6 +264,9 @@ function attentionDigest(attention: readonly string[]): string {
   return observationDigest(attention)
 }
 const isImmutableWatcherRecord = (record: Readonly<WatcherRecord>): boolean => isFrozenPlainData(record) || isImmutableRecord(record)
+/** One thread's edge signature for `observeSoon` / `computeThreadEdges` (turn, cards, background work, connection). */
+const threadEdgeText = (thread: AgentThread): string =>
+  `|${thread.hostId ?? ''}/${thread.id}:${thread.status}:${thread.lastTurn?.id ?? ''}:${thread.lastTurn?.status ?? ''}:${watcherBackgroundWorkCount(thread)}:${thread.clientConnected ?? ''}:${thread.requests.map(card => `${card.id}@${requestRevision(card)}`).join(',')}`
 /** Whether a finish still waits on the work it left running: its news rides with that work's work-settled news (#1190). */
 const busyFinish = (event: WatcherEvent): boolean => event.kind === 'turn-finished' && (event.backgroundWorkCount ?? 0) > 0
 /**
@@ -1542,7 +1545,7 @@ export class WatcherWakeUp {
       this.cancelObserve ??= this.schedule(() => { this.cancelObserve = undefined; this.observe(); after() }, wait)
     })
   }
-  /** Bounded O(1) proof that `computeThreadEdges(snapshot, record)` matches the last pass when only unwatched threads moved. */
+  /** Bounded O(1) proof that `computeThreadEdges(snapshot, record)` matches the last pass when touched threads keep identical edges. */
   private edgesUnchanged(snapshot: AgentHostSnapshot, record: Readonly<WatcherRecord>, edges: { record: Readonly<WatcherRecord>; fast?: ObservedEdgesFast }): boolean {
     const fast = edges.fast
     if (!fast || !isImmutableWatcherRecord(record) || fast.connected !== snapshot.connected || fast.hostId !== snapshot.hostId) return false
@@ -1551,12 +1554,17 @@ export class WatcherWakeUp {
     const touched = this.touchedSince(snapshot)
     if (!touched || touched.delegations || touched.keys.size > 32) return false
     // `touchedSince` guarantees no thread was added, removed, or reordered, and every mutated thread is in `touched.keys`.
-    // Because `fast.edgeKeys` already includes every watcher, watched, and delegated thread from the last pass, checking
-    // `touched.keys` (<= 32) plus whether any touched thread became a watcher avoids scanning `watcher-history` via `index.watchers()`.
-    const edgeKeys = fast.edgeKeys
+    // Check only the <= 32 touched threads: unwatched threads cannot become watchers, and touched watched/watcher threads
+    // (e.g. text streaming) stay unchanged whenever their edge signature matches `fast.rowEdges`, avoiding `index.watchers()`.
+    const edgeKeys = fast.edgeKeys, rowEdges = fast.rowEdges
     for (const key of touched.keys) {
-      if (edgeKeys.has(key)) return false
-      if (index.thread(keyTarget(key))?.kind === 'watcher') return false
+      const nextThread = index.thread(keyTarget(key))
+      if (!edgeKeys.has(key)) {
+        if (nextThread?.kind === 'watcher') return false
+        continue
+      }
+      const prev = rowEdges.get(key)
+      if (!prev || !nextThread || threadEdgeText(nextThread) !== prev.text) return false
     }
     return true
   }
@@ -1569,7 +1577,6 @@ export class WatcherWakeUp {
     if (this.pass?.snapshot === snapshot && this.pass.edges?.record === record) return this.pass.edges
     let edges = String(snapshot.connected)
     const byKey = this.watchedByKey(), watched = this.watchedKeySet()
-    const edge = (thread: AgentThread) => `|${thread.hostId ?? ''}/${thread.id}:${thread.status}:${thread.lastTurn?.id ?? ''}:${thread.lastTurn?.status ?? ''}:${watcherBackgroundWorkCount(thread)}:${thread.clientConnected ?? ''}:${thread.requests.map(card => `${card.id}@${requestRevision(card)}`).join(',')}`
     const index = this.hostsIndex(snapshot)
     if (index) {
       const owners = this.ownersOf(snapshot, watched)
@@ -1592,7 +1599,7 @@ export class WatcherWakeUp {
       const rowEdges = new Map<string, { readonly thread: AgentThread; readonly text: string }>()
       for (const { key, thread } of [...rows.values()].sort((left, right) => byPlace(left.place, right.place))) {
         const prev = prevRowEdges && !touched!.keys.has(key) ? prevRowEdges.get(key) : undefined
-        const text = prev && prev.thread === thread ? prev.text : edge(thread)
+        const text = prev && prev.thread === thread ? prev.text : threadEdgeText(thread)
         rowEdges.set(key, { thread, text })
         edges += text
       }
@@ -1608,7 +1615,7 @@ export class WatcherWakeUp {
       const hostId = thread.hostId ?? snapshot.hostId ?? ''
       // A thread a watched thread delegated to tells its cards as that thread's news, so its cards are edges too.
       if (thread.kind !== 'watcher' && !byHost.get(hostId)?.has(thread.id) && !(owners.size && owners.has(targetKey({ hostId, threadId: thread.id })))) continue
-      edges += edge(thread)
+      edges += threadEdgeText(thread)
     }
     const result = { record, threads: edges }
     if (this.pass?.snapshot === snapshot) this.pass.edges = result
@@ -1673,14 +1680,14 @@ export class WatcherWakeUp {
   }
   private observePass(): void {
     if (!this.started || this.closed) return
-    const snapshot = this.snapshot(), stamp = new Date(this.now()).toISOString()
+    const snapshot = this.snapshot(), passNow = this.now(), stamp = new Date(passNow).toISOString()
     // Without this computer's host ID, as while Sotto starts, none of its threads can be named, so a pass would read every
     // thread as gone and let go of its evidence and news. It waits instead, and the next pass once the ID is back reads
     // them as they are (#1129).
     if (!snapshot.hostId) return
     this.cancelObserve?.(); this.cancelObserve = undefined
     const record = this.record()
-    this.observedAt = this.now()
+    this.observedAt = passNow
     const computedEdges = this.computeThreadEdges(snapshot, record)
     this.observedEdges = { record: computedEdges.record, threads: computedEdges.threads, ...computedEdges.fast ? { fast: computedEdges.fast } : {} }
     // Asked before the journal moves on, so every look-up this pass keeps from the last is measured from that pass.
@@ -1827,8 +1834,9 @@ export class WatcherWakeUp {
       && (externalProgress === undefined ? !steady.fromExternalProgress : (steady.fromExternalProgress && externalProgress === previous.fingerprint))
       && (!connected || !told || this.openCards.get(key)?.owner === key)
       && (steady.quietEligible ? (previous.quiet || previous.cancel !== undefined) : previous.cancel === undefined)
-      && restSteady) {
-      if (connected && steady.hasFinishedTurn) this.evidence.refreshTurnObservedAt(key, stamp)
+      && restSteady
+      && (!connected || !steady.hasFinishedTurn || this.evidence.refreshTurnObservedAt(key, stamp))) {
+      if (connected && steady.hasFinishedTurn) steady.evidenceVersion = this.evidence.threadVersion(key)
       if (connected && told) holders.add(key)
       this.observations.set(observationKey(thread), this.withLanding({ observedAt: stamp, fresh,
         connectedAt: previous.connectedAtIso, lastProgressAt: previous.progressAtIso }, target, connected, key))
@@ -1836,10 +1844,10 @@ export class WatcherWakeUp {
     }
     const fingerprint = externalProgress ?? watcherProgressFingerprint(thread)
     const changedProgress = !previous || previous.fingerprint !== fingerprint
-    const now = this.now()
-    const progress: Progress = previous ?? { fingerprint, connected, connectedAt: now, connectedAtIso: stamp, progressAt: now, progressAtIso: stamp, quiet: false }
-    if (connected && !progress.connected) { progress.connectedAt = now; progress.connectedAtIso = stamp; progress.progressAt = now; progress.progressAtIso = stamp; progress.quiet = false }
-    if (changedProgress) { progress.fingerprint = fingerprint; progress.progressAt = now; progress.progressAtIso = stamp; progress.quiet = false }
+    const now = this.now(), nowIso = now === this.observedAt ? stamp : new Date(now).toISOString()
+    const progress: Progress = previous ?? { fingerprint, connected, connectedAt: now, connectedAtIso: nowIso, progressAt: now, progressAtIso: nowIso, quiet: false }
+    if (connected && !progress.connected) { progress.connectedAt = now; progress.connectedAtIso = nowIso; progress.progressAt = now; progress.progressAtIso = nowIso; progress.quiet = false }
+    if (changedProgress) { progress.fingerprint = fingerprint; progress.progressAt = now; progress.progressAtIso = nowIso; progress.quiet = false }
     progress.connected = connected
     delete progress.lastSteady
     this.progress.set(key, progress)

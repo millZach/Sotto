@@ -124,20 +124,30 @@ interface PullRequestLife { linkedEnded?: true; merged?: true; state?: NonNullab
 const FRESH_MS = 5 * 60_000
 const ISO_UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u
 const EMPTY_IDS_DIGEST = observationDigest([])
+const isLandingFact = (fact: WatcherEvidence['fact']): boolean => fact === 'merge-observed' || fact === 'auto-merge-observed' || fact === 'landing-action'
 /** One thread's facts by slot. It counts its changes, so a read made since the last one can be handed out again. */
 class EvidenceSlots extends Map<string, WatcherEvidence> {
   revision = 0
   idsRevision = 0
-  hasLandingSlot = false
+  landingSlots = 0
   override set(slot: string, item: WatcherEvidence): this {
     const previous = this.get(slot)
     this.revision++
     if (!previous || previous.id !== item.id) this.idsRevision++
-    if (item.fact === 'merge-observed' || item.fact === 'auto-merge-observed' || item.fact === 'landing-action') this.hasLandingSlot = true
+    if (previous && isLandingFact(previous.fact)) this.landingSlots--
+    if (isLandingFact(item.fact)) this.landingSlots++
     return super.set(slot, item)
   }
-  override delete(slot: string): boolean { const had = super.delete(slot); if (had) { this.revision++; this.idsRevision++ }; return had }
-  override clear(): void { this.revision++; this.idsRevision++; this.hasLandingSlot = false; super.clear() }
+  override delete(slot: string): boolean {
+    const previous = this.get(slot)
+    const had = super.delete(slot)
+    if (had) {
+      this.revision++; this.idsRevision++
+      if (previous && isLandingFact(previous.fact)) this.landingSlots--
+    }
+    return had
+  }
+  override clear(): void { this.revision++; this.idsRevision++; this.landingSlots = 0; super.clear() }
 }
 /**
  * What `read` made of one thread's facts, connected or not: the list, the slots' revision it was made at, and the span of
@@ -190,14 +200,19 @@ export class WatcherEvidenceStore {
    * one was a new fact, and each pass took it out again. Those reports are ignored until the thread links it again.
    */
   private readonly unlinked = new Map<string, Set<string>>()
-  /** Per-thread monotonic mutation version so `attentionIdentity` and `WatcherWakeUp` skip redundant recomputation when unchanged. */
+  /** Per-thread monotonic mutation version (bumped on every mutation) and separate attention version for `attentionIdentity`. */
   private readonly threadVersions = new Map<string, number>()
+  private readonly attentionVersions = new Map<string, number>()
   private versionSeq = 0
   private readonly attentionIdentityCache = new Map<string, { readonly version: number; readonly ids: readonly string[] }>()
   constructor(private readonly now: () => number = Date.now) {}
-  private bumpThread(key: string): void {
-    this.threadVersions.set(key, ++this.versionSeq)
-    this.attentionIdentityCache.delete(key)
+  private bumpThread(key: string, attentionChanged = true): void {
+    const next = ++this.versionSeq
+    this.threadVersions.set(key, next)
+    if (attentionChanged) {
+      this.attentionVersions.set(key, next)
+      this.attentionIdentityCache.delete(key)
+    }
   }
   /** Monotonic per-thread version bumped whenever facts, attention, returns, or pull-request life change for `key`. */
   threadVersion(key: string): number { return this.threadVersions.get(key) ?? 0 }
@@ -265,16 +280,18 @@ export class WatcherEvidenceStore {
   /** Fresh landing fact for `withLanding`, skipping full `read()` array materialization when no landing slot exists. */
   landing(target: WatcherThreadTarget, connected: boolean, now: number, key = targetKey(target)): WatcherEvidence | undefined {
     const entries = this.entries.get(key)
-    if (!entries || !entries.hasLandingSlot) return undefined
-    return this.read(target, connected, now, key).find(item => item.freshness === 'fresh'
-      && (item.fact === 'merge-observed' || item.fact === 'auto-merge-observed' || item.fact === 'landing-action'))
+    if (!entries || entries.landingSlots === 0) return undefined
+    return this.read(target, connected, now, key).find(item => item.freshness === 'fresh' && isLandingFact(item.fact))
   }
   /** Advances a native-turn fact's `observedAt` in place without reordering, hashing, or re-parsing (ADR-0073 clock-only refresh). */
   refreshTurnObservedAt(key: string, observedAt: string): boolean {
     if (!ISO_UTC_TIMESTAMP.test(observedAt)) return false
     const entries = this.entries.get(key), priorTurn = entries?.get('turn')
     if (!priorTurn || priorTurn.source !== 'native-turn') return false
-    if (priorTurn.observedAt !== observedAt) entries!.set('turn', { ...priorTurn, observedAt })
+    if (priorTurn.observedAt !== observedAt) {
+      entries!.set('turn', { ...priorTurn, observedAt })
+      this.bumpThread(key, false)
+    }
     return true
   }
   private notePassing(key: string, slot: string, item: WatcherEvidence, previous: WatcherEvidence | undefined): void {
@@ -478,9 +495,9 @@ export class WatcherEvidenceStore {
     }
     return pending
   }
-  /** The facts evidence does not hold, so a change to them is a change too. Cached as a frozen list per thread version. */
+  /** The facts evidence does not hold, so a change to them is a change too. Cached as a frozen list per attention version. */
   attentionIdentity(target: WatcherThreadTarget, key = targetKey(target)): readonly string[] {
-    const version = this.threadVersion(key)
+    const version = this.attentionVersions.get(key) ?? 0
     const cached = this.attentionIdentityCache.get(key)
     if (cached && cached.version === version) return cached.ids
     const ids = Object.freeze(this.attentionFacts(target).filter(fact => BESIDE_EVIDENCE.has(fact.kind) || fact.returns > 0).map(fact => fact.key).sort())
@@ -496,7 +513,7 @@ export class WatcherEvidenceStore {
     for (const key of this.trains.keys()) if (!targets.has(key)) this.trains.delete(key)
     for (const key of this.lives.keys()) if (!targets.has(key)) this.lives.delete(key)
     for (const key of this.unlinked.keys()) if (!targets.has(key)) this.unlinked.delete(key)
-    for (const key of this.threadVersions.keys()) if (!targets.has(key)) { this.threadVersions.delete(key); this.attentionIdentityCache.delete(key) }
+    for (const key of this.threadVersions.keys()) if (!targets.has(key)) { this.threadVersions.delete(key); this.attentionVersions.delete(key); this.attentionIdentityCache.delete(key) }
     this.written.clear()
   }
   /**
@@ -507,7 +524,7 @@ export class WatcherEvidenceStore {
   removeMissingOf(moved: Iterable<string>, listed: (key: string) => boolean): void {
     for (const key of [...this.written, ...moved]) {
       if (listed(key)) continue
-      this.entries.delete(key); this.attending.delete(key); this.returning.delete(key); this.passing.delete(key); this.everPassed.delete(key); this.trains.delete(key); this.lives.delete(key); this.unlinked.delete(key); this.threadVersions.delete(key); this.attentionIdentityCache.delete(key)
+      this.entries.delete(key); this.attending.delete(key); this.returning.delete(key); this.passing.delete(key); this.everPassed.delete(key); this.trains.delete(key); this.lives.delete(key); this.unlinked.delete(key); this.threadVersions.delete(key); this.attentionVersions.delete(key); this.attentionIdentityCache.delete(key)
     }
     this.written.clear()
   }
@@ -522,11 +539,9 @@ export class WatcherEvidenceStore {
       const fact = turn.status === 'failed' ? 'turn-failed' as const : 'turn-finished' as const
       const failureCategory = turn.status === 'failed' ? 'provider-turn-failed' as const : undefined
       const priorTurn = entries?.get('turn')
-      if (priorTurn && priorTurn.source === 'native-turn' && priorTurn.turnId === turn.id && priorTurn.fact === fact
+      if (!(priorTurn && priorTurn.source === 'native-turn' && priorTurn.turnId === turn.id && priorTurn.fact === fact
         && priorTurn.failureCategory === failureCategory && priorTurn.freshness === 'fresh' && priorTurn.availability === 'available'
-        && ISO_UTC_TIMESTAMP.test(observedAt)) {
-        if (priorTurn.observedAt !== observedAt) entries!.set('turn', { ...priorTurn, observedAt })
-      } else {
+        && this.refreshTurnObservedAt(key, observedAt))) {
         changed = this.put('turn', { target, source: 'native-turn', observedAt, freshness: 'fresh', availability: 'available',
           turnId: turn.id, fact, ...(failureCategory ? { failureCategory } : {}) }) || changed
         entries = this.entries.get(key)

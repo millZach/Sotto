@@ -47,18 +47,13 @@ function patchLocalIndex(index: HostThreadIndex, nextThreads: readonly AgentThre
   index.note(nextThread, prevThread)
 }
 
-async function createObserveRig(options: {
-  threadCount?: number
-  messagesPerThread?: number
-  watchCount?: number
-  requestCount?: number
-  operationCount?: number
-} = {}) {
-  const threadCount = options.threadCount ?? 100
-  const messagesPerThread = options.messagesPerThread ?? 80
-  const watchCount = options.watchCount ?? 30
-  const requestCount = options.requestCount ?? 150
-  const operationCount = options.operationCount ?? 500
+async function createObserveRig(options: { extraFailedWithMessageCount?: number } = {}) {
+  const threadCount = 100
+  const messagesPerThread = 80
+  const watchCount = 30
+  const requestCount = 150
+  const operationCount = 500
+  const extraFailedWithMessageCount = options.extraFailedWithMessageCount ?? 0
 
   const workspace = await workspaceFixture(undefined, { history: false, watcherEnabled: true })
   const f = await agentControlFixture({
@@ -69,7 +64,8 @@ async function createObserveRig(options: {
   })
 
   const record = watcherRecordFixture()
-  const templateOp = structuredClone(record.operations[0]!)
+  const { messageId: _dropMessageId, ...templateOp } = structuredClone(record.operations[0]!)
+  void _dropMessageId
   record.reservations = []
   record.reads = []
   record.operations = []
@@ -197,6 +193,22 @@ async function createObserveRig(options: {
     }
     record.operations.push(op)
   }
+  for (let extra = 0; extra < extraFailedWithMessageCount; extra++) {
+    const targetIdx = 1 + (extra % Math.max(1, watchCount - 1))
+    record.operations.push({
+      ...templateOp,
+      id: uuid('41000000', extra + 1),
+      requestId: record.requests[extra % requestCount]!.id,
+      retryKey: uuid('51000000', extra + 1),
+      target: { hostId: centerHostId, threadId: `worker-${targetIdx}` },
+      draftId: uuid('61000000', extra + 1),
+      messageId: `extra-failed-msg-${extra}`,
+      deliveryState: 'failed',
+      refusalCode: 'THREAD_BUSY',
+      turnMessageId: `head-${targetIdx}`,
+      nativeTurnId: `turn-${targetIdx}`,
+    })
+  }
 
   f.control.watcherRecords.mutate(next => Object.assign(next, record))
 
@@ -254,6 +266,7 @@ async function createObserveRig(options: {
   return {
     watcher,
     control: f.control,
+    record,
     stepStreamingUnwatched,
     messageReads: () => messageReads,
     resetMessageReads: () => { messageReads = 0 },
@@ -473,6 +486,7 @@ function createWakeUpRig() {
 
   return {
     wakes,
+    hosts,
     record,
     stepUnwatchedStream,
     stepWatchedStream,
@@ -483,10 +497,15 @@ function createWakeUpRig() {
 }
 
 describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / observe() CI work-count & parity guards', () => {
-  it('reads zero older thread messages across WatcherService.observe() streaming updates with 500 operations', async () => {
-    const obs = await createObserveRig()
+  it('reads zero older thread messages across WatcherService.observe() streaming updates with 500+ failed operations', async () => {
+    const obs = await createObserveRig({ extraFailedWithMessageCount: 510 })
     try {
-      // Prime steady state, then run 50 streaming updates on an unwatched thread.
+      // Confirm the base fixture genuinely includes both message-less (15) and message-carrying failed ops (15 + 510 = 525).
+      const failedOps = obs.record.operations.filter(op => op.deliveryState === 'failed')
+      expect(failedOps.filter(op => op.messageId === undefined)).toHaveLength(15)
+      expect(failedOps.filter(op => op.messageId !== undefined)).toHaveLength(525)
+
+      // Prime steady state, then run 50 streaming updates on an unwatched thread: zero older message reads even above 500 failures.
       obs.stepStreamingUnwatched()
       obs.resetMessageReads()
       for (let i = 0; i < 50; i++) obs.stepStreamingUnwatched()
@@ -514,18 +533,36 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(attentionSpy).not.toHaveBeenCalled()
       expect(putSpy).not.toHaveBeenCalled()
 
-      // 2. 50 x observeSoon() while an unwatched thread streams: defers without running observePass, observeThread, or index.watchers().
+      // 2. 50 x observeSoon() while an unwatched thread streams AND while a watched thread streams text (edge unchanged):
+      //    defers without running observePass, observeThread, or index.watchers().
       wake.wakes.observe()
       observeThreadSpy.mockClear()
       putSpy.mockClear()
+      const origIndex = wake.hosts.index.bind(wake.hosts)
+      let watchersCalls = 0
+      const indexSpy = vi.spyOn(wake.hosts, 'index').mockImplementation(snap => {
+        const idx = origIndex(snap)
+        if (!idx) return undefined
+        return { ...idx, watchers: () => { watchersCalls++; return idx.watchers() } }
+      })
       const passesBefore = wake.wakes.observedChanges
-      for (let i = 0; i < 50; i++) {
-        wake.stepUnwatchedStream()
-        wake.wakes.observeSoon(() => undefined)
+      try {
+        for (let i = 0; i < 50; i++) {
+          wake.stepUnwatchedStream()
+          wake.wakes.observeSoon(() => undefined)
+        }
+        // Watched-thread text streaming also keeps edges identical and must not scan watcher-history via index.watchers().
+        for (let i = 0; i < 20; i++) {
+          wake.stepWatchedStream()
+          wake.wakes.observeSoon(() => undefined)
+        }
+        expect(wake.wakes.observedChanges).toBe(passesBefore)
+        expect(watchersCalls).toBe(0)
+        expect(observeThreadSpy).not.toHaveBeenCalled()
+        expect(putSpy).not.toHaveBeenCalled()
+      } finally {
+        indexSpy.mockRestore()
       }
-      expect(wake.wakes.observedChanges).toBe(passesBefore)
-      expect(observeThreadSpy).not.toHaveBeenCalled()
-      expect(putSpy).not.toHaveBeenCalled()
 
       // 2b. When a watched thread finishes a turn inside WATCHER_OBSERVE_MS, observeSoon() fires observe() immediately.
       wake.finishWatchedZero()
@@ -545,19 +582,35 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(observeThreadSpy).toHaveBeenCalledTimes(50)
       expect(putSpy).not.toHaveBeenCalled()
 
-      // 4. Native-turn clock-only refresh advances observedAt while preserving fact id, order, and zero put() calls (ADR-0073).
-      const beforeFacts = wake.wakes.evidence.read({ hostId: centerHostId, threadId: 'watched-10' }, true, BASE_MS)
+      // 4. Native-turn clock-only refresh advances observedAt AND bumps threadVersion() while preserving fact id, order, and zero put() calls (ADR-0073).
+      const target10 = { hostId: centerHostId, threadId: 'watched-10' }
+      const key10 = JSON.stringify([centerHostId, 'watched-10'])
+      const beforeFacts = wake.wakes.evidence.read(target10, true, BASE_MS)
       const beforeTurn = beforeFacts.find(item => item.source === 'native-turn')
+      const versionBeforeTick = wake.wakes.evidence.threadVersion(key10)
       expect(beforeTurn).toBeDefined()
       putSpy.mockClear()
       wake.advance(60_000)
       wake.wakes.observe()
-      const afterFacts = wake.wakes.evidence.read({ hostId: centerHostId, threadId: 'watched-10' }, true, BASE_MS + 60_000)
+      const afterFacts = wake.wakes.evidence.read(target10, true, BASE_MS + 60_000)
       const afterTurn = afterFacts.find(item => item.source === 'native-turn')
       expect(afterTurn?.id).toBe(beforeTurn?.id)
       expect(afterTurn?.observedAt).not.toBe(beforeTurn?.observedAt)
       expect(afterFacts.map(item => item.id)).toEqual(beforeFacts.map(item => item.id))
+      expect(wake.wakes.evidence.threadVersion(key10)).toBeGreaterThan(versionBeforeTick)
       expect(putSpy).not.toHaveBeenCalled()
+
+      // 4b. If the native-turn slot is evicted at the 300-entry cache limit, observe() restores it on the next pass.
+      for (let slot = 0; slot < 305; slot++) {
+        wake.wakes.evidence.put(`synthetic:evict:${slot}`, {
+          target: target10, source: 'checkpoint', observedAt: iso(10 + slot), freshness: 'fresh', availability: 'available',
+          fact: 'files-changed', checkpointId: `cp-${slot}`,
+        })
+      }
+      expect(wake.wakes.evidence.read(target10, true, BASE_MS + 60_000).some(item => item.source === 'native-turn')).toBe(false)
+      wake.advance(1_000)
+      wake.wakes.observe()
+      expect(wake.wakes.evidence.read(target10, true, BASE_MS + 61_000).some(item => item.source === 'native-turn')).toBe(true)
 
       // 5. Merge-train mutations (noteReady / endReady) bump threadVersion().
       const trainTarget = { hostId: centerHostId, threadId: 'watched-10' }
