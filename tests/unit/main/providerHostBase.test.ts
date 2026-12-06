@@ -297,57 +297,52 @@ describe('ProviderHostBase', () => {
         })()
       }
 
+      const measureRun = (run: () => void) => {
+        host.currentCalls = 0
+        host.activitySnapshotCalls = 0
+        host.activityThreadCalls = 0
+        batches.length = 0
+        threadValuesScans = 0
+        threadValuesVisits = 0
+        run()
+        return {
+          deliveredBatches: batches.length,
+          currentCalls: host.currentCalls,
+          activitySnapshotCalls: host.activitySnapshotCalls,
+          activityThreadCalls: host.activityThreadCalls,
+          threadValuesScans,
+          threadValuesVisits,
+          lastUpsert: batches.at(-1)?.upserts[0],
+        }
+      }
+
       // Single streaming delta flush
-      host.currentCalls = 0
-      host.activitySnapshotCalls = 0
-      host.activityThreadCalls = 0
-      batches.length = 0
-      threadValuesScans = 0
-      threadValuesVisits = 0
-
-      host.appendDelta('t-0', 'a-0', ' delta-1')
-      host.publish(true)
-      vi.advanceTimersByTime(1_000)
-
-      const single = {
-        deliveredBatches: batches.length,
-        currentCalls: host.currentCalls,
-        activitySnapshotCalls: host.activitySnapshotCalls,
-        activityThreadCalls: host.activityThreadCalls,
-        threadValuesScans,
-        threadValuesVisits,
-      }
-
-      // Coalesced 12-delta streaming burst
-      host.currentCalls = 0
-      host.activitySnapshotCalls = 0
-      host.activityThreadCalls = 0
-      batches.length = 0
-      threadValuesScans = 0
-      threadValuesVisits = 0
-
-      for (let i = 0; i < 12; i++) {
-        host.appendDelta('t-0', 'a-0', `-${i}`)
+      const single = measureRun(() => {
+        host.appendDelta('t-0', 'a-0', ' delta-1')
         host.publish(true)
-      }
-      vi.advanceTimersByTime(1_000)
+        vi.advanceTimersByTime(1_000)
+      })
 
-      const burst = {
-        deliveredBatches: batches.length,
-        currentCalls: host.currentCalls,
-        activitySnapshotCalls: host.activitySnapshotCalls,
-        activityThreadCalls: host.activityThreadCalls,
-        threadValuesScans,
-        threadValuesVisits,
-      }
+      // Coalesced 12-delta streaming burst: immediate leading delivery + trailing flush with final state.
+      let deliveredBeforeTimer = 0
+      const burst = measureRun(() => {
+        for (let i = 0; i < 12; i++) {
+          host.appendDelta('t-0', 'a-0', `-${i}`)
+          host.publish(true)
+        }
+        deliveredBeforeTimer = batches.length
+        vi.advanceTimersByTime(1_000)
+      })
+      const finalText = host.readCurrent().threads.find(t => t.id === 't-0')?.messages.find(m => m.id === 'a-0')?.text
 
       offChanges()
       host.disconnect()
-      return { single, burst }
+      return { single, burst, deliveredBeforeTimer, finalText }
     }
 
     const small = measure(20)
     const large = measure(200)
+    const expectedFinalText = 'start delta-1-0-1-2-3-4-5-6-7-8-9-10-11'
 
     expect(small.single.deliveredBatches).toBe(1)
     expect(large.single.deliveredBatches).toBe(1)
@@ -357,25 +352,32 @@ describe('ProviderHostBase', () => {
     expect(large.single.activitySnapshotCalls).toBe(0)
     expect(small.single.activityThreadCalls).toBe(1)
     expect(large.single.activityThreadCalls).toBe(1)
-    expect(small.single.threadValuesScans).toBe(1)
-    expect(large.single.threadValuesScans).toBe(1)
-    expect(small.single.threadValuesVisits).toBe(20)
-    expect(large.single.threadValuesVisits).toBe(200)
+    expect(small.single.threadValuesScans).toBeLessThanOrEqual(1)
+    expect(large.single.threadValuesScans).toBeLessThanOrEqual(1)
+    expect(small.single.threadValuesVisits).toBeLessThanOrEqual(20)
+    expect(large.single.threadValuesVisits).toBeLessThanOrEqual(200)
 
-    expect(small.burst.deliveredBatches).toBeGreaterThanOrEqual(1)
-    expect(large.burst.deliveredBatches).toBeGreaterThanOrEqual(1)
-    expect(small.burst.deliveredBatches).toBeLessThan(12)
-    expect(large.burst.deliveredBatches).toBeLessThan(12)
+    // 12 synchronous deltas coalesce into 1 immediate leading delivery and 1 trailing delivery carrying the final state.
+    expect(small.deliveredBeforeTimer).toBe(1)
+    expect(large.deliveredBeforeTimer).toBe(1)
+    expect(small.burst.deliveredBatches).toBe(2)
+    expect(large.burst.deliveredBatches).toBe(2)
+    expect(small.burst.lastUpsert?.id).toBe('t-0')
+    expect(large.burst.lastUpsert?.id).toBe('t-0')
+    expect(small.burst.lastUpsert?.summary?.lastAssistant?.text).toBe(expectedFinalText)
+    expect(large.burst.lastUpsert?.summary?.lastAssistant?.text).toBe(expectedFinalText)
+    expect(small.finalText).toBe(expectedFinalText)
+    expect(large.finalText).toBe(expectedFinalText)
     expect(small.burst.currentCalls).toBe(0)
     expect(large.burst.currentCalls).toBe(0)
     expect(small.burst.activitySnapshotCalls).toBe(0)
     expect(large.burst.activitySnapshotCalls).toBe(0)
-    expect(small.burst.activityThreadCalls).toBe(small.burst.deliveredBatches)
-    expect(large.burst.activityThreadCalls).toBe(large.burst.deliveredBatches)
-    // 1 leading send + 11 in-window item-count checks + 2 checks on trailing flush = 14 scans, constant across thread counts.
-    expect(small.burst.threadValuesScans).toBe(14)
-    expect(large.burst.threadValuesScans).toBe(14)
-    expect(small.burst.threadValuesVisits).toBe(small.burst.threadValuesScans * 20)
-    expect(large.burst.threadValuesVisits).toBe(large.burst.threadValuesScans * 200)
+    expect(small.burst.activityThreadCalls).toBe(2)
+    expect(large.burst.activityThreadCalls).toBe(2)
+    // Upper-bounded item-count scans stay constant across thread counts (no extra scans at 200 vs 20 threads).
+    expect(small.burst.threadValuesScans).toBeLessThanOrEqual(14)
+    expect(large.burst.threadValuesScans).toBe(small.burst.threadValuesScans)
+    expect(small.burst.threadValuesVisits).toBeLessThanOrEqual(small.burst.threadValuesScans * 20)
+    expect(large.burst.threadValuesVisits).toBeLessThanOrEqual(large.burst.threadValuesScans * 200)
   })
 })

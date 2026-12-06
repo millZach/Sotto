@@ -18,7 +18,7 @@ import { ThreadMessageLog } from './threadMessageLog'
 import type { ScopedThreadTools } from './threadToolServer'
 
 export interface ProviderHostBaseOptions {
-  /** Filter `threads` to records carrying `projectId`, for adapters that also retain non-project personal threads. */
+  /** Filter `threads` to records carrying `projectId`, for adapters that also hold retained personal chats. */
   readonly filterProjectThreads?: boolean | undefined
 }
 
@@ -65,9 +65,13 @@ export abstract class ProviderHostBase implements ProviderHost {
   /** Optional per-thread decoration when building published snapshots (e.g. Devin's open-session flag). */
   protected decoratePublishedThread(thread: AgentThread): AgentThread { return thread }
 
+  private isPublishedThread(thread: AgentThread): boolean {
+    return !this.filterProjectThreads || 'projectId' in thread
+  }
+
   private projectThreads(): AgentThread[] {
     if (!this.filterProjectThreads) return [...this.threads.values()]
-    return [...this.threads.values()].filter(thread => 'projectId' in thread)
+    return [...this.threads.values()].filter(thread => this.isPublishedThread(thread))
   }
 
   protected current(historyFromEvents = false): AgentHostSnapshot {
@@ -88,7 +92,7 @@ export abstract class ProviderHostBase implements ProviderHost {
 
   protected activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
     const thread = this.threads.get(id)
-    if (!thread || (this.filterProjectThreads && !('projectId' in thread))) return undefined
+    if (!thread || !this.isPublishedThread(thread)) return undefined
     certifyActivityView(this.state, [thread])
     return this.decoratePublishedThread(this.log.activityThread(thread, historyFromEvents))
   }

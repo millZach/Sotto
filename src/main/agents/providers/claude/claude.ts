@@ -714,7 +714,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
       // What a host's provider tile says and offers (ADR-0037), with the installed version where there is one.
       this.state.problem = !executable ? 'not-installed' : account.problem ?? 'cannot-start'
       if (executable) this.state.version = await this.client.version(executable) || this.state.version
-      this.emit(); return this.view()
+      this.emit(); return this.current()
     }
     if (account.account) this.state.account = account.account
     // Without this the version is only known once a session runs, so an idle provider could not be
@@ -766,7 +766,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     await Promise.all(Array.from({ length: Math.min(Math.max(1, this.options.connectStarts ?? CONNECT_STARTS), watched.length) }, startNext))
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     this.pollTimer = setInterval(() => { void this.pollActiveSessionLogs().catch(() => { this.state.error = 'Claude history is unavailable. Check the native client before continuing.'; this.emit() }) }, this.options.pollIntervalMs ?? 1000)
-    this.pollTimer.unref(); this.emit(); return this.view()
+    this.pollTimer.unref(); this.emit(); return this.current()
   }
   /**
    * The client on disk was replaced while Sotto stayed connected (ADR-0042). Every thread runs its own CLI, so
@@ -830,7 +830,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     if (!this.outdated.size || this.outdatedTimer) return
     this.outdatedTimer = setImmediate(() => { this.outdatedTimer = undefined; void Promise.all(this.stopOutdated()) })
   }
-  async snapshot(): Promise<AgentHostSnapshot> { await this.pollSessionLogs(); return this.view() }
+  async snapshot(): Promise<AgentHostSnapshot> { await this.pollSessionLogs(); return this.current() }
   async listThreadSkills(threadId: string, _forceReload = false, scope?: AgentSkillScope): Promise<AgentSkillCatalog> {
     const generation = this.generation
     await this.watcherProfile(threadId)
@@ -877,7 +877,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
   async refreshThread(id: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
     await this.sync(id, purpose)
     this.readsBeforeSend.mark(id, purpose)
-    return this.view(purpose?.historyFromEvents)
+    return this.current(purpose?.historyFromEvents)
   }
   /** How far this thread has been read, as a send's first read compares it with the read the coordinator made for it. */
   private readState(id: string): string { return `${this.generation}:${this.aliases[id]?.sessionId}:${this.messageLog.count(id)}` }
@@ -1436,7 +1436,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     this.options.logEvent?.('claude-settings-applied-live')
     // The CLI runs these whether or not the write landed, and the next write carries them. An unsaved change
     // is not confirmed: the coordinator reconciles it from the thread, which shows what the CLI runs.
-    return saved ? { accepted: true, snapshot: this.view(command.historyFromEvents) } : { accepted: false, uncertain: true }
+    return saved ? { accepted: true, snapshot: this.current(command.historyFromEvents) } : { accepted: false, uncertain: true }
   }
   /**
    * The CLI may be running either set of settings, so it is stopped: nothing runs on settings the thread does
@@ -1480,7 +1480,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
       throw error
     }
     this.options.logEvent?.('claude-settings-applied-restart')
-    return { accepted: true, snapshot: this.view(command.historyFromEvents) }
+    return { accepted: true, snapshot: this.current(command.historyFromEvents) }
   }
   async pollSessionLogs(): Promise<void> {
     if (this.queuedPoll) return this.queuedPoll
@@ -2717,7 +2717,6 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     this.aliasWrites = run.then(() => undefined, () => undefined)
     return run
   }
-  private view(historyFromEvents = false): AgentHostSnapshot { return this.current(historyFromEvents) }
   /**
    * Compare the mode a turn's init frame says Claude Code runs with the one this CLI should run (#657, ADR-0043 amended
    * November 6, 2026). A wrapper script or managed settings can change it on the way. Looser is stopped here, as soon as the
