@@ -1,9 +1,9 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import type { AgentHostSnapshot, AgentRequest } from '../../../src/shared/agents'
+import type { AgentHostSnapshot, AgentRequest, AgentThread } from '../../../src/shared/agents'
 import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
 import {
   acpAliasBaseShape,
@@ -57,6 +57,8 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   currentCalls = 0
   activitySnapshotCalls = 0
   activityThreadCalls = 0
+  threadValuesScans = 0
+  threadValuesVisits = 0
 
   constructor(dir: string, requestTimeoutMs = 200, suppressWatcherHistoryError = false) {
     super({
@@ -77,6 +79,19 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
       suppressWatcherHistoryError,
     })
     this.timeoutMs = requestTimeoutMs
+    const countVisit = (): void => { this.threadValuesVisits++ }
+    const originalValues = this.threads.values.bind(this.threads)
+    this.threads.values = (): MapIterator<AgentThread> => {
+      this.threadValuesScans++
+      const inner = originalValues()
+      return (function* (): MapIterator<AgentThread> {
+        for (const item of inner) {
+          countVisit()
+          yield item
+        }
+        return undefined
+      })()
+    }
   }
 
   protected override current(historyFromEvents = false): AgentHostSnapshot {
@@ -119,11 +134,11 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
     this.thread(id)
     return conn
   }
-  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
+  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string, acknowledged = true): void {
     const turn = this.turns.get(id)
     if (!turn || turn.ended) return
     turn.ended = true
-    turn.taken = true
+    if (acknowledged) turn.taken = true
     turn.wake?.()
     this.endedTurns.push({ id, status, error })
   }
@@ -221,46 +236,88 @@ describe('AcpSessionHost', () => {
     await host.closed()
   })
 
-  it('wakes awaitTaken when taken, returns uncertain on dynamic timeout or live disconnect, and declines pending requests', async () => {
+  it('enforces dynamic requestTimeoutMs deadlines deterministically with fake timers', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-host-'))
     dirs.push(dir)
     const host = new TestAcpHost(dir, 5_000)
     await host.connect()
     host.addAlias('t1', 'sess-1')
-    const conn = await host.openForTest('t1')
 
-    const turn1: FakeTurn = { places: new AcpTurnPlaces('test', 'u1'), origin: undefined, taken: false, ended: false, wake: undefined }
-    host.setTurn('t1', turn1)
-    const wait1 = host.waitTaken('cmd-1', turn1)
-    host.markTaken('t1')
-    expect(await wait1).toEqual({ accepted: true })
-    expect(host.timeoutReads).toBe(1)
+    vi.useFakeTimers()
+    try {
+      // Initial 5,000 ms timeout stays pending past 20 ms until provider evidence arrives.
+      const turnLong: FakeTurn = { places: new AcpTurnPlaces('test', 'u1'), origin: undefined, taken: false, ended: false, wake: undefined }
+      host.setTurn('t1', turnLong)
+      let settledLong: AgentHostResult | undefined
+      const waitLong = host.waitTaken('cmd-long', turnLong).then(result => { settledLong = result; return result })
+      await vi.advanceTimersByTimeAsync(20)
+      expect(settledLong).toBeUndefined()
+      host.markTaken('t1')
+      expect(await waitLong).toEqual({ accepted: true })
+      expect(host.timeoutReads).toBe(1)
 
-    // Dynamic timeout getter is re-read on each awaitTaken call rather than frozen at the initial 5,000 ms value.
-    host.timeoutMs = 20
-    const turn2: FakeTurn = { places: new AcpTurnPlaces('test', 'u2'), origin: undefined, taken: false, ended: false, wake: undefined }
-    host.setTurn('t1', turn2)
-    const started = Date.now()
-    expect(await host.waitTaken('cmd-2', turn2)).toEqual({ accepted: false, uncertain: true })
-    expect(Date.now() - started).toBeLessThan(1_000)
-    expect(host.timeoutReads).toBe(2)
+      // Updating the getter to 20 ms keeps awaitTaken pending at 19 ms and times out at exactly 20 ms.
+      host.timeoutMs = 20
+      const turnShort: FakeTurn = { places: new AcpTurnPlaces('test', 'u2'), origin: undefined, taken: false, ended: false, wake: undefined }
+      host.setTurn('t1', turnShort)
+      let settledShort: AgentHostResult | undefined
+      const waitShort = host.waitTaken('cmd-short', turnShort).then(result => { settledShort = result; return result })
+      await vi.advanceTimersByTimeAsync(19)
+      expect(settledShort).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await waitShort).toEqual({ accepted: false, uncertain: true })
+      expect(host.timeoutReads).toBe(2)
+    } finally {
+      vi.useRealTimers()
+      host.disconnect()
+      await host.closed()
+    }
+  })
 
-    // Interrupt declines unanswered requests and sends session/cancel.
-    host.addPending('t1', 'req-int', conn)
+  it('distinguishes local teardown from provider acknowledgement in awaitTaken and declines pending requests', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-host-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir, 5_000)
+    await host.connect()
+    host.addAlias('t1', 'sess-1')
+    const conn1 = await host.openForTest('t1')
+
+    // Process loss before any provider response wakes awaitTaken as uncertain (never falsely acknowledged).
+    const turnLost: FakeTurn = { places: new AcpTurnPlaces('test', 'u1'), origin: undefined, taken: false, ended: false, wake: undefined }
+    host.setTurn('t1', turnLost)
+    const waitLost = host.waitTaken('cmd-lost', turnLost)
+    host.triggerProcessLost('t1', conn1)
+    expect(await waitLost).toEqual({ accepted: false, uncertain: true })
+
+    // Reopen and verify interrupt declines unanswered requests and sends session/cancel.
+    const conn2 = await host.openForTest('t1')
+    host.addPending('t1', 'req-int', conn2)
     await host.execute({ type: 'interrupt', commandId: 'cmd-int', threadId: 't1' })
-    expect(conn.rpc.replies).toEqual([{ id: 7, result: { outcome: { outcome: 'cancelled' } } }])
-    expect(conn.rpc.written).toContainEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-1' } })
+    expect(conn2.rpc.replies).toEqual([{ id: 7, result: { outcome: { outcome: 'cancelled' } } }])
+    expect(conn2.rpc.written).toContainEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-1' } })
 
-    // Disconnecting while awaitTaken is actively waiting returns uncertain (never falsely acknowledged) and declines pending requests.
-    host.timeoutMs = 5_000
-    const turn3: FakeTurn = { places: new AcpTurnPlaces('test', 'u3'), origin: undefined, taken: false, ended: false, wake: undefined }
-    host.setTurn('t1', turn3)
-    const waitDisc = host.waitTaken('cmd-disc', turn3)
-    host.addPending('t1', 'req-disc', conn)
+    // Disconnecting BEFORE any provider response returns uncertain and declines waiting requests.
+    const turnDiscBefore: FakeTurn = { places: new AcpTurnPlaces('test', 'u2'), origin: undefined, taken: false, ended: false, wake: undefined }
+    host.setTurn('t1', turnDiscBefore)
+    const waitDiscBefore = host.waitTaken('cmd-disc-before', turnDiscBefore)
+    host.addPending('t1', 'req-disc', conn2)
     host.disconnect()
-    expect(await waitDisc).toEqual({ accepted: false, uncertain: true })
-    expect(conn.rpc.written).toContainEqual({ jsonrpc: '2.0', id: 7, result: { outcome: { outcome: 'cancelled' } } })
+    expect(await waitDiscBefore).toEqual({ accepted: false, uncertain: true })
+    expect(conn2.rpc.written).toContainEqual({ jsonrpc: '2.0', id: 7, result: { outcome: { outcome: 'cancelled' } } })
     await host.closed()
+
+    // Disconnecting AFTER a confirmed provider reply before awaitTaken resumes preserves { accepted: true }.
+    const host2 = new TestAcpHost(dir, 5_000)
+    await host2.connect()
+    host2.addAlias('t1', 'sess-1')
+    await host2.openForTest('t1')
+    const turnDiscAfter: FakeTurn = { places: new AcpTurnPlaces('test', 'u3'), origin: undefined, taken: false, ended: false, wake: undefined }
+    host2.setTurn('t1', turnDiscAfter)
+    const waitDiscAfter = host2.waitTaken('cmd-disc-after', turnDiscAfter)
+    host2.markTaken('t1')
+    host2.disconnect()
+    expect(await waitDiscAfter).toEqual({ accepted: true })
+    await host2.closed()
   })
 
   it('validates createProject, refreshThread, and WatcherHistoryRefusal in markOpenFailed', async () => {
@@ -302,8 +359,8 @@ describe('AcpSessionHost', () => {
     await suppressingHost.closed()
   })
 
-  it('keeps streamed publish work O(1) with zero whole-state snapshot copies at 20 and 200 threads', async () => {
-    const measure = async (threadCount: number) => {
+  it('publishes streamed updates with zero full-snapshot copies, one changed-thread view per batch, and one item-count scan per flush', async () => {
+    const measureSingleFlush = async (threadCount: number) => {
       const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-stream-'))
       dirs.push(dir)
       const host = new TestAcpHost(dir)
@@ -320,33 +377,73 @@ describe('AcpSessionHost', () => {
       host.currentCalls = 0
       host.activitySnapshotCalls = 0
       host.activityThreadCalls = 0
+      host.threadValuesScans = 0
+      host.threadValuesVisits = 0
+
+      // One streamed append into an idle publish window flushes immediately with zero full-snapshot builds.
+      host.streamAppend('t-0', ' chunk')
+      const single = {
+        deliveredBatches,
+        currentCalls: host.currentCalls,
+        activitySnapshotCalls: host.activitySnapshotCalls,
+        activityThreadCalls: host.activityThreadCalls,
+        threadValuesScans: host.threadValuesScans,
+        threadValuesVisits: host.threadValuesVisits,
+      }
+
+      // Sustained 40-chunk burst also never triggers a full snapshot and reads only the 1 changed thread per delivered batch.
+      deliveredBatches = 0
+      host.currentCalls = 0
+      host.activitySnapshotCalls = 0
+      host.activityThreadCalls = 0
       for (let chunk = 0; chunk < 40; chunk++) {
         host.streamAppend('t-0', ` word${chunk}`)
         await new Promise(resolve => setTimeout(resolve, 2))
       }
       await new Promise(resolve => setTimeout(resolve, 120))
-      subscription()
-      host.disconnect()
-      await host.closed()
-      return {
+      const burst = {
         deliveredBatches,
         currentCalls: host.currentCalls,
         activitySnapshotCalls: host.activitySnapshotCalls,
         activityThreadCalls: host.activityThreadCalls,
       }
+
+      subscription()
+      host.disconnect()
+      await host.closed()
+      return { single, burst }
     }
 
-    const small = await measure(20)
-    const large = await measure(200)
-    expect(small.deliveredBatches).toBeGreaterThan(0)
-    expect(large.deliveredBatches).toBeGreaterThan(0)
-    // Shared publisher must never rebuild full snapshots while streaming to activity-change subscribers.
-    expect(small.currentCalls).toBe(0)
-    expect(large.currentCalls).toBe(0)
-    expect(small.activitySnapshotCalls).toBe(0)
-    expect(large.activitySnapshotCalls).toBe(0)
-    // Per-batch work touches only the single changed thread (1 activityThread call per delivered batch), independent of thread count.
-    expect(small.activityThreadCalls).toBe(small.deliveredBatches)
-    expect(large.activityThreadCalls).toBe(large.deliveredBatches)
+    const small = await measureSingleFlush(20)
+    const large = await measureSingleFlush(200)
+
+    // Single streamed flush: 0 full snapshots, 1 changed-thread view (independent of thread count), and exactly 1
+    // ProviderSnapshotPublisher adapterItemCount scan (N thread visits, matching baseline behavior with no extra scan).
+    expect(small.single).toEqual({
+      deliveredBatches: 1,
+      currentCalls: 0,
+      activitySnapshotCalls: 0,
+      activityThreadCalls: 1,
+      threadValuesScans: 1,
+      threadValuesVisits: 20,
+    })
+    expect(large.single).toEqual({
+      deliveredBatches: 1,
+      currentCalls: 0,
+      activitySnapshotCalls: 0,
+      activityThreadCalls: 1,
+      threadValuesScans: 1,
+      threadValuesVisits: 200,
+    })
+
+    // Sustained burst: 0 full snapshots and 1 changed-thread view per delivered batch at both 20 and 200 threads.
+    expect(small.burst.deliveredBatches).toBeGreaterThan(0)
+    expect(large.burst.deliveredBatches).toBeGreaterThan(0)
+    expect(small.burst.currentCalls).toBe(0)
+    expect(large.burst.currentCalls).toBe(0)
+    expect(small.burst.activitySnapshotCalls).toBe(0)
+    expect(large.burst.activitySnapshotCalls).toBe(0)
+    expect(small.burst.activityThreadCalls).toBe(small.burst.deliveredBatches)
+    expect(large.burst.activityThreadCalls).toBe(large.burst.deliveredBatches)
   })
 })

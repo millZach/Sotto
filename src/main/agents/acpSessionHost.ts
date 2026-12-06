@@ -158,7 +158,7 @@ export abstract class AcpSessionHost<
   protected abstract assertGeneration(generation: number): void
   protected abstract guardSessionAccess(id: string): Promise<unknown>
   protected abstract load(id: string): Promise<Connection>
-  protected abstract endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void
+  protected abstract endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string, acknowledged?: boolean): void
   protected abstract declinePending(pending: Pending): unknown
   protected abstract executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult>
 
@@ -348,7 +348,7 @@ export abstract class AcpSessionHost<
     this.beforeProcessLostClearRequests(id, connection)
     this.clearRequests(id)
     this.onProcessLost(id, connection)
-    this.endTurn(id, 'failed', this.processLostMessage)
+    this.endTurn(id, 'failed', this.processLostMessage, false)
     this.emit()
   }
 
@@ -409,7 +409,7 @@ export abstract class AcpSessionHost<
     this.reaper.forget(id)
     this.observed.delete(id); this.outdated.delete(id); this.dispatching.delete(id); this.loaded.delete(id)
     this.onForgetBeforeEndTurn(id)
-    this.endTurn(id, 'interrupted')
+    this.endTurn(id, 'interrupted', undefined, false)
     this.turns.delete(id)
     for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) this.pending.delete(requestId)
     this.onForgetThread(id)
@@ -454,7 +454,7 @@ export abstract class AcpSessionHost<
    */
   protected async awaitTaken(commandId: string, turn: Turn, generation: number): Promise<AgentHostResult> {
     const deadline = Date.now() + (this.getRequestTimeoutMs?.() ?? 30_000)
-    while (!turn.taken) {
+    while (!turn.taken && !turn.ended) {
       if (generation !== this.generation) return { accepted: false, uncertain: true }
       const left = deadline - Date.now()
       if (left <= 0) return { accepted: false, uncertain: true }
@@ -464,7 +464,7 @@ export abstract class AcpSessionHost<
         turn.wake = done
       })
     }
-    if (generation !== this.generation) return { accepted: false, uncertain: true }
+    if (!turn.taken) return { accepted: false, uncertain: true }
     markSendStage(commandId, 'acknowledged')
     return { accepted: true }
   }
@@ -509,7 +509,7 @@ export abstract class AcpSessionHost<
     }
     this.pending.clear()
     this.beforeDisconnectEndTurns()
-    for (const id of this.turns.keys()) this.endTurn(id, 'interrupted')
+    for (const id of this.turns.keys()) this.endTurn(id, 'interrupted', undefined, false)
     this.turns.clear()
     this.afterDisconnectEndTurns()
     for (const thread of this.threads.values()) this.clearThreadOnDisconnect(thread)

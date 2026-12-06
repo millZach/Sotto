@@ -405,7 +405,7 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
     return profile
   }
   private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed')
+    this.endTurn(id, 'failed', undefined, false)
     const connection = this.connections.get(id)
     this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
     for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
@@ -1313,11 +1313,13 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
       this.changed(id); this.emit()
     })
   }
-  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
+  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string, acknowledged = true): void {
     const turn = this.turns.get(id)
     if (!turn || turn.ended) return
     this.clearReactiveTimers(turn)
-    turn.ended = true; turn.taken = true; turn.wake?.()
+    turn.ended = true
+    if (acknowledged) turn.taken = true
+    turn.wake?.()
     if (status === 'completed') this.backgroundTasks.get(id)?.turnEnded(turn.places.key, turn.reactive, this.backgroundCommands.get(id)?.holds ?? false)
     else this.backgroundTasks.get(id)?.clear()
     this.syncBackgroundWork(id)
@@ -1567,7 +1569,7 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
     }, true).catch((error: unknown) => {
       if (superseded() || turn.ended) return
       this.closeForms(id)
-      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof AntigravityRejected ? 'Antigravity refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST)
+      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof AntigravityRejected ? 'Antigravity refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST, connection.rpc.alive)
       this.emit()
     })
   }

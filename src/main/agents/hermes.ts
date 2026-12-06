@@ -596,10 +596,12 @@ export class HermesAcpHost extends AcpSessionHost<Alias, ThreadIndex, HermesRpc,
     if (rows.length) { thread.activities = mergeAgentActivities(thread.activities, rows); this.emit(kind === 'agent_thought_chunk') }
   }
   /** A turn ended: how, its thoughts settled, and the thread ready for the next prompt. */
-  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
+  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string, acknowledged = true): void {
     const turn = this.turns.get(id)
     if (!turn || turn.ended) return
-    turn.ended = true; turn.taken = true; turn.wake?.()
+    turn.ended = true
+    if (acknowledged) turn.taken = true
+    turn.wake?.()
     const thread = this.threads.get(id); if (!thread) return
     thread.status = status === 'failed' ? 'error' : 'idle'
     thread.lastTurn = { id: turn.places.key, status }
@@ -900,7 +902,7 @@ export class HermesAcpHost extends AcpSessionHost<Alias, ThreadIndex, HermesRpc,
       })
     }, true).catch((error: unknown) => {
       if (superseded() || turn.ended) return
-      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof HermesRejected ? 'Hermes refused this message. Nothing else was lost. Check the thread’s model server, then send again.' : undefined : PROCESS_LOST)
+      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof HermesRejected ? 'Hermes refused this message. Nothing else was lost. Check the thread’s model server, then send again.' : undefined : PROCESS_LOST, connection.rpc.alive)
       this.emit()
     })
     return this.awaitTaken(command.commandId, turn, generation)
