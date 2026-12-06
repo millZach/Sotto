@@ -4,7 +4,11 @@ import UserNotifications
 import SottoCore
 
 @main struct SottoApp: App {
-    @StateObject private var model = AppModel()
+    /// Held, not watched. As a `@StateObject` the scene ran again on every change the model publishes, an update to any
+    /// thread included, and handed the window its tint, theme and the rest anew each time, so every view that reads its
+    /// environment, its text and its UIKit views were checked again several times a second while the user typed. The
+    /// views below watch what they show of the model themselves.
+    @State private var model: AppModel
     @StateObject private var previews = PhotoPreviews()
     @StateObject private var files = SentFiles()
     @Environment(\.scenePhase) private var phase
@@ -13,6 +17,8 @@ import SottoCore
         PhonePreferences().migrate()
         // Set before launch finishes, so a tapped alert that launches Sotto still reaches its thread.
         UNUserNotificationCenter.current().delegate = AlertDelegate.shared
+        // Made after both, as the `@StateObject` it was made it when the scene first drew.
+        _model = State(initialValue: AppModel())
     }
     var body: some Scene {
         WindowGroup {

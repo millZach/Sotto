@@ -10,7 +10,11 @@ import SottoCore
 /// Everything here goes to the thread's own computer. The iPhone Duo has neither the bar nor the big title: the thread's
 /// controls stand on its rail, and its name and chips behind ••• (Zach's picks, November 3, 2026).
 struct ThreadView: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this page shows (`OpenThreadWatch`) rather than as a whole: a push
+    /// that moved only other threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     let ref: ThreadRef
     /// A delegated thread opened from Agents, on the page of the thread that delegated it: Back goes to that thread.
     var nested = false
@@ -37,6 +41,7 @@ struct ThreadView: View {
 
     var body: some View {
         let _ = BenchProbe.body("ThreadView")
+        let _ = revision
         Conversation(ref: ref, stuck: $stuck, titled: $titled) { request in
             shown = request.id
             open = request
@@ -92,6 +97,7 @@ struct ThreadView: View {
             RequestSheet(ref: ref, request: request).requestSheetDetents().overThread()
         }
         .agentsSheet(ref: ref, open: $agentsOpen, covered: $agentsCovered) { offer() }
+        .modifier(ModelWatch(read: { [ref] in OpenThreadWatch($0, ref) }, revision: $revision))
     }
 
     private var barTitle: some View {
@@ -956,7 +962,11 @@ private struct Tail: Equatable {
 /// reply box changes height, the keyboard opens or closes, a request is answered or new content arrives; once they
 /// have scrolled up to read, nothing moves them.
 private struct Conversation: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what this page shows (`OpenThreadWatch`) rather than as a whole: a push
+    /// that moved only other threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     /// Watched so each new revision of the thread redraws the conversation; it is read through `model.shown(for:)`.
     @EnvironmentObject var detailStore: DetailStore
     let ref: ThreadRef
@@ -983,6 +993,7 @@ private struct Conversation: View {
 
     var body: some View {
         let _ = BenchProbe.body("Conversation")
+        let _ = revision
         let detail = model.shown(for: ref)
         let rows = timeline.rows(for: detail, held: detail != nil && model.detail(for: ref) == nil, copy: model.detailVersion,
                                  changeKind: detailStore.lastChangeKind, structuralRevision: detailStore.structuralRevision)
@@ -1051,6 +1062,7 @@ private struct Conversation: View {
             Button("I checked the thread") { if let item = dismissMarker { model.acknowledgeUnknown(item.id) }; dismissMarker = nil }
             Button("Cancel", role: .cancel) { dismissMarker = nil }
         } message: { Text("It may already have reached \(model.name(ref.hostID)). Nothing is sent again.") }
+        .modifier(ModelWatch(read: { [ref] in OpenThreadWatch($0, ref) }, revision: $revision))
     }
 
     /// The pull request chip's sheet and dot, where the thread's computer offers the sheet (ADR-0102); nil keeps the chip
@@ -3554,7 +3566,11 @@ private struct FailedReplyCard: View {
 /// While a request waits, the box offers it instead of the field. Draft text is watched only by `ReplyTextField` and
 /// empty/non-empty presence by `DraftPresenceStore`, so typing never redraws the dock, card or attachment controls.
 private struct ReplyDock: View, Equatable {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what the thread's page shows and its follow-up queue (`ReplyDockWatch`):
+    /// a push that moved only other threads' records runs nothing here, nor in the card and field under it.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     @EnvironmentObject var draftPresenceStore: DraftPresenceStore
     let ref: ThreadRef
     /// Whether the thread has content or is running, so the box goes small while nothing is being written (ADR-0184).
@@ -3573,12 +3589,13 @@ private struct ReplyDock: View, Equatable {
 
     var body: some View {
         let _ = BenchProbe.body("ReplyDock")
+        let _ = revision
         VStack(spacing: Space.s2) {
             ComputerBanner(ref: ref)
             if let problem = model.detailProblem, model.online(ref.hostID) {
                 problemNote(problem)
             }
-            FollowupStack(ref: ref)
+            FollowupStack(ref: ref, items: model.followups(ref))
             // What a Watch press just did, with Undo. What watching means is the lit owl's to say, not a line here
             // (Zach, October 31, 2026).
             if model.watchNotice?.target == ref { WatchToast(scope: ref) }
@@ -3587,6 +3604,7 @@ private struct ReplyDock: View, Equatable {
         .padding(.horizontal, Space.s3)
         .padding(.top, Space.s2)
         .padding(.bottom, Space.s2)
+        .modifier(ModelWatch(read: { [ref] in ReplyDockWatch($0, ref) }, revision: $revision))
     }
 
     private func problemNote(_ problem: String) -> some View {
@@ -3680,7 +3698,7 @@ private struct ReplyDock: View, Equatable {
         let interrupts = model.canInterrupt(ref)
         let preparing = model.preparingSends.contains(ref.id)
         let ready = written || preparing
-        let words = Binding<String>(get: { model.drafts[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+        let words = Binding<String>(get: { model.drafts[ref.id] ?? "" }, set: { model.setDraft($0, forKey: ref.id) })
         HStack(spacing: ComposerMetrics.gap) {
             DictateButton(key: ref.id, words: words).disabled(preparing)
             if interrupts { stopButton.transition(.scale(scale: 0.6).combined(with: .opacity)) }
@@ -3726,7 +3744,11 @@ private struct ReplyDock: View, Equatable {
 
 /// Only the reply box's `TextField` subscribes to `DraftStore`, so each keystroke redraws the field alone.
 private struct ReplyTextField: View {
-    @EnvironmentObject var model: AppModel
+    /// The model, watched through `revision` for what the field reads of it, none of it thread records: a push that moved
+    /// only threads' records runs nothing here.
+    @Environment(\.unwatchedModel) private var unwatchedModel
+    private var model: AppModel { unwatchedModel! }
+    @State private var revision = 0
     @EnvironmentObject var draftStore: DraftStore
     let ref: ThreadRef
     let placeholder: String
@@ -3734,9 +3756,11 @@ private struct ReplyTextField: View {
     let listening: Bool
     var focused: FocusState<Bool>.Binding
     private var draft: Binding<String> {
-        Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.drafts[ref.id] = $0 })
+        Binding(get: { draftStore.text[ref.id] ?? "" }, set: { model.setDraft($0, forKey: ref.id) })
     }
     var body: some View {
+        let _ = BenchProbe.body("ReplyTextField")
+        let _ = revision
         TextField("Reply", text: draft, prompt: Text(placeholder).foregroundStyle(Palette.placeholder), axis: .vertical)
             .font(.sotto(.body))
             .foregroundStyle(Palette.ink)
@@ -3750,6 +3774,7 @@ private struct ReplyTextField: View {
             .onChange(of: model.focusRequest, initial: true) { if model.focusRequest == ref.id { model.focusRequest = nil; focused.wrappedValue = true } }
             // Locked while the reply's photos are staged, so nothing typed now joins it, and while the mic writes in it.
             .disabled(model.preparingSends.contains(ref.id) || listening)
+            .modifier(ModelWatch(read: { $0.pageRevision }, revision: $revision))
     }
 }
 
@@ -3942,12 +3967,12 @@ private struct ThreadSettingsLines: View {
 
 /// The thread's queued messages over the reply box, in order: two, and a press on the count of the rest shows them all.
 private struct FollowupStack: View {
-    @EnvironmentObject var model: AppModel
     let ref: ThreadRef
+    /// The queue, read by the reply box, which watches the thread: the stack itself watches nothing.
+    let items: [Followup]
     @State private var all = false
     var body: some View {
         let _ = BenchProbe.body("FollowupStack")
-        let items = model.followups(ref)
         if !items.isEmpty {
             let hidden = items.count - FollowupQueue.shownCards
             VStack(alignment: .leading, spacing: Space.s2) {

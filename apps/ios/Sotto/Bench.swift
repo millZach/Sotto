@@ -86,6 +86,7 @@ import UIKit
         if kind == "look" { return await look() }
         if kind == "pictures" { return await pictures() }
         if kind == "idle" { return await idleOnly() }
+        if kind == "typing" { return await typing() }
         guard kind == "all" else { return finish(nil) }
 
         next("list-scroll")
@@ -190,6 +191,154 @@ import UIKit
         await settled()
         next("idle-thread")
         await idle()
+    }
+
+    /// The typing journey (`--bench-journey typing`, run with `--ui-watcher`): keys typed into the long thread's reply box
+    /// and Watcher's box as a keyboard types them, each through the text view's own `insertText`, ten a second. Each box
+    /// is typed into with nothing arriving, while other threads' list pushes arrive, and while its own conversation
+    /// streams. Each phase records, besides its frames and counts, how long each key held the main thread (`keyWorkMs`,
+    /// from when the key was due to the main run loop's next wait) and how long until the next frame after it
+    /// (`keyFrameMs`).
+    private func typing() async {
+        next("open")
+        mark("open-begin")
+        model?.alertOpened = long
+        guard await until({ self.marks["open-rendered"] != nil }) else { return finish("no-thread") }
+        await quiet()
+
+        guard await typeKeys(into: long.id, phase: "type-thread-stream", start: {
+            self.typingStreaming = true
+            self.model?.benchStream(chunks: Self.typingKeys * 2 + 40) { self.typingStreaming = false }
+        }, stop: {}) else { return finish("no-thread-typing") }
+        _ = await until({ !self.typingStreaming })
+        await quiet()
+        next("end-turn")
+        await model?.benchEndTurn()
+        await settled()
+        guard await typeKeys(into: long.id, phase: "type-thread", start: {}, stop: {}) else { return finish("no-thread-typing") }
+        guard await typeKeys(into: long.id, phase: "type-thread-pushes", start: { self.model?.benchOthersWorking(every: Self.pushEvery) },
+                         stop: { self.model?.benchStopBackground() }) else { return finish("no-thread-typing") }
+
+        next("to-watcher")
+        guard let navigation = Self.threadNavigation(), navigation.popViewController(animated: false) != nil else { return finish("no-back") }
+        let host = long.hostID
+        guard let model else { return finish("no-model") }
+        let watcherKey = model.watcherDraftKey(host)
+        model.watcherAlertOpened = host
+        await settled()
+        guard await typeKeys(into: watcherKey, phase: "type-watcher", start: {}, stop: {}) else { return finish("no-watcher-typing") }
+        guard await typeKeys(into: watcherKey, phase: "type-watcher-pushes", start: { self.model?.benchOthersWorking(every: Self.pushEvery) },
+                         stop: { self.model?.benchStopBackground() }) else { return finish("no-watcher-typing") }
+        guard await typeKeys(into: watcherKey, phase: "type-watcher-stream", start: { self.model?.benchWatcherWriting(every: Self.watcherEvery) },
+                         stop: { self.model?.benchStopBackground() }) else { return finish("no-watcher-typing") }
+        // Watcher writing with no key typed, so what a Watcher update costs is seen apart from what a key does.
+        next("watcher-stream")
+        model.benchWatcherWriting(every: Self.watcherEvery)
+        try? await Task.sleep(nanoseconds: UInt64(Double(Self.typingKeys) / Self.keysPerSecond * 1_000_000_000))
+        model.benchStopBackground()
+        await quiet()
+        finish(nil)
+    }
+
+    private static let typingKeys = 100
+    private static let keysPerSecond = 10.0
+    /// Another working thread's list push every this many seconds, and Watcher's page every `watcherEvery`.
+    private static let pushEvery = 0.25
+    private static let watcherEvery = 0.25
+    private static let typedWords = Array("Check the breaker sizes again, then tell me what changes for the conduit fill and the panel. ")
+
+    /// When the key now being measured was due, until the main run loop next waits (`keyWork`) and the next frame
+    /// (`keyFrame`).
+    private var keyAt: CFTimeInterval = 0
+    private var keyWorkPending = false
+    /// When the key before was last measured, its work and its frame both: the driver types no key before then, so a
+    /// key waiting on that is the driver's wait, not the app's.
+    private var keyMeasuredAt: CFTimeInterval = 0
+    private var keyFramePending = false
+    private var keyWork: [Double] = []
+    private var keyFrame: [Double] = []
+    private var typingStreaming = false
+
+    /// Focuses the box whose draft is `key` as a reply's Add to prompt does, then types `typingKeys` keys into it, ten a
+    /// second, during `start` until `stop`, as phase `name`; the box is emptied after. False when no text view took the
+    /// focus, or the box lost it or a key never reached the draft, so a phase is never measured short.
+    private func typeKeys(into key: String, phase name: String, start: () -> Void, stop: () -> Void) async -> Bool {
+        model?.drafts[key] = ""
+        model?.focusRequest = key
+        guard await until({ Self.typingField() != nil }) else { return false }
+        // The keyboard rises and the box grows to full before the first key.
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        await quiet()
+        next(name)
+        keyWork = []; keyFrame = []
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, CFIndex.max) { _, _ in
+            MainActor.assumeIsolated { BenchDriver.running?.mainWaits() }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        start()
+        let gap = UInt64(1_000_000_000 / Self.keysPerSecond)
+        // Each key is due a tenth of a second after the one before. A main thread still busy then keeps it waiting, as it
+        // keeps a finger's key waiting, so a key is measured from when it was due, the wait included; not from before the
+        // key before it was measured, which the driver waits for, polling.
+        var due = CACurrentMediaTime()
+        for index in 0..<Self.typingKeys {
+            // A key still unmeasured after two seconds is counted at that.
+            for _ in 0..<40 where keyWorkPending || keyFramePending { try? await Task.sleep(nanoseconds: 50_000_000) }
+            if keyWorkPending { keyWork.append(2_000); keyWorkPending = false }
+            if keyFramePending { keyFrame.append(2_000); keyFramePending = false }
+            guard let field = Self.typingField() else { break }
+            let now = CACurrentMediaTime()
+            keyAt = min(max(due, keyMeasuredAt), now); keyWorkPending = true; keyFramePending = true
+            field.insertText(String(Self.typedWords[index % Self.typedWords.count]))
+            due = now + 1 / Self.keysPerSecond
+            try? await Task.sleep(nanoseconds: gap)
+        }
+        _ = await until({ !self.keyWorkPending && !self.keyFramePending })
+        stop()
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
+        let typed = model?.drafts[key]?.count ?? 0
+        phaseNotes["typedChars"] = typed
+        phaseNotes["keyWorkMs"] = Self.spread(keyWork)
+        phaseNotes["keyFrameMs"] = Self.spread(keyFrame)
+        await quiet()
+        // Emptying the box is no key's: it goes in a phase of its own.
+        next("typing-rest")
+        Self.typingField()?.resignFirstResponder()
+        model?.drafts[key] = ""
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        await quiet()
+        return typed == Self.typingKeys && keyWork.count == Self.typingKeys && keyFrame.count == Self.typingKeys
+    }
+
+    /// The main run loop is about to wait: the key's own work, and whatever ran beside it, is done.
+    private func mainWaits() {
+        guard keyWorkPending else { return }
+        keyWorkPending = false
+        keyWork.append((CACurrentMediaTime() - keyAt) * 1000)
+        if !keyFramePending { keyMeasuredAt = CACurrentMediaTime() }
+    }
+
+    /// The median, 90th percentile, largest and mean of `values`, and how many passed 50 and 100 ms.
+    private static func spread(_ values: [Double]) -> [String: Double] {
+        guard !values.isEmpty else { return ["n": 0] }
+        let sorted = values.sorted()
+        func at(_ share: Double) -> Double { sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * share))] }
+        return ["n": Double(sorted.count), "p50": at(0.5), "p90": at(0.9), "max": sorted.last ?? 0,
+                "mean": sorted.reduce(0, +) / Double(sorted.count),
+                "over50": Double(sorted.filter { $0 > 50 }.count), "over100": Double(sorted.filter { $0 > 100 }.count)]
+    }
+
+    /// The text view that has the keyboard: the box being typed into.
+    private static func typingField() -> UITextView? {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        var found: UITextView?
+        func visit(_ view: UIView) {
+            if found != nil { return }
+            if let text = view as? UITextView, text.isFirstResponder, text.isEditable { found = text; return }
+            view.subviews.forEach(visit)
+        }
+        windows.filter { !$0.isHidden }.forEach(visit)
+        return found
     }
 
     /// Waits out what a push set going, and after a launch the thread page's warm-up, before an idle phase starts.
@@ -682,6 +831,11 @@ import UIKit
     fileprivate func tick(_ link: CADisplayLink) {
         let previous = frames.last
         frames.tick(link)
+        if keyFramePending {
+            keyFramePending = false
+            keyFrame.append((CACurrentMediaTime() - keyAt) * 1000)
+            if !keyWorkPending { keyMeasuredAt = CACurrentMediaTime() }
+        }
         if link.timestamp - previous > BenchSampler.longFrame { sampler?.longFrame(from: previous, to: link.timestamp) }
         if !drawing.isEmpty {
             drawing.forEach(mark)

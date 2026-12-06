@@ -35,6 +35,12 @@ vi.mock('../../../src/renderer/src/state/AppContext', async importOriginal => ({
   useOptionalApp: vi.fn(),
 }))
 vi.mock('../../../src/renderer/src/agents/AgentContext', () => ({ useAgents: vi.fn(), useOptionalAgents: vi.fn() }))
+// Each turn the transcript draws reads its fold once per run, so this counts the turns that ran.
+const turnRuns = vi.hoisted(() => ({ count: 0 }))
+vi.mock('../../../src/renderer/src/agents/stepsOpen', async importOriginal => {
+  const real = await importOriginal<typeof import('../../../src/renderer/src/agents/stepsOpen')>()
+  return { ...real, useTurnSteps: (threadId: string | undefined, turnId: string) => { turnRuns.count++; return real.useTurnSteps(threadId, turnId) } }
+})
 
 const NOW = E2E_THREADS_NOW
 const HOST = '6c0f8f0e-7b1e-4d5a-9a43-1f4f0f3b2a10'
@@ -117,6 +123,33 @@ beforeEach(() => { vi.mocked(useAgents).mockReset(); vi.mocked(useOptionalAgents
 afterEach(() => { cleanup(); localStorage.clear(); sessionStorage.clear() })
 
 describe("Watcher's room", () => {
+  it('runs only the turn being written for each streamed chunk of Watcher’s reply, not every turn of the conversation', async () => {
+    const turns = 20
+    const conversation = (tail: string): AgentState => {
+      const state = stateWithWatcher()
+      const watcher = state.host.threads.find(thread => thread.id === 'watcher')!
+      watcher.messages = Array.from({ length: turns }, (_, turn) => [
+        { id: `ask-${turn}`, role: 'user' as const, text: `Check footer links ${turn}.`, createdAt: new Date(NOW - (turns - turn) * 60_000).toISOString() },
+        { id: `answer-${turn}`, role: 'assistant' as const, text: turn === turns - 1 ? `Checking${tail}` : `Footer links ${turn} are fine.`, createdAt: new Date(NOW - (turns - turn) * 60_000 + 30_000).toISOString() },
+      ]).flat()
+      watcher.status = 'running'
+      return state
+    }
+    const view = renderRoom(conversation(''), roomState())
+    await paneReady()
+    await screen.findByText('Footer links 3 are fine.')
+    const tree = () => <WatcherRoomProvider bridge={view.bridge}><SidebarChromeProvider updateControl={null}><WatcherView now={NOW} /></SidebarChromeProvider></WatcherRoomProvider>
+    turnRuns.count = 0
+    const chunks = 5
+    for (let chunk = 1; chunk <= chunks; chunk++) {
+      mockAgents(conversation(' the links'.repeat(chunk)))
+      view.rerender(tree())
+    }
+    await screen.findByText(`Checking${' the links'.repeat(chunks)}`)
+    // Before the kept replies had a context of their own, every drawn turn ran again for each chunk: 105 runs here, 10 after.
+    expect(turnRuns.count).toBeLessThanOrEqual(chunks * 2)
+  })
+
   it('says once, in one sentence above the composer, that the first message starts Watcher, and leaves the rest to Help (#1822)', async () => {
     const { navigate } = renderRoom(stateWithWatcher(), roomState({ current: null, currentOptions: null, watchedThreads: [], requests: [] }))
     await screen.findByRole('heading', { level: 2, name: 'Start Watcher' })

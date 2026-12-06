@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import CoreGraphics
 import SwiftUI
@@ -1175,21 +1176,29 @@ struct Live: Equatable {
     var watcherSummary: WatcherSummary?
 
     /// Compares two states, skipping the 753-element model catalog scan when both shells share the same catalog revision on the same connection.
-    func equals(_ other: Live, sameCatalog: Bool) -> Bool {
+    func equals(_ other: Live, sameCatalog: Bool) -> Bool { equals(other, sameCatalog: sameCatalog, besideThreads: false) }
+    /// Whether two states differ only in their thread records: the computer's threads and the records its push carried.
+    /// Off the same catalog revision, as from a host that sends its catalog whole with every shell, the catalogs
+    /// themselves are compared, so a catalog that moved is never taken for records alone.
+    func equalsBesideThreadRecords(_ other: Live, sameCatalog: Bool) -> Bool {
+        equals(other, sameCatalog: sameCatalog, besideThreads: true)
+    }
+    private func equals(_ other: Live, sameCatalog: Bool, besideThreads: Bool) -> Bool {
         guard status == other.status, mayAnswer == other.mayAnswer, features == other.features,
               problem == other.problem, watcherSummary == other.watcherSummary else { return false }
         switch (shell, other.shell) {
         case (nil, nil): return true
         case (let a?, let b?):
-            guard sameCatalog else { return a == b }
+            guard sameCatalog || besideThreads else { return a == b }
+            if !sameCatalog, a.host.models != b.host.models { return false }
             guard a.hostId == b.hostId, a.deliveries == b.deliveries, a.deliveredDrafts == b.deliveredDrafts,
                   a.globalLaneBusy == b.globalLaneBusy, a.busyThreadIds == b.busyThreadIds, a.error == b.error,
                   a.clientCapabilities == b.clientCapabilities, a.configuration == b.configuration,
                   a.watcher == b.watcher, a.followups == b.followups, a.followupReceipts == b.followupReceipts,
-                  a.unconfirmedSettings == b.unconfirmedSettings, a.threadRecords == b.threadRecords,
+                  a.unconfirmedSettings == b.unconfirmedSettings, besideThreads || a.threadRecords == b.threadRecords,
                   a.keptParts == b.keptParts, a.settledHeldBack == b.settledHeldBack else { return false }
             let ah = a.host, bh = b.host
-            return ah.hostId == bh.hostId && ah.name == bh.name && ah.threads == bh.threads
+            return ah.hostId == bh.hostId && ah.name == bh.name && (besideThreads || ah.threads == bh.threads)
                 && ah.projects == bh.projects && ah.providers == bh.providers
                 && ah.modelsRevision == bh.modelsRevision && ah.models?.count == bh.models?.count
                 && ah.capabilities == bh.capabilities && ah.providerModeLists == bh.providerModeLists
@@ -1468,7 +1477,18 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
 /// which nearly every view watches: with the words on the model, each keystroke made the thread page, its conversation
 /// and the Threads list underneath it evaluate their bodies again.
 @MainActor final class DraftStore: ObservableObject {
-    @Published var text: [String: String] = [:]
+    /// Held here rather than `@Published`, whose setter takes the whole dictionary and gives it back, so one box's key
+    /// changed a copy of every draft kept.
+    private var words: [String: String] = [:]
+    var text: [String: String] {
+        get { words }
+        set { objectWillChange.send(); words = newValue }
+    }
+    /// One box's words, changed in place.
+    func set(_ value: String, forKey key: String) {
+        objectWillChange.send()
+        words[key] = value
+    }
     /// The reply box that should take focus, by its draft key: asked for each time words from a reply are added to it.
     @Published var focus: Focus?
     struct Focus: Equatable {
@@ -1492,16 +1512,24 @@ enum AlertPermission: Equatable { case undecided, allowed, denied }
     @discardableResult func sync(_ text: [String: String]) -> Bool {
         var next: [String: State] = [:]
         next.reserveCapacity(text.count)
-        for (key, value) in text where !value.isEmpty {
-            let trimmedEmpty = value.allSatisfy { $0.isWhitespace || $0.isNewline }
-            let withinLimit = value.utf16.count <= 20_000
-            if !trimmedEmpty || !withinLimit {
-                next[key] = State(hasText: !trimmedEmpty, withinWatcherLimit: withinLimit)
-            }
-        }
+        for (key, value) in text { if let state = Self.state(value) { next[key] = state } }
         guard next != states else { return false }
         states = next
         return true
+    }
+    /// One box's words changed: only that box is read again, however many other drafts are kept.
+    @discardableResult func sync(_ key: String, _ value: String) -> Bool {
+        let next = Self.state(value)
+        guard states[key] != next else { return false }
+        states[key] = next
+        return true
+    }
+    /// Nil for a box with nothing to send and within the limit, which is how a box without a draft reads too.
+    private static func state(_ value: String) -> State? {
+        guard !value.isEmpty else { return nil }
+        let trimmedEmpty = value.allSatisfy { $0.isWhitespace || $0.isNewline }
+        let withinLimit = value.utf16.count <= 20_000
+        return !trimmedEmpty || !withinLimit ? State(hasText: !trimmedEmpty, withinWatcherLimit: withinLimit) : nil
     }
 }
 
@@ -1631,6 +1659,9 @@ enum DetailChangeKind: Equatable {
         if changed || (page == nil) != (startReceiptsKey[hostID] == nil) {
             refreshStartReceipts(for: hostID)
         }
+        if changed || (page == nil) != (namedThreads[hostID] == nil) {
+            refreshNamedThreads(for: hostID, from: old)
+        }
         return changed
     }
 
@@ -1689,6 +1720,26 @@ enum DetailChangeKind: Equatable {
     private(set) var startReceiptsRevision: [String: Int] = [:]
     /// Precomputed comma-joined `"start"` operation IDs per computer, read by `AppModel.readWatcherMachinesAfterStarts`.
     private(set) var startReceiptsKey: [String: String] = [:]
+    /// The threads each computer's page names, Needs you's first and then its receipts', each once: made when the page
+    /// changes, so `WatcherPageWatch` reads them on every publish without walking Watcher's receipts.
+    private(set) var namedThreads: [String: [ThreadRef]] = [:]
+
+    private static func namedThreads(in page: WatcherPage) -> [ThreadRef] {
+        var seen: Set<String> = []
+        var named: [ThreadRef] = []
+        func add(_ target: WatcherTarget) { if seen.insert(target.ref.id).inserted { named.append(target.ref) } }
+        for card in page.needsYou { add(card.target) }
+        for group in page.receiptGroups { for row in group.rows { add(row.target) } }
+        return named
+    }
+
+    /// Lists the threads a page names again only when its cards or receipts changed: a page that changed only its
+    /// conversation, as Watcher writes, keeps the list.
+    private func refreshNamedThreads(for hostID: String, from old: WatcherPage?) {
+        guard let page = _pages[hostID] else { namedThreads[hostID] = nil; return }
+        if let old, namedThreads[hostID] != nil, old.needsYou == page.needsYou, old.receiptGroups == page.receiptGroups { return }
+        namedThreads[hostID] = Self.namedThreads(in: page)
+    }
 
     private func refreshStartReceipts(for hostID: String) {
         guard let page = _pages[hostID] else {
@@ -1704,6 +1755,7 @@ enum DetailChangeKind: Equatable {
     }
 
     private func refreshStartReceipts() {
+        namedThreads = _pages.mapValues(Self.namedThreads)
         for hostID in Array(startReceiptsKey.keys) where _pages[hostID] == nil {
             startReceiptsKey.removeValue(forKey: hostID)
             startReceiptsRevision.removeValue(forKey: hostID)
@@ -1778,6 +1830,58 @@ struct RailAsk: Equatable {
     let action: Action
 }
 
+/// What the reply dock watches: the open thread's page, and its follow-up queue as the dock shows it. The queue leaves out
+/// a dispatched message once the conversation shows it, which a detail push alone can do with the records unmoved, so the
+/// card goes at the next update of any kind, as it did when the dock watched the whole model.
+struct ReplyDockWatch: Equatable {
+    let page: OpenThreadWatch
+    let followups: [Followup]
+    @MainActor init(_ model: AppModel, _ ref: ThreadRef) {
+        page = OpenThreadWatch(model, ref)
+        followups = model.followups(ref)
+    }
+}
+
+/// What the open thread's page draws from the model, watched in place of the whole model (`ModelWatch`): every change
+/// but other threads' records, this thread's record, and the count of the threads it delegated to, which are records of
+/// other threads. A push that moved only another thread's record leaves it equal, so the page and its reply box stay put.
+struct OpenThreadWatch: Equatable {
+    let page: Int
+    let thread: ThreadSummary?
+    let agents: AgentsCount?
+    @MainActor init(_ model: AppModel, _ ref: ThreadRef) {
+        page = model.pageRevision
+        thread = model.thread(ref)
+        agents = model.agentsCount(ref)
+    }
+}
+
+/// What Watcher's page draws from the model, watched in place of the whole model (`ModelWatch`): every change but thread
+/// records, and of those, what its receipts and cards show of the threads they name: whether this iPhone lists the
+/// thread, its state, its project and whether it is an owlet (its place line), and the requests it is waiting on (a
+/// card's answer).
+struct WatcherPageWatch: Equatable {
+    struct Named: Equatable {
+        let id: String
+        let listed: Bool
+        let state: ThreadState?
+        let projectId: String?
+        let owlet: Bool
+        let requests: [AgentRequest]
+    }
+    let page: Int
+    let named: [Named]
+    @MainActor init(_ model: AppModel, _ hostID: String) {
+        page = model.pageRevision
+        guard model.watcherPage(hostID) != nil else { named = []; return }
+        named = (model.watcherStore.namedThreads[hostID] ?? []).map { ref in
+            let thread = model.thread(ref)
+            return Named(id: ref.id, listed: thread != nil, state: thread.map(ThreadState.init), projectId: thread?.projectId,
+                         owlet: thread?.owlet != nil, requests: thread?.requests ?? [])
+        }
+    }
+}
+
 /// Every paired computer, each with its own connection, session and state. A computer that can't be
 /// reached, or fails, never holds up the others. Everything that names a thread names its computer too.
 @MainActor final class AppModel: ObservableObject {
@@ -1798,8 +1902,7 @@ struct RailAsk: Equatable {
     @Published private(set) var olderSettledFailed = false
     /// What Threads' search last asked the computers for among their held-back settled threads, and what each found.
     @Published private(set) var settledSearch = SettledSearch() { didSet { threadIndex.clearSearch(); threadListRevision &+= 1 } }
-    /// Monotonic revision bumped whenever `computers`, `live`, `olderSettled`, or `settledSearch` changes, so lazy
-    /// views like Watcher's older receipt cards skip re-diffing during streaming or composer edits.
+    /// Monotonic revision bumped whenever `computers`, `live`, `olderSettled`, or `settledSearch` changes.
     private(set) var threadListRevision: UInt64 = 0
     /// Per-host dictionaries built lazily on first lookup so `thread(_:)` and `project(_:on:)` are O(1) (#1702).
     private let threadIndex = ThreadIndex()
@@ -1881,6 +1984,13 @@ struct RailAsk: Equatable {
     private var deliveryChecks: [String: Int] = [:]
     /// What went wrong while finding or pairing a computer.
     @Published var pairFeedback: String?
+    /// Moves with every change the model publishes but one that moved only thread records (`update(_:sameCatalog:_:)`).
+    /// The open thread's page and Watcher's page watch this and the records they show, through `ModelWatch`, rather than
+    /// the whole model: each list push from a computer with threads at work redrew both pages, their conversations and
+    /// their reply boxes, about a sixth of a second each time on a 300-thread list, while the user typed.
+    private(set) var pageRevision = 0
+    private var publishingRecordsOnly = false
+    private var pageRevisionWatch: AnyCancellable?
     /// Unsent replies, by `ThreadRef.id`. They live in `draftStore`, which publishes on its own: only the reply box and
     /// what depends on it watch that, so a keystroke redraws the reply box, not every view that watches the model.
     let draftStore = DraftStore()
@@ -1893,6 +2003,13 @@ struct RailAsk: Equatable {
             if draftPresenceStore.sync(newValue) { holdingVersion += 1 }
             publishOnModelIfComparing()
         }
+    }
+    /// The words in the box whose draft is `key`, as its field types them: a key reads that box alone again, not every
+    /// draft kept.
+    func setDraft(_ text: String, forKey key: String) {
+        draftStore.set(text, forKey: key)
+        if draftPresenceStore.sync(key, text) { holdingVersion += 1 }
+        publishOnModelIfComparing()
     }
     /// Words selected in a reply, added to the end of the draft under `key` as a reply quote, the box then focused
     /// (ADR-0129). False when the words are only white space, which adds nothing.
@@ -2265,6 +2382,7 @@ struct RailAsk: Equatable {
     private var benchPictureArm: String?
     private var benchWorkSequence = 0
     private var benchWorkStopped = false
+    private var benchBackgroundStopped = false
     private func loadUIFixture() {
         isUIFixture = true
         if ProcessInfo.processInfo.arguments.contains("--reset-ui-preferences"), let bundle = Bundle.main.bundleIdentifier {
@@ -2638,6 +2756,19 @@ struct RailAsk: Equatable {
                           long: ThreadRef(hostID: laptop, threadID: BenchWire.longThreadID))
         let now = Date()
         benchThreads = threads; benchNow = now
+        // With --bench-watcher-turns (and --ui-watcher), Watcher's conversation holds that many earlier turns before the
+        // fixture's own, as a Watcher that has run all day does (the typing journey).
+        if let watcherTurns = number("--bench-watcher-turns"), watcherTurns > 0 {
+            changeFixtureWatcher(on: laptop) { page in
+                guard var conversation = page["conversation"] as? [String: Any] else { return }
+                let earlier: [[String: Any]] = BenchWire.watcherTurns(count: watcherTurns).map {
+                    ["id": $0.id, "role": $0.role, "text": $0.text, "createdAt": BenchWire.stamp(now, $0.secondsAgo)]
+                }
+                conversation["messages"] = earlier + (conversation["messages"] as? [[String: Any]] ?? [])
+                conversation["revision"] = (conversation["revision"] as? Int ?? 0) + 1
+                page["conversation"] = conversation
+            }
+        }
         benchLongFrame = Task.detached(priority: .userInitiated) { BenchWire.longDetailFrame(turns: turns, now: now) }
         // With --bench-pictures, the picture thread's shape in place of the long thread, as one `detail` push.
         if let arm = arguments.firstIndex(of: "--bench-pictures").flatMap({ arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }) {
@@ -2767,6 +2898,64 @@ struct RailAsk: Equatable {
         await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: "shell")
         benchShellRevision += 1
     }
+    /// The typing journey's background (`--bench-journey typing`): until `benchStopBackground`, a list push every `interval`
+    /// seconds that moves one of the other threads the list shows working, as a computer with several threads at work
+    /// sends them while the user types somewhere else.
+    func benchOthersWorking(every interval: Double) {
+        guard let laptop = benchLaptop, let state = benchState else { return }
+        let working = BenchWire.othersWorking(count: benchThreads)
+        guard !working.isEmpty else { return }
+        benchBackgroundStopped = false
+        Task { [weak self] in
+            var turn = 0
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard let self, !benchBackgroundStopped else { return }
+                let record = BenchWire.workingRecord(index: working[turn % working.count], hostID: laptop, now: Date())
+                turn += 1
+                await benchDeliver(BenchWire.shellFrame(state: state, revision: benchShellRevision + 1, base: benchShellRevision, changed: [record]), kind: "shell")
+                benchShellRevision += 1
+            }
+        }
+    }
+    /// The typing journey's Watcher at work: until `benchStopBackground`, every `interval` seconds Watcher's newest answer
+    /// grows by a sentence, and its page comes as a computer that runs Watcher sends it, in a shell push listing no thread
+    /// records, made off the main actor and read by `benchDeliver` as every other frame is.
+    func benchWatcherWriting(every interval: Double) {
+        guard let laptop = benchLaptop, let state = benchState, fixtureWatcher != nil else { return }
+        benchBackgroundStopped = false
+        let id = "bench-watcher-writing-" + UUID().uuidString
+        appendFixtureWatcherMessage(["id": id, "role": "assistant", "createdAt": BenchWire.stamp(Date(), 0), "text": "Checking the threads I watch."], on: laptop)
+        Task { [weak self] in
+            var tick = 0
+            while true {
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                guard let self, !benchBackgroundStopped, var page = fixtureWatcher,
+                      var conversation = page["conversation"] as? [String: Any],
+                      var messages = conversation["messages"] as? [[String: Any]],
+                      let index = messages.lastIndex(where: { $0["id"] as? String == id }) else { return }
+                tick += 1
+                messages[index]["text"] = (messages[index]["text"] as? String ?? "") + " Still waiting on #\(845 + tick % 7)’s checks."
+                conversation["messages"] = messages
+                conversation["revision"] = (conversation["revision"] as? Int ?? 0) + 1
+                page["conversation"] = conversation
+                page["observedAt"] = BenchWire.stamp(Date(), 0)
+                fixtureWatcher = page
+                let sent = BenchPage(value: page)
+                let withWatcher = await Task.detached(priority: .userInitiated) { () -> Data? in
+                    guard var shell = (try? JSONSerialization.jsonObject(with: state)) as? [String: Any] else { return nil }
+                    shell["watcher"] = sent.value
+                    return try? JSONSerialization.data(withJSONObject: shell)
+                }.value
+                guard let withWatcher, !benchBackgroundStopped else { return }
+                await benchDeliver(BenchWire.shellFrame(state: withWatcher, revision: benchShellRevision + 1, base: benchShellRevision, changed: []), kind: "shell-watcher")
+                benchShellRevision += 1
+            }
+        }
+    }
+    func benchStopBackground() { benchBackgroundStopped = true }
+    /// The fixture's Watcher page, handed to the task that writes it as a shell push; nothing changes it there.
+    private struct BenchPage: @unchecked Sendable { let value: [String: Any] }
     /// Twelve turns of a question and a long Markdown reply, a command between each, and a last step after the final reply.
     /// With `pictures`, the last fourteen turns' commands each hand back two screenshots, so pictures sit both in the latest
     /// turns and in the turns before them, and three questions carry a photo the user sent.
@@ -3760,6 +3949,14 @@ struct RailAsk: Equatable {
         self.videoArrivalLimit = videoArrivalLimit
         self.readVideoFrame = readVideoFrame
         self.thumbnailCache = thumbnailCache
+        // Before anything publishes, so the open pages' watch counts every change but thread records alone. The model
+        // publishes on the main actor, and the count moves before SwiftUI reads it.
+        pageRevisionWatch = objectWillChange.sink { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.publishingRecordsOnly { BenchProbe.count("model.publish.records") } else { self.pageRevision &+= 1; BenchProbe.count("model.publish.page") }
+            }
+        }
         // A video's temporary copy that a crash or a force quit left is removed at launch.
         videoCopies.removeAll()
         #if DEBUG && os(iOS)
@@ -4066,7 +4263,11 @@ struct RailAsk: Equatable {
         var state = before ?? Live(); change(&state)
         // Setting `live` publishes on the whole model, so a state that changed nothing is left as it was.
         if let before, state.equals(before, sameCatalog: sameCatalog) && !Self.publishesEverything { return false }
+        // A push that moved only thread records, as each working thread's does, leaves `pageRevision` where it was: the
+        // open thread's page and Watcher's page watch the records they show (`OpenPageWatch`), not every one.
+        publishingRecordsOnly = before.map { state.equalsBesideThreadRecords($0, sameCatalog: sameCatalog) } ?? false
         live[hostID] = state
+        publishingRecordsOnly = false
         return true
     }
 
