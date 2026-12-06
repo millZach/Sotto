@@ -37,6 +37,40 @@ export const WATCHER_OBSERVE_MS = 250
 const TURN_ENDS: ReadonlySet<WatcherEvent['kind']> = new Set(['turn-finished', 'turn-failed', 'work-settled'])
 /** How many hidden wake-ups in a row may miss Watcher before only news that needs it makes another (hiddenWakeUp.ts). */
 export const WAKE_UP_TRIES = 3
+/**
+ * How long news that needs Watcher may wait untold, or one step of the wake-up lane run, before the watchdog notes what
+ * holds it (#2992): well past the ordinary batch's cap and the longest retry wait, and short of the idle clock's twenty minutes.
+ */
+export const WATCHER_WAKE_STALL_MS = 10 * 60_000
+/** How often the wake-up watchdog looks. */
+export const WATCHER_WAKE_WATCH_MS = 60_000
+/**
+ * What holds news that needs Watcher, as the watchdog finds it (#2992), checked in this order: a step of the wake-up lane
+ * that has not finished (`lane`), Watcher's hold while its provider is limited or failing (`held`), Watcher's thread
+ * taking no news (`cannot-deliver`), its hidden wake-up still in its queue, eight saves in a row that failed, wake-ups
+ * that missed with no retry owed, or none of those (`waiting`).
+ */
+export type WatcherWakeGate = 'lane' | 'held' | 'cannot-deliver' | 'wake-up-queued' | 'retry-limit' | 'missed' | 'waiting'
+/**
+ * One line of the wake-up watchdog (#2992), written to `watcher-wake-diagnostics.jsonl`: gate names, kinds of news,
+ * counts and times only, never a thread, a pull request or anything a person wrote.
+ */
+export interface WatcherWakeDiagnostic {
+  readonly event: 'watcher-wake-stalled' | 'watcher-wake-recovered'
+  readonly gate: WatcherWakeGate
+  /** The lane's step that has not finished, for the `lane` gate. */
+  readonly step?: 'deliver' | 'remember' | 'prune'
+  /** How long the oldest news that needs Watcher has waited, or the lane's step has run; for a recovery, how long the stall lasted. */
+  readonly waitedMs: number
+  /** How many events wait that need Watcher, and their kinds. */
+  readonly waiting: number
+  readonly kinds: readonly string[]
+  readonly misses: number
+  readonly retryFailures: number
+  /** How the last hidden wake-up left its queue, and how long ago. */
+  readonly lastOutcome?: HiddenWakeUpOutcome
+  readonly lastOutcomeAgoMs?: number
+}
 
 interface Progress { swarm?: string; fingerprint: string; connected: boolean; connectedAt: number; progressAt: number; quiet: boolean; links?: Set<string>; cancel?: () => void
   /** The idle clock's timer, while one waits for the thread's next twenty minutes at rest (`restCheck`). */
@@ -342,6 +376,10 @@ export interface WatcherWakeOptions {
   canDeliver: (target: WatcherThreadTarget) => boolean
   deliver: (news: WatcherNews) => Promise<void>; prune: () => Promise<void>
   remember: (ids: string[]) => Promise<void>; changed?: () => void; failed?: () => void
+  /** Whether Watcher's hold keeps its news (#2234), which `canDeliver` also answers: named apart by the watchdog. */
+  held?: () => boolean
+  /** The wake-up watchdog's lines (#2992), each written once when what holds news that needs Watcher changes. */
+  diagnostic?: (line: WatcherWakeDiagnostic) => void
   now?: () => number; schedule?: (callback: () => void, delay: number) => () => void
   /** How long ordinary news waits after the last of it, and at most after the first; WATCHER_ORDINARY_BATCH_MS and its cap. */
   ordinaryBatch?: { readonly quietMs: number; readonly maxMs: number }
@@ -424,7 +462,15 @@ export class WatcherWakeUp {
   private retryFailures = 0
   private retryAt = 0
   private started = false
+  private startedAt = 0
   private closed = false
+  /** The wake-up lane's step under way and since when, for the watchdog (#2992): one step runs at a time. */
+  private laneStep: { readonly step: NonNullable<WatcherWakeDiagnostic['step']>; readonly since: number } | undefined
+  /** How the last hidden wake-up left its queue, and when. */
+  private lastSettled: { readonly outcome: HiddenWakeUpOutcome; readonly at: number } | undefined
+  /** What the watchdog last found holding news, and since when; undefined while nothing has been held too long. */
+  private stalled: { readonly gate: WatcherWakeGate; readonly since: number } | undefined
+  private cancelWatchdog: (() => void) | undefined
   private readonly now: () => number
   private readonly ordinary: { readonly quietMs: number; readonly maxMs: number }
   private readonly schedule: NonNullable<WatcherWakeOptions['schedule']>
@@ -472,6 +518,8 @@ export class WatcherWakeUp {
   start(): void {
     if (this.closed || this.started) return
     this.started = true
+    this.startedAt = this.now()
+    if (this.options.diagnostic) this.cancelWatchdog = this.schedule(() => this.watchdog(), WATCHER_WAKE_WATCH_MS)
     const restored = this.options.restoredEvents?.() ?? []
     // A saved or queued finish that left background work running names the work-settled event it is owed, so a restart keeps it.
     for (const id of [...this.options.record().wakeEventIds ?? [], ...restored.map(event => event.id)]) {
@@ -765,6 +813,7 @@ export class WatcherWakeUp {
    */
   settled(events: readonly WatcherEvent[], outcome: HiddenWakeUpOutcome): void {
     if (!this.started || this.closed) return
+    this.lastSettled = { outcome, at: this.now() }
     if (outcome !== 'told') for (const event of events) this.rememberPending.delete(event.id)
     this.noteToldAttention(events, outcome)
     // A held busy finish that earned its retry by ripening or by its thread moving on was not in this wake-up; one that
@@ -1226,7 +1275,7 @@ export class WatcherWakeUp {
         try {
           // Recheck after the serialized lane; recipient refusal is held, not retried by a timer. One hidden wake-up at a time.
           if (this.canDeliver() && this.options.wakeUpQueued?.() !== true) {
-            await this.options.deliver(valid)
+            await this.inLane('deliver', () => this.options.deliver(valid))
             if (this.closed) return
             this.consumedRetries = Math.max(this.consumedRetries, retries)
             this.carrying(valid.events)
@@ -1243,7 +1292,7 @@ export class WatcherWakeUp {
       const ids = [...this.rememberPending]
       if (ids.length) {
         try {
-          await this.options.remember(ids)
+          await this.inLane('remember', () => this.options.remember(ids))
           for (const id of ids) this.rememberPending.delete(id)
         } catch { if (!this.closed) failed = true }
       }
@@ -1456,7 +1505,7 @@ export class WatcherWakeUp {
     if (!this.pending.length && !this.rememberPending.size) { this.cancelBatch?.(); this.cancelBatch = undefined }
     this.batch()
     // Withdrawal is advisory; the queue also rechecks before claim and at the provider writer.
-    this.tail = this.tail.catch(() => undefined).then(() => this.closed ? undefined : this.options.prune()).catch(() => this.options.failed?.())
+    this.tail = this.tail.catch(() => undefined).then(() => this.closed ? undefined : this.inLane('prune', () => this.options.prune())).catch(() => this.options.failed?.())
   }
   /**
    * The threads of a pass that follows the last (#925 step 5): only the watched threads and the threads they delegated to,
@@ -1973,6 +2022,37 @@ export class WatcherWakeUp {
     if (busyFinish(event) && thread.lastTurn && thread.lastTurn.id !== event.turnId) return true
     return !!thread.lastTurn && thread.lastTurn.id === event.turnId && thread.status !== 'running' && thread.lastTurn.status === (event.kind === 'turn-failed' ? 'failed' : 'completed')
   }
-  close(): void { this.closed = true; this.cancelBatch?.(); this.cancelRipen?.(); this.cancelRipen = undefined; this.cancelObserve?.(); this.cancelObserve = undefined; for (const progress of this.progress.values()) stopTimers(progress); this.answeredRecently.clear(); this.pending = []; this.rememberPending.clear() }
+  /** One step of the wake-up lane, timed for the watchdog. */
+  private async inLane<T>(step: NonNullable<WatcherWakeDiagnostic['step']>, work: () => Promise<T>): Promise<T> {
+    this.laneStep = { step, since: this.now() }
+    try { return await work() } finally { this.laneStep = undefined }
+  }
+  /**
+   * The wake-up watchdog (#2992): once a minute, whether news that needs Watcher has waited untold for
+   * WATCHER_WAKE_STALL_MS, or a step of the wake-up lane has run that long, and if so what holds it. It changes nothing:
+   * it writes one line when what holds the news changes, and one when nothing is held any more. Every way out of the lane
+   * that holds news is silent otherwise, and main's console reaches no file in a packaged build.
+   */
+  private watchdog(): void {
+    this.cancelWatchdog = this.closed ? undefined : this.schedule(() => this.watchdog(), WATCHER_WAKE_WATCH_MS)
+    if (this.closed || !this.options.diagnostic) return
+    const now = this.now(), lane = this.laneStep && now - this.laneStep.since >= WATCHER_WAKE_STALL_MS ? this.laneStep : undefined
+    const waking = this.withPassReads(() => this.pending.filter(event => this.attends(event) && this.due(event)))
+    const oldest = waking.reduce((at, event) => Math.min(at, Math.max(Date.parse(event.observedAt) || now, this.startedAt)), now)
+    const line = (event: WatcherWakeDiagnostic['event'], gate: WatcherWakeGate, waitedMs: number): WatcherWakeDiagnostic => ({ event, gate,
+      ...gate === 'lane' && lane ? { step: lane.step } : {}, waitedMs: Math.round(waitedMs), waiting: waking.length,
+      kinds: [...new Set(waking.map(event => event.kind))].sort(), misses: this.misses, retryFailures: this.retryFailures,
+      ...this.lastSettled ? { lastOutcome: this.lastSettled.outcome, lastOutcomeAgoMs: Math.round(now - this.lastSettled.at) } : {} })
+    if (!lane && now - oldest < WATCHER_WAKE_STALL_MS) {
+      if (this.stalled) { this.options.diagnostic(line('watcher-wake-recovered', this.stalled.gate, now - this.stalled.since)); this.stalled = undefined }
+      return
+    }
+    const gate: WatcherWakeGate = lane ? 'lane' : this.options.held?.() === true ? 'held' : !this.canDeliver() ? 'cannot-deliver' : this.options.wakeUpQueued?.() === true ? 'wake-up-queued'
+      : this.retryFailures >= RETRY_LIMIT ? 'retry-limit' : this.misses > 0 && this.retries <= this.consumedRetries ? 'missed' : 'waiting'
+    if (this.stalled?.gate === gate) return
+    this.stalled = { gate, since: this.stalled?.since ?? (lane ? lane.since : oldest) }
+    this.options.diagnostic(line('watcher-wake-stalled', gate, lane ? now - lane.since : now - oldest))
+  }
+  close(): void { this.closed = true; this.cancelWatchdog?.(); this.cancelWatchdog = undefined; this.cancelBatch?.(); this.cancelRipen?.(); this.cancelRipen = undefined; this.cancelObserve?.(); this.cancelObserve = undefined; for (const progress of this.progress.values()) stopTimers(progress); this.answeredRecently.clear(); this.pending = []; this.rememberPending.clear() }
   async drained(): Promise<void> { await this.tail }
 }

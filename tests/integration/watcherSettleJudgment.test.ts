@@ -386,6 +386,49 @@ it('saves a watch’s end with the told news, so Watcher still hears it after a 
   await vi.waitFor(async () => expect((await saved()).some(event => event.kind === 'watch-ended')).toBe(false))
 })
 
+// The invariant behind December 5, 2026 (#2994): Sotto's own background work never ends a watch on a thread whose pull
+// request is still open without telling Watcher. Refreshes, a reconnect that lists no threads for a moment and a restart
+// leave the watch and its READY TO MERGE alone; only the user's settle ends it, and Watcher hears that it did.
+it('never ends a watch on a thread with an open pull request silently, through refreshes, a reconnect and a restart', async () => {
+  const f = await fixture(false), target = await f.watched()
+  f.links.linkPullRequestRecord(target.threadId, { url: 'https://github.com/example/synthetic/pull/7', number: 7, title: 'Synthetic change', state: 'open' }, 'agent')
+  await f.endTurn(target.threadId)
+  await f.service.threadReady(target, { pullRequest: 'https://github.com/example/synthetic/pull/7', head: 'a'.repeat(40) })
+  const fenced = () => (f.control.watcherRecords.copy().watchFences ?? []).some(fence => fence.target?.threadId === target.threadId)
+  const intact = () => {
+    expect(f.watching(target.threadId)).toBe(true)
+    expect(fenced()).toBe(false)
+    expect(f.control.watcherRecords.copy().readyPullRequests?.map(item => item.target.threadId)).toEqual([target.threadId])
+  }
+  const settle = async () => { await f.emit(); await new Promise(resolve => setTimeout(resolve, 50)) }
+  for (let refresh = 0; refresh < 3; refresh++) await settle()
+  intact()
+  // A reconnect: the provider is connecting and lists none of its threads for a moment.
+  const snapshot = f.control.watcherSnapshot.bind(f.control)
+  const connecting = vi.spyOn(f.control, 'watcherSnapshot').mockImplementation(() => {
+    const read = snapshot()
+    return { ...read, threads: read.threads.filter(thread => thread.id !== target.threadId), providers: (read.providers ?? []).map(provider => ({ ...provider, connection: 'connecting' as const })) }
+  })
+  await settle()
+  connecting.mockRestore()
+  await settle()
+  intact()
+  // A restart: the record is read back, and nothing is ended for it.
+  f.service.close(); await f.tools.close()
+  const again = new WatcherService({ directory: f.root, host: f.workspace.host, control: f.control, historyEnabled: () => true, ordinaryBatch: { quietMs: 50, maxMs: 200 }, settledLookAfterMs: 0 })
+  const tools = new WatcherToolServer(again)
+  f.workspace.host.useWatcherTools(tools)
+  cleanups.push(async () => { again.close(); await tools.close() })
+  await again.recover()
+  await settle()
+  intact()
+  // Only the user's settle ends it, and Watcher hears so, with the pull request that left the merge train.
+  expect((await f.control.commandShell({ type: 'settle-thread', threadId: target.threadId })).error).toBeNull()
+  await vi.waitFor(() => expect(fenced()).toBe(true), { timeout: 15_000 })
+  await vi.waitFor(() => expect(again.wakes.news().find(event => event.kind === 'watch-ended' && event.target.threadId === target.threadId))
+    .toMatchObject({ openPullRequests: [7] }), { timeout: 15_000 })
+})
+
 it('keeps the watch the user gives a thread that is already settled', async () => {
   const f = await fixture(false), threadId = randomUUID()
   const model = f.control.watcherSnapshot().models.find(item => item.providerId === 'codex')!, project = f.control.watcherSnapshot().projects.find(item => item.providerId === 'codex')!

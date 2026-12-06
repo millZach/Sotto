@@ -5,7 +5,7 @@ import { EMPTY_AGENT_HOST, type AgentThread, type AgentHostSnapshot } from '../.
 import { WATCHER_AT_REST_AGAIN_MS, WATCHER_AT_REST_MS, WATCHER_QUIET_MS, watcherObservationKey, watcherOverview } from '../../../src/shared/watcherOverview'
 import { WATCHER_BATCH_MAX_MS, WATCHER_BATCH_MS, WATCHER_NEWS_REPLY_CHARS, WATCHER_ORDINARY_BATCH_MAX_MS, WATCHER_ORDINARY_BATCH_MS, WATCHER_UNWATCHED_REQUEST_ID, type WatcherNews } from '../../../src/shared/watcherNews'
 import type { WatcherRecord } from '../../../src/shared/watcher'
-import { WatcherWakeUp, WAKE_UP_TRIES, WATCHER_OBSERVE_MS, watcherDelegationOwners, type WatcherWakeOptions } from '../../../src/main/agents/watcherWakeUp'
+import { WatcherWakeUp, WAKE_UP_TRIES, WATCHER_OBSERVE_MS, WATCHER_WAKE_STALL_MS, WATCHER_WAKE_WATCH_MS, watcherDelegationOwners, type WatcherWakeDiagnostic, type WatcherWakeOptions } from '../../../src/main/agents/watcherWakeUp'
 import { WatcherEvidenceStore, observationDigest } from '../../../src/main/agents/watcherEvidence'
 import { RESTART_SUMMARY, foldWatcherEvents, foldWatcherNews, watcherNewsText, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart, watcherWakeUpsAsShown, WATCHER_WAKE_UP_PROMPT } from '../../../src/main/agents/watcherNews'
 import { RESUME_NOTE } from '../../../src/shared/restartResume'
@@ -3017,5 +3017,51 @@ describe('at-rest news: the idle clock (#2307, #1152)', () => {
     f.wakes.observe()
     await f.advance(WATCHER_AT_REST_MS * 2)
     expect(atRest(f)).toHaveLength(0)
+  })
+})
+
+// #2992: thirty hours of news that needed Watcher went untold on December 4 and 5, 2026, and nothing said why. The
+// watchdog names what holds such news once it has waited WATCHER_WAKE_STALL_MS, once per change, and when it ends.
+describe('the wake-up watchdog (#2992)', () => {
+  const ended = (f: ReturnType<typeof fixture>, threadId = 'settled-open') => f.wakes.tellSaved([f.wakes.watchEndedEvent(`watch-${threadId}`, { hostId: centerTarget.hostId, threadId }, [7])!])
+  it('says once that Watcher’s thread takes no news, and again when the news goes', async () => {
+    const lines: WatcherWakeDiagnostic[] = []
+    const f = fixture(true, undefined, { diagnostic: line => { lines.push(line) } })
+    f.canDeliver.mockReturnValue(false)
+    ended(f)
+    await f.advance(WATCHER_WAKE_STALL_MS - WATCHER_WAKE_WATCH_MS)
+    expect(lines).toEqual([])
+    await f.advance(WATCHER_WAKE_WATCH_MS * 5)
+    expect(lines).toEqual([expect.objectContaining({ event: 'watcher-wake-stalled', gate: 'cannot-deliver', waiting: 1, kinds: ['watch-ended'], misses: 0 })])
+    expect(lines[0]!.waitedMs).toBeGreaterThanOrEqual(WATCHER_WAKE_STALL_MS)
+    // Nothing in a line names a thread or a pull request.
+    expect(JSON.stringify(lines)).not.toContain('settled-open')
+    f.canDeliver.mockReturnValue(true); f.wakes.recheck()
+    await f.advance(WATCHER_WAKE_WATCH_MS)
+    expect(f.delivered.flatMap(news => news.events).map(event => event.kind)).toContain('watch-ended')
+    expect(lines.at(-1)).toMatchObject({ event: 'watcher-wake-recovered', gate: 'cannot-deliver', waiting: 0 })
+    expect(lines).toHaveLength(2)
+  })
+  it('names a step of the wake-up lane that never finishes', async () => {
+    const lines: WatcherWakeDiagnostic[] = []
+    // Its own clock and timers: the lane never drains, so the fixture's advance, which waits on it, would wait for ever.
+    let clock = Date.parse('2026-12-05T10:00:00Z')
+    const timers: { at: number; callback: () => void }[] = []
+    const f = fixture(true, undefined, { diagnostic: line => { lines.push(line) }, deliver: () => new Promise<void>(() => undefined), now: () => clock,
+      schedule: (callback, delay) => { const timer = { at: clock + delay, callback }; timers.push(timer); return () => { timers.splice(timers.indexOf(timer) >>> 0, 1) } } })
+    const run = async (ms: number) => {
+      const end = clock + ms
+      for (;;) {
+        const timer = timers.filter(item => item.at <= end).sort((a, b) => a.at - b.at)[0]
+        if (!timer) break
+        timers.splice(timers.indexOf(timer), 1); clock = timer.at; timer.callback()
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      clock = end
+    }
+    ended(f)
+    await run(WATCHER_WAKE_STALL_MS + WATCHER_WAKE_WATCH_MS * 2)
+    expect(lines).toEqual([expect.objectContaining({ event: 'watcher-wake-stalled', gate: 'lane', step: 'deliver', waiting: 0 })])
+    expect(lines[0]!.waitedMs).toBeGreaterThanOrEqual(WATCHER_WAKE_STALL_MS)
   })
 })

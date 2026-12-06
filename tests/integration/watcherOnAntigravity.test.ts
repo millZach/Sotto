@@ -82,6 +82,14 @@ it('keeps Watcher’s agy session through the reaper’s sweeps while no window 
   // Several idle windows and sweeps pass: a reaped session would be gone, and the next send would start agy again.
   await new Promise(resolve => setTimeout(resolve, 800))
   expect(live()).toBe(true)
+  // Sotto's own wake-up after the idle gap reaches the same agy process, with no restart before it (#2992 durability).
+  const prompts = (await records(f, 'session/prompt')).length
+  expect(await f.service.threadTold({ hostId: f.control.hostId()!, threadId: randomUUID() }, { words: 'Synthetic news after an idle gap' })).toMatchObject({ status: 'told' })
+  await expect.poll(async () => (await records(f, 'session/prompt')).length, { timeout: 30_000 }).toBeGreaterThan(prompts)
+  expect(JSON.stringify((await records(f, 'session/prompt')).at(-1)!.params)).toContain('Synthetic news after an idle gap')
+  expect((await records(f, 'initialize')).length).toBe(started)
+  await f.antigravity.action(adapterId, { type: 'complete', text: 'Synthetic reply to the news' })
+  await expect.poll(() => f.control.watcherSnapshot().threads.find(item => item.id === id)?.status, { timeout: 30_000 }).toBe('idle')
   expect((await f.control.commandShell({ type: 'manual-send', threadId: id, draftId: randomUUID(), text: 'Synthetic follow-up' })).error).toBeNull()
   expect((await records(f, 'initialize')).length).toBe(started)
 }, 90_000)

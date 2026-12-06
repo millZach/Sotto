@@ -58,6 +58,7 @@ import type { Handover } from './handover'
 import { handoverCounts, handoverPrefix, watcherHandoverProvenance, watcherMessageAsShown } from './watcherHandover'
 import { watcherHandoverState, type WatcherCarried } from './watcherHandoverState'
 import type { WatcherEvent } from '../../shared/watcherNews'
+import { watcherWakeDiagnostics } from './watcherWakeDiagnostics'
 import { LATER_REQUEST_REACHES, savedUntilTold, watcherCardLine, watcherNewsText, watcherPermissionCardLine, watcherWaitingCardWords, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart } from './watcherNews'
 import { WATCHER_MESSAGES_MAX, WATCHER_NOT_GIT_REASON, WATCHER_ROSTER_MAX, WATCHER_SHARED_REASON_MAX, watcherParkThreadInputSchema, watcherProjectTargetSchema, type WatcherParkThreadOutput, type WatcherProjectTarget } from '../../shared/watcher'
 import { readProjectRepoSlugReads } from './projectOrigins'
@@ -886,7 +887,8 @@ export class WatcherService implements WatcherControlHooks {
       canDeliver: target => options.control.canDeliverWatcherNews(target) && !this.holding(),
       deliver: news => options.control.deliverWakeUp(news.watcher.threadId, news, { tool: false }),
       prune: () => options.control.pruneWatcherWakeUps(), remember: ids => options.control.watcherRecords.update(record => { record.wakeEventIds = [...new Set([...record.wakeEventIds ?? [], ...ids])].slice(-1_000) }),
-      changed: () => this.publish(), failed: () => { this.recoveryNotice = 'Watcher news could not be saved. Reconnect or refresh its threads to retry. Nothing was approved.' } })
+      changed: () => this.publish(), failed: () => { this.recoveryNotice = 'Watcher news could not be saved. Reconnect or refresh its threads to retry. Nothing was approved.' },
+      held: () => this.holding(), diagnostic: watcherWakeDiagnostics(options.directory) })
     this.kept = new WatcherStateStore(options.directory, options.historyEnabled)
     this.toldSaved = new WatcherToldNews(options.directory, options.historyEnabled)
     this.questions = new WatcherQuestions(options.directory, options.historyEnabled)
