@@ -14,7 +14,7 @@ import { watcherRoomInputs } from './watcherRoomInput'
 import { type WatcherIdentity, watcherResultFromHostV1, watcherToolSchemas } from '../../shared/watcher'
 import { DEFLATE_OFFER, deflateAccepted, SocketFrames } from '../../host/socketFrames'
 import type { SocketDisconnectEvent } from '../../host/socketDisconnects'
-import { AGENT_MAX_VIDEO_BYTES, FILE_UPLOAD_MISMATCH, HOST_CANNOT_STAGE_FILES, HOST_CANNOT_STAGE_VIDEOS, isImageAttachment, VIDEO_TOO_LARGE, type AgentAttachmentFileUpload, PROVIDER_CONNECTION_NOTICES, PROVIDER_LABELS, providerConnectionNotice, agentAttachmentHandleSchema, agentThreadDetailResultSchema, agentAttachmentPreviewResultSchema, agentThreadMediaResultSchema, agentThreadMediaPartSchema, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaPartRequest, type AgentThreadMediaPart, type AgentAttachmentContent, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
+import { AGENT_MAX_VIDEO_BYTES, FILE_UPLOAD_MISMATCH, HOST_CANNOT_STAGE_FILES, HOST_CANNOT_STAGE_VIDEOS, isImageAttachment, VIDEO_TOO_LARGE, type AgentAttachmentFileUpload, PROVIDER_CONNECTION_NOTICES, PROVIDER_LABELS, providerConnectionNotice, agentAttachmentHandleSchema, agentThreadDetailResultSchema, agentAttachmentPreviewResultSchema, agentThreadMediaResultSchema, agentThreadMediaPartSchema, defaultAgentConfiguration, type AgentThreadMediaRequest, type AgentThreadMediaResult, type AgentThreadMediaPartRequest, type AgentThreadMediaPart, type AgentAttachmentContent, type AgentAttachmentHandle, type AgentAttachmentUpload, type AgentCommand, type AgentState, type AgentThreadDetail, type AgentThreadDetailDelta, type AgentThreadDetailUpdate, type AgentAttachmentPreviewRequest, type AgentAttachmentPreviewResult } from '../../shared/agents'
 import { applyAgentThreadDetailDelta } from '../../shared/agentThreadDetail'
 import type { StoredThreadEvent } from '../../shared/threadEvents'
 import { gitRefsPageSchema, type GitRefsPage, type GitRefsRequest } from '../../shared/gitRefs'
@@ -34,7 +34,6 @@ import { antigravityCatalogGeminiModel } from './antigravityModels'
 import { CONNECT_FAILURES, WordedError, type FailureWords } from '../hosts/hostFailureWords'
 import { createThreadReassembly, type ThreadReassembly } from '../../shared/threadReassembly'
 import { noteThreadsReplaced } from '../../shared/threadListPatches'
-import { withKeptPartsPutBack, type HeldParts } from '../../shared/keptParts'
 import { commandFromProtocolV1, protocolAgentCommandSchema, protocolAgentStateSchema, managementCommandRefusal, LEGACY_MANAGEMENT_ALLOWED_COMMANDS, LEGACY_MANAGEMENT_UPDATE, hostAttachmentContentSchema, hostIsNewer, hostIsOlder, hostHealthFeatures, hostPairingSchema, hostSessionSchema, hostHelloSchema, hostEventPageSchema, hostResponseSchema, hostPushSchema, hostReceiptSchema, hostStartHandoverSchema, hostActivityBodySchema, hostThreadPromptsSchema, hostThreadWordsSchema, PROVIDER_HOST_FEATURES, HOST_FILE_PART_BYTES } from '../../shared/hostProtocol'
 import { detachedRunElsewhereStopSchema, type DetachedRunElsewhere, type RunMark } from '../../shared/agentMonitoring'
 import type { AgentActivity } from '../../shared/agentActivity'
@@ -48,7 +47,7 @@ import { getReleaseTrack } from '../../shared/releaseTrack'
 import { requestQuestionsDigest } from './requestDrafts'
 import { version as sourceVersion } from '../../../package.json'
 import { RetainedDraftStore, type RetainedDraft } from './retainedDraftStore'
-import { heldProviderOfWatcherRequest, heldProviderRefusedBy, heldWatcherRefusal, rememberDormantProviderThreads, type DormantProviderThread } from './heldProviderGate'
+import { heldProviderOfThread, heldProviderOfWatcherRequest, heldProviderRefusedBy, heldWatcherRefusal, rememberDormantProviderThreads, type DormantProviderThread } from './heldProviderGate'
 import { heldProviderRefusal, heldProvidersOption, type HeldProviderNames, type HeldProviders } from '../../shared/heldProviders'
 import { hostMachineReportSchema, type HostMachineReport } from '../../shared/hostFacts'
 import { branchMoveStepTimeoutMs, type HostBranchMoveRequest } from '../../shared/branchMoves'
@@ -81,6 +80,67 @@ const fileLinkPreviewResultSchema = filesResultSchema(fileLinkPreviewSchema)
 const linkedFileResultSchema = filesResultSchema(linkedFileSchema)
 const gitListingResultSchema = toolsResultSchema(gitListingSchema)
 const gitReviewResultSchema = toolsResultSchema(gitReviewSchema)
+
+/**
+ * Frozen placeholders for required `agentStateSchema` / `agentHostSnapshotSchema` fields that were named in `kept` or
+ * `host.kept` on a shell push. Handing tiny placeholders (and omitting optional kept fields such as `skillCatalogs`,
+ * `deliveries`, `projects`, `providers`) to `hostPushSchema.safeParse` mirrors `restoreCatalog`/`adoptCatalog`: Zod
+ * validates only the ~2-3 KB delta that actually crossed the wire, and `restoreCertifiedParts` puts the already-validated
+ * references back afterwards so object identity (`===`) stays intact downstream.
+ */
+const KEPT_PLACEHOLDER_CONFIGURATION = Object.freeze(defaultAgentConfiguration())
+const KEPT_PLACEHOLDER_CREDENTIALS = Object.freeze({ reasoning: false, secure: false })
+const KEPT_PLACEHOLDER_CAPABILITIES = Object.freeze({
+  projects: false, threads: false, submit: false, observe: false, questions: false,
+  permissions: false, interrupt: false, messageOrigin: false, reconcile: false,
+})
+const KEPT_EMPTY_ARRAY: readonly never[] = Object.freeze([])
+
+/** Certified parsed parts from the last applied shell push, keyed by its thread-records revision. */
+interface CertifiedPushedParts {
+  readonly revision: number
+  readonly rawTopKeys: ReadonlySet<string>
+  readonly rawHostKeys: ReadonlySet<string>
+  readonly hadLegacyAssignments: boolean
+  readonly top: Readonly<Record<string, unknown>>
+  readonly host: Readonly<Record<string, unknown>>
+}
+
+/** Plan produced before `hostPushSchema.safeParse` for a shell push, telling `restoreCertifiedParts` what to put back. */
+interface PreparedShellPush {
+  readonly rawTopKeys: ReadonlySet<string>
+  readonly rawHostKeys: ReadonlySet<string>
+  readonly hadLegacyAssignments: boolean
+  readonly wireTop: Readonly<Record<string, unknown>>
+  readonly wireHost: Readonly<Record<string, unknown>>
+  readonly kept: readonly string[] | null
+  readonly hostKept: readonly string[] | null
+  readonly base: CertifiedPushedParts | null
+  readonly projectsKept: boolean
+}
+
+function mergeWireKeys(wire: Readonly<Record<string, unknown>>, kept: readonly string[], previous: ReadonlySet<string>): ReadonlySet<string> {
+  // Fast path: when every wire key (other than `kept`) was already in `previous` and the union covers all of `previous`,
+  // reuse `previous` without allocating a new Set on every 20 Hz push.
+  let wireNonKept = 0
+  let overlapWithKept = 0
+  let allInPrevious = true
+  for (const key in wire) {
+    if (key === 'kept') continue
+    wireNonKept++
+    if (!previous.has(key)) { allInPrevious = false; break }
+  }
+  if (allInPrevious) {
+    for (let index = 0; index < kept.length; index++) {
+      const key = kept[index]!
+      if (Object.hasOwn(wire, key)) overlapWithKept++
+    }
+    if (wireNonKept + kept.length - overlapWithKept === previous.size) return previous
+  }
+  const next = new Set<string>(kept)
+  for (const key in wire) if (key !== 'kept') next.add(key)
+  return next
+}
 
 export const REMOTE_COMPOSE_UNSAVED = 'This host cannot save this draft yet. Your draft is kept on this computer and has not been saved on the host. Update the host.'
 const REMOTE_SEND_UNCERTAIN = msg`This draft may already have been sent. Your copy is kept on this computer. Check the original thread before sending again.`
@@ -283,10 +343,16 @@ export class SocketHostService implements HostService {
   /** The thread records this connection's shell pushes carried, which each push's changed records are put back on (#996). */
   private pushedThreads: ThreadReassembly = createThreadReassembly()
   /**
-   * The parts of the shell push this connection applied last, as it crossed with its kept parts put back, under its thread
-   * records' revision: what a later push's kept parts go back from (`kept-parts`, ADR-0028, November 10 amendment).
+   * Certified parsed parts of the shell push this connection applied last, under its thread records' revision: what a
+   * later push's `kept-parts` are restored from after Zod validates only the changed fields (ADR-0028, November 10 amendment).
    */
-  private pushedParts: HeldParts | null = null
+  private certifiedParts: CertifiedPushedParts | null = null
+  /** O(1) index of `this.cached.host.threads` by ID, maintained incrementally on in-place thread replacements. */
+  private readonly threadsById = new Map<string, AgentThread>()
+  /** The exact `threads` array reference currently indexed in `threadsById`, so direct test pokes to `cached` stay in sync. */
+  private indexedThreads: readonly AgentThread[] | undefined
+  /** Session hostId that `this.cached` threads and projects were already validated against. */
+  private validatedSessionHostId: string | undefined
   /** The revision each raw shell `restoreCatalog` restored named, by its `host`, so its first reading can be kept. */
   private readonly namedCatalogs = new WeakMap<object, number>()
   private cachedWatcher: WatcherHostProjection | undefined
@@ -367,15 +433,28 @@ export class SocketHostService implements HostService {
     this.retainedRegistrationId = options.retainedRegistrationId
       ?? (options.expectedHostId ? this.retainedDrafts.registrationForHost(options.expectedHostId) : undefined)
   }
+  private threadById(threadId: string): AgentThread | undefined {
+    const threads = this.cached?.host.threads
+    if (!threads) return undefined
+    if (this.indexedThreads !== threads) {
+      this.threadsById.clear()
+      for (let index = 0; index < threads.length; index++) {
+        const thread = threads[index]!
+        this.threadsById.set(thread.id, thread)
+      }
+      this.indexedThreads = threads
+    }
+    return this.threadsById.get(threadId)
+  }
   private threadAvailable(threadId: string | null | undefined): boolean {
     if (!threadId) return true
     if (this.dormantProviderThreads.has(threadId)) return false
-    const thread = this.cached?.host.threads.find(thread => thread.id === threadId)
+    const thread = this.threadById(threadId)
     if (thread && this.held.has(requestDraftProvider(this.cached!.host, thread, this.cached!.configuration.provider))) return false
     return this.options.watcherEnabled === true || thread?.kind !== 'watcher' && thread?.kind !== 'watcher-history'
   }
   private threadRefusal(threadId: string | null | undefined): string {
-    const thread = this.cached?.host.threads.find(thread => thread.id === threadId)
+    const thread = threadId ? this.threadById(threadId) : undefined
     const provider = threadId ? this.dormantProviderThreads.get(threadId)?.provider : undefined
     const owner = provider ?? (thread ? requestDraftProvider(this.cached!.host, thread, this.cached!.configuration.provider) : undefined)
     const name = owner && this.held.has(owner) ? PROVIDER_LABELS[owner] : 'Watcher'
@@ -452,7 +531,7 @@ export class SocketHostService implements HostService {
     if (session.v !== 1 || typeof session.session !== 'string') throw new HostConnectionError(CONNECT_FAILURES.answeredElse(), 'unauthenticated')
     if (this.options.expectedHostId && session.hostId !== this.options.expectedHostId) throw new WrongHostError()
     this.session = session
-    this.details.clear(); this.tooLarge.clear(); this.lateDetails.clear(); this.behind.clear(); this.catalog = undefined
+    this.details.clear(); this.tooLarge.clear(); this.lateDetails.clear(); this.behind.clear(); this.catalog = undefined; this.validatedSessionHostId = undefined
     const url = this.endpoint('/v1/socket'), key = randomBytes(16).toString('base64')
     const expected = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
     const upgrade = (offer: boolean) => new Promise<SocketFrames | 'refused'>((resolve, reject) => {
@@ -486,7 +565,7 @@ export class SocketHostService implements HostService {
       // held on this run is hidden here as on this computer, by the held gate.
       // This connection holds no shell push's thread records yet, so the host's first push lists every one (#996).
       // Nor any push's parts, so its first push keeps none (ADR-0028, November 10 amendment).
-      this.pushedThreads = createThreadReassembly(); this.pushedParts = null
+      this.pushedThreads = createThreadReassembly(); this.certifiedParts = null
       const accepted = (['detached-runs-elsewhere', 'client-liveness', 'detail-delta', 'detail-read-held', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits', 'model-catalog-revision', 'host-update', 'activity-bodies', 'changed-thread-records', 'kept-parts', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads', 'watcher-tell', 'watcher-ready', 'watcher-progress'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views', 'check-queue-views'] : [], ...this.options.parentCoordinationEnabled === true ? ['thread-coordination-views', 'thread-coordination-relay'] : [], ...this.options.antigravitySwarmBoardEnabled === true ? ['antigravity-swarm-board'] : [], ...this.options.pairedHostBrowser === true ? ['browser'] : [], ...this.options.meshyModels === true ? ['plugin-meshy-models'] : [], ...this.options.elevenLabsSounds === true ? ['plugin-elevenlabs-sounds'] : [], ...this.options.nextPromptsWanted ? ['next-prompts'] : [], ...this.relays ? ['delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts'] : []] as const).filter(feature => health.features.includes(feature))
       const accepts = { accepts: [...accepted] }
       const hello = this.read(hostHelloSchema, await this.call({ op: 'hello', afterSeq: this.catchesUp ? this.latestSeq : NO_EVENTS_AFTER, ...accepts }))
@@ -572,10 +651,11 @@ export class SocketHostService implements HostService {
   private receive(text: string): void {
     let raw: unknown
     try { raw = JSON.parse(text) } catch { this.frames?.close('json-parse-failed'); return }
-    // A shell push's kept parts go back first, from the push this connection applied last, so every reading below meets the
-    // whole shell. One measured from another push, or naming a part that push did not have, should not happen: the shell is
-    // read whole, and the host's next push keeps nothing (ADR-0028, November 10 amendment).
-    const pushed = field(raw, 'event') === 'shell' ? this.withPushedParts(raw as Record<string, unknown>) : null
+    // A shell push's kept parts are checked against the last applied push and stubbed with tiny placeholders before
+    // `hostPushSchema.safeParse`, so Zod validates only the changed fields and never re-parses or clones ~200 KB of
+    // unchanged parts. One measured from another push, or naming a part that push did not have, triggers a full read
+    // (ADR-0028, November 10 amendment).
+    const pushed = field(raw, 'event') === 'shell' ? this.preparePushedParts(raw as Record<string, unknown>) : null
     if (pushed === undefined) {
       // Its catalog is remembered first, as every push's is: the host counts a catalog it carried as sent, so the shell read
       // in its place names that revision without it (#2597). `models` and `modelsRevision` are never kept.
@@ -604,20 +684,29 @@ export class SocketHostService implements HostService {
           if (message.eventPage && this.catchesUp) this.pushedEvents(message.eventPage)
           const state = message.state as AgentState
           this.adoptCatalog(field(raw, 'state'), state)
+          if (pushed) this.restoreCertifiedParts(pushed, state)
           // The thread records that changed since the last shell push, put back on the records it carried (#996): those
           // that did not change are the very records this client already read.
+          let replaced: readonly number[] | undefined
           if (message.threads !== undefined) {
             const threads = this.pushedThreads(message.threads)
             // Measured from records this connection does not hold: the shell is read whole, and the host's next push lists
             // every record.
             if (threads === undefined) { void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'threads')); return }
             state.host.threads = threads
-            const replaced = this.pushedThreads.lastReplaced()
+            replaced = this.pushedThreads.lastReplaced()
             if (replaced !== undefined && this.cached) noteThreadsReplaced(state.host, this.cached.host, replaced)
           }
-          // Its parts, whole, go with the thread records it applied: a later push's kept parts are put back from them.
-          this.pushedParts = message.threads !== undefined && pushed ? { revision: message.threads.revision, top: pushed, host: pushed.host as Record<string, unknown> } : null
-          this.publish(state, true)
+          // Its certified parsed parts go with the thread records it applied: a later push's kept parts are restored from them.
+          this.certifiedParts = message.threads !== undefined && pushed ? {
+            revision: message.threads.revision,
+            rawTopKeys: pushed.rawTopKeys,
+            rawHostKeys: pushed.rawHostKeys,
+            hadLegacyAssignments: pushed.hadLegacyAssignments,
+            top: { ...state },
+            host: { ...state.host },
+          } : null
+          this.publish(state, true, replaced !== undefined ? { replaced, projectsKept: pushed?.projectsKept === true } : undefined)
         }
         else if (message.event === 'answer-receipt') { if (this.cacheAcceptedAnswer(message.acceptedAnswer) && this.cached) this.notifyState() }
         else if (message.event === 'watcher-state') {
@@ -746,18 +835,118 @@ export class SocketHostService implements HostService {
     pending.reject(new HostConnectionError(this.mismatchWords(), 'version_mismatch', pending.command ? id : undefined))
   }
   /**
-   * A shell push's state with its kept parts put back from the parts this connection holds (`withKeptPartsPutBack`), placed
-   * back on `raw` so the catalog and the schemas read it whole. Null for a state that is not an object, which the schema
-   * refuses; undefined when it kept parts this connection cannot put back.
+   * Validates a shell push's `kept` / `host.kept` lists against `this.certifiedParts` and prepares a lightweight
+   * wire object for `hostPushSchema.safeParse`: required kept fields receive tiny static placeholders/scalars, while
+   * optional kept fields stay omitted so Zod never re-parses or clones unchanged data. Returns `null` when `state` or
+   * `host` is not a plain object (so the schema refuses it), and `undefined` when kept parts cannot be resolved.
    */
-  private withPushedParts(raw: Record<string, unknown>): Record<string, unknown> | null | undefined {
+  private preparePushedParts(raw: Record<string, unknown>): PreparedShellPush | null | undefined {
     const state = raw.state
     if (state === null || typeof state !== 'object' || Array.isArray(state)) return null
-    const host = (state as Record<string, unknown>).host
+    const wireTop = state as Record<string, unknown>
+    const host = wireTop.host
     if (host === null || typeof host !== 'object' || Array.isArray(host)) return null
-    const whole = withKeptPartsPutBack<Record<string, unknown>>(state as { host: object }, field(raw.threads, 'base'), this.pushedParts)
-    if (whole !== undefined) raw.state = whole
-    return whole
+    const wireHost = host as Record<string, unknown>
+    const keptRaw = Array.isArray(wireTop.kept) ? wireTop.kept as unknown[] : []
+    const hostKeptRaw = Array.isArray(wireHost.kept) ? wireHost.kept as unknown[] : []
+    if (keptRaw.length === 0 && hostKeptRaw.length === 0) {
+      const rawTopKeys = new Set<string>()
+      for (const key in wireTop) if (key !== 'kept') rawTopKeys.add(key)
+      const rawHostKeys = new Set<string>()
+      for (const key in wireHost) if (key !== 'kept') rawHostKeys.add(key)
+      const hadLegacyAssignments = Array.isArray(wireTop.assignments) && wireTop.assignments.length > 0
+      return { rawTopKeys, rawHostKeys, hadLegacyAssignments, wireTop, wireHost, kept: null, hostKept: null, base: null, projectsKept: false }
+    }
+    const base = this.certifiedParts
+    if (base === null || field(raw.threads, 'base') !== base.revision) return undefined
+    for (let index = 0; index < keptRaw.length; index++) {
+      const key = keptRaw[index]
+      if (typeof key !== 'string' || !base.rawTopKeys.has(key)) return undefined
+    }
+    for (let index = 0; index < hostKeptRaw.length; index++) {
+      const key = hostKeptRaw[index]
+      if (typeof key !== 'string' || !base.rawHostKeys.has(key)) return undefined
+    }
+    const kept = keptRaw as string[]
+    const hostKept = hostKeptRaw as string[]
+    const nextTop: Record<string, unknown> = {}
+    for (const key in wireTop) if (key !== 'kept' && key !== 'host') nextTop[key] = wireTop[key]
+    for (let index = 0; index < kept.length; index++) {
+      const key = kept[index]!
+      if (Object.hasOwn(nextTop, key)) continue
+      switch (key) {
+        case 'configuration': nextTop.configuration = KEPT_PLACEHOLDER_CONFIGURATION; break
+        case 'credentials': nextTop.credentials = KEPT_PLACEHOLDER_CREDENTIALS; break
+        case 'draft': nextTop.draft = ''; break
+        case 'notice': nextTop.notice = ''; break
+        case 'error': nextTop.error = null; break
+        case 'connection':
+        case 'activeThreadId':
+        case 'activeProjectId':
+        case 'draftThreadId':
+        case 'composing':
+        case 'draftRequestId':
+        case 'globalLaneBusy':
+          nextTop[key] = base.top[key]; break
+        // All optional AgentState fields and retired v1 wire fields stay omitted during Zod parse.
+      }
+    }
+    const nextHost: Record<string, unknown> = {}
+    for (const key in wireHost) if (key !== 'kept') nextHost[key] = wireHost[key]
+    let projectsKept = false
+    for (let index = 0; index < hostKept.length; index++) {
+      const key = hostKept[index]!
+      if (Object.hasOwn(nextHost, key)) continue
+      switch (key) {
+        case 'projects': nextHost.projects = KEPT_EMPTY_ARRAY; projectsKept = true; break
+        case 'capabilities': nextHost.capabilities = KEPT_PLACEHOLDER_CAPABILITIES; break
+        case 'name': nextHost.name = ''; break
+        case 'version': nextHost.version = ''; break
+        case 'connected': nextHost.connected = base.host.connected; break
+        // All optional AgentHostSnapshot fields stay omitted during Zod parse.
+      }
+    }
+    nextTop.host = nextHost
+    raw.state = nextTop
+    const assignmentsOnWire = Object.hasOwn(wireTop, 'assignments')
+    const hadLegacyAssignments = assignmentsOnWire
+      ? Array.isArray(wireTop.assignments) && wireTop.assignments.length > 0
+      : base.hadLegacyAssignments && kept.includes('assignments')
+    return {
+      rawTopKeys: mergeWireKeys(wireTop, kept, base.rawTopKeys),
+      rawHostKeys: mergeWireKeys(wireHost, hostKept, base.rawHostKeys),
+      hadLegacyAssignments,
+      wireTop,
+      wireHost,
+      kept,
+      hostKept,
+      base,
+      projectsKept,
+    }
+  }
+  /** Restores certified parsed references for kept fields onto `state` after `hostPushSchema.safeParse` succeeds. */
+  private restoreCertifiedParts(prepared: PreparedShellPush, state: AgentState): void {
+    const { base, kept, hostKept, wireTop, wireHost } = prepared
+    if (!base) return
+    const targetTop = state as unknown as Record<string, unknown>
+    if (kept) {
+      for (let index = 0; index < kept.length; index++) {
+        const key = kept[index]!
+        if (Object.hasOwn(wireTop, key)) continue
+        if (Object.hasOwn(base.top, key)) targetTop[key] = base.top[key]
+      }
+      if (prepared.hadLegacyAssignments && !Object.hasOwn(wireTop, 'assignments') && kept.includes('assignments')) {
+        state.legacyManagement = true
+      }
+    }
+    if (hostKept) {
+      const targetHost = state.host as unknown as Record<string, unknown>
+      for (let index = 0; index < hostKept.length; index++) {
+        const key = hostKept[index]!
+        if (Object.hasOwn(wireHost, key)) continue
+        if (Object.hasOwn(base.host, key)) targetHost[key] = base.host[key]
+      }
+    }
   }
   /** Keeps the answer to a thread read that timed out, as the answer in time would have been kept. */
   private lateDetail(message: HostResponse): void {
@@ -863,7 +1052,7 @@ export class SocketHostService implements HostService {
     if (reading) { void reading.then(() => { this.applyDelta(threadId, delta) }, () => { this.behind.add(threadId); this.resync(threadId) }); return }
     if (applied === null) { this.behind.add(threadId); this.resync(threadId); return }
     this.details.set(threadId, applied)
-    for (const listener of [...this.detailListeners]) { try { listener(structuredClone(delta)) } catch { this.listenerErrors += 1 } }
+    for (const listener of [...this.detailListeners]) { try { listener(delta) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   /**
@@ -928,51 +1117,126 @@ export class SocketHostService implements HostService {
       if (!frames.send({ v: 1, id, session: session.session, ...operation })) { clearTimeout(timer); this.pending.delete(id); reject(new HostRequestUnanswered(CONNECT_FAILURES.closedBeforeConfirmed(), 'unsent', command ? id : undefined)) }
     })
   }
-  private validateState(state: AgentState): void {
+  private validateState(state: AgentState, delta?: { readonly replaced: readonly number[]; readonly projectsKept: boolean }): void {
     const hostId = this.session?.hostId
-    if (hostId && (state.hostId !== hostId || state.host.hostId !== hostId || state.host.threads.some(thread => thread.hostId && thread.hostId !== hostId) || state.host.projects.some(project => project.hostId && project.hostId !== hostId))) throw new HostConnectionError(CONNECT_FAILURES.anotherIdentity(), 'unauthenticated')
+    if (!hostId) return
+    if (state.hostId !== hostId || state.host.hostId !== hostId) throw new HostConnectionError(CONNECT_FAILURES.anotherIdentity(), 'unauthenticated')
+    if (delta && this.validatedSessionHostId === hostId && this.cached !== undefined) {
+      for (let index = 0; index < delta.replaced.length; index++) {
+        const thread = state.host.threads[delta.replaced[index]!]
+        if (thread?.hostId && thread.hostId !== hostId) throw new HostConnectionError(CONNECT_FAILURES.anotherIdentity(), 'unauthenticated')
+      }
+      if (!delta.projectsKept && state.host.projects.some(project => project.hostId && project.hostId !== hostId)) {
+        throw new HostConnectionError(CONNECT_FAILURES.anotherIdentity(), 'unauthenticated')
+      }
+      return
+    }
+    if (state.host.threads.some(thread => thread.hostId && thread.hostId !== hostId) || state.host.projects.some(project => project.hostId && project.hostId !== hostId)) {
+      throw new HostConnectionError(CONNECT_FAILURES.anotherIdentity(), 'unauthenticated')
+    }
+    this.validatedSessionHostId = hostId
   }
   private preserveConnectionFeedback(previous: string): void {
     for (const text of this.quietConnectionNotices.keys()) this.quietConnectionNotices.set(text, previous)
   }
-  private publish(state: AgentState, authoritative = false): void {
-    this.validateState(state)
-    rememberDormantProviderThreads(this.dormantProviderThreads, state.host, this.held)
+  private publish(state: AgentState, authoritative = false, delta?: { readonly replaced: readonly number[]; readonly projectsKept: boolean }): void {
+    this.validateState(state, delta)
+    const dormantBefore = this.dormantProviderThreads.size
+    if (this.held.size > 0) {
+      if (delta && this.cached !== undefined && state.host.models === this.cached.host.models) {
+        for (let index = 0; index < delta.replaced.length; index++) {
+          const thread = state.host.threads[delta.replaced[index]!]
+          if (!thread) continue
+          const provider = heldProviderOfThread(thread, state.host, this.held)
+          if (!provider) continue
+          const known = this.dormantProviderThreads.get(thread.id)
+          if (known?.provider !== provider || known.projectId !== thread.projectId) {
+            this.dormantProviderThreads.set(thread.id, { projectId: thread.projectId, provider })
+          }
+        }
+      } else {
+        rememberDormantProviderThreads(this.dormantProviderThreads, state.host, this.held)
+      }
+    }
     if (!this.quietConnectionNotices.has(state.notice)) this.preserveConnectionFeedback(state.notice)
     delete state.clientScoped; delete state.connections
     if (authoritative) this.snapshotEpoch++
-    this.retainedDrafts.identifyThreads(this.retainedHostId(), state.host.threads.map(thread => ({ id: thread.id, kind: thread.kind,
-      providerId: requestDraftProvider(state.host, thread, state.configuration.provider) })))
-    for (let edit of this.retainedDrafts.list(this.retainedHostId())) {
-      const attempt = edit.sendAttempt
-      if (attempt?.packetDigest && state.deliveries?.some(item => item.threadId === edit.draft.threadId
-        && item.draftId === attempt.draftId && item.status === 'failed' && item.packetDigest === attempt.packetDigest)) {
-        const kept = { ...edit }; delete kept.sendAttempt; edit = kept; this.retainedDrafts.put(edit)
-      }
-      const accepted = [...(state.deliveredDrafts ?? []), ...(state.followupReceipts ?? []),
-        ...(state.deliveries ?? []).filter(item => item.status === 'accepted')]
-      if (edit.sendAttempt && accepted.some(item => item.threadId === edit.draft.threadId && item.draftId === edit.sendAttempt!.draftId)
-        && edit.sendAttempt.draftId !== edit.draft.draftId) {
-        const { sendAttempt, ...kept } = edit
-        edit = { ...kept, ...(edit.draft.requestId === sendAttempt.requestId ? {
-          draft: { ...edit.draft, requestId: null }, questionsDigest: null, saved: false, recovery: true,
-        } : {}) }
-        this.retainedDrafts.put(edit)
-      }
-      if ([...accepted, ...(!edit.sendAttempt ? state.obsoleteDrafts ?? [] : [])]
-        .some(delivery => delivery.threadId === edit.draft.threadId && (delivery.draftId === edit.draft.draftId
-          || edit.saved && delivery.draftId === edit.hostDraftId))) {
-        this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
-      } else if (authoritative && edit.saved && !edit.sendAttempt) {
-        const exists = state.host.threads.some(thread => thread.id === edit.draft.threadId)
-        const revision = state.threadDrafts?.find(item => item.threadId === edit.draft.threadId)?.draftId
-          ?? state.threadDraftPersistence?.find(item => item.threadId === edit.draft.threadId)?.draftId
-        if (!exists || revision !== edit.hostDraftId) this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
+    const retainedHostId = this.retainedHostId()
+    if (this.retainedDrafts.needsThreadIdentification(retainedHostId)) {
+      this.retainedDrafts.identifyThreads(retainedHostId, state.host.threads.map(thread => ({ id: thread.id, kind: thread.kind,
+        providerId: requestDraftProvider(state.host, thread, state.configuration.provider) })))
+    }
+    if (this.retainedDrafts.read(retainedHostId).length > 0) {
+      for (let edit of this.retainedDrafts.list(retainedHostId)) {
+        const attempt = edit.sendAttempt
+        if (attempt?.packetDigest && state.deliveries?.some(item => item.threadId === edit.draft.threadId
+          && item.draftId === attempt.draftId && item.status === 'failed' && item.packetDigest === attempt.packetDigest)) {
+          const kept = { ...edit }; delete kept.sendAttempt; edit = kept; this.retainedDrafts.put(edit)
+        }
+        const accepted = [...(state.deliveredDrafts ?? []), ...(state.followupReceipts ?? []),
+          ...(state.deliveries ?? []).filter(item => item.status === 'accepted')]
+        if (edit.sendAttempt && accepted.some(item => item.threadId === edit.draft.threadId && item.draftId === edit.sendAttempt!.draftId)
+          && edit.sendAttempt.draftId !== edit.draft.draftId) {
+          const { sendAttempt, ...kept } = edit
+          edit = { ...kept, ...(edit.draft.requestId === sendAttempt.requestId ? {
+            draft: { ...edit.draft, requestId: null }, questionsDigest: null, saved: false, recovery: true,
+          } : {}) }
+          this.retainedDrafts.put(edit)
+        }
+        if ([...accepted, ...(!edit.sendAttempt ? state.obsoleteDrafts ?? [] : [])]
+          .some(delivery => delivery.threadId === edit.draft.threadId && (delivery.draftId === edit.draft.draftId
+            || edit.saved && delivery.draftId === edit.hostDraftId))) {
+          this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
+        } else if (authoritative && edit.saved && !edit.sendAttempt) {
+          const exists = state.host.threads.some(thread => thread.id === edit.draft.threadId)
+          const revision = state.threadDrafts?.find(item => item.threadId === edit.draft.threadId)?.draftId
+            ?? state.threadDraftPersistence?.find(item => item.threadId === edit.draft.threadId)?.draftId
+          if (!exists || revision !== edit.hostDraftId) this.retainedDrafts.remove(edit.hostId, edit.draft.threadId, edit.draft.draftId)
+        }
       }
     }
+    const previousCached = this.cached
+    const incrementalIndex = delta !== undefined && previousCached !== undefined
+      && this.indexedThreads === previousCached.host.threads
+      && state.host.threads.length === this.threadsById.size
+    if (incrementalIndex) {
+      let aligned = true
+      for (let index = 0; index < delta.replaced.length; index++) {
+        const position = delta.replaced[index]!
+        const nextThread = state.host.threads[position], prevThread = previousCached.host.threads[position]
+        if (!nextThread || !prevThread || nextThread.id !== prevThread.id) { aligned = false; break }
+        this.threadsById.set(nextThread.id, nextThread)
+      }
+      if (!aligned) {
+        this.threadsById.clear()
+        for (const thread of state.host.threads) this.threadsById.set(thread.id, thread)
+      }
+    } else {
+      this.threadsById.clear()
+      for (const thread of state.host.threads) this.threadsById.set(thread.id, thread)
+    }
+    this.indexedThreads = state.host.threads
+    const incrementalPrune = delta !== undefined && previousCached !== undefined
+      && this.dormantProviderThreads.size === dormantBefore
+      && state.host.models === previousCached.host.models
+      && state.configuration.provider === previousCached.configuration.provider
     this.cached = state
-    for (const id of this.details.keys()) if (!this.threadAvailable(id)) this.details.delete(id)
-    for (const [seq, event] of this.storedEvents) if (!this.threadAvailable(event.threadId)) this.storedEvents.delete(seq)
+    if (incrementalPrune) {
+      let anyBecameUnavailable = false
+      for (let index = 0; index < delta.replaced.length; index++) {
+        const thread = state.host.threads[delta.replaced[index]!]
+        if (thread && !this.threadAvailable(thread.id)) {
+          this.details.delete(thread.id)
+          anyBecameUnavailable = true
+        }
+      }
+      if (anyBecameUnavailable && this.storedEvents.size > 0) {
+        for (const [seq, event] of this.storedEvents) if (!this.threadAvailable(event.threadId)) this.storedEvents.delete(seq)
+      }
+    } else {
+      for (const id of this.details.keys()) if (!this.threadAvailable(id)) this.details.delete(id)
+      for (const [seq, event] of this.storedEvents) if (!this.threadAvailable(event.threadId)) this.storedEvents.delete(seq)
+    }
     this.notifyState()
     if (this.pushErrorThread === null) this.clearPushError()
   }
@@ -1012,7 +1276,7 @@ export class SocketHostService implements HostService {
   /** A thread's kind from the cached shell, without copying it; before a shell arrives it refuses as `shell()` does (#917). */
   threadKind(threadId: string): AgentThread['kind'] {
     if (!this.cached) throw new Error(t`Connect to the host before reading its state.`)
-    return this.cached.host.threads.find(thread => thread.id === threadId)?.kind
+    return this.threadById(threadId)?.kind
   }
   shell(): AgentState {
     if (!this.cached) throw new Error(t`Connect to the host before reading its state.`)
@@ -1594,7 +1858,7 @@ export class SocketHostService implements HostService {
   }
   requestAnswerRecovery(threadId: string, providerId: ProviderId): RequestAnswerRecovery {
     if (!this.threadAvailable(threadId)) return { uncertainRequestIds: [], completed: [] }
-    return { uncertainRequestIds: this.cached?.host.threads.find(thread => thread.id === threadId)?.requests
+    return { uncertainRequestIds: this.threadById(threadId)?.requests
       .filter(request => request.delivery === 'uncertain').map(request => request.id) ?? [],
     completed: [...this.acceptedAnswers.values()].filter(item => item.threadId === threadId && item.providerId === providerId)
       .map(({ requestId, questionsDigest, decisionId }) => ({ requestId, questionsDigest, decisionId })) }

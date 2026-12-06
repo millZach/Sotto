@@ -1007,8 +1007,8 @@ it('pushes a phone no shell whose only news is when Watcher\'s page was read, an
   const f = await fixture(), peer = await f.pair()
   type Pushed = { state: { watcher?: { observedAt: string }; clientCapabilities?: { mayAnswer: boolean } } }
   const shells = () => peer.messages.filter(message => message.event === 'shell') as unknown as Pushed[]
-  // A publish reads the shell once, as it sends, so a read means the listener has handled it.
-  const reads = vi.spyOn(f.service, 'shell')
+  // A publish reads the peer's event page once as it sends, so a read means the listener has handled it.
+  const reads = vi.spyOn(f.service, 'events')
   // Each publish reads Watcher's page a second later, as a phone's publishes come while the computer works.
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
   try {
@@ -1067,8 +1067,8 @@ describe('a phone while Watcher writes its reply', () => {
     const shells = (phone: Phone) => phone.messages.filter(message => message.event === 'shell') as unknown as Pushed[]
     const latest = (phone: Phone) => shells(phone).at(-1)?.state
     const shown = (phone: Phone) => latest(phone)?.watcher?.conversation.messages.find(message => message.id === reply.id)?.text
-    // A publish reads the shell once, as it sends, and an answer to a later request comes behind any shell it wrote.
-    const reads = vi.spyOn(f.service, 'shell')
+    // A publish reads the peer's event page as it sends, and an answer to a later request comes behind any shell it wrote.
+    const reads = vi.spyOn(f.service, 'events')
     let asked = 0
     /** Watcher's page holds what it wrote, a publish since has been read, and every phone has been sent what it carried. */
     const published = async () => {

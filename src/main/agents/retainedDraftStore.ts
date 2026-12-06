@@ -153,6 +153,12 @@ export class RetainedDraftStore {
     if (removed) this.changed()
   }
   registrationForHost(hostId: string): string | undefined { return this.savedHosts?.get(hostId) }
+  /** Whether this host has any unclassified or live retained drafts that could be affected by `identifyThreads`. */
+  needsThreadIdentification(hostId: string): boolean {
+    for (const edit of this.unclassified.values()) if (edit.hostId === hostId) return true
+    for (const edit of this.edits.values()) if (edit.hostId === hostId) return true
+    return false
+  }
   /** A real host snapshot resolves old provider-less disk copies; a missing thread proves nothing. */
   identifyThreads(hostId: string, threads: readonly (Pick<AgentThread, 'id' | 'kind'> & { providerId: ProviderId })[]): void {
     let changed = false

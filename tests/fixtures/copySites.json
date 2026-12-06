@@ -101,7 +101,7 @@
     "structuredClone(": 5
   },
   "src/main/agents/socketHostService.ts": {
-    "structuredClone(": 9,
+    "structuredClone(": 8,
     "shell()": 2
   },
   "src/main/agents/sottoRequests.ts": {

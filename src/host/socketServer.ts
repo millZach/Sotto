@@ -131,7 +131,7 @@ class Refusal extends Error { constructor(readonly code: HostErrorCode, message 
  * only a client that accepts `client-updates` is sent the mise channel and the waiting state in its shell's client updates.
  * `catalogRevisions` too: only a client that accepts `model-catalog-revision` is sent a shell without its model catalog,
  * and `catalogSent` is the catalog revision a frame written to this connection last carried whole, or null.
- * `shellSent` is a digest of the state the last shell push to this connection carried, or null once an answer that
+ * `lastPushedShell` is the wire shell the last shell push to this connection carried, or null once an answer that
  * carried a shell gave the client another picture: a push with the same state and no events is not written again.
  * `activitySummaries` too: only a client that accepts `activity-summaries` is sent activity records as their summaries.
  * `activityBodies` likewise: only a desktop that accepts `activity-bodies`, and not summaries, is sent records with cut
@@ -167,7 +167,7 @@ function sentDigest(detail: AgentThreadDetail): string {
 }
 /** Per-thread detail revision state held for a peer, kept together so disconnects/failures clear all three atomically. */
 interface HeldThreadDetail { revision: number; clientRevision: number; summaries?: Map<string, string> }
-interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, HeldThreadDetail>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; shellSent: string | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
+interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, HeldThreadDetail>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
   /** The thread records this connection's shell pushes last carried, for a client that accepted `changed-thread-records` (#996). */
   threadRecords?: ThreadRecordsBroadcast | undefined
   /**
@@ -240,8 +240,8 @@ const usageProvidersForPeer = (peer: Peer, providerIds: UsageProviderId[] | unde
   const known = peer.usageAntigravity ? providerIds : usageProvidersBeforeAntigravity(providerIds)
   return peer.usageMuseOpenCode ? known : usageProvidersBeforeMuse(known)
 }
-/** Watcher's page as a phone was pushed it: a digest of the page without its time, and the time it went with. */
-interface PageStamp { readonly digest: string; readonly observedAt: string }
+/** Watcher's page as a phone was pushed it: the page itself for structural equality ignoring `observedAt`, and the time it went with. */
+interface PageStamp { readonly page: WatcherPhoneState; readonly observedAt: string }
 /** The later of two ISO times, either of which may be missing. */
 const laterTime = (a: string | undefined, b: string | undefined): string | undefined =>
   a === undefined ? b : b === undefined ? a : Date.parse(b) > Date.parse(a) ? b : a
@@ -301,33 +301,73 @@ function activitySummaryMap(activities: readonly AgentActivity[] | undefined): M
   }
   return map
 }
-/** Compares two wire shells for push deduplication without JSON.stringify, ignoring Watcher's `observedAt`. */
-function sameShellForPush(previous: HostWireShell, next: HostWireShell): boolean {
+/**
+ * Whether two plain values serialize to identical JSON (ignoring `undefined`-valued object properties, and treating
+ * `undefined` array slots as `null`, matching `JSON.stringify`). Identity answers first at every level.
+ */
+function sameJsonData(previous: unknown, next: unknown, depth = 0): boolean {
+  if (previous === next) return true
+  if (typeof previous !== 'object' || typeof next !== 'object' || previous === null || next === null) return false
+  if (depth > 64) return samePlainData(previous, next)
+  if (Array.isArray(previous)) {
+    if (!Array.isArray(next) || previous.length !== next.length) return false
+    for (let index = 0; index < previous.length; index++) {
+      const left: unknown = previous[index] === undefined ? null : previous[index]
+      const right: unknown = next[index] === undefined ? null : next[index]
+      if (left !== right && !sameJsonData(left, right, depth + 1)) return false
+    }
+    return true
+  }
+  if (Array.isArray(next)) return false
+  const left = previous as Record<string, unknown>, right = next as Record<string, unknown>
+  let keys = 0
+  for (const key in right) {
+    const after = right[key]
+    if (after === undefined) continue
+    keys++
+    const before = left[key]
+    if (before === undefined || (before !== after && !sameJsonData(before, after, depth + 1))) return false
+  }
+  for (const key in left) if (left[key] !== undefined) keys--
+  return keys === 0
+}
+/** Compares two Watcher phone pages structurally for push deduplication, ignoring `observedAt` and optionally `conversation`. */
+function sameWatcherPage(previous: WatcherPhoneState, next: WatcherPhoneState, ignoreConversation = false): boolean {
   if (previous === next) return true
   const left = previous as unknown as Record<string, unknown>, right = next as unknown as Record<string, unknown>
   let keys = 0
   for (const key in right) {
+    if (key === 'observedAt' || (ignoreConversation && key === 'conversation')) continue
+    const after = right[key]
+    if (after === undefined) continue
     keys++
+    const before = left[key]
+    if (before === undefined || (before !== after && !sameJsonData(before, after))) return false
+  }
+  for (const key in left) {
+    if (key === 'observedAt' || (ignoreConversation && key === 'conversation')) continue
+    if (left[key] !== undefined) keys--
+  }
+  return keys === 0
+}
+/** Compares two wire shells for push deduplication without JSON.stringify or SHA-1, ignoring Watcher's `observedAt` and optionally `conversation`. */
+function sameShellForPush(previous: HostWireShell, next: HostWireShell, ignoreConversation = false): boolean {
+  if (previous === next) return true
+  const left = previous as unknown as Record<string, unknown>, right = next as unknown as Record<string, unknown>
+  let keys = 0
+  for (const key in right) {
+    const after = right[key]
+    if (after === undefined) continue
+    keys++
+    const before = left[key]
+    if (before === undefined) return false
     if (key === 'watcher') {
-      const prevPage = left.watcher as Record<string, unknown> | undefined, nextPage = right.watcher as Record<string, unknown> | undefined
-      if (prevPage === nextPage) continue
-      if (!prevPage || !nextPage) return false
-      let pKeys = 0
-      for (const pk in nextPage) {
-        if (pk === 'observedAt') continue
-        pKeys++
-        const pb = prevPage[pk], pa = nextPage[pk]
-        if (pb === pa ? pb === undefined && !Object.hasOwn(prevPage, pk) : !samePlainData(pb, pa)) return false
-      }
-      for (const pk in prevPage) if (pk !== 'observedAt') pKeys--
-      if (pKeys !== 0) return false
+      if (before !== after && !sameWatcherPage(before as WatcherPhoneState, after as WatcherPhoneState, ignoreConversation)) return false
       continue
     }
-    const before = left[key], after = right[key]
-    if (before === after ? before === undefined && !Object.hasOwn(left, key) : !samePlainData(before, after)) return false
+    if (before !== after && !sameJsonData(before, after)) return false
   }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- only counted
-  for (const key in left) keys--
+  for (const key in left) if (left[key] !== undefined) keys--
   return keys === 0
 }
 /** A shell ready to write to one peer, and the catalog revision it carries whole, if any, to record once it is written. */
@@ -1182,50 +1222,28 @@ export async function startSocketServer(options: SocketServerOptions) {
     return { ...state, host: { ...state.host, threads: [] }, threadRecords: peer.threadRecords.peek(state.host.threads) }
   }
   /**
-   * A shell's state as it is written, and the digests that say whether it repeats the last one pushed. Watcher's page on a
-   * phone's shell says when it was read (`observedAt`), a new time on every read, so with it no phone's shell ever
-   * repeated: every publish sent a phone its whole shell and Watcher's conversation again. The comparison leaves that
-   * time out, so a page with nothing new but its time is not pushed again. `withoutConversation` leaves Watcher's
-   * conversation out too, so a shell whose only news is Watcher writing can wait its window. Each part is serialized and
-   * hashed once.
-   *
-   * The page also goes with the time it last changed rather than when it was read (November 20, 2026, #2755): `heldStamp`
-   * is the page the phone was last pushed, and a page with the same digest is written with its time, unless the phone was
-   * since sent a page under a later time (`newest`). A new time on every read made the page unlike the one the phone held,
-   * so kept parts never kept it and every shell pushed to a phone, for any thread's news, carried Watcher's whole page
-   * again. `stamp` is the digest and time written, for the phone to hold.
+   * Reads the service's shell for a push without cloning the whole coordinator state when `replyView` is available
+   * (`LocalHostService`): `replyView()` hands back frozen shared parts and unchanged thread records by identity without
+   * advancing the coordinator's broadcast cursor (#1760). Test/legacy services without `replyView` fall back to `shell()`.
    */
-  const shellText = (state: HostWireShell, heldStamp?: PageStamp, newest?: string): { text: string; digest: string; withoutConversation: string; stamp?: PageStamp } => {
-    const page = state.watcher
-    const hash = (text: string): string => createHash('sha1').update(text).digest('base64')
-    if (!page) { const text = JSON.stringify(state), digest = hash(text); return { text, digest, withoutConversation: digest } }
-    const rest = JSON.stringify({ ...state, watcher: undefined }), untimed = JSON.stringify({ ...page, observedAt: undefined })
-    const pageDigest = hash(untimed)
-    const reuse = heldStamp?.digest === pageDigest && laterTime(heldStamp.observedAt, newest) === heldStamp.observedAt
-    // A changed page goes under its read time, but never under one older than a page the phone was sent: after the
-    // computer's clock went back, the phone would leave it unshown and keep showing the page before it.
-    const observedAt = reuse ? heldStamp!.observedAt : laterTime(page.observedAt, newest)!
-    const text = rest.slice(0, -1) + ',"watcher":' + untimed.slice(0, -1) + ',"observedAt":' + JSON.stringify(observedAt) + '}}'
-    const restDigest = hash(rest), pageWithoutConversation = JSON.stringify({ ...page, observedAt: undefined, conversation: undefined })
-    return { text, digest: restDigest + pageDigest, withoutConversation: restDigest + hash(pageWithoutConversation), stamp: { digest: pageDigest, observedAt } }
+  const readShellForPush = (): AgentState => service.replyView ? service.replyView() : service.shell()
+  /**
+   * One read of the service's shell for every peer sent together: when `initial` is already a zero-copy broadcast shell,
+   * reuse it directly; otherwise read lazily when the first peer sends, so peers that are all backed up read nothing.
+   */
+  const sharedRead = (initial?: AgentState): (() => AgentState) => {
+    let original: AgentState | undefined = initial
+    return () => original ??= readShellForPush()
   }
   /**
-   * One read of the service's shell for every phone sent together: each read copies the whole coordinator state. It is
-   * read when the first phone sends, so phones that are all backed up read nothing.
-   */
-  const sharedRead = (): (() => AgentState) => {
-    let original: AgentState | undefined
-    return () => original ??= service.shell()
-  }
-  /**
-   * What the last shell pushed to each phone carried apart from Watcher's conversation, and when it went. A shell that
-   * differs from it only there waits until `WATCHER_WRITING_WINDOW_MS` after it, and the newest then goes. It counts only
-   * while `shellSent` stands: once an answer gave the client another picture, the next push goes at once. Its time is the
+   * When the last shell was pushed to each peer. A shell that differs from `peer.lastPushedShell` only in Watcher's
+   * conversation waits until `WATCHER_WRITING_WINDOW_MS` after it, and the newest then goes. It counts only
+   * while `lastPushedShell` stands: once an answer gave the client another picture, the next push goes at once. Its time is the
    * monotonic clock's, so the computer's clock being set back holds no shell longer. Every phone whose window has closed
    * is sent from one read of the service's shell, as a publish sends them.
    */
   const writingClock = options.watcherWritingClock ?? (() => performance.now())
-  const lastShell = new WeakMap<Peer, { withoutConversation: string; at: number }>()
+  const lastShell = new WeakMap<Peer, { at: number }>()
   /** Each phone holding a shell, and when its window closes; one timer, for the first of them. */
   const writingHeld = new Map<Peer, number>()
   let writingTimer: { due: number; timer: ReturnType<typeof setTimeout> } | undefined
@@ -1437,80 +1455,88 @@ export async function startSocketServer(options: SocketServerOptions) {
       const source = service.watcherProjection(scope, peer.client), projection = watcherFor(peer, source)
       if (watcherRevisions.get(peer) !== projection.revision) pushWatcher(peer, projection, source)
     }
-    const wire = wireShell(peer, shell(peer, read?.())), eventPage = events(peer, peer.afterSeq)
+    const source = read ? read() : readShellForPush()
+    const wire = wireShell(peer, shell(peer, source)), eventPage = events(peer, peer.afterSeq)
     // To a client that accepted `changed-thread-records`, the thread records that changed since its last shell push go
     // beside a state whose own list is empty (#996); they become what it holds once the frame is written.
-    const records = peer.threadRecords?.encode(wire.state.host.threads)
+    // Pass `source.host` when the peer's thread list is the unmodified source list so `ThreadRecordsBroadcast` uses
+    // its O(1) `threadsReplacedSince` path instead of walking every thread on every 20 Hz push.
+    const sourceHost = wire.state.host.threads === source.host.threads ? source.host : undefined
+    const records = peer.threadRecords?.encode(wire.state.host.threads, sourceHost)
     const listed = records ? { ...wire.state, host: { ...wire.state.host, threads: [] } } : wire.state
     const threadNews = records !== undefined && (records.payload.base === null || records.payload.changed.length > 0 || records.payload.removed !== undefined || records.payload.order !== undefined)
     const noEvents = eventPage.events.length === 0 && !eventPage.hasMore
-    // Fast structural skip before JSON.stringify + SHA-1 when nothing in the peer's wire shell changed (20 Hz streaming).
-    if (peer.shellSent !== null && peer.lastPushedShell !== null && noEvents && !threadNews && sameShellForPush(peer.lastPushedShell, listed)) {
+    // Fast structural skip before serialization when nothing in the peer's wire shell changed (20 Hz streaming).
+    if (peer.lastPushedShell !== null && noEvents && !threadNews && sameShellForPush(peer.lastPushedShell, listed)) {
       peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire)
     } else {
-      // The frame is written out by hand so its state, serialized once, can also be compared with the last one pushed.
-      const { text: stateText, digest, withoutConversation, stamp } = shellText(listed, peer.pageStamp, peer.pageNewest)
-      // Watcher's page with the time the phone holds it under, when nothing on it is new, so its kept part below is kept.
-      // Made only for a push that goes, as the kept parts are.
-      let stamped: HostWireShell | undefined
-      const state = (): HostWireShell => stamped ??= stamp && listed.watcher && listed.watcher.observedAt !== stamp.observedAt
-        ? { ...listed, watcher: { ...listed.watcher, observedAt: stamp.observedAt } } : listed
-      const threadsText = records ? ',"threads":' + JSON.stringify(records.payload) : '', eventsText = ',"eventPage":' + JSON.stringify(eventPage) + '}'
-      const frameOf = (text: string): string => '{"v":1,"event":"shell","state":' + text + threadsText + eventsText
-      const full = frameOf(stateText)
-      // To a client that accepted `kept-parts`, a push whose thread records are measured from the last push written to it
-      // leaves out each part that holds what that push held, and names it (ADR-0028, November 10 amendment). Made only for a
-      // push that goes: the repeat check and Watcher's writing window below read the whole state, as before.
-      const keptBase = peer.keptBase, keeps = keptBase != null && records !== undefined && records.payload.base === keptBase.revision
-      const sent = (): HostWireShell | KeptPartsShell<HostWireShell> => {
-        if (!keeps || !keptBase) return state()
-        const compact = withKeptParts(state(), keptBase, SOCKET_HOST_SENT)
-        if (peer.watcherPhoneParts && compact.watcher && keptBase.top.watcher) {
-          return {
-            ...compact,
-            watcher: withWatcherPhoneParts(compact.watcher as WatcherPhoneState, keptBase.top.watcher as WatcherPhoneState, {
-              receiptDeltas: peer.watcherPhoneReceiptDeltas,
-            }),
-          } as KeptPartsShell<HostWireShell>
+      const now = writingClock()
+      const last = lastShell.get(peer)
+      // One whose only news is Watcher's conversation waits out its window, and is read again when the window closes.
+      if (noEvents && !threadNews && peer.lastPushedShell !== null && listed.watcher !== undefined && peer.lastPushedShell.watcher !== undefined
+        && last !== undefined && now < last.at + WATCHER_WRITING_WINDOW_MS && sameShellForPush(peer.lastPushedShell, listed, true)) {
+        holdWriting(peer, last.at + WATCHER_WRITING_WINDOW_MS)
+      } else {
+        // Watcher's page goes with the time it last changed rather than when it was read (#2755): reuse the held
+        // `observedAt` when the page content (ignoring `observedAt`) is unchanged and not older than `pageNewest`,
+        // so `withKeptParts` keeps `watcher` instead of resending it on every unrelated thread push.
+        const page = listed.watcher
+        let stamp: PageStamp | undefined
+        if (page) {
+          const heldStamp = peer.pageStamp
+          const reuse = heldStamp !== undefined
+            && sameWatcherPage(heldStamp.page, page)
+            && laterTime(heldStamp.observedAt, peer.pageNewest) === heldStamp.observedAt
+          const observedAt = reuse ? heldStamp.observedAt : laterTime(page.observedAt, peer.pageNewest)!
+          stamp = reuse ? heldStamp : { page, observedAt }
         }
-        return compact
-      }
-      // A written push moves the client past its events, and what it carried is what the client now holds: its parts, whole,
-      // become what the next push's are measured from, with its thread records.
-      const written = (): void => {
-        peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire); records?.commit(); peer.pageStamp = stamp; peer.pageNewest = laterTime(peer.pageNewest, stamp?.observedAt)
-        if (peer.keptParts) peer.keptBase = records && peer.threadRecords?.baseRevision === records.payload.revision ? { revision: records.payload.revision, top: state(), host: state().host } : null
-      }
-      const fullBytes = Buffer.byteLength(full)
-      if (fullBytes <= HOST_MAX_FRAME_BYTES) {
-        // A shell whose state is byte for byte the last one this client was pushed, with no events to bring, would only
-        // cost the link its bytes again. It is not written; the cursor still moves past what the page left out for this
-        // client, so those events are not read again on every publish. The catalog it would have carried is the one that
-        // shell carried.
-        const last = lastShell.get(peer), now = writingClock()
-        if (digest === peer.shellSent && noEvents && !threadNews) { peer.lastPushedShell = listed; peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire) }
-        // One whose only news is Watcher's conversation waits out its window, and is read again when the window closes.
-        else if (noEvents && !threadNews && peer.shellSent !== null && last?.withoutConversation === withoutConversation && now < last.at + WATCHER_WRITING_WINDOW_MS) holdWriting(peer, last.at + WATCHER_WRITING_WINDOW_MS)
-        else {
-          const wrote = keeps ? sent() : state(), text = keeps ? frameOf(JSON.stringify(wrote)) : full
-          const textBytes = keeps ? Buffer.byteLength(text) : fullBytes
+        const stamped: HostWireShell = stamp && page && page.observedAt !== stamp.observedAt
+          ? { ...listed, watcher: { ...page, observedAt: stamp.observedAt } } : listed
+        // To a client that accepted `kept-parts`, a push whose thread records are measured from the last push written to it
+        // leaves out each part that holds what that push held, and names it (ADR-0028, November 10 amendment). Build the
+        // compacted wire object first so `JSON.stringify` runs ONCE on the ~2-3 KB delta rather than the ~210 KB whole state.
+        const keptBase = peer.keptBase, keeps = keptBase != null && records !== undefined && records.payload.base === keptBase.revision
+        let wrote: HostWireShell | KeptPartsShell<HostWireShell> = stamped
+        if (keeps && keptBase) {
+          const compact = withKeptParts(stamped, keptBase, SOCKET_HOST_SENT)
+          wrote = peer.watcherPhoneParts && compact.watcher && keptBase.top.watcher
+            ? {
+              ...compact,
+              watcher: withWatcherPhoneParts(compact.watcher as WatcherPhoneState, keptBase.top.watcher as WatcherPhoneState, {
+                receiptDeltas: peer.watcherPhoneReceiptDeltas,
+              }),
+            } as KeptPartsShell<HostWireShell>
+            : compact
+        }
+        const threadsText = records ? ',"threads":' + JSON.stringify(records.payload) : ''
+        const eventsText = ',"eventPage":' + JSON.stringify(eventPage) + '}'
+        const text = '{"v":1,"event":"shell","state":' + JSON.stringify(wrote) + threadsText + eventsText
+        const textBytes = Buffer.byteLength(text)
+        // A written push moves the client past its events, and what it carried is what the client now holds: its parts, whole,
+        // become what the next push's are measured from, with its thread records.
+        const written = (): void => {
+          peer.afterSeq = eventPage.latestSeq; recordCatalog(peer, wire); records?.commit(); peer.pageStamp = stamp; peer.pageNewest = laterTime(peer.pageNewest, stamp?.observedAt)
+          if (peer.keptParts) peer.keptBase = records && peer.threadRecords?.baseRevision === records.payload.revision ? { revision: records.payload.revision, top: stamped, host: stamped.host } : null
+        }
+        if (textBytes <= HOST_MAX_FRAME_BYTES) {
           peer.frames.sendText(text, textBytes)
           if (options.phoneSends && isPhonePeer(peer)) {
             options.phoneSends.sent(peer, 'shell', textBytes)
             options.phoneSends.shell(peer, wrote as unknown as Readonly<Record<string, unknown>>, records?.payload.changed ?? [])
           }
-          peer.shellSent = digest; peer.lastPushedShell = listed; lastShell.set(peer, { withoutConversation, at: now }); writingHeld.delete(peer); written()
+          peer.lastPushedShell = listed; lastShell.set(peer, { at: now }); writingHeld.delete(peer); written()
+        } else {
+          peer.lastPushedShell = null
+          if (push(peer, { v: 1, event: 'shell', state: wrote, eventPage: { events: [], latestSeq: peer.afterSeq, hasMore: true }, ...records ? { threads: records.payload } : {} })) written()
         }
-      } else {
-        peer.shellSent = null; peer.lastPushedShell = null
-        if (push(peer, { v: 1, event: 'shell', state: sent(), eventPage: { events: [], latestSeq: peer.afterSeq, hasMore: true }, ...records ? { threads: records.payload } : {} })) written()
       }
     }
     if (detailsFollowShell) for (const threadId of peer.observed) detail(peer, threadId)
   }
-  // One read of the service's shell per publish, for every phone (`sharedRead`).
-  const shellPublisher = coalesceAgentStatePublishes(() => {
-    const read = sharedRead()
+  // One read of the service's shell per publish, for every peer (`sharedRead`). When the service provides `replyView`,
+  // `published` is already the coordinator's frozen zero-copy broadcast shell with `noteThreadsReplaced` attached.
+  const shellPublisher = coalesceAgentStatePublishes(published => {
+    const read = sharedRead(service.replyView ? published : undefined)
     for (const peer of peers) {
       if (!authenticated(peer)) { peer.frames.close('unauthenticated'); continue }
       if (peer.ready) sendShell(peer, read)
@@ -3036,7 +3062,7 @@ export async function startSocketServer(options: SocketServerOptions) {
       }
       // An answer that carries a shell gives the client a picture of its own, so the next shell push goes whatever it repeats.
       // So does one that carries Watcher's page: a phone shows the page it was answered with until a shell replaces it.
-      if (carried || request.op.startsWith('watcher-phone-')) { peer.shellSent = null; peer.lastPushedShell = null }
+      if (carried || request.op.startsWith('watcher-phone-')) { peer.lastPushedShell = null }
       // Its page was stamped when it was read, so no later push reuses an older stamp: one would read as older than the page
       // the phone shows, and go unshown though it changed since (#2755). An answer without a page changes nothing here.
       const answeredPage = carried?.state.watcher?.observedAt ?? (request.op.startsWith('watcher-phone-') && 'result' in response ? pageTimeOf(response.result) : undefined)
@@ -3192,7 +3218,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     stream.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n' + (deflate ? 'Sec-WebSocket-Extensions: ' + DEFLATE_RESPONSE + '\r\n' : '') + '\r\n')
     const frames = new SocketFrames(stream, false, text => onMessage(peer, text), { deflate })
     const initialUnknown = providersUnknownTo(undefined)
-    const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, shellSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
+    const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
     peers.add(peer)
     frames.startHeartbeat()
     frames.onClose(() => {
