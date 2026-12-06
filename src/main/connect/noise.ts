@@ -116,7 +116,7 @@ function open(key: Uint8Array, n: bigint, ad: Uint8Array, ciphertext: Uint8Array
   try {
     return Buffer.concat([decipher.update(body), decipher.final()])
   } catch {
-    throw new NoiseError('A sealed message did not open: wrong key, or changed on the way.')
+    throw new NoiseError('A sealed message did not open, so it was refused and nothing in it was read. Connect again.')
   }
 }
 
@@ -239,19 +239,45 @@ export interface HandshakeOptions {
   remoteStaticKey?: Uint8Array
   /** IKpsk2's pre-shared key. The responder may name it later with `setPsk`, once it has read the first message. */
   psk?: Uint8Array
-  /** Only for test vectors: this end's ephemeral private key. A real handshake makes a new one. */
-  ephemeralPrivateKey?: Uint8Array
+  /**
+   * For published test vectors alone: a fixed ephemeral private key. Reusing one breaks forward secrecy and repeats
+   * the first message's keys, so everything else leaves it out and each handshake makes a new one.
+   */
+  testOnlyEphemeralPrivateKey?: Uint8Array
+}
+
+/** The sending direction of a transport: it can only seal. */
+export interface Sender {
+  encrypt(plaintext: Uint8Array): Buffer
+  readonly count: bigint
+}
+
+/** The receiving direction of a transport: it can only open. */
+export interface Receiver {
+  decrypt(ciphertext: Uint8Array): Buffer
+  readonly count: bigint
 }
 
 export interface Transport {
   /** Seals what this end sends. */
-  send: CipherState
+  send: Sender
   /** Opens what this end receives. */
-  receive: CipherState
+  receive: Receiver
   /** The handshake hash, the same on both ends: proof both saw the same handshake. */
   handshakeHash: Buffer
-  /** The other end's static public key, proven by the handshake. */
+  /**
+   * The other end's static public key. Each end has proven it holds the matching private key. In IKpsk2 the computer
+   * does not yet know the phone holds the pairing secret: that is proven only when the phone's first record opens.
+   */
   remoteStaticKey: Buffer
+}
+
+function sender(cipher: CipherState): Sender {
+  return { encrypt: plaintext => cipher.encrypt(plaintext), get count() { return cipher.count } }
+}
+
+function receiver(cipher: CipherState): Receiver {
+  return { decrypt: ciphertext => cipher.decrypt(ciphertext), get count() { return cipher.count } }
 }
 
 /**
@@ -265,6 +291,9 @@ export interface Transport {
  * Two messages, the initiator's then the responder's. Any failure ends the handshake for good.
  */
 export class Handshake {
+  private readonly pattern: NoisePattern
+  private readonly initiator: boolean
+  private readonly fixedEphemeral: Buffer | null
   private readonly state: SymmetricState
   private readonly s: X25519KeyPair
   private e: X25519KeyPair | null = null
@@ -275,16 +304,21 @@ export class Handshake {
   private failed = false
   private wasSplit = false
 
-  constructor(private readonly options: HandshakeOptions) {
-    const { pattern, initiator, staticPrivateKey, remoteStaticKey, psk } = options
+  constructor(options: HandshakeOptions) {
+    // Everything is copied now, so a caller changing its options or buffers later cannot change this handshake.
+    const { pattern, initiator, staticPrivateKey, remoteStaticKey, psk, testOnlyEphemeralPrivateKey } = options
     if (!(pattern in PROTOCOL_NAMES)) throw new NoiseError(`Unknown pattern ${String(pattern)}.`)
     if (initiator && !remoteStaticKey) throw new NoiseError('The initiator needs the responder\'s static key.')
+    if (!initiator && remoteStaticKey) throw new NoiseError('The responder learns the initiator\'s static key from its first message.')
     if (pattern === 'IK' && psk) throw new NoiseError('IK takes no pre-shared key.')
     if (psk && psk.length !== KEY_LENGTH) throw new NoiseError('A pre-shared key must be 32 bytes.')
     this.s = { privateKey: Buffer.from(staticPrivateKey), publicKey: x25519PublicKey(staticPrivateKey) }
     if (remoteStaticKey) publicKeyObject(remoteStaticKey)
     this.rs = remoteStaticKey ? Buffer.from(remoteStaticKey) : null
     this.psk = psk ? Buffer.from(psk) : null
+    this.pattern = pattern
+    this.initiator = Boolean(initiator)
+    this.fixedEphemeral = testOnlyEphemeralPrivateKey ? Buffer.from(testOnlyEphemeralPrivateKey) : null
     this.state = new SymmetricState(PROTOCOL_NAMES[pattern])
     this.state.mixHash(options.prologue ?? EMPTY)
     this.state.mixHash(initiator ? this.rs! : this.s.publicKey)
@@ -294,11 +328,11 @@ export class Handshake {
   get finished(): boolean { return this.step === 2 && !this.failed }
 
   /** The initiator's static key, known to the responder once it has read the first message. */
-  get remoteStaticKey(): Buffer | null { return this.rs }
+  get remoteStaticKey(): Buffer | null { return this.rs ? Buffer.from(this.rs) : null }
 
   /** The responder's way to name IKpsk2's key after reading which link the first message is for. */
   setPsk(psk: Uint8Array): void {
-    if (this.options.pattern !== 'IKpsk2') throw new NoiseError('IK takes no pre-shared key.')
+    if (this.pattern !== 'IKpsk2') throw new NoiseError('IK takes no pre-shared key.')
     if (psk.length !== KEY_LENGTH) throw new NoiseError('A pre-shared key must be 32 bytes.')
     if (this.step > 1) throw new NoiseError('The pre-shared key is already used.')
     this.psk = Buffer.from(psk)
@@ -306,7 +340,7 @@ export class Handshake {
 
   writeMessage(payload: Uint8Array = EMPTY): Buffer {
     return this.guard(() => {
-      const mine = this.options.initiator ? 0 : 1
+      const mine = this.initiator ? 0 : 1
       if (this.step !== mine) throw new NoiseError('It is not this end\'s turn to write.')
       const out = this.step === 0 ? this.writeFirst(payload) : this.writeSecond(payload)
       if (out.length > NOISE_MAX_MESSAGE) throw new NoiseError(`A handshake message is at most ${NOISE_MAX_MESSAGE} bytes.`)
@@ -317,7 +351,7 @@ export class Handshake {
 
   readMessage(message: Uint8Array): Buffer {
     return this.guard(() => {
-      const theirs = this.options.initiator ? 1 : 0
+      const theirs = this.initiator ? 1 : 0
       if (this.step !== theirs) throw new NoiseError('It is not the other end\'s turn to write.')
       if (message.length > NOISE_MAX_MESSAGE) throw new NoiseError(`A handshake message is at most ${NOISE_MAX_MESSAGE} bytes.`)
       const payload = this.step === 0 ? this.readFirst(message) : this.readSecond(message)
@@ -335,8 +369,8 @@ export class Handshake {
     if (this.wasSplit) throw new NoiseError('This handshake was already split. Start a new one.')
     this.wasSplit = true
     const [one, two] = this.state.split()
-    const [send, receive] = this.options.initiator ? [one, two] : [two, one]
-    return { send: new CipherState(send), receive: new CipherState(receive), handshakeHash: Buffer.from(this.state.h), remoteStaticKey: Buffer.from(this.rs!) }
+    const [send, receive] = this.initiator ? [one, two] : [two, one]
+    return { send: sender(new CipherState(send)), receive: receiver(new CipherState(receive)), handshakeHash: Buffer.from(this.state.h), remoteStaticKey: Buffer.from(this.rs!) }
   }
 
   /* -> e, es, s, ss */
@@ -385,7 +419,7 @@ export class Handshake {
   }
 
   private makeEphemeral(): X25519KeyPair {
-    const given = this.options.ephemeralPrivateKey
+    const given = this.fixedEphemeral
     this.e = given ? { privateKey: Buffer.from(given), publicKey: x25519PublicKey(given) } : x25519KeyPair()
     return this.e
   }
@@ -405,11 +439,11 @@ export class Handshake {
   /** The `e` token. In a psk handshake it also feeds the chaining key (Noise section 9.2). */
   private mixE(publicKey: Buffer): void {
     this.state.mixHash(publicKey)
-    if (this.options.pattern === 'IKpsk2') this.state.mixKey(publicKey)
+    if (this.pattern === 'IKpsk2') this.state.mixKey(publicKey)
   }
 
   private mixPsk(): void {
-    if (this.options.pattern !== 'IKpsk2') return
+    if (this.pattern !== 'IKpsk2') return
     if (!this.psk) throw new NoiseError('IKpsk2 needs its pre-shared key before the second message.')
     this.state.mixKeyAndHash(this.psk)
   }
@@ -420,7 +454,7 @@ export class Handshake {
       return run()
     } catch (error) {
       this.failed = true
-      throw error instanceof NoiseError ? error : new NoiseError(error instanceof Error ? error.message : 'The handshake failed.')
+      throw error instanceof NoiseError ? error : new NoiseError('The handshake failed, so nothing was sent or read. Connect again.')
     }
   }
 }

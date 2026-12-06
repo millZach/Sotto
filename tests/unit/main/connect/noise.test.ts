@@ -35,12 +35,12 @@ describe('Noise against published vectors', () => {
       const pattern = patternOf(vector.protocol_name)
       const initiator = new Handshake({
         pattern, initiator: true, prologue: hex(vector.init_prologue), staticPrivateKey: hex(vector.init_static),
-        ephemeralPrivateKey: hex(vector.init_ephemeral), remoteStaticKey: hex(vector.init_remote_static),
+        testOnlyEphemeralPrivateKey: hex(vector.init_ephemeral), remoteStaticKey: hex(vector.init_remote_static),
         ...(vector.init_psks ? { psk: hex(vector.init_psks[0]!) } : {}),
       })
       const responder = new Handshake({
         pattern, initiator: false, prologue: hex(vector.resp_prologue), staticPrivateKey: hex(vector.resp_static),
-        ephemeralPrivateKey: hex(vector.resp_ephemeral),
+        testOnlyEphemeralPrivateKey: hex(vector.resp_ephemeral),
       })
       const [first, second, ...transport] = vector.messages
 
@@ -108,7 +108,7 @@ describe('Noise between a phone and a computer', () => {
     const phone = x25519KeyPair(), computer = x25519KeyPair(), answer = x25519KeyPair()
     const secretA = randomBytes(32), secretB = randomBytes(32)
     const initiator = new Handshake({ pattern: 'IKpsk2', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey, psk: secretB })
-    const responder = (psk: Buffer) => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, ephemeralPrivateKey: answer.privateKey, psk })
+    const responder = (psk: Buffer) => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, testOnlyEphemeralPrivateKey: answer.privateKey, psk })
     const real = responder(secretA), other = responder(secretB)
     const first = initiator.writeMessage()
     real.readMessage(first)
@@ -121,12 +121,29 @@ describe('Noise between a phone and a computer', () => {
     expect(() => real.split().receive.decrypt(record)).toThrow(NoiseError)
   })
 
-  it('learns the phone\'s static key only once its first message has opened', () => {
+  it('refuses a first message changed on the way and learns no key from it', () => {
     const { initiator, responder } = pair('IK')
     const one = initiator.writeMessage(Buffer.from('payload'))
     one[one.length - 1]! ^= 1
     expect(() => responder.readMessage(one)).toThrow(NoiseError)
     expect(responder.remoteStaticKey).toBeNull()
+  })
+
+  it('keeps its role and keys when the caller changes what it passed in', () => {
+    const phone = x25519KeyPair(), computer = x25519KeyPair()
+    expect(() => new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: computer.privateKey, remoteStaticKey: phone.publicKey })).toThrow(/learns the initiator/)
+    const options = { pattern: 'IK' as NoisePattern, initiator: false, staticPrivateKey: computer.privateKey }
+    const initiator = new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey })
+    const responder = new Handshake(options)
+    responder.readMessage(initiator.writeMessage())
+    options.initiator = true
+    responder.remoteStaticKey!.fill(0)
+    initiator.readMessage(responder.writeMessage())
+    const a = initiator.split(), b = responder.split()
+    expect(b.remoteStaticKey).toEqual(phone.publicKey)
+    expect(b.receive.decrypt(a.send.encrypt(Buffer.from('still right'))).toString()).toBe('still right')
+    expect('encrypt' in b.receive).toBe(false)
+    expect('decrypt' in b.send).toBe(false)
   })
 
   it('finishes IKpsk2 when both ends hold the same secret', () => {
@@ -142,13 +159,6 @@ describe('Noise between a phone and a computer', () => {
     const { initiator, responder } = pair('IKpsk2', { psk: randomBytes(32) })
     responder.readMessage(initiator.writeMessage())
     expect(() => responder.writeMessage()).toThrow(/pre-shared key/)
-  })
-
-  it('refuses a handshake message changed on the way', () => {
-    const { initiator, responder } = pair('IK')
-    const one = initiator.writeMessage(Buffer.from('payload'))
-    one[one.length - 1]! ^= 1
-    expect(() => responder.readMessage(one)).toThrow(NoiseError)
   })
 
   it('refuses messages out of turn', () => {
