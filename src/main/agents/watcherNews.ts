@@ -2,6 +2,8 @@ import { PROVIDER_LABELS, type AgentMessage, type AgentRequest, type AgentThread
 import { pullRequestKey } from '../../shared/gitPullRequests'
 import { WATCHER_NEWS_BYTES_MAX, WATCHER_NEWS_REPLY_CHARS, WATCHER_NEWS_TARGETS_MAX, WATCHER_UNWATCHED_REQUEST_ID, type WatcherEvent,
   type WatcherNews } from '../../shared/watcherNews'
+import { isImmutableRecord } from './activitySnapshots'
+import { isFrozenPlainData } from './cloneHostSnapshot'
 import { observationDigest, targetKey, type WatcherAttentionKind } from './watcherEvidence'
 import { looksLikePlainTextQuestionCard, PLAIN_TEXT_QUESTION_HINT } from './plainTextQuestionHint'
 import type { WatcherCardWords, WatcherEvidence } from '../../shared/watcher'
@@ -47,7 +49,15 @@ export function foldWatcherNews(earlier: WatcherNews | undefined, later: Watcher
   }
   return { ...later, events, omitted: omitted + all.length - events.length }
 }
-export const requestRevision = (request: unknown): string => observationDigest(request)
+const requestRevisions = new WeakMap<object, string>()
+export function requestRevision(request: unknown): string {
+  if (request !== null && typeof request === 'object' && (isImmutableRecord(request) || isFrozenPlainData(request))) {
+    let revision = requestRevisions.get(request)
+    if (revision === undefined) requestRevisions.set(request, revision = observationDigest(request))
+    return revision
+  }
+  return observationDigest(request)
+}
 /** What reaches a thread after a takeover fenced a request there (#1148), as its news and its refusals say it. */
 export const LATER_REQUEST_REACHES = 'A message the user sends Watcher after that starts a request that reaches the thread; while the user’s own turn there runs, it can only steer it.'
 /**

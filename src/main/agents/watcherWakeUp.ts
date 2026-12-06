@@ -12,6 +12,7 @@ import { WAKING_ATTENTION, WatcherEvidenceStore, attentionFactParts, isMergeFact
 import { carriesWords, eventSlot, foldWatcherEvents, foldWatcherNews, requestRevision, savedUntilTold, toldEventsForLater } from './watcherNews'
 import type { HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { isImmutableActivities, isImmutableActivity, isImmutableRecord } from './activitySnapshots'
+import { isFrozenPlainData } from './cloneHostSnapshot'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
 import { byPlace, type WatcherHostsIndex, type WatcherHostsReader, type WatcherHostsTouched } from './watcherHosts'
 
@@ -72,7 +73,7 @@ export interface WatcherWakeDiagnostic {
   readonly lastOutcomeAgoMs?: number
 }
 
-interface Progress { swarm?: string; fingerprint: string; connected: boolean; connectedAt: number; progressAt: number; quiet: boolean; links?: Set<string>; cancel?: () => void
+interface Progress { swarm?: string; fingerprint: string; connected: boolean; connectedAt: number; connectedAtIso: string; progressAt: number; progressAtIso: string; quiet: boolean; links?: Set<string>; cancel?: () => void
   /** The idle clock's timer, while one waits for the thread's next twenty minutes at rest (`restCheck`). */
   rest?: () => void
   /**
@@ -80,7 +81,24 @@ interface Progress { swarm?: string; fingerprint: string; connected: boolean; co
    * Sotto saw that, which the count runs from and `stretch` names with it; how many at-rest events it has made, and when
    * the last was made. A new stretch starts when the progress moves or the thread comes back to rest.
    */
-  rested?: { readonly from: number; readonly since: number; readonly stretch: string; made: number; lastMadeAt?: number } }
+  rested?: { readonly from: number; readonly since: number; readonly stretch: string; made: number; lastMadeAt?: number }
+  /** Snapshot of the last full `observeWatched` pass so untouched watched threads skip redundant hashing, evidence and timer churn. */
+  lastSteady?: {
+    readonly thread: AgentThread
+    readonly record: Readonly<WatcherRecord>
+    readonly fresh: boolean
+    readonly settled: boolean
+    readonly reportsWork: boolean
+    readonly parked: boolean
+    readonly swarmPending: boolean
+    readonly told: boolean
+    readonly atRest: boolean
+    readonly quietEligible: boolean
+    readonly evidenceVersion: number
+    readonly seenDeleteVersion: number
+    readonly owedVersion: number
+    readonly answersVersion: number
+  } }
 /** Stops a thread's quiet and at-rest timers, as its progress is let go or starts again. */
 const stopTimers = (progress: Progress | undefined): void => { progress?.cancel?.(); delete progress?.cancel; progress?.rest?.(); delete progress?.rest }
 /**
@@ -208,9 +226,46 @@ export function receiptNeedsWatcher(operation: Pick<WatcherRecord['operations'][
   return operation.deliveryState === 'failed' || operation.deliveryState === 'uncertain'
     || operation.deliveryState === 'accepted' && (operation.creationUncertain === true || operation.refusalCode !== undefined)
 }
+const receiptRevisions = new Map<string, string>()
 /** What a receipt says, as one revision: the news of it, and what a tool's answer already told Watcher of it. */
-export const receiptRevision = (operation: Pick<WatcherRecord['operations'][number], 'deliveryState' | 'refusalCode' | 'creationUncertain'>): string =>
-  observationDigest([operation.deliveryState, operation.refusalCode, operation.creationUncertain])
+export function receiptRevision(operation: Pick<WatcherRecord['operations'][number], 'deliveryState' | 'refusalCode' | 'creationUncertain'>): string {
+  const key = `${operation.deliveryState}\0${operation.refusalCode === undefined ? '\x01' : `s:${operation.refusalCode}`}\0${operation.creationUncertain === undefined ? '\x01' : operation.creationUncertain ? '1' : '0'}`
+  let revision = receiptRevisions.get(key)
+  if (revision === undefined) {
+    revision = observationDigest([operation.deliveryState, operation.refusalCode, operation.creationUncertain])
+    if (receiptRevisions.size < 256) receiptRevisions.set(key, revision)
+  }
+  return revision
+}
+const evidenceScopes = new WeakMap<WatcherEvent, { readonly requestId: string; readonly hostId: string; readonly threadId: string; readonly generation: number; readonly scope: string }>()
+function evidenceEventScope(event: WatcherEvent): string {
+  const cached = evidenceScopes.get(event)
+  if (cached && cached.requestId === event.requestId && cached.hostId === event.target.hostId
+    && cached.threadId === event.target.threadId && cached.generation === event.generation) return cached.scope
+  const scope = observationDigest(['evidence-changed', event.requestId, event.target, event.generation])
+  evidenceScopes.set(event, { requestId: event.requestId, hostId: event.target.hostId, threadId: event.target.threadId, generation: event.generation, scope })
+  return scope
+}
+const attentionDigests = new WeakMap<readonly string[], string>()
+function attentionDigest(attention: readonly string[]): string {
+  if (!attention.length) return ''
+  if (Object.isFrozen(attention)) {
+    let digest = attentionDigests.get(attention)
+    if (digest === undefined) attentionDigests.set(attention, digest = observationDigest(attention))
+    return digest
+  }
+  return observationDigest(attention)
+}
+const evidenceReadDigests = new WeakMap<readonly WatcherEvidence[], string>()
+function evidenceReadIdsDigest(items: readonly WatcherEvidence[]): string {
+  if (Object.isFrozen(items)) {
+    let digest = evidenceReadDigests.get(items)
+    if (digest === undefined) evidenceReadDigests.set(items, digest = observationDigest(items.map(item => item.id).sort()))
+    return digest
+  }
+  return observationDigest(items.map(item => item.id).sort())
+}
+const isImmutableWatcherRecord = (record: Readonly<WatcherRecord>): boolean => isFrozenPlainData(record) || isImmutableRecord(record)
 /** Whether a finish still waits on the work it left running: its news rides with that work's work-settled news (#1190). */
 const busyFinish = (event: WatcherEvent): boolean => event.kind === 'turn-finished' && (event.backgroundWorkCount ?? 0) > 0
 /**
@@ -234,7 +289,7 @@ export function watcherRosterWork(thread: AgentThread): number {
   if (thread.providerId === 'claude') return 0
   return (thread.subagentSummary?.working ?? 0) + (thread.subagentSummary?.unknown ?? 0)
 }
-const finishedTurn = (thread: AgentThread) => thread.status !== 'running' && thread.lastTurn && ['completed', 'failed'].includes(thread.lastTurn.status) ? thread.lastTurn : undefined
+const finishedTurn = (thread: AgentThread) => thread.status !== 'running' && thread.lastTurn && (thread.lastTurn.status === 'completed' || thread.lastTurn.status === 'failed') ? thread.lastTurn : undefined
 const BUSY_TURN_ID = /^[a-f0-9]{64}\.([a-f0-9]{64})$/u
 /**
  * The turn a work-settled event is for: one per watched thread and finished turn, whichever request told its finish, so a
@@ -339,7 +394,7 @@ type Row = { readonly thread: AgentThread; readonly place: readonly [number, num
 const heldThread = (thread: AgentThread): boolean => thread.kind !== 'watcher' && thread.kind !== 'watcher-history'
 /** The threads under the watched threads (`watcherDelegationOwners`), as a pass worked them out, and from what. */
 interface Owners { readonly indexed: boolean; readonly watched: ReadonlySet<string>; readonly owners: Map<string, string>; readonly hostId?: string | undefined }
-const sameKeys = (left: ReadonlySet<string>, right: ReadonlySet<string>): boolean => left.size === right.size && [...right].every(key => left.has(key))
+const sameKeys = (left: ReadonlySet<string>, right: ReadonlySet<string>): boolean => left === right || left.size === right.size && [...right].every(key => left.has(key))
 /** One of the current Watcher's workers: a participation, or a standing watch as one, with its target's key. */
 type Worker = { request: WatcherRecord['requests'][number]; participant: WatcherRecord['requests'][number]['participants'][number]
   /** Every open worker's, and a closed request's only when it is a takeover: nothing else asks for it by target. */
@@ -350,6 +405,27 @@ interface Workers {
   readonly byTarget: ReadonlyMap<string, readonly Worker[]>
   /** The first worker under each standing watch's scope. */
   readonly byStandingWatch: ReadonlyMap<string, Worker>
+}
+interface RecordWakeIndex {
+  readonly record: Readonly<WatcherRecord>
+  workersOpen?: Workers
+  workersClosed?: Workers
+  watchedByKey?: ReadonlyMap<string, WatcherThreadTarget>
+  watchedKeys?: ReadonlySet<string>
+  parked?: ReadonlySet<string>
+  requestsById?: ReadonlyMap<string, WatcherRecord['requests'][number]>
+  operationsById?: ReadonlyMap<string, WatcherRecord['operations'][number]>
+  takenOverWorkers?: readonly Worker[]
+  needsWatcherOps?: readonly { readonly operation: WatcherRecord['operations'][number]; readonly revision: string }[]
+}
+/** Lazy indexes derived from deeply frozen `WatcherRecord` views (`WatcherRecords.view()`), reused across passes until replaced. */
+const recordWakeIndexes = new WeakMap<Readonly<WatcherRecord>, RecordWakeIndex>()
+interface ObservedEdgesFast {
+  readonly hostId: string | undefined
+  readonly connected: boolean
+  readonly edgeKeys: ReadonlySet<string>
+  readonly watcherKeys: readonly string[]
+  readonly rowEdges: ReadonlyMap<string, { readonly thread: AgentThread; readonly text: string }>
 }
 export interface WatcherWakeOptions {
   snapshot: () => AgentHostSnapshot
@@ -481,8 +557,15 @@ export class WatcherWakeUp {
   private tail: Promise<unknown> = Promise.resolve()
   /** When the last pass ran, what it reacts to at once as it stood then, and the pass owed once WATCHER_OBSERVE_MS is up. */
   private observedAt = -Infinity
-  private observedEdges: { record: Readonly<WatcherRecord>; threads: string } | undefined
+  private observedEdges: { record: Readonly<WatcherRecord>; threads: string; fast?: ObservedEdgesFast } | undefined
   private cancelObserve: (() => void) | undefined
+  /** Version counters bumped on state deletions/updates so unchanged steady passes skip redundant scans. */
+  private seenDeleteVersion = 0
+  private owedWorkSettledVersion = 0
+  private toldReceiptsVersion = 0
+  private answersVersion = 0
+  /** Last record/ownership state for which taken-over and delivery-changed loops completed cleanly. */
+  private lastRecordScan: { readonly record: Readonly<WatcherRecord>; readonly delegatedOwner: ReadonlyMap<string, string>; readonly seenDeleteVersion: number; readonly toldReceiptsVersion: number } | undefined
   /** Set while a pass for one of Watcher's reads looks at every thread, watched or not. */
   private everyThread = false
   /**
@@ -496,11 +579,12 @@ export class WatcherWakeUp {
   /** What the owed pass would run after it, for a read's pass that takes its place. */
   private owedAfter: (() => void) | undefined
   /** The reads the synchronous pass under way shares; see `withPassReads`. */
-  private pass: { snapshot?: AgentHostSnapshot; record?: Readonly<WatcherRecord>; reportsWork?: (hostId: string) => boolean
-    workers?: Workers; closedWorkers?: Workers; requests?: Map<string, WatcherRecord['requests'][number]>; threads?: Map<string, Map<string, AgentThread>>
+  private pass: { snapshot?: AgentHostSnapshot; record?: Readonly<WatcherRecord>; recordIndex?: RecordWakeIndex; reportsWork?: (hostId: string) => boolean
+    threads?: Map<string, Map<string, AgentThread>>; projects?: Map<string | undefined, Map<string, AgentHostSnapshot['projects'][number]>>
     index?: WatcherHostsIndex | null; owners?: Owners; indexedOwners?: Owners
+    edges?: { readonly record: Readonly<WatcherRecord>; readonly threads: string; readonly fast?: ObservedEdgesFast }
     /** The pass's look-ups by thread key (`row`), and what the hosts' journal says changed since the last pass's (`touchedSince`). */
-    rows?: Map<string, Row>; touched?: WatcherHostsTouched | null; parked?: ReadonlySet<string> } | undefined
+    rows?: Map<string, Row>; touched?: WatcherHostsTouched | null } | undefined
   /**
    * What the last pass looked up through the hosts' look-ups, by thread key, and the threads under the watched threads it
    * worked out, as they stood at its `takeChanges` (#1248). A look-up of a key the hosts' journal does not name since
@@ -579,18 +663,19 @@ export class WatcherWakeUp {
     return (this.pass ? this.pass.reportsWork ??= read() : read())(hostId)
   }
   private isParked(target: WatcherThreadTarget, key: string): boolean {
-    if (this.pass) {
-      if (!this.pass.parked) {
-        const record = this.record(), keys = new Set<string>()
+    const record = this.record()
+    if (this.pass || isImmutableWatcherRecord(record)) {
+      const index = this.recordIndex()
+      if (!index.parked) {
+        const keys = new Set<string>()
         for (const watch of record.watches ?? []) if (watch.parked === true && !watch.remoteOrigin) keys.add(targetKey(watch.target))
         for (const request of record.requests) if (request.state === 'active') for (const participant of request.participants) {
           if (participant.state === 'participating' && !participant.automationStopped && participant.parked === true) keys.add(targetKey(participant.target))
         }
-        this.pass.parked = keys
+        index.parked = keys
       }
-      return this.pass.parked.has(key)
+      return index.parked.has(key)
     }
-    const record = this.record()
     return (record.watches ?? []).some(watch => watch.parked === true && !watch.remoteOrigin
       && watch.target.hostId === target.hostId && watch.target.threadId === target.threadId)
       || record.requests.some(request => request.state === 'active' && request.participants.some(participant =>
@@ -623,24 +708,41 @@ export class WatcherWakeUp {
   }
   private snapshot(): AgentHostSnapshot { return this.pass ? this.pass.snapshot ??= this.options.snapshot() : this.options.snapshot() }
   private record(): Readonly<WatcherRecord> { return this.pass ? this.pass.record ??= this.options.record() : this.options.record() }
+  private deleteSeen(id: string): void { if (this.seen.delete(id)) this.seenDeleteVersion++ }
+  private recordIndex(): RecordWakeIndex {
+    const record = this.record()
+    if (this.pass?.recordIndex?.record === record) return this.pass.recordIndex
+    const immutable = isImmutableWatcherRecord(record)
+    let index = immutable ? recordWakeIndexes.get(record) : undefined
+    if (!index) {
+      index = { record }
+      if (immutable) recordWakeIndexes.set(record, index)
+    }
+    if (this.pass) this.pass.recordIndex = index
+    return index
+  }
   /** Records a finished turn whose work is still running, so it is owed one work-settled event when that work ends. */
   private oweWorkSettled(scope: string): void {
-    this.owedWorkSettled.delete(scope); this.owedWorkSettled.add(scope)
+    this.owedWorkSettled.delete(scope); this.owedWorkSettled.add(scope); this.owedWorkSettledVersion++
     while (this.owedWorkSettled.size > 2_000) this.owedWorkSettled.delete(this.owedWorkSettled.values().next().value!)
   }
   private workers(includeClosed = false): readonly Worker[] { return this.workerIndex(includeClosed).all }
   /**
    * The current Watcher's workers: each standing watch, then each participation in its active requests (and closed ones,
-   * when asked) on a thread no standing watch covers. Worked out once per pass and shared by everything the pass asks:
-   * news is asked of every recent event on every publish, and working them out for each event, building every
-   * participant's key each time, grew with the record times the events (#1231).
+   * when asked) on a thread no standing watch covers. Worked out once per frozen record (or once per pass for mutable
+   * records) and shared by everything the pass asks (#1231).
    */
   private workerIndex(includeClosed: boolean): Workers {
-    const kept = includeClosed ? this.pass?.closedWorkers : this.pass?.workers
+    const recIndex = this.recordIndex()
+    const kept = includeClosed ? recIndex.workersClosed : recIndex.workersOpen
     if (kept) return kept
-    const record = this.record(), current = record.current
+    const record = recIndex.record, current = record.current
     const watches = current ? (record.watches ?? []).filter(watch => !watch.remoteOrigin) : []
+    const watchByHost = new Map<string, Set<string>>()
     const standing = watches.map((watch): Worker => {
+      let ids = watchByHost.get(watch.target.hostId)
+      if (!ids) watchByHost.set(watch.target.hostId, ids = new Set())
+      ids.add(watch.target.threadId)
       const request: WatcherRecord['requests'][number] = { id: watch.id, watcher: current!.target, rootUserMessageId: `standing:${watch.id}`,
         standingWatchId: watch.id, state: 'active', createdAt: watch.createdAt, closedAt: null, participants: [] }
       const participant: WatcherRecord['requests'][number]['participants'][number] = { requestId: watch.id, target: watch.target,
@@ -651,11 +753,18 @@ export class WatcherWakeUp {
     // of an old record, and the pass that asks for them runs every few hundred milliseconds while threads stream.
     // An active request of any of this computer's Watchers is the current one's (#1735); a closed one's takeover is news
     // only of the conversation that made it.
-    const all = [...standing, ...!current ? [] : record.requests.filter(request => !request.remoteOrigin && request.watcher.hostId === current.target.hostId
-      && (request.state === 'active' || includeClosed && request.state === 'closed' && request.watcher.threadId === current.target.threadId))
-      .flatMap(request => request.participants.flatMap((participant): Worker[] => watches.some(watch => watch.target.hostId === participant.target.hostId
-        && watch.target.threadId === participant.target.threadId) ? [] : [{ request, participant,
-        ...request.state === 'active' || participant.state === 'taken-over' ? { key: targetKey(participant.target) } : {} }]))]
+    const all: Worker[] = [...standing]
+    if (current) {
+      for (const request of record.requests) {
+        if (request.remoteOrigin || request.watcher.hostId !== current.target.hostId) continue
+        if (request.state !== 'active' && !(includeClosed && request.state === 'closed' && request.watcher.threadId === current.target.threadId)) continue
+        for (const participant of request.participants) {
+          if (watchByHost.get(participant.target.hostId)?.has(participant.target.threadId)) continue
+          all.push(request.state === 'active' || participant.state === 'taken-over'
+            ? { request, participant, key: targetKey(participant.target) } : { request, participant })
+        }
+      }
+    }
     const byTarget = new Map<string, Worker[]>(), byStandingWatch = new Map<string, Worker>()
     for (const worker of all) {
       const list = worker.key === undefined ? undefined : byTarget.get(worker.key)
@@ -663,22 +772,69 @@ export class WatcherWakeUp {
       if (worker.request.standingWatchId !== undefined && !byStandingWatch.has(worker.request.standingWatchId)) byStandingWatch.set(worker.request.standingWatchId, worker)
     }
     const index: Workers = { all, byTarget, byStandingWatch }
-    if (this.pass) { if (includeClosed) this.pass.closedWorkers = index; else this.pass.workers = index }
+    if (includeClosed) recIndex.workersClosed = index; else recIndex.workersOpen = index
     return index
+  }
+  private takenOverWorkers(): readonly Worker[] {
+    const recIndex = this.recordIndex()
+    if (!recIndex.takenOverWorkers) {
+      const list: Worker[] = []
+      for (const worker of this.workerIndex(true).all) if (worker.participant.state === 'taken-over') list.push(worker)
+      recIndex.takenOverWorkers = list
+    }
+    return recIndex.takenOverWorkers
+  }
+  private needsWatcherOps(): readonly { readonly operation: WatcherRecord['operations'][number]; readonly revision: string }[] {
+    const recIndex = this.recordIndex()
+    if (!recIndex.needsWatcherOps) {
+      const list: { readonly operation: WatcherRecord['operations'][number]; readonly revision: string }[] = []
+      for (const operation of recIndex.record.operations) {
+        if (receiptNeedsWatcher(operation)) list.push({ operation, revision: receiptRevision(operation) })
+      }
+      recIndex.needsWatcherOps = list
+    }
+    return recIndex.needsWatcherOps
   }
   private watchedTargets(): WatcherThreadTarget[] { return [...this.watchedByKey().values()] }
   /** The threads Watcher watches, by their keys, from the pass's workers: every open worker has its key. */
-  private watchedByKey(): Map<string, WatcherThreadTarget> {
-    return new Map(this.workers().filter(({ participant }) => participant.state === 'participating' && !participant.automationStopped)
-      .map(({ participant, key }) => [key!, participant.target]))
+  private watchedByKey(): ReadonlyMap<string, WatcherThreadTarget> {
+    const recIndex = this.recordIndex()
+    if (!recIndex.watchedByKey) {
+      const byKey = new Map<string, WatcherThreadTarget>()
+      for (const { participant, key } of this.workerIndex(false).all) {
+        if (participant.state === 'participating' && !participant.automationStopped) byKey.set(key!, participant.target)
+      }
+      recIndex.watchedByKey = byKey
+    }
+    return recIndex.watchedByKey
+  }
+  private watchedKeySet(): ReadonlySet<string> {
+    const recIndex = this.recordIndex()
+    if (!recIndex.watchedKeys) recIndex.watchedKeys = new Set(this.watchedByKey().keys())
+    return recIndex.watchedKeys
   }
   /** The threads Watcher watches, by target key, for its reads' watched-only filter and slim rows (#1191). */
-  watchedKeys(): Set<string> { return this.withPassReads(() => new Set(this.watchedByKey().keys())) }
+  watchedKeys(): Set<string> { return this.withPassReads(() => new Set(this.watchedKeySet())) }
   watchedThreadIds(hostId: string): string[] {
     return this.withPassReads(() => this.watchedTargets().filter(target => target.hostId === hostId).map(target => target.threadId))
   }
   private project(snapshot: AgentHostSnapshot, thread: AgentThread) {
-    return snapshot.projects.find(project => project.id === thread.projectId && (project.hostId ?? snapshot.hostId) === (thread.hostId ?? snapshot.hostId))
+    if (thread.projectId === undefined) return undefined
+    const hostId = thread.hostId ?? snapshot.hostId
+    if (this.pass?.snapshot === snapshot) {
+      let byHost = this.pass.projects
+      if (!byHost) {
+        byHost = this.pass.projects = new Map()
+        for (const project of snapshot.projects) {
+          const projectHost = project.hostId ?? snapshot.hostId
+          let byId = byHost.get(projectHost)
+          if (!byId) byHost.set(projectHost, byId = new Map())
+          if (!byId.has(project.id)) byId.set(project.id, project)
+        }
+      }
+      return byHost.get(hostId)?.get(thread.projectId)
+    }
+    return snapshot.projects.find(project => project.id === thread.projectId && (project.hostId ?? snapshot.hostId) === hostId)
   }
   news(): WatcherEvent[] { return this.withPassReads(() => this.recent.filter(event => this.due(event))) }
   /**
@@ -795,7 +951,7 @@ export class WatcherWakeUp {
   }
   /** News a restart restored from the queue while its facts are not read again yet: it still needs Watcher, as it did. */
   private restoredNews(event: WatcherEvent): boolean {
-    const latest = this.latestEvidence.get(observationDigest(['evidence-changed', event.requestId, event.target, event.generation]))
+    const latest = this.latestEvidence.get(evidenceEventScope(event))
     return !!latest?.restoredRefs && (latest.id === event.id || latest.legacyId === event.id)
   }
   /** When the earliest held busy finish starts to need Watcher by itself, if one is still waiting for that. */
@@ -808,6 +964,7 @@ export class WatcherWakeUp {
   toldReceipt(operation: Pick<WatcherRecord['operations'][number], 'id' | 'deliveryState' | 'refusalCode' | 'creationUncertain'>): void {
     this.toldReceipts.delete(operation.id); this.toldReceipts.set(operation.id, receiptRevision(operation))
     while (this.toldReceipts.size > 2_000) this.toldReceipts.delete(this.toldReceipts.keys().next().value!)
+    this.toldReceiptsVersion++
   }
   /**
    * Watcher's hidden wake-up left its queue whole (hiddenWakeUp.ts), holding these events. Told: Watcher has them. Failed
@@ -931,7 +1088,7 @@ export class WatcherWakeUp {
         const key = targetKey(event.target)
         const entry = again.get(key) ?? { target: event.target, wakes: false, scopes: new Set<string>() }
         entry.wakes = entry.wakes || wakes
-        entry.scopes.add(observationDigest([event.kind, event.requestId, event.target, event.generation]))
+        entry.scopes.add(evidenceEventScope(event))
         again.set(key, entry)
       }
     }
@@ -964,11 +1121,11 @@ export class WatcherWakeUp {
   private forget(events: readonly WatcherEvent[]): void {
     const pullRequests = new Map<string, WatcherThreadTarget>()
     for (const event of events) {
-      this.seen.delete(event.id); this.rememberPending.delete(event.id)
+      this.deleteSeen(event.id); this.rememberPending.delete(event.id)
       this.reobserved.delete(event.id); this.reobserved.add(event.id)
       while (this.reobserved.size > 2_000) this.reobserved.delete(this.reobserved.values().next().value!)
       if (event.kind === 'evidence-changed') {
-        const scope = observationDigest(['evidence-changed', event.requestId, event.target, event.generation])
+        const scope = evidenceEventScope(event)
         if (this.latestEvidence.get(scope)?.id === event.id) this.latestEvidence.delete(scope)
         this.toldLocal.delete(targetKey(event.target))
         if (this.waking.has(event.id) && this.attentionUntold(event.target)) pullRequests.set(targetKey(event.target), event.target)
@@ -1005,7 +1162,7 @@ export class WatcherWakeUp {
       // A watch's end dropped because the thread is watched again is done with, on disk too (SBB-2996-L1).
       if (event.kind === 'watch-ended' && this.record().current && this.watchedAgain(event.target)) (rewatched ??= new Set()).add(event.id)
       // Never told: once it is true again it is news again, under whichever request then tells the thread's news.
-      if (TOLD_ONCE.has(event.kind)) this.seen.delete(event.id)
+      if (TOLD_ONCE.has(event.kind)) this.deleteSeen(event.id)
       if (event.kind === 'work-settled') this.oweWorkSettled(workSettledScope(event.target, event.turnId))
       return false
     })
@@ -1115,7 +1272,7 @@ export class WatcherWakeUp {
   /** News made outside a pass, which needs Watcher by itself: it waits in the ordinary batch with whatever else came. */
   private tell(events: readonly WatcherEvent[]): void {
     for (const event of events) this.seen.add(event.id)
-    while (this.seen.size > 2_000) this.seen.delete(this.seen.values().next().value!)
+    while (this.seen.size > 2_000) this.deleteSeen(this.seen.values().next().value!)
     this.retries++; this.lastNewsAt = this.now()
     if (this.retryFailures >= RETRY_LIMIT) { this.retryFailures = 0; this.retryAt = 0 }
     this.recent = foldWatcherEvents(this.recent, events).slice(-400)
@@ -1125,6 +1282,7 @@ export class WatcherWakeUp {
   /** `key` is the target's key, when the caller has it already. */
   private event(kind: WatcherEvent['kind'], target: WatcherThreadTarget, identity: unknown, extra: Partial<WatcherEvent> = {}, key = targetKey(target)): void {
     if (!this.started || this.closed) return
+    if (kind === 'work-settled' && this.owedWorkSettled.size === 0) return
     if ((kind === 'turn-finished' || kind === 'work-settled') && this.options.swarmPending?.(target)) return
     // A thread a watched thread delegated to is that thread's to watch: its news reaches Watcher through it (#1190).
     if (this.delegatedOwner.has(key)) return
@@ -1161,7 +1319,7 @@ export class WatcherWakeUp {
       } else if (this.seen.has(id) || busyId && this.seen.has(busyId)) continue
       // Only a finish delivered as busy is owed: one already delivered as done stays done if work shows up later.
       else if (busyId && extra.backgroundWorkCount) { id = busyId; this.oweWorkSettled(settleScope!) }
-      if (kind === 'work-settled') this.owedWorkSettled.delete(settleScope!)
+      if (kind === 'work-settled') { this.owedWorkSettled.delete(settleScope!); this.owedWorkSettledVersion++ }
       const event: WatcherEvent = { ...extra, kind, target, requestId: request.id, generation: participant.generation,
         observedAt: new Date(this.now()).toISOString(), id }
       this.seen.add(event.id)
@@ -1174,7 +1332,7 @@ export class WatcherWakeUp {
         while (this.localAt.size > 2_000) this.localAt.delete(this.localAt.keys().next().value!)
       }
       // Seen identities are bounded in memory and persisted only after a successful queue save.
-      while (this.seen.size > 2_000) this.seen.delete(this.seen.values().next().value!)
+      while (this.seen.size > 2_000) this.deleteSeen(this.seen.values().next().value!)
       if (this.retryFailures >= RETRY_LIMIT) { this.retryFailures = 0; this.retryAt = 0 }
       this.recent = foldWatcherEvents(this.recent, [event]).slice(-400)
       this.pending = this.stillDue(foldWatcherEvents(this.pending, [event]))
@@ -1378,45 +1536,92 @@ export class WatcherWakeUp {
     if (!this.started || this.closed) return
     this.withPassReads(() => {
       const wait = this.observedAt + WATCHER_OBSERVE_MS - this.now(), edges = this.observedEdges
-      if (wait <= 0 || !edges || edges.record !== this.record() || edges.threads !== this.threadEdges(this.snapshot())) { this.observe(); return }
+      if (wait <= 0 || !edges) { this.observe(); return }
+      const record = this.record()
+      if (edges.record !== record) { this.observe(); return }
+      const snapshot = this.snapshot()
+      if (!this.edgesUnchanged(snapshot, record, edges) && edges.threads !== this.computeThreadEdges(snapshot, record).threads) { this.observe(); return }
       this.owedAfter = after
       this.cancelObserve ??= this.schedule(() => { this.cancelObserve = undefined; this.observe(); after() }, wait)
     })
+  }
+  /** O(1) proof that `computeThreadEdges(snapshot, record)` matches the last pass when only unwatched threads moved. */
+  private edgesUnchanged(snapshot: AgentHostSnapshot, record: Readonly<WatcherRecord>, edges: { record: Readonly<WatcherRecord>; fast?: ObservedEdgesFast }): boolean {
+    const fast = edges.fast
+    if (!fast || !isImmutableWatcherRecord(record) || fast.connected !== snapshot.connected || fast.hostId !== snapshot.hostId) return false
+    const index = this.hostsIndex(snapshot)
+    if (!index) return false
+    const touched = this.touchedSince(snapshot)
+    if (!touched || touched.delegations) return false
+    const watchers = index.watchers()
+    if (watchers.length !== fast.watcherKeys.length) return false
+    for (let i = 0; i < watchers.length; i++) {
+      const thread = watchers[i]!, key = targetKey({ hostId: thread.hostId ?? snapshot.hostId ?? '', threadId: thread.id })
+      if (key !== fast.watcherKeys[i] || touched.keys.has(key)) return false
+    }
+    const edgeKeys = fast.edgeKeys
+    if (touched.keys.size <= edgeKeys.size) {
+      for (const key of touched.keys) if (edgeKeys.has(key)) return false
+    } else {
+      for (const key of edgeKeys) if (touched.keys.has(key)) return false
+    }
+    return true
   }
   /**
    * Each watched thread's and Watcher's own turn, request cards, background work and connection: what a pass must not
    * miss between two looks. Other threads make no news, and no pass looks at them. With the hosts' look-ups (#925 step 5),
    * only those threads are read, in the merged list's order, which is what reading every thread finds of them.
    */
-  private threadEdges(snapshot: AgentHostSnapshot): string {
+  private computeThreadEdges(snapshot: AgentHostSnapshot, record: Readonly<WatcherRecord>): { readonly record: Readonly<WatcherRecord>; readonly threads: string; readonly fast?: ObservedEdgesFast } {
+    if (this.pass?.snapshot === snapshot && this.pass.edges?.record === record) return this.pass.edges
     let edges = String(snapshot.connected)
-    const byKey = this.watchedByKey(), targets = [...byKey.values()], watched = new Set(byKey.keys())
+    const byKey = this.watchedByKey(), watched = this.watchedKeySet()
     const edge = (thread: AgentThread) => `|${thread.hostId ?? ''}/${thread.id}:${thread.status}:${thread.lastTurn?.id ?? ''}:${thread.lastTurn?.status ?? ''}:${watcherBackgroundWorkCount(thread)}:${thread.clientConnected ?? ''}:${thread.requests.map(card => `${card.id}@${requestRevision(card)}`).join(',')}`
     const index = this.hostsIndex(snapshot)
     if (index) {
       const owners = this.ownersOf(snapshot, watched)
-      const rows = new Map<string, { thread: AgentThread; place: readonly [number, number] }>()
-      const add = (target: WatcherThreadTarget) => {
-        const key = targetKey(target), row = this.row(snapshot, index, key, target)
-        if (row) rows.set(key, row)
+      const touched = this.touchedSince(snapshot)
+      const prevRowEdges = touched ? this.observedEdges?.fast?.rowEdges : undefined
+      const rows = new Map<string, { key: string; thread: AgentThread; place: readonly [number, number] }>()
+      const edgeKeys = new Set<string>()
+      const watcherKeys: string[] = []
+      const add = (target: WatcherThreadTarget, knownKey?: string) => {
+        const key = knownKey ?? targetKey(target)
+        edgeKeys.add(key)
+        const row = this.row(snapshot, index, key, target)
+        if (row) rows.set(key, { key, thread: row.thread, place: row.place })
       }
-      for (const thread of index.watchers()) add({ hostId: thread.hostId ?? snapshot.hostId ?? '', threadId: thread.id })
-      for (const target of targets) add(target)
-      for (const child of owners.keys()) add(keyTarget(child))
-      for (const { thread } of [...rows.values()].sort((left, right) => byPlace(left.place, right.place))) edges += edge(thread)
-      return edges
+      for (const thread of index.watchers()) {
+        const target = { hostId: thread.hostId ?? snapshot.hostId ?? '', threadId: thread.id }, key = targetKey(target)
+        watcherKeys.push(key)
+        add(target, key)
+      }
+      for (const [key, target] of byKey) add(target, key)
+      for (const child of owners.keys()) add(keyTarget(child), child)
+      const rowEdges = new Map<string, { readonly thread: AgentThread; readonly text: string }>()
+      for (const { key, thread } of [...rows.values()].sort((left, right) => byPlace(left.place, right.place))) {
+        const prev = prevRowEdges && !touched!.keys.has(key) ? prevRowEdges.get(key) : undefined
+        const text = prev && prev.thread === thread ? prev.text : edge(thread)
+        rowEdges.set(key, { thread, text })
+        edges += text
+      }
+      const result = { record, threads: edges, fast: { hostId: snapshot.hostId, connected: snapshot.connected, edgeKeys, watcherKeys, rowEdges } }
+      if (this.pass?.snapshot === snapshot) this.pass.edges = result
+      return result
     }
     const owners = this.ownersOf(snapshot, watched)
     // Watched threads by host, so the walk below asks of each thread without building its key: it runs on every publish.
     const byHost = new Map<string, Set<string>>()
-    for (const target of targets) { const ids = byHost.get(target.hostId); if (ids) ids.add(target.threadId); else byHost.set(target.hostId, new Set([target.threadId])) }
+    for (const target of byKey.values()) { const ids = byHost.get(target.hostId); if (ids) ids.add(target.threadId); else byHost.set(target.hostId, new Set([target.threadId])) }
     for (const thread of snapshot.threads) {
       const hostId = thread.hostId ?? snapshot.hostId ?? ''
       // A thread a watched thread delegated to tells its cards as that thread's news, so its cards are edges too.
       if (thread.kind !== 'watcher' && !byHost.get(hostId)?.has(thread.id) && !(owners.size && owners.has(targetKey({ hostId, threadId: thread.id })))) continue
       edges += edge(thread)
     }
-    return edges
+    const result = { record, threads: edges }
+    if (this.pass?.snapshot === snapshot) this.pass.edges = result
+    return result
   }
   /**
    * The threads under the watched threads, with the topmost watched thread above each (`watcherDelegationOwners`), worked
@@ -1483,7 +1688,10 @@ export class WatcherWakeUp {
     // them as they are (#1129).
     if (!snapshot.hostId) return
     this.cancelObserve?.(); this.cancelObserve = undefined
-    this.observedAt = this.now(); this.observedEdges = { record: this.record(), threads: this.threadEdges(snapshot) }
+    const record = this.record()
+    this.observedAt = this.now()
+    const computedEdges = this.computeThreadEdges(snapshot, record)
+    this.observedEdges = { record: computedEdges.record, threads: computedEdges.threads, ...computedEdges.fast ? { fast: computedEdges.fast } : {} }
     // Asked before the journal moves on, so every look-up this pass keeps from the last is measured from that pass.
     this.touchedSince(snapshot)
     // Which threads the list gained and lost since the last pass, taken on every pass so the next compares with this one.
@@ -1492,7 +1700,7 @@ export class WatcherWakeUp {
     const pass = this.pass
     this.looked = moved && pass?.snapshot === snapshot && pass.index ? { rows: pass.rows ??= new Map(), owners: undefined } : undefined
     const index = moved && this.sawThreads && !this.everyThread ? this.hostsIndex(snapshot) : undefined
-    const watched = new Set(this.watchedByKey().keys())
+    const watched = this.watchedKeySet()
     // A thread a watched thread delegated to is that thread's responsibility (ADR-0081): Watcher watches only the
     // delegating thread, and hears of the delegated thread's request cards as its news (#1190).
     const muted = this.delegatedOwner = this.ownersOf(snapshot, watched, index !== undefined)
@@ -1520,7 +1728,7 @@ export class WatcherWakeUp {
           if (this.everyThread) this.observeUnwatched(snapshot, thread, target, stamp)
           continue
         }
-        this.observeWatched(snapshot, thread, target, key, stamp, watched, muted, lookedAt, holders)
+        this.observeWatched(snapshot, thread, target, key, stamp, watched, muted, lookedAt, holders, false)
       }
       // A delegated thread's card is news of the watched thread that answers for it as soon as the card is there, whether or
       // not that watched thread is connected now. The card stands on the delegated thread, which must be connected, and
@@ -1539,16 +1747,26 @@ export class WatcherWakeUp {
     for (const [key, progress] of this.progress) if (!listed(key) || index && !watched.has(key)) { stopTimers(progress); this.progress.delete(key) }
     if (index) this.evidence.removeMissingOf(moved!.keys(), listed); else this.evidence.removeMissing(this.sawThreads!)
     if (index && this.verifying) this.verifyPass(snapshot, watched, muted)
-    for (const { participant, key } of this.workers(true)) if (participant.state === 'taken-over') this.event('taken-over', participant.target, participant.takeover, {}, key)
-    // A receipt for Watcher's own send wakes it only when the send did not plainly go: failed, refused or uncertain.
-    // A receipt a tool's answer already gave Watcher, a refusal included, is no news to it (#1190).
-    for (const operation of this.record().operations) if (receiptNeedsWatcher(operation)) {
-      const revision = receiptRevision(operation)
-      if (this.toldReceipts.get(operation.id) === revision) continue
-      this.event('delivery-changed', operation.target, [operation.id, revision], { operationId: operation.id, revision })
+    const immutableRecord = isImmutableWatcherRecord(record)
+    const scanUnchanged = immutableRecord && this.lastRecordScan !== undefined
+      && this.lastRecordScan.record === record
+      && this.lastRecordScan.delegatedOwner === muted
+      && this.lastRecordScan.seenDeleteVersion === this.seenDeleteVersion
+      && this.lastRecordScan.toldReceiptsVersion === this.toldReceiptsVersion
+    if (!scanUnchanged) {
+      for (const { participant, key } of this.takenOverWorkers()) this.event('taken-over', participant.target, participant.takeover, {}, key)
+      // A receipt for Watcher's own send wakes it only when the send did not plainly go: failed, refused or uncertain.
+      // A receipt a tool's answer already gave Watcher, a refusal included, is no news to it (#1190).
+      for (const { operation, revision } of this.needsWatcherOps()) {
+        if (this.toldReceipts.get(operation.id) === revision) continue
+        this.event('delivery-changed', operation.target, [operation.id, revision], { operationId: operation.id, revision })
+      }
+      this.lastRecordScan = immutableRecord
+        ? { record, delegatedOwner: muted, seenDeleteVersion: this.seenDeleteVersion, toldReceiptsVersion: this.toldReceiptsVersion }
+        : undefined
     }
     // Watcher coming to rest after a wake-up that missed is a retry, a bounded number of times.
-    const watcher = this.record().current?.target
+    const watcher = record.current?.target
     const own = watcher && this.thread(snapshot, watcher)
     const resting = !!own && own.status !== 'running' && own.lastTurn?.status !== 'running' && !own.requests.length
     if (resting && this.watcherResting === false && this.misses > 0 && this.misses < WAKE_UP_TRIES) this.retries++
@@ -1576,9 +1794,10 @@ export class WatcherWakeUp {
       const target = keyTarget(key), row = this.row(snapshot, index, key, target)
       return row ? [{ key, target, thread: row.thread, place: row.place }] : []
     }).sort((left, right) => byPlace(left.place, right.place))
+    const touched = this.touchedSince(snapshot)
     for (const { key, target, thread } of read(watched)) {
       if (thread.kind === 'watcher' || thread.kind === 'watcher-history') continue
-      this.observeWatched(snapshot, thread, target, key, stamp, watched, muted, lookedAt, holders)
+      this.observeWatched(snapshot, thread, target, key, stamp, watched, muted, lookedAt, holders, touched !== undefined && !touched.keys.has(key))
     }
     for (const { key, thread } of read(muted.keys())) this.observeDelegatedCards(snapshot, thread, key, muted.get(key)!, holders)
     // The threads listed at the last pass, now: what moved since takes its place as it stands.
@@ -1588,31 +1807,61 @@ export class WatcherWakeUp {
   }
   /** One watched thread, as every pass reads it (`observePass`). */
   private observeWatched(snapshot: AgentHostSnapshot, thread: AgentThread, target: WatcherThreadTarget, key: string, stamp: string, watched: ReadonlySet<string>,
-    muted: ReadonlyMap<string, string>, lookedAt: Set<string>, holders: Set<string>): void {
+    muted: ReadonlyMap<string, string>, lookedAt: Set<string>, holders: Set<string>, untouched: boolean): void {
     const connected = this.connected(snapshot, thread)
     // Looked at means its facts were read: one watched while disconnected starts from its facts once it connects.
-    if (connected || this.lookedAt?.has(key)) lookedAt.add(key)
+    const wasLookedAt = this.lookedAt?.has(key) === true
+    if (connected || wasLookedAt) lookedAt.add(key)
     const previous = this.progress.get(key)
+    const record = this.record(), told = watched.has(key) && !muted.has(key)
+    const fresh = connected && threadCapabilities(snapshot, thread).observe
+    const settled = isWorkspaceThreadSettled(thread, this.project(snapshot, thread))
+    const reportsWork = this.reportsWork(target.hostId)
+    const parked = this.isParked(target, key)
+    const swarmPending = this.options.swarmPending?.(target) === true
+    const evidenceVersion = this.evidence.threadVersion(key)
+    const steady = untouched && previous?.lastSteady
+    if (steady && wasLookedAt && steady.thread === thread && steady.record === record && isImmutableWatcherRecord(record)
+      && previous.connected === connected && steady.fresh === fresh && steady.settled === settled
+      && steady.reportsWork === reportsWork && steady.parked === parked && steady.swarmPending === swarmPending
+      && steady.told === told && steady.evidenceVersion === evidenceVersion
+      && steady.seenDeleteVersion === this.seenDeleteVersion && steady.owedVersion === this.owedWorkSettledVersion
+      && steady.answersVersion === this.answersVersion && !this.answeredRecently.has(key)
+      && (!this.options.progress || this.options.progress(target, key) === previous.fingerprint)
+      && (!connected || !told || this.openCards.get(key)?.owner === key)
+      && (steady.quietEligible ? (previous.quiet || previous.cancel !== undefined) : previous.cancel === undefined)
+      && (!steady.told ? previous.rest === undefined : steady.atRest
+        ? (previous.rested !== undefined && previous.rested.from === Math.max(previous.progressAt, previous.connectedAt)
+          && (previous.rested.made > 0 && WATCHER_AT_REST_AGAIN_MS === null
+            || previous.rest !== undefined && this.now() < (previous.rested.lastMadeAt ?? previous.rested.since) + (previous.rested.made ? WATCHER_AT_REST_AGAIN_MS ?? 0 : WATCHER_AT_REST_MS)))
+        : (previous.rest === undefined && previous.rested === undefined))) {
+      if (connected && told) holders.add(key)
+      this.observations.set(observationKey(thread), this.withLanding({ observedAt: stamp, fresh,
+        connectedAt: previous.connectedAtIso, lastProgressAt: previous.progressAtIso }, target, connected, key))
+      return
+    }
     const fingerprint = this.options.progress?.(target, key) ?? watcherProgressFingerprint(thread)
     const changedProgress = !previous || previous.fingerprint !== fingerprint
-    const progress: Progress = previous ?? { fingerprint, connected, connectedAt: this.now(), progressAt: this.now(), quiet: false }
-    if (connected && !progress.connected) { progress.connectedAt = this.now(); progress.progressAt = this.now(); progress.quiet = false }
-    if (changedProgress) { progress.fingerprint = fingerprint; progress.progressAt = this.now(); progress.quiet = false }
+    const now = this.now()
+    const progress: Progress = previous ?? { fingerprint, connected, connectedAt: now, connectedAtIso: stamp, progressAt: now, progressAtIso: stamp, quiet: false }
+    if (connected && !progress.connected) { progress.connectedAt = now; progress.connectedAtIso = stamp; progress.progressAt = now; progress.progressAtIso = stamp; progress.quiet = false }
+    if (changedProgress) { progress.fingerprint = fingerprint; progress.progressAt = now; progress.progressAtIso = stamp; progress.quiet = false }
     progress.connected = connected
+    delete progress.lastSteady
     this.progress.set(key, progress)
     if (this.answeredRecently.size > 0) {
       const recent = this.answeredRecently.get(key)
-      if (recent && (isThreadTurnRunning(thread) || this.now() >= recent.until || changedProgress && !thread.requests.length && thread.status !== 'idle')) {
+      if (recent && (isThreadTurnRunning(thread) || now >= recent.until || changedProgress && !thread.requests.length && thread.status !== 'idle')) {
         this.answeredRecently.delete(key)
       }
     }
-    const observed: WatcherObservation = { observedAt: stamp, fresh: connected && threadCapabilities(snapshot, thread).observe,
-      connectedAt: new Date(progress.connectedAt).toISOString(), lastProgressAt: new Date(progress.progressAt).toISOString() }
+    const observed: WatcherObservation = { observedAt: stamp, fresh,
+      connectedAt: progress.connectedAtIso, lastProgressAt: progress.progressAtIso }
     // A thread that was already there unwatched and has just become watched starts from its facts as they are: what it
     // had before is no news. After a restart there is no last pass, and a thread that has just appeared, as one on a
     // host that reconnects, was not seen before: what changed is told, as it always was.
-    if (connected && this.lookedAt && !this.lookedAt.has(key) && this.sawThreads?.has(key)) this.evidence.observeThread(thread, target, stamp)
-    const facts = this.evidence.read(target, connected, this.now())
+    if (connected && this.lookedAt && !wasLookedAt && this.sawThreads?.has(key)) this.evidence.observeThread(thread, target, stamp)
+    const facts = this.evidence.read(target, connected, now, key)
     if (connected) {
       const before = this.knownEvidenceIds(target)
       const links = new Set([...thread.pullRequests ?? [], ...thread.worktree?.git?.pullRequest ? [thread.worktree.git.pullRequest] : []].flatMap(pr => { const key = pullRequestKey(pr.url); return key ? [key] : [] }))
@@ -1620,7 +1869,6 @@ export class WatcherWakeUp {
       progress.links = links
       before.push(...facts.filter(item => item.source === 'github' && item.url && !links.has(pullRequestKey(item.url) ?? '')).map(item => item.id))
       // Only a watched thread's news is worked out, since no one else is told it; a read's pass only brings facts current.
-      const told = watched.has(key) && !muted.has(key)
       const attention = told ? this.evidence.attention(target) : undefined
       const changedEvidence = this.evidence.observeThread(thread, target, stamp)
       if (told) {
@@ -1635,17 +1883,17 @@ export class WatcherWakeUp {
         let settles = false
         if (finished) {
           // The news names the delegation this turn answers, when there is one. The name is an identity, never words.
-          const operationId = this.options.answers?.(target, thread, this.record())
+          const operationId = this.options.answers?.(target, thread, record)
           const answers = operationId ? { operationId } : {}
           // A host that does not report the counts sends no count: unknown, never none running. Unknown sub-agents count, so
           // a finish while they are unresolved says the turn is not done and is owed work-settled news.
           this.event(finished.status === 'failed' ? 'turn-failed' : 'turn-finished', target, [finished.id, finished.status],
-            { turnId: finished.id, ...answers, ...this.reportsWork(target.hostId) ? { backgroundWorkCount: watcherBackgroundWorkCount(thread) } : {},
-              evidenceIds: this.evidence.read(target).filter(item => item.turnId === finished.id).map(item => item.id) })
-          if (this.workSettled(thread, target.hostId)) {
+            { turnId: finished.id, ...answers, ...reportsWork ? { backgroundWorkCount: watcherBackgroundWorkCount(thread) } : {},
+              evidenceIds: this.evidence.read(target, true, now, key).filter(item => item.turnId === finished.id).map(item => item.id) }, key)
+          if (reportsWork && watcherBackgroundWorkCount(thread) === 0) {
             const settling = () => this.pending.filter(event => event.kind === 'work-settled' && event.target.hostId === target.hostId && event.target.threadId === target.threadId).map(event => event.id)
             const waiting = new Set(settling())
-            this.event('work-settled', target, [finished.id], { turnId: finished.id, ...answers, backgroundWorkCount: 0 })
+            this.event('work-settled', target, [finished.id], { turnId: finished.id, ...answers, backgroundWorkCount: 0 }, key)
             settles = settling().some(id => !waiting.has(id))
           }
         }
@@ -1656,8 +1904,11 @@ export class WatcherWakeUp {
           while (this.settling.size > 2_000) this.settling.delete(this.settling.keys().next().value!)
           this.batch()
         }
-        for (const card of thread.requests) this.event('needs-user', target, [card.id, requestRevision(card)],
-          { requestCardId: card.id, requestCardKind: card.kind, revision: requestRevision(card), ...(turn ? { turnId: turn.id } : {}) })
+        for (const card of thread.requests) {
+          const revision = requestRevision(card)
+          this.event('needs-user', target, [card.id, revision],
+            { requestCardId: card.id, requestCardKind: card.kind, revision, ...(turn ? { turnId: turn.id } : {}) }, key)
+        }
         holders.add(key)
         this.cardsClosed(target, key, target, undefined, thread)
         // After the turn's own news, so a turn's end carries what its working copy became. A turn that finished with work
@@ -1669,9 +1920,8 @@ export class WatcherWakeUp {
         if (changedEvidence || settles || untold) this.evidenceChanged(target, before, added, this.attentionMoved(target, attention!))
       }
     }
-    this.observations.set(observationKey(thread), this.withLanding(observed, target, connected))
-    const eligible = watched.has(key) && !muted.has(key) && observed.fresh && this.mayGoQuiet(thread) && !thread.requests.length && !isThreadClosed(thread)
-      && !isWorkspaceThreadSettled(thread, this.project(snapshot, thread))
+    this.observations.set(observationKey(thread), this.withLanding(observed, target, connected, key))
+    const eligible = told && fresh && this.mayGoQuiet(thread) && !thread.requests.length && !isThreadClosed(thread) && !settled
     if (!eligible || changedProgress) { progress.cancel?.(); delete progress.cancel }
     if (eligible && !progress.quiet && !progress.cancel) progress.cancel = this.schedule(() => {
       delete progress.cancel
@@ -1685,8 +1935,13 @@ export class WatcherWakeUp {
       this.event('quiet', target, progress.progressAt, { ...(live.lastTurn ? { turnId: live.lastTurn.id } : {}) })
       this.options.changed?.()
     }, Math.max(0, Math.max(progress.progressAt, progress.connectedAt) + WATCHER_QUIET_MS - this.now()))
-    if (watched.has(key) && !muted.has(key)) this.restCheck(snapshot, thread, target, key, progress)
+    let atRestNow = false
+    if (told) { atRestNow = this.atRest(snapshot, thread, target, key); this.restCheck(snapshot, thread, target, key, progress, false, atRestNow) }
     else { progress.rest?.(); delete progress.rest }
+    if (isImmutableWatcherRecord(record)) {
+      progress.lastSteady = { thread, record, fresh, settled, reportsWork, parked, swarmPending, told, atRest: atRestNow, quietEligible: eligible,
+        evidenceVersion: this.evidence.threadVersion(key), seenDeleteVersion: this.seenDeleteVersion, owedVersion: this.owedWorkSettledVersion, answersVersion: this.answersVersion }
+    }
   }
   /**
    * Whether a watched thread is at rest, so its idle clock runs (#1152, #2307): connected and observed, not settled or
@@ -1713,9 +1968,9 @@ export class WatcherWakeUp {
    * told twice. Sotto keeps no stretch across a restart: the clock starts at zero when Sotto first sees the thread, as
    * quiet's does. The timer reads the thread again when it fires.
    */
-  private restCheck(snapshot: AgentHostSnapshot, thread: AgentThread, target: WatcherThreadTarget, key: string, progress: Progress, fired = false): void {
+  private restCheck(snapshot: AgentHostSnapshot, thread: AgentThread, target: WatcherThreadTarget, key: string, progress: Progress, fired = false, knownAtRest?: boolean): void {
     progress.rest?.(); delete progress.rest
-    if (!this.atRest(snapshot, thread, target, key)) {
+    if (!(knownAtRest ?? this.atRest(snapshot, thread, target, key))) {
       delete progress.rested
       const graceUntil = !this.isParked(target, key) ? this.resumingAfterAnswerUntil(target, key) : undefined
       if (graceUntil !== undefined) {
@@ -1764,8 +2019,11 @@ export class WatcherWakeUp {
     const [hostId, threadId] = JSON.parse(owner) as [string, string]
     holders.add(childKey)
     this.cardsClosed({ hostId, threadId }, owner, { hostId, threadId: child.id }, child.id, child)
-    for (const card of child.requests) this.event('needs-user', { hostId, threadId }, [child.id, card.id, requestRevision(card)],
-      { requestCardId: card.id, requestCardKind: card.kind, revision: requestRevision(card), delegatedThreadId: child.id })
+    for (const card of child.requests) {
+      const revision = requestRevision(card)
+      this.event('needs-user', { hostId, threadId }, [child.id, card.id, revision],
+        { requestCardId: card.id, requestCardKind: card.kind, revision, delegatedThreadId: child.id }, owner)
+    }
   }
   /** A target's thread in `snapshot`, by the hosts' look-ups when they have them, otherwise the first a search finds. */
   private lookUp(snapshot: AgentHostSnapshot, target: WatcherThreadTarget): AgentThread | undefined {
@@ -1812,7 +2070,7 @@ export class WatcherWakeUp {
    */
   answering(holder: WatcherThreadTarget, requestId: string, by: WatcherCardAnswerer): () => void {
     const holderKey = targetKey(holder), slot = JSON.stringify([holderKey, requestId])
-    this.answers.delete(slot); this.answers.set(slot, by)
+    this.answers.delete(slot); this.answers.set(slot, by); this.answersVersion++
     while (this.answers.size > 2_000) this.answers.delete(this.answers.keys().next().value!)
     if (by === 'user') {
       this.answeredRecently.delete(holderKey)
@@ -1822,7 +2080,7 @@ export class WatcherWakeUp {
     return () => {
       if (by === 'user' && this.answeredRecently.get(holderKey)?.requestId === requestId) this.answeredRecently.delete(holderKey)
       if (this.answers.get(slot) !== by) return
-      this.answers.delete(slot)
+      this.answers.delete(slot); this.answersVersion++
       // A closing already made while this answer went claims the user answered: not so, so the claim is taken back.
       const claimed = (event: WatcherEvent) => event.kind === 'request-closed' && event.answeredByUser === true && event.requestCardId === requestId
         && event.target.hostId === holder.hostId && (event.delegatedThreadId ?? event.target.threadId) === holder.threadId
@@ -1872,8 +2130,8 @@ export class WatcherWakeUp {
     this.observations.set(observationKey(thread), this.withLanding({ observedAt: stamp, fresh: connected && threadCapabilities(snapshot, thread).observe,
       connectedAt: stamp, lastProgressAt: activity.length ? new Date(Math.max(...activity)).toISOString() : stamp }, target, connected))
   }
-  private withLanding(observed: WatcherObservation, target: WatcherThreadTarget, connected: boolean): WatcherObservation {
-    const landing = this.evidence.read(target, connected, this.now()).find(item => item.freshness === 'fresh' && ['merge-observed', 'auto-merge-observed', 'landing-action'].includes(item.fact))
+  private withLanding(observed: WatcherObservation, target: WatcherThreadTarget, connected: boolean, key = targetKey(target)): WatcherObservation {
+    const landing = this.evidence.read(target, connected, this.now(), key).find(item => item.freshness === 'fresh' && (item.fact === 'merge-observed' || item.fact === 'auto-merge-observed' || item.fact === 'landing-action'))
     if (landing) observed.landing = { source: landing.source === 'github' ? 'github' : 'user-landing-action', observedAt: landing.observedAt, fresh: true }
     return observed
   }
@@ -1892,7 +2150,7 @@ export class WatcherWakeUp {
     this.forgetEnded(target)
     // Its pull requests have been read, so what they say is known, and stays known if the thread lets go of them.
     if (this.evidence.readsPullRequests(target)) this.restoredUnread.delete(targetKey(target))
-    const evidenceIds = this.evidence.read(target).map(item => item.id).sort()
+    const evidenceIds = this.evidence.read(target, true, this.now()).map(item => item.id).sort()
     // A changed or removed already-observed fact is real news, including an unlink during incomplete recovery.
     const identities = this.evidence.identities(target)
     if (added || before.some(id => !identities.has(id))) for (const { request, participant } of this.workers()) {
@@ -1920,7 +2178,7 @@ export class WatcherWakeUp {
     // A conflict, a review asking for changes, remarks moving and required checks passing are not evidence, so they are
     // compared beside it: the saved event IDs and restored queues keep their evidence-only digests.
     const attention = this.evidence.attentionIdentity(target)
-    this.evidenceAttention = attention.length ? observationDigest(attention) : ''
+    this.evidenceAttention = attentionDigest(attention)
     try { this.event('evidence-changed', target, evidenceIds, { evidenceIds, revision: observationDigest(evidenceIds) }) } finally { this.evidenceWakes = false; this.evidenceAttention = '' }
   }
   /** Whether a pull request of this thread now says something that needs Watcher that it did not say `before`. */
@@ -1973,14 +2231,29 @@ export class WatcherWakeUp {
     if (this.evidence.checkpoint(target, read)) this.evidenceChanged(target, before, false, false)
     this.options.changed?.()
   }
-  /** A request by its ID: the first, as a search of the record finds it. Indexed once per pass, since news asks it of every event. */
+  /** A request by its ID: the first, as a search of the record finds it. Indexed once per frozen record (or once per pass). */
   private request(id: string): WatcherRecord['requests'][number] | undefined {
-    if (!this.pass) return this.record().requests.find(item => item.id === id)
-    if (!this.pass.requests) {
-      const requests = this.pass.requests = new Map<string, WatcherRecord['requests'][number]>()
-      for (const request of this.record().requests) if (!requests.has(request.id)) requests.set(request.id, request)
+    const record = this.record()
+    if (!this.pass && !isImmutableWatcherRecord(record)) return record.requests.find(item => item.id === id)
+    const index = this.recordIndex()
+    if (!index.requestsById) {
+      const requests = new Map<string, WatcherRecord['requests'][number]>()
+      for (const request of record.requests) if (!requests.has(request.id)) requests.set(request.id, request)
+      index.requestsById = requests
     }
-    return this.pass.requests.get(id)
+    return index.requestsById.get(id)
+  }
+  /** An operation by its ID: the first, as a search of the record finds it. Indexed once per frozen record (or once per pass). */
+  private operation(id: string): WatcherRecord['operations'][number] | undefined {
+    const record = this.record()
+    if (!this.pass && !isImmutableWatcherRecord(record)) return record.operations.find(item => item.id === id)
+    const index = this.recordIndex()
+    if (!index.operationsById) {
+      const operations = new Map<string, WatcherRecord['operations'][number]>()
+      for (const operation of record.operations) if (!operations.has(operation.id)) operations.set(operation.id, operation)
+      index.operationsById = operations
+    }
+    return index.operationsById.get(id)
   }
   /** A target's thread in the pass's snapshot: the first, as a search of the snapshot finds it. Indexed once per pass. */
   private thread(snapshot: AgentHostSnapshot, target: WatcherThreadTarget): AgentThread | undefined {
@@ -2018,7 +2291,9 @@ export class WatcherWakeUp {
       return !!thread && !isThreadArchived(thread)
     }
     // A delegated thread's own news is not Watcher's while a watched thread answers for it, even news made before then.
-    if (this.delegatedOwner.has(targetKey(event.target))) return false
+    let eventTargetKey: string | undefined
+    const getTargetKey = () => eventTargetKey ??= targetKey(event.target)
+    if (this.delegatedOwner.size > 0 && this.delegatedOwner.has(getTargetKey())) return false
     const record = this.record(), standing = this.workerIndex(false).byStandingWatch.get(event.requestId)
     const request = standing?.request ?? this.request(event.requestId)
     if (!record.current || !request || request.state !== 'active' && !(event.kind === 'taken-over' && request.state === 'closed')
@@ -2037,19 +2312,20 @@ export class WatcherWakeUp {
     if ((event.kind === 'turn-finished' || event.kind === 'work-settled') && this.options.swarmPending?.(event.target)) return false
     if (event.kind === 'swarm-progress') return true
     if (event.kind === 'delivery-changed') {
-      const operation = record.operations.find(item => item.id === event.operationId)
+      const operation = event.operationId ? this.operation(event.operationId) : undefined
       return !!operation && receiptNeedsWatcher(operation) && event.revision === receiptRevision(operation) && this.toldReceipts.get(operation.id) !== event.revision
     }
     if (event.kind === 'evidence-changed') {
-      const scope = observationDigest([event.kind, event.requestId, event.target, event.generation])
+      const scope = evidenceEventScope(event)
       const latest = this.latestEvidence.get(scope)
       if (!latest || latest.id !== event.id && latest.legacyId !== event.id) return false
       if (latest.restoredRefs) return true
       // What its pull requests said beside the evidence when it was made: a conflict that cleared since, with the
       // evidence otherwise the same, makes it outdated, and what is still true is told again as it stands.
-      const attention = this.evidence.attentionIdentity(event.target)
-      if ((latest.attention ?? '') !== (attention.length ? observationDigest(attention) : '')) return false
-      const current = observationDigest(this.evidence.read(event.target).map(item => item.id).sort())
+      const key = getTargetKey()
+      const attention = this.evidence.attentionIdentity(event.target, key)
+      if ((latest.attention ?? '') !== attentionDigest(attention)) return false
+      const current = evidenceReadIdsDigest(this.evidence.read(event.target, true, this.now(), key))
       return event.revision === current || Boolean(latest.legacyId === event.id && event.evidenceIds
         && event.revision === observationDigest(event.evidenceIds) && current === observationDigest([...event.evidenceIds].sort()))
     }
@@ -2057,7 +2333,7 @@ export class WatcherWakeUp {
     // by this one. The thread that answers for it need not be connected.
     if (event.kind === 'needs-user' && event.delegatedThreadId !== undefined) {
       const holder = this.thread(snapshot, { hostId: event.target.hostId, threadId: event.delegatedThreadId })
-      return !!holder && this.delegatedOwner.get(targetKey({ hostId: event.target.hostId, threadId: holder.id })) === targetKey(event.target)
+      return !!holder && this.delegatedOwner.get(targetKey({ hostId: event.target.hostId, threadId: holder.id })) === getTargetKey()
         && this.connected(snapshot, holder) && holder.requests.some(card => card.id === event.requestCardId && requestRevision(card) === event.revision)
     }
     // A closed card stays news while it is still closed, wherever its holder is: one gone with its thread is closed too.
@@ -2067,8 +2343,8 @@ export class WatcherWakeUp {
     }
     if (!this.connected(snapshot, thread)) return false
     if (event.kind === 'needs-user') return thread.requests.some(card => card.id === event.requestCardId && requestRevision(card) === event.revision)
-    if (event.kind === 'quiet') return !!this.progress.get(targetKey(event.target))?.quiet && this.mayGoQuiet(thread) && !thread.requests.length
-    if (event.kind === 'at-rest') return this.progress.get(targetKey(event.target))?.rested?.stretch === event.revision && this.atRest(snapshot, thread, event.target)
+    if (event.kind === 'quiet') return !!this.progress.get(getTargetKey())?.quiet && this.mayGoQuiet(thread) && !thread.requests.length
+    if (event.kind === 'at-rest') return this.progress.get(getTargetKey())?.rested?.stretch === event.revision && this.atRest(snapshot, thread, event.target, getTargetKey())
     // Work that started again withdraws it; stillDue keeps the turn owed it.
     if (event.kind === 'work-settled') return finishedTurn(thread)?.id === event.turnId && this.workSettled(thread, event.target.hostId)
     // A busy finish held for its work whose thread has begun another turn happened all the same, and is told (#1190).

@@ -2169,7 +2169,7 @@ export class AgentControl {
   private presentedCache = new WeakMap<readonly AgentMessage[], { revision: number; hostId: string | undefined; messages: readonly AgentMessage[];
     from: readonly { message: AgentMessage; text: string; wakeUp: true | undefined }[] }>()
   /** Each presented history's shown text lengths, for detailRevision. */
-  private readonly shownLengths = new WeakMap<readonly AgentMessage[], ReadonlyMap<string, number>>()
+  private readonly shownLengths = new WeakMap<readonly AgentMessage[], (message: AgentMessage) => number>()
   /**
    * A thread row's summary. A Watcher row never quotes Sotto's news for Watcher: its last message, when the host
    * recorded it as a wake-up, is quoted as the conversation shows it, or not at all.
@@ -2225,9 +2225,11 @@ export class AgentControl {
       const presented = this.presentedMessages(thread)
       if (presented === thread.messages) return undefined
       const held = this.shownLengths.get(presented)
-      const shown = held ?? new Map(presented.map(message => [message.id, message.text.length]))
-      if (!held) this.shownLengths.set(presented, shown)
-      return message => shown.get(message.id) ?? -1
+      if (held) return held
+      const shown = new Map(presented.map(message => [message.id, message.text.length]))
+      const reader = (message: AgentMessage) => shown.get(message.id) ?? -1
+      this.shownLengths.set(presented, reader)
+      return reader
     }
     return thread.hiddenWakeUpMessageIds?.length ? hiddenWakeUpShownLength : undefined
   }
