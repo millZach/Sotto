@@ -2,7 +2,7 @@
 
 Issue #2688, stage 0 item 3 of the move to Rust (`docs/plans/2026-11-14-rust-native-port.md`, in #2687). The rule it serves: the TypeScript host is the referee, and a host in another language has to match it at the socket before it replaces it. This is the means of checking that. No Rust host exists yet; this note says what one must do to be checked.
 
-The move to Rust was stopped on November 19, 2026 (the plan's first section). The harness stays in CI as the check that the TypeScript host still sends what it recorded, and what this note says about a host in another language is kept for whoever next builds one.
+The move to Rust was stopped on November 19, 2026 (the plan's first section), and the Rust host workspace and opt-in wiring were removed in #3003 and #3006 (ADR-0214). **Retired on December 6, 2026:** the harness, its recordings and `npm run test:referee` have been removed from the repository and no longer run in CI. The last commit on `main` where the historical commands below run is `69b932b35`. This note is kept as the record of what the harness checked and what another host would need to match.
 
 It has two halves. The recorded frames (#2696): a script played against a host and compared with what the TypeScript host sent. And the adapter contract across the socket (this note's second part): `tests/integration/adapterContract.ts`, every adapter's behavioural contract, run against a host started by a command line instead of an adapter in process.
 
@@ -175,7 +175,7 @@ And for some providers only, where the fixture's driver reaches into the adapter
 
 Cases a fixture skips in process (its `skips`, such as Codex's live settings) are skipped across the socket for the same reason.
 
-## Pointing another host at it
+## Pointing another host at it (historical, at `69b932b35`)
 
 ```sh
 npm run test:referee                       # the replays, the three changed hosts and the contract across the socket, on the Node host
