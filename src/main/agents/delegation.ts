@@ -2701,9 +2701,15 @@ export class DelegationService {
       await this.letGo(waiting.branch)
       return
     }
-    try { if (!this.queueWorker(record, waiting.brief, waiting.start, waiting.branch)) await this.execute(record, waiting.brief, waiting.start) }
-    finally {
-      if (!this.snapshot().threads.some(thread => thread.id === record.delegatedThreadId)) await this.letGo(waiting.branch)
+    let queuedWorker = false
+    try {
+      queuedWorker = this.queueWorker(record, waiting.brief, waiting.start, waiting.branch)
+      if (!queuedWorker) await this.execute(record, waiting.brief, waiting.start)
+    } finally {
+      if (!queuedWorker) {
+        if (!this.open(record) || this.closed) this.options.swarms?.admission.leave(delegationId)
+        if (!this.snapshot().threads.some(thread => thread.id === record.delegatedThreadId)) await this.letGo(waiting.branch)
+      }
       this.touched(record)
     }
   }

@@ -522,3 +522,112 @@ describe('Slice 4b: cancel_delegation on active background delegations', () => {
     expect(thread2.status).toBe('running')
   })
 })
+
+describe('Slice 4b: runCheck preserves landed branch when queued behind WorkerAdmission ceiling', () => {
+  it('keeps the landed branch intact across CheckQueue -> WorkerAdmission handoff and creates the worktree once capacity opens', async () => {
+    // Ceiling = 1 so only 1 worker can run at a time.
+    const f = await createFixture({ ceiling: 1 })
+
+    // 1. Check #1 runs immediately (takes both CheckQueue head and the 1 WorkerAdmission slot).
+    const check1 = await f.delegation.delegate('parent', { ...baseStart, brief: 'Check 1.', test_run: true }) as {
+      status: string; delegation: { id: string; thread: string }
+    }
+    expect(check1.status).toBe('ok')
+    const t1 = check1.delegation.thread
+
+    // 2. Check #2 (from_my_branch: true, test_run: true) lands branch B2 and waits in CheckQueue.
+    const check2 = await f.delegation.delegate('parent', {
+      ...baseStart,
+      brief: 'Check 2 from branch.',
+      from_my_branch: true,
+      test_run: true,
+    }) as { status: string; delegation: { id: string; thread: string; check?: { ahead: number } } }
+    expect(check2.status).toBe('ok')
+    expect(check2.delegation.check?.ahead).toBe(1)
+    expect(f.movedIds).toHaveLength(1)
+    const moveId2 = f.movedIds[0]!
+
+    // 3. Occupy the machine's 1 WorkerAdmission slot with another running thread (e.g. user started another thread)
+    //    before Check #1 finishes, so when CheckQueue promotes Check #2, WorkerAdmission queues it in waitingWorkers!
+    const busyOther = makeThread('other-running', { status: 'running' })
+    f.snapshot.threads.push(busyOther)
+
+    // 4. Check #1 finishes -> leaves CheckQueue -> triggers runCheck(check2) -> queueWorker returns true!
+    f.completeTurn(t1, { reply: 'Check 1 passed.' })
+    await vi.waitFor(() => {
+      expect(f.admission.waiting('this-computer')).toBe(1)
+    })
+
+    // CRITICAL INVARIANT: B2 MUST NOT have been forgotten while Check #2 waits in waitingWorkers!
+    expect(f.forgottenHere).toEqual([])
+    expect(f.snapshot.threads.some(thread => thread.id === check2.delegation.thread)).toBe(false)
+
+    // 5. Capacity opens when busyOther goes idle -> admission promotes Check #2 -> runWorker creates thread with startFromMove = moveId2!
+    busyOther.status = 'idle'
+    f.admission.leave(check1.delegation.id)
+    f.hooks.observe(f.snapshot)
+
+    await vi.waitFor(() => {
+      expect(f.snapshot.threads.some(thread => thread.id === check2.delegation.thread)).toBe(true)
+    })
+    const createForCheck2 = f.createdCommands.find(cmd => cmd.threadId === check2.delegation.thread)
+    expect(createForCheck2?.startFromMove).toBe(moveId2)
+    expect(f.forgottenHere).toEqual([])
+  })
+
+  it('still forgets the landed branch when a CheckQueue -> WorkerAdmission queued check is cancelled before capacity opens', async () => {
+    const f = await createFixture({ ceiling: 1 })
+    const check1 = await f.delegation.delegate('parent', { ...baseStart, brief: 'Check 1.', test_run: true }) as {
+      status: string; delegation: { id: string; thread: string }
+    }
+    const check2 = await f.delegation.delegate('parent', {
+      ...baseStart,
+      brief: 'Check 2.',
+      from_my_branch: true,
+      test_run: true,
+    }) as { status: string; delegation: { id: string; thread: string } }
+    const moveId2 = f.movedIds[0]!
+
+    f.snapshot.threads.push(makeThread('other-running', { status: 'running' }))
+    f.completeTurn(check1.delegation.thread, { reply: 'Check 1 passed.' })
+    await vi.waitFor(() => {
+      expect(f.admission.waiting('this-computer')).toBe(1)
+    })
+    expect(f.forgottenHere).toEqual([])
+
+    // Cancel while queued in waitingWorkers -> branch MUST now be forgotten cleanly.
+    const cancelled = await f.delegation.cancel('parent', { delegation: check2.delegation.id }) as {
+      status: string; delegation: { outcome: string }
+    }
+    expect(cancelled).toMatchObject({ status: 'ok', delegation: { outcome: 'stopped' } })
+    await vi.waitFor(() => {
+      expect(f.forgottenHere).toEqual([{ moveId: moveId2 }])
+    })
+  })
+
+  it('forgets the landed branch and releases WorkerAdmission if execute fails directly in runCheck', async () => {
+    let check2ThreadId = ''
+    const f = await createFixture({
+      ceiling: 2,
+      failCreateFor: cmd => cmd.threadId === check2ThreadId,
+    })
+    const check1 = await f.delegation.delegate('parent', { ...baseStart, brief: 'Check 1.', test_run: true }) as {
+      status: string; delegation: { id: string; thread: string }
+    }
+    const check2 = await f.delegation.delegate('parent', {
+      ...baseStart,
+      brief: 'Check 2 failing create.',
+      from_my_branch: true,
+      test_run: true,
+    }) as { status: string; delegation: { id: string; thread: string } }
+    check2ThreadId = check2.delegation.thread
+    const moveId2 = f.movedIds[0]!
+
+    f.completeTurn(check1.delegation.thread, { reply: 'Check 1 passed.' })
+    await vi.waitFor(() => {
+      expect(f.forgottenHere).toEqual([{ moveId: moveId2 }])
+    })
+    expect(f.delegation.views('parent').made.find(item => item.id === check2.delegation.id)?.outcome).toBe('failed')
+    expect(f.admission.view(check2.delegation.id)).toBeUndefined()
+  })
+})
