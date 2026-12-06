@@ -1,5 +1,5 @@
 {
-  "about": "A fixed Sotto Connect handshake and a short exchange of records (ADR-0224, decision 4), for every implementation to replay. Noise IK with an empty prologue and empty handshake payloads. Each message is its parts joined, each part's text repeated `repeat` times (default 1), as UTF-8. Inside the seal a record is flags (0x01 ends the message, 0x02 the body is raw deflate), a 4-byte big-endian stream number, then the body. Every record but a message's last carries a full 65,514-byte body. A body is deflated on its own, only where the call and direction allow it and only when that makes it smaller. Records that are not deflated must match byte for byte; a deflated record's bytes depend on the deflate implementation, so a writer's own must open to the same message with the deflate flag set, and the stored ones must open as they are. Socket messages are host protocol version 1; stream 0's JSON is illustrative until the Connect listener defines it. The token and session are made up.",
+  "about": "A fixed Sotto Connect handshake and a short exchange of records (ADR-0224, decision 4), for every implementation to replay. Noise IK with an empty prologue and empty handshake payloads. Each message is its parts joined, each part's text repeated `repeat` times (default 1), as UTF-8. Inside the seal a record is flags (0x01 ends the message, 0x02 the body is raw deflate), a 4-byte big-endian stream number, then the body. Every record but a message's last carries a full 65,514-byte body. A body is deflated on its own, only where the call and direction allow it and only when that makes it smaller. Records that are not deflated must match byte for byte; a deflated record's bytes depend on the deflate implementation, so a writer's own must open to the same message with the deflate flag set, and the stored ones must open as they are. Socket messages are host protocol version 1 (a hello, then a start-handover request and its answer); stream 0's JSON is illustrative until the Connect listener defines it. The token and session are made up.",
   "protocol": "Noise_IK_25519_ChaChaPoly_SHA256",
   "prologue": "",
   "phone_static": "97b963401023b6a97b08598c15b578760a3c176a61f67b92f622156e5e059187",
@@ -64,23 +64,35 @@
       ]
     },
     {
+      "from": "phone",
+      "stream": 1,
+      "parts": [
+        {
+          "text": "{\"v\":1,\"id\":\"h2\",\"session\":\"c2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxl\",\"op\":\"start-handover\",\"threadId\":\"0b5f2c1e-4d3a-4f6b-9c8d-7e6f5a4b3c2d\"}"
+        }
+      ],
+      "records": [
+        "78ff389498ab78a0b283e746975cd8aec5583c82c36d83dc991e4e0f98f0a4ef7d4b78169a1073b4687b3be48c774916cafb7cc32fd906381122d7a868c065c242b50bc7103988bcdee8d46042d04007584392f58aba7b559a69e544e797e472efa3073d36e3ace2fefd1b1e8e06ccf6e3e9f80d0dd327544ec5d15f655b0bc226584453c6df2b57c85aa81dab1df90323722eebf790b66463d121e11cf53415eb0b4839a290def29cd403866f9151d19b10295c2b62fb6c699c654e36835fc73c250bf083b05badda5b80e4ca8cdacedba452bda4c631c2eb692047ee5ed216c34c561a6900bcfa7639eae7328e7e2ece9a45"
+      ]
+    },
+    {
       "from": "computer",
       "stream": 1,
       "parts": [
         {
-          "text": "{\"v\":1,\"id\":\"h1\",\"ok\":true,\"result\":{\"text\":\""
+          "text": "{\"v\":1,\"id\":\"h2\",\"ok\":true,\"result\":{\"handover\":{\"text\":\""
         },
         {
           "text": "Working on the records slice. ",
           "repeat": 3000
         },
         {
-          "text": "\"}}"
+          "text": "\"}}}"
         }
       ],
       "records": [
-        "a2c9666ebae5093e43c87497806e7457ba7c96ee7f8c56bf9bf744ad5b4ac8f4a2e404f0ddba0e12b69b7f4f1695b174a3ac64da59029787f2cb1356651eb55be9453eeda279f331ea006ccb9da54cab13b7011bde65ddb44b26f01c46558c355d01f81b97cfc7a300b563df819f50295be4c9001b4d9a5e80affeb64fd300e7f628bffca15e499e5f7b9150af4e13a2b7cefc2c07d3c8af6fe628e90b2cd0278e33aefb7daea11100ff9cd879fdb1d2b54b265bca3c417ace13048e009b34f6f13824998b720b9ed5f74938ae1bd135d970818cd6d08f509b573faeb72372b022e4eadd2109d1b6fbf63fd23d564b01e88e95e5c9a865c5c14a04bb7c430339362b0c671dd72355",
-        "5a5c46c654efea60153c3dc9a409b7ad084c5ec1bb298f8adfb6f6610890f1cce4a8061b9da5ecfd455010fb92dd946fcedab62dcf07848d6981137c7937735de67e3eb1644f83072aa7686e3b80a320a4b779f5fdfc18ee5163d82dbf2094dfe65f1ace0e8d476a464e815444479638e4d6bfa48a18846b66ff3f41248197eef07599"
+        "a2c9666ebae509de40897497807e8a117e7d16f60f9a0e51af2d9a29995647bc8c8192bf9c79c66ca1adbc83fd6a27a6643475c22ab3ab280f829859ab80561132eb42456863142f7eb25714a6ecf3409e506013de804e873d2783ab9074dc71abdf83f42a3819d8ef089401fa70edde859f26bdec93e1b13d5820cda06ef7398dc7020b7f25a623a8a5eabf12b9cdd958730bf27c3c7558b19dc754fcf2abc833c47080921356cf7b10212fa7865e6f42955db477cb9f0121aef3507b7489012f43cb247cac70716800974341a626eba29f3c7b08ab60ed6c8944410ad4accbcd591d035ae66c41258dd06fca8830ee55794b9e6e483571461aacc0504749e6b5a559700ea1ff4fe8888be652a4c4475dd1",
+        "5a5c46c654efea60153c3dc9a409b7ad086c5ec1bb7a239684961234bdbaf1ccff091a4b7f6bd40cbe846bc4cb40efd1e998d935ac8bb54b71e29f4dbf2f10d1d7b826d2e87e451f492b59a823e32f1162af1a79cc3a008ddd521e35dcaca519fe3c96ffc89524e677889937c87632e064e75d17eb68ba9d53d392cacf53539c788356"
       ]
     }
   ]

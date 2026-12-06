@@ -87,6 +87,11 @@ export class RecordWriter {
 export interface StreamMessage {
   stream: number
   message: Buffer
+  /**
+   * Whether any of its records came deflated. On stream 0 only the call says whether that was allowed, so whatever
+   * reads the call refuses a deflated `pair`, `session` or `revoke` (see `mayDeflate`).
+   */
+  deflated: boolean
 }
 
 /**
@@ -95,7 +100,7 @@ export interface StreamMessage {
  */
 export class RecordReader {
   /** Each stream's message still arriving: its records' bodies so far and their total length. */
-  private readonly partial = new Map<number, { parts: Buffer[]; length: number }>()
+  private readonly partial = new Map<number, { parts: Buffer[]; length: number; deflated: boolean }>()
   private buffered = 0
   private failed = false
 
@@ -111,8 +116,9 @@ export class RecordReader {
       return this.open(record)
     } catch (error) {
       this.failed = true
-      if (error instanceof RecordError) throw new RecordError(`${error.message} The message was not received and nothing more can be read here. Connect again.`)
-      throw error
+      // A record that did not open fails in Noise; either way the caller hears what happened and what to do.
+      const reason = error instanceof Error ? error.message : 'A record did not open.'
+      throw new RecordError(`${reason.replace(/ Connect again\.$/, '')} The message was not received and nothing more can be read here. Connect again.`)
     }
   }
 
@@ -125,12 +131,13 @@ export class RecordReader {
     if (flags & DEFLATED && stream !== CONTROL_STREAM && !mayDeflate(this.from, stream)) throw new RecordError('A record that may carry a session was compressed.')
     const body = flags & DEFLATED ? inflated(plain.subarray(HEADER_LENGTH)) : plain.subarray(HEADER_LENGTH)
 
-    const arriving = this.partial.get(stream) ?? { parts: [], length: 0 }
+    const arriving = this.partial.get(stream) ?? { parts: [], length: 0, deflated: false }
     const length = arriving.length + body.length
     if (length > MAX_RECORD_MESSAGE) throw new RecordError(`A message is at most ${MAX_RECORD_MESSAGE} bytes.`)
     if (this.buffered + body.length > MAX_RECORD_MESSAGE * 2) throw new RecordError('Too many messages are half read at once.')
     arriving.parts.push(body)
     arriving.length = length
+    arriving.deflated ||= (flags & DEFLATED) !== 0
 
     if (!(flags & ENDS_MESSAGE)) {
       // A writer fills every record but a message's last, so a short one is not ours and could pile up streams.
@@ -141,7 +148,7 @@ export class RecordReader {
     }
     this.buffered -= length - body.length
     this.partial.delete(stream)
-    return { stream, message: arriving.parts.length === 1 ? arriving.parts[0]! : Buffer.concat(arriving.parts, length) }
+    return { stream, message: arriving.parts.length === 1 ? arriving.parts[0]! : Buffer.concat(arriving.parts, length), deflated: arriving.deflated }
   }
 }
 
