@@ -41,6 +41,8 @@ export class AttachmentPreviews {
   private enabled: boolean
   private dirty = false
   private entryVersion = 0
+  private entriesByThreadVersion = -1
+  private readonly entriesByThread = new Map<string, Cached[]>()
   private readonly threadStampCache = new Map<string, { readonly version: number; readonly history: boolean; readonly prevBoundaryAt: number; readonly nextBoundaryAt: number; readonly stamp: string }>()
   private readonly store: AtomicJsonStore<Read>
   constructor(private readonly directory: string, private readonly content: Pick<AttachmentStore, 'read' | 'readPart'>,
@@ -57,9 +59,25 @@ export class AttachmentPreviews {
     this.serial = pending.catch(() => undefined)
     return pending
   }
-  private invalidateStampCache(): void {
+  private invalidateStampCache(onlyThreadId?: string): void {
+    if (onlyThreadId !== undefined && this.entriesByThreadVersion === this.entryVersion) {
+      this.threadStampCache.delete(onlyThreadId)
+      return
+    }
     this.entryVersion++
     if (this.threadStampCache.size) this.threadStampCache.clear()
+  }
+  private threadEntries(threadId: string): readonly Cached[] | undefined {
+    if (this.entriesByThreadVersion !== this.entryVersion) {
+      this.entriesByThread.clear()
+      for (const entry of this.entries) {
+        const list = this.entriesByThread.get(entry.threadId)
+        if (list) list.push(entry)
+        else this.entriesByThread.set(entry.threadId, [entry])
+      }
+      this.entriesByThreadVersion = this.entryVersion
+    }
+    return this.entriesByThread.get(threadId)
   }
   private preserveThread(threadId: string): boolean { return this.dormantThreadIds?.has(threadId) === true }
   private async maintainRecoveryCopies(): Promise<void> {
@@ -222,7 +240,14 @@ export class AttachmentPreviews {
     if (!attachments.length) return Promise.resolve()
     const cached: Cached = { ...entry, retain: this.enabled }
     this.entries = [...this.entries, cached]
-    this.invalidateStampCache()
+    if (this.entriesByThreadVersion === this.entryVersion) {
+      const list = this.entriesByThread.get(threadId)
+      if (list) list.push(cached)
+      else this.entriesByThread.set(threadId, [cached])
+      this.invalidateStampCache(threadId)
+    } else {
+      this.invalidateStampCache()
+    }
     this.dirty = true
     this.prune()
     return this.enqueue(async () => {
@@ -263,19 +288,21 @@ export class AttachmentPreviews {
     let parts: string[] | undefined
     let prevBoundaryAt = Number.NEGATIVE_INFINITY
     let nextBoundaryAt = Number.POSITIVE_INFINITY
-    for (const entry of this.entries) {
-      if (entry.threadId !== threadId) continue
-      if (this.preserveThread?.(entry.threadId) || (!history && entry.retain)) continue
-      const expiresAt = entry.storedAt + ATTACHMENT_PREVIEW_RETENTION_MS
-      if (!this.isLiveEntry(entry, now, history)) {
-        if (entry.storedAt > now) { if (entry.storedAt < nextBoundaryAt) nextBoundaryAt = entry.storedAt }
-        else if (expiresAt > prevBoundaryAt) prevBoundaryAt = expiresAt
-        continue
+    const list = this.threadEntries(threadId)
+    if (list) {
+      for (const entry of list) {
+        if (this.preserveThread?.(entry.threadId) || (!history && entry.retain)) continue
+        const expiresAt = entry.storedAt + ATTACHMENT_PREVIEW_RETENTION_MS
+        if (!this.isLiveEntry(entry, now, history)) {
+          if (entry.storedAt > now) { if (entry.storedAt < nextBoundaryAt) nextBoundaryAt = entry.storedAt }
+          else if (expiresAt > prevBoundaryAt) prevBoundaryAt = expiresAt
+          continue
+        }
+        if (entry.storedAt > prevBoundaryAt) prevBoundaryAt = entry.storedAt
+        if (expiresAt < nextBoundaryAt) nextBoundaryAt = expiresAt
+        ;(parts ??= []).push(JSON.stringify([entry.messageId, entry.commandId, entry.storedAt,
+          entry.attachments.map(attachment => [attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes])]))
       }
-      if (entry.storedAt > prevBoundaryAt) prevBoundaryAt = entry.storedAt
-      if (expiresAt < nextBoundaryAt) nextBoundaryAt = expiresAt
-      ;(parts ??= []).push(JSON.stringify([entry.messageId, entry.commandId, entry.storedAt,
-        entry.attachments.map(attachment => [attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes])]))
     }
     const stamp = parts ? parts.join('\n') : ''
     this.threadStampCache.set(threadId, { version: this.entryVersion, history, prevBoundaryAt, nextBoundaryAt, stamp })

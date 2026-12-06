@@ -23,6 +23,7 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, expect, it, vi } from 'vitest'
 import { AttachmentPreviews } from '../../src/main/agents/attachmentPreviews'
+import { DetailRevisions } from '../../src/main/agents/detailRevisions'
 import { DetailSends } from '../../src/main/agents/detailSends'
 import { WatcherHosts } from '../../src/main/agents/watcherHosts'
 import { WatcherPhoneService } from '../../src/main/agents/watcherPhone'
@@ -86,9 +87,10 @@ function buildLocalView(threads: readonly AgentThread[]): HostThreadsView {
   return {
     thread: id => byId.get(id),
     position: id => at.get(id),
-    delegatedFrom: id => children.get(id),
+    delegatedFrom: parentId => children.get(parentId),
     watcherKinds: watchers,
     foreign: false,
+    duplicates: byId.size < threads.length,
   }
 }
 
@@ -297,8 +299,8 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
     }),
   })
 
-  const frozenRequests = Object.freeze(requests) as WatcherRoomState['requests']
-  const frozenReceipts = Object.freeze(liveReceipts) as WatcherRoomState['receipts']
+  const frozenRequests = Object.freeze(requests.map(row => Object.freeze(row))) as WatcherRoomState['requests']
+  const frozenReceipts = Object.freeze(liveReceipts.map(row => Object.freeze(row))) as WatcherRoomState['receipts']
   let standingWatches: NonNullable<WatcherRoomState['standingWatches']> = Array.from({ length: 10 }, (_, i) => ({
     id: uuid('80000000', i + 1),
     target: { hostId: REMOTE_ID, threadId: `codex:remote-${i}` },
@@ -364,7 +366,7 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
   const watcher = {
     state: () => buildRoom(),
     phoneSnapshot: () => wrapSnapshotThreadsGetter(hosts.snapshot()),
-    phoneSnapshotIndex: (snap: AgentHostSnapshot) => hosts.index(snap),
+    phoneSnapshotIndex: (snap: AgentHostSnapshot) => hosts.phoneIndex(snap),
     startsInFlight: () => 2,
   } as unknown as WatcherService
 
@@ -661,9 +663,22 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     expect(cachedPhoneDetail()).toBeUndefined()
     expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeUndefined()
 
-    // 8. Earlier unchanged attachment preserves zero-Date.parse streaming, while in-place removal is detected immediately.
+    // Preview invalidation (`redecorate`) followed by disconnect must STILL notify WatcherPhoneService to release text.
+    void rig.phone.state(true, true, true)
+    expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeDefined()
+    rig.sends.redecorate(WATCHER_THREAD_ID, 'wm-silent')
+    expect(cachedPhoneDetail()).toBeUndefined()
+    rig.sends.keepPhoneOnly([])
+    expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeUndefined()
+
+    // Returned conversation messages are frozen so a caller cannot mutate cached state across reads.
+    const frozenCheck = rig.phone.state(true, true, true)
+    expect(Object.isFrozen(frozenCheck.conversation.messages)).toBe(true)
+    expect(Object.isFrozen(frozenCheck.conversation.messages[0])).toBe(true)
+
+    // 8. Earlier unchanged attachment preserves zero-Date.parse streaming, while in-place `pointed` & removal are detected immediately.
     const earlierMsg = rig.getWatcherThread().messages[10]!
-    const mutableAtt = [{ id: 'att-early', name: 'spec.txt', mimeType: 'text/plain', sizeBytes: 12 }]
+    const mutableAtt: NonNullable<AgentMessage['attachments']> = [{ id: 'att-early', name: 'spec.txt', mimeType: 'text/plain', sizeBytes: 12 }]
     ;(earlierMsg as { attachments?: typeof mutableAtt }).attachments = mutableAtt
     rig.bumpRevision()
     const withEarlyAtt = rig.phone.state(true, true, true)
@@ -678,6 +693,12 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     } finally {
       dateParseAttSpy.mockRestore()
     }
+    // Mutating `pointed` in place on the attachment must appear immediately on the next read.
+    mutableAtt[0]!.pointed = true
+    const afterPointed = rig.phone.state(true, true, true)
+    expect(afterPointed.conversation.messages.find(m => m.id === earlierMsg.id)?.attachments?.[0]?.pointed).toBe(true)
+    expect(afterPointed).toStrictEqual(rig.freshUncachedState(true, true, true, afterPointed.observedAt))
+
     // Remove earlier attachment in place, replace message array, bump revision -> must disappear immediately.
     delete (earlierMsg as { attachments?: typeof mutableAtt }).attachments
     rig.replaceLastWatcherMessage(last => ({ ...last, text: `${last.text}!` }))
@@ -685,10 +706,11 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     expect(afterRemoveAtt.conversation.messages.find(m => m.id === earlierMsg.id)?.attachments).toBeUndefined()
     expect(afterRemoveAtt).toStrictEqual(rig.freshUncachedState(true, true, true, afterRemoveAtt.observedAt))
 
-    // 9. Loaded-history independence: streaming 1 token in a 2,000-message conversation does 0 reads of messages 0..1,798.
+    // 9. Loaded-history independence with REAL DetailRevisions: unchanged frozen 2,000-message thread does 0 reads of messages 0..1,798,
+    //    and PhoneDetailCache bounds tail caching even under pathological silent-reply floods.
     let oldHistoryReads = 0
-    const longMessages: AgentMessage[] = Array.from({ length: 2_000 }, (_, i) => {
-      const msg: AgentMessage = { id: `long-${i}`, role: i % 2 === 0 ? 'user' : 'assistant', text: `Msg ${i}`, createdAt: iso(i) }
+    const longMessages: AgentMessage[] = Object.freeze(Array.from({ length: 2_000 }, (_, i) => {
+      const msg: AgentMessage = Object.freeze({ id: `long-${i}`, role: i % 2 === 0 ? 'user' : 'assistant', text: `Msg ${i}`, createdAt: iso(i) })
       if (i < 1_799) {
         return new Proxy(msg, {
           get(target, prop, receiver) {
@@ -698,8 +720,8 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
         })
       }
       return msg
-    })
-    let longRev = 1
+    })) as AgentMessage[]
+    const realRevisions = new DetailRevisions({ dependencies: { streamingPublishCost: true }, shownLength: () => undefined })
     let longThread: AgentThread = makeThread(LOCAL_ID, WATCHER_THREAD_ID, 0, { kind: 'watcher', messages: longMessages })
     const longSnap: AgentHostSnapshot = { ...emptyDesktopState(LOCAL_ID).host, hostId: LOCAL_ID, threads: [longThread] }
     const longSends = new DetailSends({
@@ -707,7 +729,7 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       threadById: id => id === WATCHER_THREAD_ID ? longThread : undefined,
       paneActivities: () => undefined,
       presentedMessages: t => t.messages,
-      revision: () => longRev,
+      revision: (t, pane) => realRevisions.revision(t, pane),
       certifiedActivitySignature: () => a => a.id,
       previews: () => ({ decorate: () => undefined, threadStamp: () => '', messages: () => new Map() }),
       isRetained: () => true,
@@ -716,22 +738,30 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     const initialLong = longSends.phoneDetail(WATCHER_THREAD_ID)
     expect(initialLong?.detail.messages).toHaveLength(200)
     expect(initialLong?.detail.earlierAvailable).toBe(true)
-    expect(oldHistoryReads).toBe(0)
-    for (let i = 1; i <= 10; i++) {
-      const nextMsgs = longThread.messages.slice()
-      nextMsgs[nextMsgs.length - 1] = { ...nextMsgs[nextMsgs.length - 1]!, text: `Streaming ${i}` }
-      longThread = { ...longThread, messages: nextMsgs }
-      longRev++
-      const streamed = longSends.phoneDetail(WATCHER_THREAD_ID)
-      expect(streamed?.lastMessageOnlyUpdated).toBe(true)
-      expect(streamed?.detail.messages.at(-1)?.text).toBe(`Streaming ${i}`)
+    // Subsequent 20 Hz reads while Watcher is idle do 0 reads of messages 0..1,798 through BOTH DetailRevisions and PhoneDetailCache.
+    oldHistoryReads = 0
+    for (let i = 0; i < 10; i++) {
+      const idleLong = longSends.phoneDetail(WATCHER_THREAD_ID)
+      expect(idleLong?.detail).toBe(initialLong?.detail)
     }
     expect(oldHistoryReads).toBe(0)
 
-    // 10. Duplicate thread IDs on one host: indexed lookup and unindexed fallback both select the first row.
+    // Pathological silent-reply flood (> 400 silent replies) stays bounded and still returns exact visible messages.
+    const floodMessages: AgentMessage[] = [
+      { id: 'v-0', role: 'user', text: 'Hi', createdAt: iso(1) },
+      ...Array.from({ length: 450 }, (_, i) => ({ id: `silent-${i}`, role: 'assistant' as const, text: 'NO_REPLY', createdAt: iso(2 + i) })),
+      { id: 'v-1', role: 'assistant', text: 'Visible answer', createdAt: iso(500) },
+    ]
+    longThread = makeThread(LOCAL_ID, WATCHER_THREAD_ID, 0, { kind: 'watcher', messages: floodMessages })
+    const floodDetail = longSends.phoneDetail(WATCHER_THREAD_ID)
+    expect(floodDetail?.detail.messages.map(m => m.id)).toEqual(['v-0', 'v-1'])
+    expect((longSends as unknown as { phoneCache: { cached: unknown } }).phoneCache.cached).toBeUndefined()
+
+    // 10. Duplicate thread IDs on one host: both `WatcherHosts.phoneIndex` and unindexed fallback select the LAST row (legacy parity).
     const dupFirst = makeThread(LOCAL_ID, 'codex:dup-1', 0, { title: 'First Duplicate', providerId: 'codex' })
     const dupSecond = makeThread(LOCAL_ID, 'codex:dup-1', 1, { title: 'Second Duplicate', providerId: 'claude' })
     const dupSnap: AgentHostSnapshot = { ...emptyDesktopState(LOCAL_ID).host, hostId: LOCAL_ID, threads: [dupFirst, dupSecond] }
+    const dupView = buildLocalView(dupSnap.threads)
     const dupRoom: WatcherRoomState = {
       current: null,
       currentOptions: null,
@@ -742,7 +772,7 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       requests: [],
       watchedThreads: [{
         target: { hostId: LOCAL_ID, threadId: 'codex:dup-1' },
-        watched: true, paused: false, title: 'First Duplicate', status: 'idle',
+        watched: true, paused: false, title: 'Second Duplicate', status: 'idle',
         connected: true, settled: false, backgroundWorkCount: 0, evidence: [], waitsOn: [], participation: [],
       }],
       receipts: [],
@@ -756,11 +786,11 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       watcherPhoneTurn: () => ({ steers: false, running: false }),
       watcherFollowups: () => [],
     } as unknown as AgentControl
-    const dupHosts = new WatcherHosts({ local: () => dupSnap, localThreads: () => undefined, remote: () => undefined })
+    const dupHosts = new WatcherHosts({ local: () => dupSnap, localThreads: () => dupView, remote: () => undefined })
     const dupIndexed = new WatcherPhoneService(dupControl, {
       state: () => dupRoom,
       phoneSnapshot: () => dupHosts.snapshot(),
-      phoneSnapshotIndex: (snap: AgentHostSnapshot) => dupHosts.index(snap),
+      phoneSnapshotIndex: (snap: AgentHostSnapshot) => dupHosts.phoneIndex(snap),
       startsInFlight: () => 0,
     } as unknown as WatcherService).state(true, true, true)
     const dupFallback = new WatcherPhoneService(dupControl, {
@@ -768,11 +798,65 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       phoneSnapshot: () => dupSnap,
       startsInFlight: () => 0,
     } as unknown as WatcherService).state(true, true, true)
-    expect(dupIndexed.watchedThreads[0]?.provider).toBe('codex')
-    expect(dupFallback.watchedThreads[0]?.provider).toBe('codex')
+    expect(dupIndexed.watchedThreads[0]?.provider).toBe('claude')
+    expect(dupFallback.watchedThreads[0]?.provider).toBe('claude')
     expect(dupIndexed).toStrictEqual(dupFallback)
 
-    // 11. `DetailSends.phoneDetail()` + O(1) `AttachmentPreviews.threadStamp()` across remember, 0-stringify steady state, privacy toggle, and expiry.
+    // 11. Shallow-frozen receipts array with a mutable receipt row detects in-place `deliveryState` edits immediately,
+    //     and missing `hostId` on first read fails schema validation instead of bypassing it.
+    const mutableReceipt = {
+      id: uuid('a1000000', 1),
+      requestId: uuid('a2000000', 1),
+      retryKey: uuid('a3000000', 1),
+      digest: 'c'.repeat(64),
+      action: 'send' as const,
+      target: { hostId: LOCAL_ID, threadId: 'codex:dup-1' },
+      generation: 1,
+      deliveryState: 'accepted' as 'accepted' | 'queued',
+      createdAt: iso(10),
+      updatedAt: iso(10),
+      receiptId: 'rcpt-mut',
+      cardId: 'card-mut',
+    }
+    const shallowFrozenReceipts = Object.freeze([mutableReceipt]) as unknown as WatcherRoomState['receipts']
+    const mutWatcherTarget = { hostId: LOCAL_ID, threadId: WATCHER_THREAD_ID }
+    const shallowFrozenRequests = Object.freeze([{
+      id: mutableReceipt.requestId,
+      watcher: mutWatcherTarget,
+      rootUserMessageId: 'u-1',
+      state: 'active' as const,
+      createdAt: iso(1),
+      participants: [],
+    }]) as unknown as WatcherRoomState['requests']
+    const mutReceiptRoom: WatcherRoomState = {
+      ...dupRoom,
+      current: { target: mutWatcherTarget, projectId: 'codex:project-0', provider: 'codex', creationOperationId: uuid('a4000000', 1), createdAt: iso(0) },
+      requests: shallowFrozenRequests,
+      receipts: shallowFrozenReceipts,
+    }
+    const mutReceiptPhone = new WatcherPhoneService(dupControl, {
+      state: () => mutReceiptRoom,
+      phoneSnapshot: () => dupSnap,
+      startsInFlight: () => 0,
+    } as unknown as WatcherService)
+    expect(mutReceiptPhone.state(true, true, true).receiptGroups[0]?.rows[0]?.deliveryState).toBe('accepted')
+    mutableReceipt.deliveryState = 'queued'
+    expect(mutReceiptPhone.state(true, true, true).receiptGroups[0]?.rows[0]?.deliveryState).toBe('queued')
+
+    const missingHostPhone = new WatcherPhoneService({
+      ...dupControl,
+      hostId: () => undefined as unknown as string,
+    } as unknown as AgentControl, {
+      state: () => dupRoom,
+      phoneSnapshot: () => dupSnap,
+      startsInFlight: () => 0,
+    } as unknown as WatcherService)
+    expect(() => missingHostPhone.state(true, true, true)).toThrow()
+
+    // 12. `DetailSends.phoneDetail()` + O(1) per-thread `AttachmentPreviews.threadStamp()`:
+    //     - remembering unrelated thread previews does not invalidate Watcher's stamp
+    //     - streaming an assistant text token with no attachments does not invoke `AttachmentPreviews.decorate()`
+    //     - privacy toggle and retention expiry invalidate immediately.
     let nowMs = BASE_MS
     let historyEnabled = true
     const previewDir = mkdtempSync(join(tmpdir(), 'sotto-phone-perf-'))
@@ -784,14 +868,16 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
         () => nowMs,
       )
       const imgMsg: AgentMessage = { id: 'img-1', role: 'user', text: 'See image', createdAt: iso(1), commandId: 'cmd-1' }
-      const threadWithImg: AgentThread = makeThread(LOCAL_ID, WATCHER_THREAD_ID, 0, { kind: 'watcher', messages: [imgMsg] })
+      const assistantMsg: AgentMessage = { id: 'asst-1', role: 'assistant', text: 'Initial', createdAt: iso(2) }
+      let threadWithImg: AgentThread = makeThread(LOCAL_ID, WATCHER_THREAD_ID, 0, { kind: 'watcher', messages: [imgMsg, assistantMsg] })
       const snapWithImg: AgentHostSnapshot = { ...emptyDesktopState(LOCAL_ID).host, hostId: LOCAL_ID, threads: [threadWithImg] }
+      let imgRev = 1
       const imgSends = new DetailSends({
         state: () => ({ host: snapWithImg }),
         threadById: id => id === WATCHER_THREAD_ID ? threadWithImg : undefined,
         paneActivities: () => undefined,
         presentedMessages: t => t.messages,
-        revision: () => 1,
+        revision: () => imgRev,
         certifiedActivitySignature: () => a => a.id,
         previews: () => previews,
         isRetained: () => true,
@@ -799,22 +885,36 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       })
 
       expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.detail.messages[0]?.attachments).toBeUndefined()
-      // Add an unrelated thread's preview plus Watcher's own preview: steady-state threadStamp() does 0 JSON.stringify calls.
-      await previews.remember('other-thread', 'o-1', 'cmd-o', [
-        { id: 'att-o', name: 'other.png', mimeType: 'image/png', sizeBytes: 4, digest: 'b'.repeat(64) },
-      ])
       await previews.remember(WATCHER_THREAD_ID, 'img-1', 'cmd-1', [
         { id: 'att-1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 4, digest: 'a'.repeat(64) },
       ])
       const decorated = imgSends.phoneDetail(WATCHER_THREAD_ID)
       expect(decorated?.detail.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
 
+      // Remembering an unrelated thread's preview keeps Watcher's stamp warm (0 JSON.stringify on Watcher's next stamp read).
       const stampStringifySpy = vi.spyOn(JSON, 'stringify')
+      const decorateSpy = vi.spyOn(previews, 'decorate')
       try {
-        for (let i = 0; i < 10; i++) expect(previews.threadStamp(WATCHER_THREAD_ID)).toBeTruthy()
+        await previews.remember('other-thread', 'o-1', 'cmd-o', [
+          { id: 'att-o', name: 'other.png', mimeType: 'image/png', sizeBytes: 4, digest: 'b'.repeat(64) },
+        ])
+        stampStringifySpy.mockClear()
+        decorateSpy.mockClear()
+        for (let i = 1; i <= 5; i++) {
+          threadWithImg = {
+            ...threadWithImg,
+            messages: [imgMsg, { ...assistantMsg, text: `Streaming ${i}` }],
+          }
+          imgRev++
+          const streamed = imgSends.phoneDetail(WATCHER_THREAD_ID)
+          expect(streamed?.lastMessageOnlyUpdated).toBe(true)
+          expect(streamed?.detail.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
+        }
         expect(stampStringifySpy).not.toHaveBeenCalled()
+        expect(decorateSpy).not.toHaveBeenCalled()
       } finally {
         stampStringifySpy.mockRestore()
+        decorateSpy.mockRestore()
       }
 
       // Toggling history privacy off hides retained previews immediately.

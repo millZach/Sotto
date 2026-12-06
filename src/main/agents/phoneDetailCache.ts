@@ -2,6 +2,8 @@ import type { AgentMessage, AgentThread, AgentThreadDetail } from '../../shared/
 import { isWatcherSilentReply } from '../../shared/watcherRoom'
 
 const PHONE_VISIBLE_MESSAGES_MAX = 200
+/** Upper bound on cached tail entries (visible + interleaved silent replies) so silent-reply floods never grow streaming work. */
+const PHONE_TAIL_CACHE_MAX = 400
 
 /** Result of a message-only phone detail read (`DetailSends.phoneDetail`). */
 export interface PhoneDetailResult {
@@ -17,6 +19,7 @@ interface AttachmentSnapshot {
   readonly mimeType: string
   readonly sizeBytes: number
   readonly previewKey: string | undefined
+  readonly pointed: true | undefined
 }
 
 interface PhoneTailEntry {
@@ -42,7 +45,7 @@ interface CachedPhoneDetail {
   readonly detail: AgentThreadDetail
 }
 
-function isVisiblePhoneMessage(message: AgentMessage): boolean {
+export function isVisiblePhoneMessage(message: AgentMessage): boolean {
   return !(message.role === 'assistant' && !message.attachments?.length && (message.text === '' || isWatcherSilentReply(message.text)))
 }
 
@@ -61,7 +64,7 @@ function snapshotAttachments(attachments: AgentMessage['attachments']): readonly
   if (!attachments?.length) return undefined
   return attachments.map(attachment => ({
     id: attachment.id, name: attachment.name, mimeType: attachment.mimeType,
-    sizeBytes: attachment.sizeBytes, previewKey: attachmentPreviewKey(attachment.preview),
+    sizeBytes: attachment.sizeBytes, previewKey: attachmentPreviewKey(attachment.preview), pointed: attachment.pointed,
   }))
 }
 
@@ -86,7 +89,8 @@ function sameRawAttachments(entry: PhoneTailEntry, raw: AgentMessage): boolean {
   for (let i = 0; i < prevLen; i++) {
     const snap = snaps[i]!, att = next[i]!
     if (snap.id !== att.id || snap.name !== att.name || snap.mimeType !== att.mimeType
-      || snap.sizeBytes !== att.sizeBytes || snap.previewKey !== attachmentPreviewKey(att.preview)) return false
+      || snap.sizeBytes !== att.sizeBytes || snap.previewKey !== attachmentPreviewKey(att.preview)
+      || snap.pointed !== att.pointed) return false
   }
   return true
 }
@@ -124,6 +128,8 @@ function tailEntriesMatch(entries: readonly PhoneTailEntry[], presented: readonl
 export class PhoneDetailCache {
   private readonly releaseListeners = new Set<() => void>()
   private cached: CachedPhoneDetail | undefined
+  /** Tracks which thread was last read while retained so disconnect still notifies listeners even after preview invalidation. */
+  private retainedThreadId: string | undefined
 
   onReleased(listener: () => void): () => void {
     this.releaseListeners.add(listener)
@@ -132,6 +138,7 @@ export class PhoneDetailCache {
 
   release(): void {
     if (this.cached !== undefined) this.cached = undefined
+    this.retainedThreadId = undefined
     for (const listener of this.releaseListeners) listener()
   }
 
@@ -140,7 +147,8 @@ export class PhoneDetailCache {
   }
 
   keepOnly(targets: readonly string[]): void {
-    if (this.cached && !targets.includes(this.cached.threadId)) this.release()
+    const activeThreadId = this.cached?.threadId ?? this.retainedThreadId
+    if (activeThreadId !== undefined && !targets.includes(activeThreadId)) this.release()
   }
 
   read(input: {
@@ -155,7 +163,8 @@ export class PhoneDetailCache {
   }): PhoneDetailResult {
     const { thread, revision, presented, retained, canCache, previewStamp, forceDecorate, decorateMessages } = input
     const threadId = thread.id
-    if (!retained && this.cached?.threadId === threadId) this.release()
+    if (!retained && (this.cached?.threadId === threadId || this.retainedThreadId === threadId)) this.release()
+    if (retained) this.retainedThreadId = threadId
 
     const presentedLength = presented.length
     const earlierFlag = Boolean(thread.earlierAvailable)
@@ -189,7 +198,7 @@ export class PhoneDetailCache {
         && lastEntry.decorated!.role === lastRaw.role && lastEntry.decorated!.createdAt === lastRaw.createdAt
         && tailEntriesMatch(cached.tailEntries, presented, lastTailPos)) {
         const decoratedLast = copyForDecoration(lastRaw)
-        if (previewStamp.length > 0 || lastRaw.attachments?.length || forceDecorate) {
+        if (lastRaw.attachments?.length || (previewStamp.length > 0 && lastRaw.role === 'user') || forceDecorate) {
           decorateMessages([decoratedLast])
         }
         const nextMessages = cached.detail.messages.slice()
@@ -229,34 +238,37 @@ export class PhoneDetailCache {
       for (const entry of cached.tailEntries) cachedByIndex.set(entry.index, entry)
     }
 
+    const keepTailCache = canCache && presentedLength - tailStartIndex <= PHONE_TAIL_CACHE_MAX
     const tailEntries: PhoneTailEntry[] = []
     const messages: AgentMessage[] = []
     let toDecorate: AgentMessage[] | undefined
     let allTailFrozen = earlierWitnessIndex < 0 || Object.isFrozen(presented[earlierWitnessIndex]!)
     for (let i = tailStartIndex; i < presentedLength; i++) {
       const raw = presented[i]!
-      if (allTailFrozen && !isMessageDeepFrozen(raw)) allTailFrozen = false
+      if (keepTailCache && allTailFrozen && !isMessageDeepFrozen(raw)) allTailFrozen = false
       if (!isVisiblePhoneMessage(raw)) {
-        tailEntries.push({ index: i, raw, visible: false, rawSnapshot: undefined, rawAttachments: undefined, rawAttachmentSnapshots: undefined, decorated: undefined })
+        if (keepTailCache) {
+          tailEntries.push({ index: i, raw, visible: false, rawSnapshot: undefined, rawAttachments: undefined, rawAttachmentSnapshots: undefined, decorated: undefined })
+        }
         continue
       }
       const prev = cachedByIndex?.get(i)
       if (prev && sameTailEntry(prev, raw)) {
-        tailEntries.push(prev)
+        if (keepTailCache) tailEntries.push(prev)
         messages.push(prev.decorated!)
         continue
       }
       const decorated = copyForDecoration(raw)
-      if (previewStamp.length > 0 || raw.attachments?.length || forceDecorate) {
+      if (raw.attachments?.length || (previewStamp.length > 0 && raw.role === 'user') || forceDecorate) {
         ;(toDecorate ??= []).push(decorated)
       }
-      tailEntries.push(makeVisibleTailEntry(i, raw, decorated))
+      if (keepTailCache) tailEntries.push(makeVisibleTailEntry(i, raw, decorated))
       messages.push(decorated)
     }
     if (toDecorate?.length) decorateMessages(toDecorate)
     const earlierAvailable = earlierFlag || earlierWitnessIndex >= 0
     const detail: AgentThreadDetail = { threadId, revision, messages, ...(earlierAvailable ? { earlierAvailable: true } : {}) }
-    if (canCache) {
+    if (keepTailCache) {
       this.cached = {
         threadId, revision, presented, presentedLength, earlierFlag, earlierWitnessIndex,
         previewStamp, allTailFrozen, tailEntries, detail,
