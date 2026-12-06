@@ -1,0 +1,848 @@
+<!doctype html>
+<!--
+  PROTOTYPE - throwaway. ADR-0224 part 0: the layout of Sotto Connect before part 1 is built.
+  Question: where do Reach this computer from anywhere, Relay address and the Connect link sit on the desktop
+  (Settings > Hosts & phones, and a headless host's Phones dialog), and how does the iPhone add a computer by Scan code?
+  Desktop layouts via ?variant=A|B|C. States via ?state=off|on|link|own|down|tailoff. ?scene=local|host.
+  iPhone Add computer via ?iphone=1|2. Theme ?theme=light, motion ?motion=reduced, window ?size=min (820x560).
+  Tokens and window chrome are copied from host-phone-access-prototype.html. No relay, no keys, no real QR code.
+  Run: node docs/prototypes/composer-selectors-serve.mjs, then open
+  http://127.0.0.1:4173/docs/prototypes/sotto-connect-prototype.html
+-->
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sotto Connect - prototype</title>
+<style>
+@font-face{font-family:Figtree;src:url('../../src/renderer/src/assets/fonts/figtree-latin.woff2') format('woff2');font-weight:300 900}
+@font-face{font-family:'Spline Sans Mono';src:url('../../src/renderer/src/assets/fonts/spline-sans-mono-latin.woff2') format('woff2');font-weight:300 700}
+/* ---------- Sotto theme, dark half: desktop --tt-* tokens resolved at 100% contrast, then the phone's names ---------- */
+:root,[data-theme=dark]{
+  --tt-canvas:oklch(0.115 0.008 265);--tt-surface:oklch(0.145 0.008 265);--tt-surface-elevated:oklch(0.185 0.008 265);--tt-surface-overlay:oklch(0.215 0.008 265);
+  --tt-surface-sunken:oklch(0.155 0.008 265);--tt-sidebar:oklch(0.235 0.003 265);--tt-field:oklch(0.145 0.008 265);
+  --tt-text:oklch(0.985 0.005 280);
+  --tt-text-2:color-mix(in oklab,oklch(0.985 0.005 280) 55%,oklch(0.72 0.014 265));
+  --tt-text-muted:color-mix(in oklab,oklch(0.72 0.014 265) 85%,oklch(0.985 0.005 280));
+  --tt-text-faint:oklch(0.675 0.012 270);
+  --tt-hairline:oklch(0.305 0.02 265);
+  --tt-border:color-mix(in oklab,oklch(0.375 0.024 265) 25%,oklch(0.72 0.014 265));
+  --tt-sidebar-row-hover:oklch(0.28 0.003 265);--tt-sidebar-row-active:oklch(0.32 0.025 190);--tt-sidebar-control:oklch(0.295 0.003 265);
+  --tt-accent:oklch(0.714403 0.104089 183.092);--tt-on-accent:oklch(0.16 0.012 190);--tt-accent-text:oklch(0.83 0.08 183);
+  --tt-accent-surface:oklch(0.32 0.05 185);--tt-hover:color-mix(in srgb,oklch(0.32 0.05 185) 70%,transparent);
+  --tt-pill:oklch(0.985 0.005 280);--tt-pill-ink:oklch(0.115 0.008 265);
+  --tt-error:oklch(0.702184 0.189226 22.228);--tt-error-line:oklch(0.655108 0.221148 23.473);--tt-error-surface:oklch(0.29 0.04 20);
+  --tt-warning:oklch(0.829017 0.171221 81.038);--tt-success:oklch(0.79 0.13 165);
+  --tt-code-bg:oklch(0.155 0.008 265);
+  --tt-overlay:color-mix(in srgb,oklch(0.115 0.008 265) 64%,transparent);
+  --tt-shadow-lg:0 24px 60px rgb(0 0 0 / 55%);--tt-shadow-overlay:0 24px 72px -20px rgb(0 0 0 / 90%);
+  --tt-focus-ring:oklch(0.714403 0.104089 183.092);
+  --win-edge:#2a2a30;
+
+  --canvas:oklch(0.115 0.008 265);--surface:oklch(0.145 0.008 265);--raised:oklch(0.185 0.008 265);--overlay:oklch(0.215 0.008 265);
+  --text:oklch(0.985 0.005 280);--muted:oklch(0.72 0.014 265);--placeholder:oklch(0.675 0.012 270);
+  --border:oklch(0.305 0.02 265);--hair:oklch(0.22 0.012 265);--input:oklch(0.375 0.024 265);
+  --accent:oklch(0.714 0.104 183.1);--accent-fg:oklch(0.16 0.012 190);--accent-surface:oklch(0.32 0.05 185);--accent-surface-fg:oklch(0.985 0.005 280);
+  --code-bg:oklch(0.155 0.008 265);
+  --warning:oklch(0.772 0.173 65.4);--warning-fg:oklch(0.829 0.171 81);--warning-surface:oklch(0.315 0.032 80);
+  --error-fg:oklch(0.702 0.189 22.2);--ok:oklch(0.79 0.13 165);
+  --scrim:oklch(0 0 0 / .55);--key:oklch(0.3 0.008 265);--kbd:oklch(0.17 0.008 265);
+  --page:#161618;--page-text:#e8e8ea;--page-muted:#a0a0a8;--bezel:#050506;
+}
+[data-theme=light]{
+  --tt-canvas:oklch(0.978 0.004 85);--tt-surface:oklch(0.99 0.003 85);--tt-surface-elevated:oklch(0.955 0.006 85);--tt-surface-overlay:oklch(0.945 0.007 85);
+  --tt-surface-sunken:oklch(0.945 0.008 85);--tt-sidebar:oklch(0.955 0.008 85);--tt-field:oklch(0.99 0.003 85);
+  --tt-text:oklch(0.235 0.014 75);
+  --tt-text-2:color-mix(in oklab,oklch(0.235 0.014 75) 55%,oklch(0.5 0.014 75));
+  --tt-text-muted:color-mix(in oklab,oklch(0.5 0.014 75) 85%,oklch(0.235 0.014 75));
+  --tt-text-faint:oklch(0.535 0.015 78);
+  --tt-hairline:oklch(0.86 0.012 80);
+  --tt-border:color-mix(in oklab,oklch(0.8 0.016 80) 25%,oklch(0.5 0.014 75));
+  --tt-sidebar-row-hover:oklch(0.93 0.01 85);--tt-sidebar-row-active:oklch(0.915 0.02 190);--tt-sidebar-control:oklch(0.995 0.002 85);
+  --tt-accent:oklch(0.53 0.095 186);--tt-on-accent:oklch(0.99 0.003 85);--tt-accent-text:oklch(0.43 0.08 186);
+  --tt-accent-surface:oklch(0.92 0.03 186);--tt-hover:color-mix(in srgb,oklch(0.92 0.03 186) 70%,transparent);
+  --tt-pill:oklch(0.235 0.014 75);--tt-pill-ink:oklch(0.978 0.004 85);
+  --tt-error:oklch(0.509494 0.208583 28.513);--tt-error-line:oklch(0.637823 0.237287 25.436);--tt-error-surface:oklch(0.94 0.02 25);
+  --tt-warning:oklch(0.546927 0.155556 45.359);--tt-success:oklch(0.5 0.11 158);
+  --tt-code-bg:oklch(0.96 0.005 85);
+  --tt-overlay:color-mix(in srgb,oklch(0.978 0.004 85) 60%,transparent);
+  --tt-shadow-lg:0 24px 60px rgb(20 24 22 / 18%);--tt-shadow-overlay:0 24px 64px -24px rgb(0 0 0 / 45%);
+  --tt-focus-ring:oklch(0.53 0.095 186);
+  --win-edge:#c9c9cf;
+
+  --canvas:oklch(0.978 0.004 85);--surface:oklch(0.99 0.003 85);--raised:oklch(0.955 0.006 85);--overlay:oklch(0.945 0.007 85);
+  --text:oklch(0.235 0.014 75);--muted:oklch(0.5 0.014 75);--placeholder:oklch(0.535 0.015 78);
+  --border:oklch(0.86 0.012 80);--hair:oklch(0.915 0.008 80);--input:oklch(0.83 0.012 80);
+  --accent:oklch(0.53 0.095 186);--accent-fg:oklch(0.99 0.003 85);--accent-surface:oklch(0.92 0.03 186);--accent-surface-fg:oklch(0.235 0.014 75);
+  --code-bg:oklch(0.945 0.007 85);
+  --warning:oklch(0.772 0.173 65.4);--warning-fg:oklch(0.547 0.156 45.4);--warning-surface:oklch(0.955 0.018 80);
+  --error-fg:oklch(0.509 0.209 28.5);--ok:oklch(0.5 0.11 158);
+  --scrim:oklch(0.2 0 0 / .35);--key:oklch(1 0 0);--kbd:oklch(0.88 0.006 85);
+  --page:#e7e7ea;--page-text:#1c1c1f;--page-muted:#5a5a62;--bezel:#111113;
+}
+
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--page-text);font:15px/1.5 Figtree,system-ui,sans-serif;padding:32px 32px 120px}
+.page-head{max-width:1240px;margin:0 0 24px}
+.page-head .kicker{font-size:13px;color:var(--page-muted);letter-spacing:.02em;margin:0 0 6px}
+.page-head h1{font-size:30px;margin:0 0 10px;letter-spacing:-.02em;font-weight:650}
+.page-head p{margin:0 0 6px;max-width:980px;color:var(--page-muted)}
+.page-head p b{color:var(--page-text);font-weight:600}
+h2.band{font-size:14px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--page-muted);margin:34px 0 18px;border-top:1px solid color-mix(in oklab,var(--page-muted) 30%,transparent);padding-top:18px}
+.top-row{display:flex;gap:32px;align-items:flex-start;flex-wrap:wrap}
+.row{display:flex;flex-wrap:wrap;gap:28px 24px;align-items:flex-start}
+figure{margin:0}
+.cap{margin-top:12px;font-size:14px;max-width:560px}
+.cap b{display:block;font-weight:600}
+.cap span{color:var(--page-muted);font-size:13px;display:block;line-height:1.45}
+.cell{width:calc(414px * var(--z,.72))}
+.frame{zoom:var(--z,.72);width:414px;height:868px;border-radius:62px;background:var(--bezel);padding:12px;box-shadow:0 30px 60px -30px #0008}
+.dz{zoom:var(--dz,.72)}
+
+/* =====================================================================
+   DESKTOP: the Settings page chrome and Settings > Hosts, copied from the app
+   ===================================================================== */
+.win{position:relative;width:1280px;height:800px;overflow:hidden;border-radius:10px;border:1px solid var(--win-edge);background:var(--tt-canvas);color:var(--tt-text);font:14px/1.5 Figtree,system-ui,sans-serif;-webkit-font-smoothing:antialiased;box-shadow:0 30px 60px -30px #0009}
+.win button{font:inherit;color:inherit;min-height:30px}
+.win :focus-visible{outline:3px solid var(--tt-focus-ring);outline-offset:2px}
+.win .layout{display:grid;grid-template-columns:264px minmax(0,1fr);height:100%}
+.side{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--tt-hairline);padding:16px 10px 0;background:var(--tt-sidebar)}
+.side-top{display:flex;align-items:center;height:44px;padding:0 6px 0 14px}
+.brand{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:600;letter-spacing:-.1px}
+.mark{width:18px;height:18px;border-radius:4px;background:#47b8a9;color:#0b0d0c;display:grid;place-items:center}
+.side-body{flex:1;min-height:0;padding:10px 0 12px}
+.side h1{margin:6px 0 18px;padding:0 8px;font-size:24px;font-weight:600;line-height:1.2;letter-spacing:-.7px}
+.subnav{display:flex;flex-direction:column;gap:4px}
+.subnav button{position:relative;display:flex;align-items:center;gap:11px;width:100%;min-height:42px;padding:10px 12px;border:0;border-radius:8px;color:var(--tt-text-muted);background:transparent;text-align:left;font-size:14px;line-height:1.35;cursor:pointer}
+.subnav button>span{flex:1}
+.subnav button:hover{background:var(--tt-sidebar-row-hover);color:var(--tt-text)}
+.subnav button[aria-selected=true]{color:var(--tt-text);background:var(--tt-sidebar-row-active)}
+.subnav button[aria-selected=true]>svg:first-child{color:var(--tt-accent)}
+.subnav button.gap{margin-top:32px}
+.subnav button.gap::before{content:'';position:absolute;top:-18px;left:12px;right:12px;height:1px;background:var(--tt-hairline)}
+.subnav .new-tag{flex:none;font-size:11px;font-weight:600;color:var(--tt-accent-text)}
+.side-foot{display:flex;flex-wrap:wrap;align-items:center;gap:6px 2px;margin-top:auto;padding:8px 6px 10px;border-top:1px solid var(--tt-hairline)}
+.side-foot .seg{display:flex;flex:1 0 100%;padding:3px;border-radius:9px;background:var(--tt-canvas)}
+.side-foot .seg span{flex:1;text-align:center;font-size:13px;color:var(--tt-text-muted);padding:5px 0}
+.side-foot .ib{width:28px;height:28px;display:grid;place-items:center;border-radius:7px;color:var(--tt-text-muted)}
+.side-foot .ib.on{background:var(--tt-sidebar-row-active);color:var(--tt-accent)}
+.side-foot .ib.end{margin-left:auto}
+.detail{position:relative;display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.scroll{flex:1;min-width:0;min-height:0;overflow:auto;padding:42px 77px 48px;scrollbar-width:thin;scrollbar-color:var(--tt-hairline) transparent}
+.form{width:100%;max-width:790px;margin:0 auto}
+.sec-h{margin:0 0 10px;padding:0 0 20px;border-bottom:1px solid var(--tt-hairline)}
+.sec-h h2{margin:0 0 10px;font-size:28px;font-weight:600;line-height:1.2;letter-spacing:-1px}
+.sec-h p{margin:0;color:var(--tt-text-muted);font-size:16px;line-height:1.5}
+.winctl{position:absolute;top:8px;right:8px;display:flex;gap:4px;color:var(--tt-text-muted)}
+.winctl span{width:34px;height:28px;display:grid;place-items:center}
+.page-status{position:absolute;right:22px;bottom:8px;margin:0;font-size:12px;color:var(--tt-text-muted)}
+.mono{font-family:'Spline Sans Mono',ui-monospace,monospace}
+.win b.mono{font-weight:500}
+
+/* controls (global.css) */
+.tt-button{display:inline-flex;min-height:34px;align-items:center;justify-content:center;gap:7px;border:1px solid var(--tt-hairline);border-radius:999px;padding:0 14px;background:transparent;color:var(--tt-text-2);cursor:pointer;font-size:13.5px!important;font-weight:500;line-height:1.2;white-space:nowrap}
+.tt-button:hover:not(:disabled){border-color:var(--tt-text-faint);color:var(--tt-text)}
+.tt-button:disabled{cursor:not-allowed;opacity:.45}
+.tt-button--primary{border-color:var(--tt-pill);background:var(--tt-pill);color:var(--tt-pill-ink)!important;font-weight:600}
+.tt-button--ghost{border-color:transparent;color:var(--tt-text-muted)}
+.tt-button--ghost:hover:not(:disabled){border-color:transparent;color:var(--tt-text)}
+.tt-button--danger{border-color:transparent;color:var(--tt-error)!important}
+.tt-button--icon{width:34px;padding:0}
+.tt-toggle{display:grid;width:100%;min-height:30px;grid-template-columns:36px minmax(0,1fr);align-items:start;gap:12px;border:0;background:transparent;padding:2px 0;cursor:pointer;text-align:left}
+.tt-toggle__copy{display:grid;min-width:0;gap:2px}
+.tt-toggle__copy>strong{display:block;font-size:15px;font-weight:500;line-height:1.35}
+.tt-field__description{display:block;margin:0;color:var(--tt-text-muted);font-size:13px;line-height:1.45}
+.tt-toggle__track{position:relative;width:36px;height:20px;margin-top:1px;border:1px solid var(--tt-border);border-radius:999px;background:var(--tt-surface-sunken);transition:background-color 120ms ease,border-color 120ms ease}
+.tt-toggle__thumb{position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:var(--tt-text-muted);transition:transform 120ms ease,background-color 120ms ease}
+.tt-toggle[aria-checked=true] .tt-toggle__track{border-color:var(--tt-accent);background:var(--tt-accent)}
+.tt-toggle[aria-checked=true] .tt-toggle__thumb{background:var(--tt-on-accent);transform:translateX(16px)}
+.tt-toggle:disabled{cursor:not-allowed}.tt-toggle:disabled .tt-toggle__track{opacity:.5}
+
+/* hosts.css */
+.hosts-settings{display:grid;gap:20px}
+.hosts-settings h3,.hosts-settings h4{margin:0;font-weight:600}
+.hosts-settings h3{font-size:18px}
+.hosts-settings h4{font-size:15px}
+.hosts-settings p{margin:6px 0 0;color:var(--tt-text-muted);font-size:14px}
+.hosts-heading{display:flex;align-items:center;justify-content:space-between;gap:20px}
+.hosts-local{display:flex;align-items:flex-start;gap:14px;padding-bottom:20px;border-bottom:1px solid var(--tt-hairline)}
+.hosts-local__copy{flex:1;min-width:0;max-width:470px}
+.hosts-local .tt-toggle{width:auto;flex:0 0 auto;align-self:center;grid-template-columns:36px auto}
+.hosts-list{display:grid}
+.hosts-row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;min-width:0;border-bottom:1px solid var(--tt-hairline);padding:14px 0;position:relative}
+.hosts-list>.hosts-row:first-child{border-top:1px solid var(--tt-hairline)}
+.hosts-row__icon{display:grid;flex:0 0 auto;place-items:center;width:34px;height:34px;border-radius:6px;background:var(--tt-surface-sunken);color:var(--tt-accent-text)}
+.hosts-row__icon--local{color:var(--tt-text-muted)}
+.hosts-row__info{flex:1 1 220px;min-width:0}
+.hosts-settings .hosts-row__meta{margin-top:2px;font-size:13px}
+.hosts-row__meta [data-phase=connected]{color:var(--tt-text)}
+.hosts-row__actions{display:flex;flex:0 0 auto;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:6px;margin-left:auto}
+.hosts-empty{padding:16px 0;border-block:1px solid var(--tt-hairline)}
+.hosts-switch{display:inline-flex;align-items:center;gap:8px;color:var(--tt-text-muted);font-size:13px}
+.hosts-switch__state{min-width:22px;text-align:right}
+.hosts-switch .hosts-switch__control{width:auto;min-height:30px;grid-template-columns:36px;align-items:center;padding:4px 2px}
+.hosts-menu{position:relative;display:inline-flex}
+.hosts-menu__list{position:absolute;z-index:20;top:calc(100% + 4px);right:0;display:grid;min-width:184px;border:1px solid var(--tt-hairline);border-radius:10px;background:var(--tt-surface-overlay);box-shadow:var(--tt-shadow-overlay);padding:4px}
+.hosts-menu__list [role=menuitem]{min-height:32px;border:0;border-radius:6px;background:transparent;padding:6px 10px;color:var(--tt-text);font-size:13px;text-align:left;cursor:pointer}
+.hosts-menu__list [role=menuitem]:hover{background:var(--tt-hover)}
+.hosts-menu__list [data-danger]{color:var(--tt-error)}
+.hosts-notice{display:flex;align-items:flex-start;gap:10px;border-left:2px solid var(--tt-accent);border-radius:6px;background:var(--tt-surface-sunken);padding:10px 12px;font-size:13px}
+.hosts-settings .hosts-notice p,.tt-dialog .hosts-notice p{margin:0;color:var(--tt-text);font-size:13px;line-height:1.5}
+.hosts-notice--error{border-left-color:var(--tt-error-line)}
+.hosts-notice>svg{flex:0 0 auto;margin-top:2px;color:var(--tt-accent-text)}
+.hosts-notice--error>svg{color:var(--tt-error)}
+.hosts-notice .grow{flex:1;min-width:0}
+.hosts-notice .tt-button{align-self:center}
+.tt-dialog-backdrop{position:absolute;z-index:50;display:grid;inset:0;place-items:center;background:var(--tt-overlay);padding:20px}
+.tt-dialog{width:min(480px,100%);border:1px solid var(--tt-hairline);border-radius:10px;background:var(--tt-surface-elevated);box-shadow:var(--tt-shadow-lg);padding:24px;animation:arrive .18s ease}
+.tt-dialog h2{margin:0 0 4px;font-size:16px;font-weight:600;letter-spacing:-.01em}
+.tt-dialog .intro{margin:0 0 4px;font-size:13px;color:var(--tt-text-muted)}
+.tt-dialog__actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+.tt-dialog__actions .tt-button{min-height:44px;padding:0 18px}
+@keyframes arrive{from{opacity:.4;transform:translateY(4px)}to{opacity:1;transform:none}}
+
+/* ---- new: shared phone-access pieces ---- */
+.pa-switchrow{border-block:1px solid var(--tt-hairline);padding:16px 0}
+.pa-switchrow .tt-toggle{grid-template-columns:36px minmax(0,1fr)}
+.pa-switchrow .tt-field__description{max-width:560px}
+.pa-address{display:flex;align-items:center;gap:14px;padding:14px 0 0}
+.pa-address .dotok{width:8px;height:8px;border-radius:50%;background:var(--tt-success);flex:none}
+.pa-address .copy{flex:1;min-width:0}
+.hosts-settings .pa-address p{margin:0}
+.pa-address .copy>p:first-child{color:var(--tt-text);font-size:14px}
+.pa-address .url{font-size:12.5px;color:var(--tt-text-muted);overflow-wrap:anywhere}
+.pa-code{font:600 34px/1 'Spline Sans Mono',ui-monospace,monospace;letter-spacing:.08em;color:var(--tt-text);white-space:nowrap}
+.pa-code i{display:inline-block;width:.45em}
+.pa-count{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--tt-text-muted)}
+.pa-count b{font-weight:600;color:var(--tt-text);font-variant-numeric:tabular-nums}
+.pa-bar{position:relative;flex:none;width:140px;height:3px;border-radius:2px;background:var(--tt-hairline);overflow:hidden}
+.pa-bar i{position:absolute;inset:0 auto 0 0;background:var(--tt-accent);border-radius:2px}
+.pa-facts{display:grid;gap:14px;margin:16px 0 12px}
+.pa-facts dt{font-size:12px;color:var(--tt-text-muted);margin:0 0 4px}
+.pa-facts dd{margin:0}
+.pa-facts .name{font-size:16px}
+.hosts-settings .pa-phone-meta{margin-top:1px;font-size:13px}
+.label-sw{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--tt-text-muted)}
+.label-sw .hosts-switch__control{width:auto;min-height:30px;grid-template-columns:36px;align-items:center;padding:4px 2px}
+
+/* ---- C: a Phones page with a checklist ---- */
+.c-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--tt-hairline)}
+.c-list>li{display:flex;gap:14px;align-items:flex-start;padding:14px 0;border-bottom:1px solid var(--tt-hairline)}
+.c-mark{flex:none;width:24px;height:24px;display:grid;place-items:center;border-radius:50%;margin-top:1px}
+.c-list li[data-s=ok] .c-mark{color:var(--tt-success)}
+.c-list li[data-s=fail] .c-mark{color:var(--tt-error)}
+.c-list li[data-s=wait] .c-mark{color:var(--tt-text-faint)}
+.c-list .grow{flex:1;min-width:0}
+.c-list b{display:block;font-size:15px;font-weight:500;line-height:1.35}
+.hosts-settings .c-list p{margin:3px 0 0;font-size:13px;line-height:1.5}
+.c-list li[data-s=wait] b{color:var(--tt-text-muted)}
+.hosts-settings .c-list li[data-s=fail] p{color:var(--tt-text)}
+.c-pair{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:24px;align-items:stretch}
+.c-steps{margin:10px 0 0;padding:0 0 0 20px;color:var(--tt-text-muted);font-size:14px;display:grid;gap:6px}
+.c-steps b{color:var(--tt-text);font-weight:600}
+.c-codebox{border:1px solid var(--tt-hairline);border-radius:12px;background:var(--tt-surface);padding:18px 20px;display:grid;gap:12px;align-content:center;justify-items:start;min-height:150px}
+.c-codebox .pa-code{font-size:36px}
+.c-codebox[data-off]{background:transparent;border-style:dashed}
+.hosts-settings .c-codebox p{margin:0;font-size:13px}
+.c-head{display:flex;align-items:baseline;justify-content:space-between;gap:16px}
+
+/* =====================================================================
+   PHONE: copied from iphone-client-prototype.html, variant B
+   ===================================================================== */
+.phone{position:relative;width:390px;height:844px;border-radius:50px;overflow:hidden;background:var(--canvas);color:var(--text);font:17px/1.45 Figtree,system-ui,sans-serif;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+.phone :where(button){font:inherit;color:inherit;border:0;background:none;cursor:pointer;padding:0}
+.sb{flex:none;height:54px;display:flex;align-items:center;justify-content:space-between;padding:6px 30px 0 44px;font-size:17px;font-weight:600;position:relative;z-index:5}
+.sb .island{position:absolute;left:50%;top:11px;transform:translateX(-50%);width:124px;height:36px;border-radius:20px;background:#000}
+.sb .icons{display:flex;gap:6px;align-items:center}
+.home{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);width:136px;height:5px;border-radius:3px;background:var(--text);opacity:.85;z-index:30}
+.ic{flex:none;display:block}
+.fill{flex:1;min-height:0;overflow:hidden;position:relative}
+.phone .mono{font-size:14px}
+.muted{color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block}
+.s-waiting,.s-question{background:var(--warning)}
+.s-running{background:var(--accent);animation:pulse 1.6s ease-in-out infinite}
+.s-idle{background:var(--muted);opacity:.55}
+.s-offline{background:transparent;box-shadow:inset 0 0 0 1.5px var(--muted)}
+.s-online{background:var(--ok)}
+.t-waiting,.t-question{color:var(--warning-fg)}
+.t-running{color:var(--accent)}
+.t-offline{color:var(--muted)}
+@keyframes pulse{50%{opacity:.35}}
+.caret{display:inline-block;width:2px;height:1.05em;vertical-align:-3px;background:var(--accent);margin-left:2px;animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+.rm *,.rm *::before,.rm *::after{animation:none!important;transition:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.btn{display:flex;align-items:center;justify-content:center;gap:8px;min-height:50px;border-radius:14px;font-weight:600!important;font-size:17px;padding:0 18px}
+.btn.accent{background:var(--accent);color:var(--accent-fg)}
+.btn.plain{background:var(--raised);color:var(--text)}
+.btn.ghost{color:var(--accent)}
+.btn.sm{min-height:44px;font-size:15px;border-radius:12px;padding:0 14px}
+.field{border:1px solid var(--border);background:var(--surface);border-radius:12px;min-height:50px;display:flex;align-items:center;gap:8px;padding:0 14px;font-size:17px}
+.field.on{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in oklab,var(--accent) 25%,transparent)}
+.lbl{font-size:14px;color:var(--muted);margin:0 0 8px}
+.codebox{background:var(--code-bg);border:1px solid var(--hair);border-radius:10px;padding:10px 12px}
+.kbd{flex:none;background:var(--kbd);padding:8px 3px 40px;display:grid;gap:11px}
+.kbd .kr{display:flex;justify-content:center;gap:6px}
+.kbd .k{height:42px;min-width:32px;flex:0 0 32px;border-radius:6px;background:var(--key);display:flex;align-items:center;justify-content:center;font-size:21px;box-shadow:0 1px 0 #0004}
+.kbd .k.w{flex:0 0 44px;font-size:15px}
+.kbd .k.sp{flex:0 0 184px;font-size:15px}
+.kbd .k.rt{flex:0 0 88px;font-size:15px;background:var(--accent);color:var(--accent-fg)}
+
+/* =====================================================================
+   SOTTO CONNECT: new pieces
+   ===================================================================== */
+.cx-phones{display:grid;gap:18px}
+.cx-phones>h3{display:flex;align-items:center;gap:10px}
+.cx-tag{font-size:11px;font-weight:600;color:var(--tt-accent-text);border:1px solid color-mix(in oklab,var(--tt-accent) 45%,transparent);border-radius:999px;padding:1px 8px;letter-spacing:.02em}
+.cx-sw{display:grid;gap:10px;padding:16px 0;border-top:1px solid var(--tt-hairline)}
+.cx-sw:last-of-type{border-bottom:1px solid var(--tt-hairline)}
+.cx-sw .tt-field__description{max-width:600px}
+.cx-under{margin-left:48px;display:grid;gap:8px}
+.hosts-settings .cx-under p,.tt-dialog .cx-under p{margin:0;font-size:13px;line-height:1.5;color:var(--tt-text-muted)}
+.cx-ok{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tt-text)}
+.cx-ok .lamp{width:8px;height:8px;border-radius:50%;background:var(--tt-success);flex:none}
+.cx-ok .lamp[data-s=down]{background:var(--tt-warning)}
+.cx-ok .lamp[data-s=off]{background:transparent;box-shadow:inset 0 0 0 1.5px var(--tt-text-faint)}
+.cx-relay{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px}
+.cx-relay .k{color:var(--tt-text-muted);min-width:92px}
+.cx-relay .v{color:var(--tt-text)}
+.cx-relay .mono{font-size:12.5px}
+.cx-relay-edit{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.cx-relay-edit input{flex:1 1 260px;min-width:0;min-height:34px;border:1px solid var(--tt-border);border-radius:8px;background:var(--tt-field);color:var(--tt-text);padding:0 10px;font:12.5px 'Spline Sans Mono',ui-monospace,monospace}
+.cx-relay-edit input:focus-visible{outline:3px solid var(--tt-focus-ring);outline-offset:1px}
+.cx-note{display:flex;gap:8px;align-items:flex-start;font-size:13px;color:var(--tt-text);border-left:2px solid var(--tt-accent);background:var(--tt-surface-sunken);border-radius:6px;padding:8px 10px;max-width:600px}
+.cx-note>svg{flex:none;margin-top:2px;color:var(--tt-accent-text)}
+.cx-note[data-warn]{border-left-color:var(--tt-warning)}
+.cx-note[data-warn]>svg{color:var(--tt-warning)}
+.hosts-settings .cx-note p,.tt-dialog .cx-note p{margin:0;color:var(--tt-text);font-size:13px}
+.cx-tailline{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--tt-text-muted);margin-left:48px}
+.cx-tailline .mono{color:var(--tt-text);font-size:12.5px}
+.cx-tailline svg{color:var(--tt-success)}
+
+/* the link card: QR plus code */
+.cx-pair{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:24px;align-items:start}
+.cx-how{margin:10px 0 0;padding:0 0 0 20px;color:var(--tt-text-muted);font-size:14px;display:grid;gap:6px}
+.cx-how b{color:var(--tt-text);font-weight:600}
+.cx-link{border:1px solid var(--tt-hairline);border-radius:12px;background:var(--tt-surface);padding:16px;display:grid;gap:12px;justify-items:start;width:100%}
+.cx-link[data-off]{border-style:dashed;background:transparent}
+.cx-link-top{display:flex;gap:16px;align-items:center}
+.cx-qr{flex:none;width:168px;height:168px;border-radius:10px;background:#fff;padding:10px;display:grid;place-items:center}
+.cx-qr svg{width:100%;height:100%;display:block}
+.cx-qr.big{width:220px;height:220px}
+.cx-codecol{display:grid;gap:6px;min-width:0}
+.cx-codecol .k{font-size:12px;color:var(--tt-text-muted)}
+.cx-code{font:600 26px/1 'Spline Sans Mono',ui-monospace,monospace;letter-spacing:.08em;white-space:nowrap}
+.cx-code i{display:inline-block;width:.45em}
+.cx-linktext{font:12px/1.4 'Spline Sans Mono',ui-monospace,monospace;color:var(--tt-text-muted);max-width:360px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cx-actions{display:flex;flex-wrap:wrap;gap:6px}
+.hosts-settings .cx-link p,.tt-dialog .cx-link p{margin:0;font-size:13px}
+.cx-tabs{display:inline-flex;padding:3px;border-radius:9px;background:var(--tt-surface-sunken);gap:2px}
+.cx-tabs button{border:0;background:transparent;border-radius:7px;padding:4px 12px;font-size:13px;color:var(--tt-text-muted);cursor:pointer;min-height:30px}
+.cx-tabs button[aria-selected=true]{background:var(--tt-surface-elevated);color:var(--tt-text);box-shadow:0 1px 2px #0003}
+
+/* variant B: two cards */
+.cx-ways{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.cx-way{border:1px solid var(--tt-hairline);border-radius:12px;padding:14px 16px;display:grid;gap:10px;align-content:start;background:var(--tt-surface)}
+.cx-way h4{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.hosts-settings .cx-way p,.tt-dialog .cx-way p{margin:0;font-size:13px;line-height:1.5}
+.cx-way .cx-under{margin-left:0}
+.cx-way .cx-tailline{margin-left:0}
+
+/* variant C: ways list */
+.cx-list{display:grid;border-top:1px solid var(--tt-hairline)}
+.cx-list>div{display:flex;gap:14px;align-items:flex-start;padding:14px 0;border-bottom:1px solid var(--tt-hairline)}
+.cx-list .grow{flex:1;min-width:0;display:grid;gap:4px}
+.cx-list b{font-weight:500;font-size:15px}
+.hosts-settings .cx-list p,.tt-dialog .cx-list p{margin:0;font-size:13px}
+.cx-list .cx-under{margin-left:0}
+.cx-list .cx-tailline{margin-left:0}
+
+/* paired phones */
+.cx-phone{display:flex;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--tt-hairline)}
+.cx-phone:first-child{border-top:1px solid var(--tt-hairline)}
+.cx-phone .grow{flex:1;min-width:0}
+.cx-phone b{font-weight:500}
+.hosts-settings .cx-phone p,.tt-dialog .cx-phone p{margin:1px 0 0;font-size:13px}
+
+/* the host dialog is wider than the stock dialog */
+.tt-dialog.cx-hostdlg{width:min(620px,100%);max-height:calc(100% - 40px);overflow:auto;padding:22px 24px}
+.tt-dialog.cx-linkdlg{width:min(520px,100%)}
+.tt-dialog .hosts-settings{gap:14px}
+.cx-dlghead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+
+/* terminal */
+.term{width:640px;border-radius:10px;background:#0c0d10;color:#d6d8de;font:12.5px/1.45 'Spline Sans Mono',ui-monospace,monospace;padding:16px 18px;box-shadow:0 30px 60px -30px #0009;border:1px solid #23252b;white-space:pre;overflow:hidden}
+.term .p{color:#7fd6c8}.term .m{color:#8b8f99}.term .q{line-height:1;letter-spacing:-.5px;color:#fff}
+
+/* =====================================================================
+   PHONE: new pieces
+   ===================================================================== */
+.ph-step{padding:8px 24px;display:flex;flex-direction:column;gap:22px}
+.ph-step .num{margin:0 0 6px;font-size:15px;color:var(--muted);text-align:center}
+.ph-step h2{margin:0 0 8px;font-size:28px;font-weight:700;text-align:center;letter-spacing:-.02em}
+.ph-step .det{margin:0;color:var(--muted);text-align:center;font-size:16px}
+.ph-nav{flex:none;display:flex;align-items:center;justify-content:space-between;padding:4px 16px;height:44px;color:var(--accent);font-size:17px}
+.ph-nav b{color:var(--text);font-weight:600}
+.ph-choice{display:grid;gap:10px;padding:0 16px}
+.ph-choice button{display:flex;gap:14px;align-items:center;text-align:left;background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:16px;min-height:76px}
+.ph-choice button.first{border-color:color-mix(in oklab,var(--accent) 60%,var(--border))}
+.ph-choice .icb{flex:none;width:44px;height:44px;border-radius:12px;display:grid;place-items:center;background:var(--raised);color:var(--accent)}
+.ph-choice b{display:block;font-size:17px;font-weight:600}
+.ph-choice small{display:block;font-size:14px;color:var(--muted);line-height:1.4}
+.cam{position:absolute;inset:0;background:radial-gradient(120% 80% at 40% 30%,#2b3138,#0b0d10 70%);overflow:hidden}
+.cam .desk{position:absolute;left:38px;top:190px;width:330px;height:250px;border-radius:10px;background:linear-gradient(160deg,#1c1f24,#101215);transform:rotate(-5deg);box-shadow:0 20px 40px #000a;opacity:.85}
+.cam .desk .mini{position:absolute;left:96px;top:46px;width:130px;height:130px;background:#fff;border-radius:6px;padding:7px}
+.cam .reticle{position:absolute;left:70px;top:205px;width:250px;height:250px;border-radius:24px;box-shadow:0 0 0 2000px #0008}
+.cam .reticle::before,.cam .reticle::after{content:'';position:absolute;inset:-2px;border-radius:26px;border:3px solid #fff;-webkit-mask:linear-gradient(#000 0 0) top/100% 26% no-repeat,linear-gradient(#000 0 0) bottom/100% 26% no-repeat;mask:linear-gradient(#000 0 0) top/100% 26% no-repeat,linear-gradient(#000 0 0) bottom/100% 26% no-repeat}
+.cam .reticle::after{-webkit-mask:linear-gradient(#000 0 0) left/26% 100% no-repeat,linear-gradient(#000 0 0) right/26% 100% no-repeat;mask:linear-gradient(#000 0 0) left/26% 100% no-repeat,linear-gradient(#000 0 0) right/26% 100% no-repeat}
+.cam-top{position:absolute;top:54px;left:0;right:0;display:flex;justify-content:space-between;align-items:center;padding:0 16px;color:#fff;z-index:3}
+.cam-top b{font-weight:600}
+.cam-copy{position:absolute;left:24px;right:24px;top:118px;text-align:center;color:#fff;z-index:3}
+.cam-copy h2{margin:0 0 6px;font-size:24px;font-weight:700}
+.cam-copy p{margin:0;font-size:15px;color:#d8dbe0}
+.cam-foot{position:absolute;left:16px;right:16px;bottom:40px;z-index:3;display:grid;gap:8px}
+.cam-foot .btn{background:#ffffff1f;color:#fff;backdrop-filter:blur(8px)}
+.cam-foot p{margin:0;text-align:center;font-size:13px;color:#c9ccd2}
+.ph-confirm{padding:12px 24px;display:flex;flex-direction:column;gap:18px;align-items:center;text-align:center}
+.ph-confirm .bigic{width:72px;height:72px;border-radius:20px;background:var(--raised);display:grid;place-items:center;color:var(--accent)}
+.ph-confirm h2{margin:0;font-size:26px;font-weight:700;letter-spacing:-.02em}
+.ph-confirm p{margin:0;color:var(--muted);font-size:16px}
+.ph-facts{width:100%;background:var(--surface);border:1px solid var(--border);border-radius:14px;text-align:left}
+.ph-facts>div{display:flex;justify-content:space-between;gap:10px;padding:12px 14px;border-bottom:1px solid var(--hair);font-size:15px}
+.ph-facts>div:last-child{border-bottom:0}
+.ph-facts span:first-child{color:var(--muted)}
+.ph-facts .mono{font-size:13px}
+.ph-h1{font-size:34px;font-weight:700;letter-spacing:-.02em;margin:4px 20px 12px}
+.ph-group{margin:0 16px 8px;background:var(--surface);border:1px solid var(--border);border-radius:16px;overflow:hidden}
+.ph-group>.r{display:flex;gap:12px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--hair);min-height:52px}
+.ph-group>.r:last-child{border-bottom:0}
+.ph-group .grow{flex:1;min-width:0}
+.ph-group b{display:block;font-weight:600;font-size:16px}
+.ph-group small{display:block;font-size:14px;color:var(--muted);line-height:1.35}
+.ph-group small.warn{color:var(--warning-fg)}
+.ph-path{display:inline-flex;align-items:center;gap:5px}
+.ph-sec{font-size:13px;font-weight:600;color:var(--muted);letter-spacing:.04em;text-transform:uppercase;margin:18px 20px 6px}
+.ph-note{margin:6px 20px 0;font-size:13px;color:var(--muted);line-height:1.45}
+.ph-note.new,.ph-new{outline:1.5px dashed color-mix(in oklab,var(--accent) 70%,transparent);outline-offset:3px;border-radius:6px}
+.sw{flex:none;width:51px;height:31px;border-radius:16px;background:var(--raised);position:relative;box-shadow:inset 0 0 0 1px var(--border)}
+.sw::after{content:'';position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 4px #0004;transition:transform .15s}
+.sw.on{background:var(--ok);box-shadow:none}.sw.on::after{transform:translateX(20px)}
+.sw.dis{opacity:.45}
+.lock{position:absolute;inset:0;background:linear-gradient(170deg,#3a4a63,#1b2230 55%,#10141c);color:#fff}
+.lock .time{text-align:center;margin-top:64px;font-size:84px;font-weight:600;letter-spacing:-2px;line-height:1}
+.lock .date{text-align:center;font-size:19px;font-weight:600;opacity:.9;margin-top:6px}
+.lock .notes{position:absolute;left:10px;right:10px;bottom:120px;display:grid;gap:8px}
+.lock .n{background:#ffffff2b;backdrop-filter:blur(18px);border-radius:20px;padding:11px 14px;display:flex;gap:10px;font-size:15px;line-height:1.3}
+.lock .n .app{flex:none;width:38px;height:38px;border-radius:9px;background:#47b8a9;display:grid;place-items:center;color:#0b0d0c;font-weight:800}
+.lock .n .grow{flex:1;min-width:0}
+.lock .n .hd{display:flex;justify-content:space-between;font-size:13px;opacity:.85}
+.lock .n b{font-weight:600}
+.lock .n .t{opacity:.9}
+.tag-new{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;background:var(--accent-surface);color:var(--accent-surface-fg);margin-left:6px;vertical-align:2px}
+</style>
+</head>
+<body>
+<header class="page-head">
+  <p class="kicker">Prototype · ADR-0224 part 0 · December 5, 2026</p>
+  <h1>Sotto Connect: reach a computer from anywhere</h1>
+  <p>Three layouts for the desktop half: <b>A, one more switch</b> (the Connect switch sits under Let phones connect, and the Connect link joins the pairing code in place), <b>B, two ways in</b> (tailnet and Sotto Connect as two cards, and Pair a phone opens a Connect link dialog), and <b>C, pair first</b> (Pair a phone leads, and the two ways are a list below). Switch layouts with ← →. The iPhone has two <b>Add computer</b> variants, 1 and 2.</p>
+  <p>Everything here is a drawing: no relay, no keys, no real QR code. Dashed outlines on the phone mark what is new. Copy is a draft in Sotto's words.</p>
+</header>
+
+<h2 class="band">Desktop · Settings › Hosts &amp; phones</h2>
+<div class="top-row">
+  <figure class="dz" id="dz"><div class="win" id="win"></div><figcaption class="cap" id="deskcap"></figcaption></figure>
+</div>
+
+<h2 class="band">Headless host · <span class="mono">sotto-host connect</span> in forge's own terminal (same in every layout)</h2>
+<div class="row"><figure><div class="term" id="term"></div><figcaption class="cap"><b>A shell on the host is the owner's consent</b><span>Turns Reach this computer from anywhere on for this host and prints a Connect link. A phone paired from this link cannot answer unless the host was started with <span class="mono">--allow-answers</span> (ADR-0050). <span class="mono">sotto-host connect --off</span> turns it off; the key is kept.</span></figcaption></figure></div>
+
+<h2 class="band">iPhone</h2>
+<div class="row" id="phones"></div>
+
+<nav class="proto-bar" id="protobar" aria-label="Prototype controls">
+  <button id="prev" aria-label="Previous layout">&larr;</button>
+  <span class="lab" id="lab"></span>
+  <button id="next" aria-label="Next layout">&rarr;</button>
+  <span class="sep"></span>
+  <span class="grp" role="group" aria-label="Which computer" id="scenes"></span>
+  <span class="sep"></span>
+  <span class="grp" role="group" aria-label="State" id="states"></span>
+  <span class="sep"></span>
+  <button id="iph"></button>
+  <button id="theme"></button>
+  <button id="motion"></button>
+  <button id="size"></button>
+</nav>
+<style>
+.proto-bar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;align-items:center;gap:2px;background:#000;color:#fff;border-radius:999px;padding:6px;box-shadow:0 10px 30px #0006;z-index:1000;font:600 13px/1 system-ui,sans-serif;outline:2px solid #ffffff2a;white-space:nowrap;max-width:calc(100vw - 24px);overflow-x:auto}
+.proto-bar button{background:none;border:0;color:#fff;min-width:36px;height:36px;border-radius:18px;cursor:pointer;font:inherit;padding:0 10px}
+.proto-bar button:hover{background:#ffffff1a}
+.proto-bar button:focus-visible{outline:2px solid #6ee7d8}
+.proto-bar button[aria-pressed=true]{background:#fff;color:#000}
+.proto-bar .lab{min-width:170px;text-align:center}
+.proto-bar .sep{width:1px;height:22px;background:#ffffff33;margin:0 4px}
+.proto-bar .grp{display:flex;gap:2px}
+</style>
+<script>
+/* ---------- icons (lucide shapes) ---------- */
+const P = {
+  back:'<path d="M15 18l-6-6 6-6"/>', chev:'<path d="M9 6l6 6-6 6"/>', plus:'<path d="M12 5v14M5 12h14"/>',
+  alert:'<path d="M12 3.5l9.5 17h-19z"/><path d="M12 10v4.5M12 17.6v.2"/>', info:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.6v.2"/>',
+  x:'<path d="M6 6l12 12M18 6L6 18"/>', check:'<path d="M5 12.5l4.5 4.5L19 7"/>',
+  server:'<rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/>',
+  laptop:'<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55A1 1 0 0 1 20.28 20H3.72a1 1 0 0 1-.9-1.45L4 16"/>',
+  phone:'<rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="M12 18h.01"/>',
+  copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2"/>',
+  mic:'<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>',
+  sparkles:'<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>',
+  palette:'<circle cx="12" cy="12" r="9"/><circle cx="8.5" cy="10" r=".8" fill="currentColor"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/><circle cx="15.5" cy="10" r=".8" fill="currentColor"/>',
+  plug:'<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>',
+  msg:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+  gear:'<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/>',
+  scan:'<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/>',
+  keyb:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>',
+  globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+  net:'<circle cx="5" cy="12" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="19" cy="18" r="2"/><path d="M7 11l10-4M7 13l10 4"/>',
+  lock:'<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  key:'<circle cx="7.5" cy="15.5" r="4.5"/><path d="M10.7 12.3 21 2M16 7l3 3M18 5l2 2"/>',
+  bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  refresh:'<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
+  min:'<path d="M5 12h14"/>', max:'<rect x="5" y="5" width="14" height="14" rx="1"/>',
+}
+const ic = (n, s = 20, cls = '', sw = 1.9) => `<svg class="ic ${cls}" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[n]}</svg>`
+const di = (n, s = 17) => ic(n, s, '', 1.7)
+
+/* ---------- a drawn QR code (not a real code) ---------- */
+function qr(seed = 7) {
+  const n = 29; let x = seed, cells = ''
+  const rnd = () => (x = (x * 1103515245 + 12345) % 2147483648) / 2147483648
+  const finder = (r, c) => { for (const [rr, cc] of [[0, 0], [0, n - 7], [n - 7, 0]]) { const i = r - rr, j = c - cc; if (i >= -1 && i <= 7 && j >= -1 && j <= 7) return (i >= 0 && i <= 6 && j >= 0 && j <= 6) ? (i === 0 || i === 6 || j === 0 || j === 6 || (i >= 2 && i <= 4 && j >= 2 && j <= 4)) : false } return null }
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) { const f = finder(r, c); if (f === true || (f === null && rnd() > .52)) cells += `<rect x="${c}" y="${r}" width="1.02" height="1.02"/>` }
+  return `<svg viewBox="0 0 ${n} ${n}" fill="#000" shape-rendering="crispEdges" role="img" aria-label="Connect link as a QR code">${cells}</svg>`
+}
+
+/* ---------- fixture and state ---------- */
+const root = document.documentElement
+const q0 = new URLSearchParams(location.search)
+const VARIANTS = { A: 'One more switch', B: 'Two ways in', C: 'Pair first' }
+const STATES = [['off', 'Connect off'], ['on', 'Connect on'], ['link', 'Link showing'], ['own', 'Own relay'], ['down', 'Relay down'], ['tailoff', 'Tailnet off']]
+let VAR = VARIANTS[q0.get('variant')] ? q0.get('variant') : 'A'
+let ST = STATES.some(s => s[0] === q0.get('state')) ? q0.get('state') : 'on'
+let SCENE = q0.get('scene') === 'host' ? 'host' : 'local'
+let IPH = q0.get('iphone') === '2' ? '2' : '1'
+let reduced = q0.get('motion') === 'reduced', small = q0.get('size') === 'min'
+if (q0.get('theme') === 'light') root.dataset.theme = 'light'
+let S = {}
+function preset(s) {
+  S = { tail: true, conn: true, relay: 'ok', own: '', editing: false, link: false, dialog: false, tab: 'scan', deadline: 0, copied: false }
+  if (s === 'off') S.conn = false
+  if (s === 'link') { S.link = true; S.dialog = true; S.deadline = Date.now() + 292000 }
+  if (s === 'own') S.own = 'https://connect.zach.dev'
+  if (s === 'down') S.relay = 'down'
+  if (s === 'tailoff') S.tail = false
+}
+preset(ST)
+const LOCAL = 'Zach-PC', HOST = 'forge'
+const SOTTO_RELAY = 'connect.saysotto.com'
+const relayName = () => S.own ? S.own.replace(/^https:\/\//, '') : SOTTO_RELAY
+const LINK = 'sotto://connect#r=connect.saysotto.com&id=9f2c4e1ab07d33e5&k=Qx7vT2mN…&s=…&c=R4TN8WKP&l=5d1e…'
+
+/* ---------- shared desktop pieces ---------- */
+const toggle = (label, on, desc, act, extra = '') => `<button type="button" class="tt-toggle" role="switch" aria-checked="${on}" data-act="${act}" ${extra}>
+  <span class="tt-toggle__track"><span class="tt-toggle__thumb"></span></span>
+  <span class="tt-toggle__copy"><strong>${label}</strong>${desc ? `<span class="tt-field__description">${desc}</span>` : ''}</span></button>`
+const smallSwitch = (on, act, label) => `<span class="label-sw"><span class="hosts-switch__state">${on ? 'On' : 'Off'}</span><button type="button" class="tt-toggle hosts-switch__control" role="switch" aria-checked="${on}" aria-label="${label}" data-act="${act}"><span class="tt-toggle__track"><span class="tt-toggle__thumb"></span></span></button></span>`
+const btn = (label, act, kind = 'secondary', icon = '') => `<button type="button" class="tt-button tt-button--${kind}" data-act="${act}">${icon ? di(icon, 16) : ''}${label}</button>`
+const note = (text, warn) => `<div class="cx-note"${warn ? ' data-warn' : ''}>${di(warn ? 'alert' : 'info', 15)}<p>${text}</p></div>`
+
+const tailDesc = who => `Phones reach ${who} over your tailnet, through Tailscale Serve on port 8443. Only phones you pair can connect.`
+const connDesc = who => `Paired phones reach ${who} through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect.`
+function tailExtra(who) {
+  if (S.tail) return `<div class="cx-tailline">${di('check', 15)}<span>Tailscale and Serve are ready. Phones use <span class="mono">${who === HOST ? 'forge.tail5728ca.ts.net' : 'zach-pc.tail5728ca.ts.net'}:8443</span>.</span></div>`
+    + (S.conn ? `<div class="cx-under"><p>Paired phones still reach ${phrase(who)} through Sotto Connect while Reach ${who === LOCAL ? 'this computer' : who} from anywhere is on.</p></div>` : '')
+  return S.conn ? `<div class="cx-under">${note(`Paired phones still reach ${phrase(who)} through Sotto Connect. To stop them, also turn off Reach ${who === LOCAL ? 'this computer' : who} from anywhere.`)}</div>` : ''
+}
+function relayBlock(who) {
+  const status = S.relay === 'down'
+    ? `<div class="cx-ok"><span class="lamp" data-s="down"></span><span>Can’t reach the relay at ${relayName()}. Phones use your tailnet until it answers. Sotto tries again every minute.</span></div>`
+    : `<div class="cx-ok"><span class="lamp"></span><span>Connected to ${S.own ? 'your relay' : 'Sotto’s relay'}. Nothing passes through it until a phone connects.</span></div>`
+  const addr = S.editing
+    ? `<div class="cx-relay-edit"><input id="relayInput" aria-label="Relay address" value="${S.own || 'https://'}" spellcheck="false">${btn('Save', 'relay-save', 'primary')}${btn('Cancel', 'relay-cancel', 'ghost')}</div>
+       <p>The <span class="mono">https://</span> address of the Connect relay deployed to your own Cloudflare account. <a href="#" style="color:var(--tt-accent-text)">How to run your own relay</a></p>`
+    : `<div class="cx-relay"><span class="k">Relay address</span><span class="v">${S.own ? `<span class="mono">${S.own}</span>` : `Sotto’s relay <span class="mono" style="color:var(--tt-text-muted)">${SOTTO_RELAY}</span>`}</span>${btn(S.own ? 'Use Sotto’s relay' : 'Use my own', S.own ? 'relay-reset' : 'relay-edit', 'ghost')}${S.own ? btn('Change', 'relay-edit', 'ghost') : ''}</div>`
+  const ownNote = S.own && !S.editing ? note('Pushed alerts still go through Sotto’s relay, because only it can send through Apple. They are sealed, so it cannot read them. Phones paired before the change need a new Connect link.') : ''
+  return `<div class="cx-under">${status}${addr}${ownNote}${S.tail ? '' : ''}<p>While this is on, turning off Let phones ${who === LOCAL ? 'connect' : `reach ${who}`} does not stop paired phones.</p></div>`
+}
+function linkCard(who, compact) {
+  if (!S.link) {
+    const can = S.conn || S.tail
+    return `<div class="cx-link"${can ? '' : ' data-off'}>
+      <p>${S.conn ? 'A Connect link works once, for five minutes. Showing a new one cancels the last.' : S.tail ? 'A code works once, for five minutes.' : `Turn on a way in first.`}</p>
+      ${can ? btn(S.conn ? 'Show a Connect link' : 'Show a code', 'pair', 'primary', 'plus') : ''}
+      ${!S.conn && S.tail ? `<p style="color:var(--tt-text-muted)">To pair by scanning, turn on Reach ${who === LOCAL ? 'this computer' : who} from anywhere.</p>` : ''}</div>`
+  }
+  const code = `<span class="cx-code" aria-label="Pairing code R 4 T N 8 W K P">R4TN<i></i>8WKP</span>`
+  const count = `<span class="pa-count"><span class="pa-bar"><i class="js-bar"></i></span><span>Works once. Expires in <b class="js-count">4:52</b></span></span>`
+  const acts = `<div class="cx-actions">${S.conn ? btn(S.copied ? 'Copied' : 'Copy link', 'copy', 'ghost', S.copied ? 'check' : 'copy') : ''}${btn(S.conn ? 'Make a new link' : 'Make a new code', 'pair', 'ghost', 'refresh')}${btn(S.conn ? 'Cancel link' : 'Cancel code', 'cancel', 'ghost')}</div>`
+  if (!S.conn) return `<div class="cx-link" role="group" aria-label="Pairing code">${code}${count}${acts}</div>`
+  return `<div class="cx-link" role="group" aria-label="Connect link">
+    <div class="cx-link-top"><div class="cx-qr${compact ? '' : ' big'}">${qr(who === HOST ? 11 : 7)}</div>
+      <div class="cx-codecol"><span class="k">On your iPhone, open Sotto, tap <b>Add computer</b>, then <b>Scan code</b>.</span>
+      ${S.tail ? `<span class="k" style="margin-top:8px">Or, on your tailnet, enter <b class="mono">${who === LOCAL ? 'zach-pc' : who}</b> and this code:</span>${code}` : `<span class="k" style="margin-top:8px">Typing a code instead needs Let phones ${who === LOCAL ? 'connect' : `reach ${who}`}.</span>`}</div></div>
+    ${count}<span class="cx-linktext" title="${LINK}">${LINK}</span>${acts}</div>`
+}
+function phonesList(who) {
+  return `<div><h4 style="margin:0 0 8px">Paired phones</h4>
+    <div class="cx-phone">${di('phone', 18)}<div class="grow"><b>Zach’s iPhone</b><p>${S.conn && S.relay === 'ok' && !S.tail ? 'Connected through Sotto Connect' : S.conn && S.relay === 'ok' ? 'Connected through Sotto Connect · reaches you on your tailnet too' : 'Connected on your tailnet'} · can answer</p></div>${btn('Remove', 'noop', 'danger')}</div>
+    <div class="cx-phone">${di('phone', 18)}<div class="grow"><b>iPad mini</b><p>Last connected yesterday · reads only</p></div>${btn('Remove', 'noop', 'danger')}</div></div>`
+}
+const pairHow = who => `<div><h4>Pair a phone</h4><ol class="cx-how">
+  <li>On your iPhone, open Sotto and tap <b>Add computer</b>.</li>
+  ${S.conn ? '<li>Tap <b>Scan code</b> and point it at the link here, or at it on another screen.</li>' : `<li>Enter <b class="mono">${who === LOCAL ? 'zach-pc' : who}</b>, then the code shown here.</li>`}
+  </ol><p style="margin-top:10px">A paired phone reads threads, replies, and answers questions and permissions. Remove a phone to take that away.</p></div>`
+
+/* ---------- the three layouts of the phone section ---------- */
+const phrase = who => who === LOCAL ? 'this computer' : who
+function layoutA(who) {
+  return `<section class="cx-phones">
+    <div class="cx-sw">${toggle(who === LOCAL ? 'Let phones connect' : `Let phones reach ${who}`, S.tail, tailDesc(phrase(who)), 'tail')}${tailExtra(who)}</div>
+    <div class="cx-sw">${toggle(`Reach ${phrase(who)} from anywhere`, S.conn, connDesc(phrase(who)), 'conn')}${S.conn ? relayBlock(who) : ''}</div>
+    <div class="cx-pair">${pairHow(who)}${linkCard(who, true)}</div>
+    ${phonesList(who)}</section>`
+}
+function layoutB(who) {
+  const pairBtn = `<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">${btn('Pair a phone', 'dialog', 'primary', 'plus')}<p style="margin:0">${S.conn ? 'Shows a Connect link to scan. It works once, for five minutes.' : 'Shows a code to type. It works once, for five minutes.'}</p></div>`
+  return `<section class="cx-phones">
+    <div class="cx-ways">
+      <div class="cx-way"><h4>${ic('net', 18)} <span style="flex:1">On your tailnet</span>${smallSwitch(S.tail, 'tail', who === LOCAL ? 'Let phones connect' : `Let phones reach ${who}`)}</h4>
+        <p>${tailDesc(phrase(who))}</p>${S.tail ? `<div class="cx-tailline">${di('check', 15)}<span>Ready on port 8443.</span></div>` : ''}
+        ${S.conn ? `<p>Turning this off does not stop paired phones while Sotto Connect is on.</p>` : ''}</div>
+      <div class="cx-way"><h4>${ic('globe', 18)} <span style="flex:1">From anywhere</span>${smallSwitch(S.conn, 'conn', `Reach ${phrase(who)} from anywhere`)}</h4>
+        <p>${connDesc(phrase(who))}</p>${S.conn ? relayBlock(who) : ''}</div>
+    </div>
+    ${pairBtn}
+    ${phonesList(who)}</section>`
+}
+function layoutC(who) {
+  const tabs = S.conn && S.tail ? `<div class="cx-tabs" role="tablist" aria-label="How to pair"><button role="tab" aria-selected="${S.tab === 'scan'}" data-act="tab-scan">Scan code</button><button role="tab" aria-selected="${S.tab === 'code'}" data-act="tab-code">Type a code</button></div>` : ''
+  const saved = S.conn; if (S.tab === 'code') S.conn = false
+  const card = linkCard(who, false); S.conn = saved
+  return `<section class="cx-phones">
+    <div class="cx-pair" style="grid-template-columns:minmax(0,1fr)"><div class="c-head" style="display:flex;justify-content:space-between;align-items:center;gap:12px"><h4>Pair a phone</h4>${tabs}</div>${card}</div>
+    ${phonesList(who)}
+    <div><h4 style="margin:0 0 8px">How phones reach ${phrase(who)}</h4><div class="cx-list">
+      <div>${ic('net', 20)}<div class="grow"><b>On your tailnet</b><p>${tailDesc(phrase(who))}</p>${S.tail ? `<div class="cx-tailline">${di('check', 15)}<span>Ready on port 8443.</span></div>` : ''}${S.conn ? `<p>Turning this off does not stop paired phones while Sotto Connect is on.</p>` : ''}</div>${smallSwitch(S.tail, 'tail', 'Let phones connect')}</div>
+      <div>${ic('globe', 20)}<div class="grow"><b>From anywhere, through Sotto Connect</b><p>${connDesc(phrase(who))}</p>${S.conn ? relayBlock(who) : ''}</div>${smallSwitch(S.conn, 'conn', `Reach ${phrase(who)} from anywhere`)}</div>
+    </div></div></section>`
+}
+const LAYOUT = { A: layoutA, B: layoutB, C: layoutC }
+
+/* B's Connect link dialog */
+function linkDialog(who) {
+  if (VAR !== 'B' || !S.dialog) return ''
+  if (!S.link) { S.link = true; S.deadline = Date.now() + 300000 }
+  return `<div class="tt-dialog-backdrop"><div class="tt-dialog cx-linkdlg" role="dialog" aria-modal="true" aria-labelledby="dlgT">
+    <div class="cx-dlghead"><div><h2 id="dlgT">Pair a phone with ${who === LOCAL ? 'this computer' : who}</h2><p class="intro">${S.conn ? 'Scan this with Sotto on your iPhone: Add computer › Scan code.' : 'Type this code on your iPhone after its name.'}</p></div>${`<button type="button" class="tt-button tt-button--ghost tt-button--icon" aria-label="Close" data-act="closedialog">${di('x', 16)}</button>`}</div>
+    <div class="hosts-settings" style="margin-top:12px">${linkCard(who, false)}</div></div></div>`
+}
+
+/* ---------- desktop scenes ---------- */
+function sidebar() {
+  const items = [['gear', 'General'], ['mic', 'Dictation'], ['msg', 'Threads'], ['sparkles', 'Providers'], ['server', 'Hosts & phones', true], ['plug', 'Plugins'], ['palette', 'Appearance']]
+  return `<aside class="side"><div class="side-top"><span class="brand"><span class="mark">${ic('mic', 12, '', 2.4)}</span>Sotto</span></div>
+    <div class="side-body"><h1>Settings</h1><nav class="subnav" role="tablist" aria-label="Settings pages">${items.map(([i, l, on]) => `<button type="button" role="tab" aria-selected="${!!on}">${di(i)}<span>${l}</span></button>`).join('')}</nav></div></aside>`
+}
+function localPage() {
+  return `<div class="sec-h"><h2>Hosts &amp; phones</h2><p>Computers Sotto runs threads on, and phones that reach them.</p></div>
+  <div class="hosts-settings" style="margin-top:20px">
+    <div class="hosts-local"><div class="hosts-local__copy"><h4>Run the local host</h4><p>Threads on this computer run in Sotto’s own host.</p></div>${toggle('', true, '', 'noop', 'aria-label="Run the local host"')}</div>
+    <div><div class="hosts-heading"><h3>Remote hosts</h3>${btn('Add host', 'noop', 'secondary', 'plus')}</div>
+      <div class="hosts-list" style="margin-top:10px"><div class="hosts-row"><span class="hosts-row__icon">${di('server', 18)}</span><div class="hosts-row__info"><h4>forge</h4><p class="hosts-row__meta"><span data-phase="connected">Connected</span> · on your tailnet · Phones on, 1 paired${S.conn ? ' · from anywhere' : ''}</p></div><div class="hosts-row__actions">${btn('Phones…', 'scene-host', 'secondary')}</div></div></div></div>
+    <h3 style="margin-top:8px">Phones <span class="cx-tag">Owl</span></h3>
+    ${LAYOUT[VAR](LOCAL)}
+  </div>`
+}
+function hostDialog() {
+  return `<div class="tt-dialog-backdrop"><div class="tt-dialog cx-hostdlg" role="dialog" aria-modal="true" aria-labelledby="hdT">
+    <div class="cx-dlghead"><div><h2 id="hdT">Phones on forge</h2><p class="intro">Reach forge’s threads from Sotto on your iPhone. Changes go to forge over its admin connection.</p></div><button type="button" class="tt-button tt-button--ghost tt-button--icon" aria-label="Close" data-act="scene-local">${di('x', 16)}</button></div>
+    <div class="hosts-settings">${LAYOUT[VAR](HOST)}</div></div></div>`
+}
+const CAPS = {
+  A: ['A · One more switch', 'Today’s page keeps its order. Reach this computer from anywhere sits under Let phones connect with its relay status and Relay address. The pairing card grows a QR code beside the typed code, in place, as the code shows today. The host’s Phones dialog is the same, one level down.'],
+  B: ['B · Two ways in', 'Tailnet and Sotto Connect side by side as two cards, each with its own switch, so the page says there are two ways in. Pair a phone is a button that opens the Connect link dialog, which works the same on this computer and in a host’s Phones dialog.'],
+  C: ['C · Pair first', 'Pairing leads, since it is what the user came for: Scan code or Type a code, then paired phones. The two ways in are a list at the bottom, each with a switch on its row. Quietest once set up, but the switches are furthest from the top.'],
+}
+function renderDesktop() {
+  const win = document.getElementById('win')
+  const top = win.querySelector('#scroll')?.scrollTop ?? 0
+  if (SCENE === 'local' && VAR !== 'B') S.dialog = false
+  const modal = SCENE === 'host' ? hostDialog() : ''
+  const dlg = linkDialog(SCENE === 'host' ? HOST : LOCAL)
+  win.style.width = small ? '820px' : '1280px'; win.style.height = small ? '560px' : '800px'
+  win.querySelector('.layout')
+  win.innerHTML = `<div class="layout" style="${small ? 'grid-template-columns:200px minmax(0,1fr)' : ''}">${sidebar()}<main class="detail"><div class="scroll" id="scroll" style="${small ? 'padding:28px 24px 40px' : ''}"><div class="form">${localPage()}</div></div></main></div>
+    <div class="winctl" aria-hidden="true"><span>${di('min', 15)}</span><span>${di('max', 13)}</span><span>${di('x', 15)}</span></div>${modal}${dlg}`
+  win.querySelector('#scroll').scrollTop = top
+  const [t, c] = CAPS[VAR]
+  document.getElementById('deskcap').innerHTML = `<b>${t}${SCENE === 'host' ? ' · forge’s Phones dialog' : ''}</b><span>${c}</span>`
+  document.getElementById('dz').style.setProperty('--dz', small ? '1' : '.86')
+  tick()
+}
+
+/* ---------- terminal ---------- */
+function renderTerm() {
+  const svgRows = []; const n = 29; let x = 11
+  const rnd = () => (x = (x * 1103515245 + 12345) % 2147483648) / 2147483648
+  const grid = Array.from({ length: n }, () => Array.from({ length: n }, () => rnd() > .52))
+  for (const [rr, cc] of [[0, 0], [0, n - 7], [n - 7, 0]]) for (let i = -1; i <= 7; i++) for (let j = -1; j <= 7; j++) { const r = rr + i, c = cc + j; if (r < 0 || c < 0 || r >= n || c >= n) continue; grid[r][c] = i >= 0 && i <= 6 && j >= 0 && j <= 6 && (i === 0 || i === 6 || j === 0 || j === 6 || (i >= 2 && i <= 4 && j >= 2 && j <= 4)) }
+  for (let r = 0; r < n; r += 2) svgRows.push('  ' + grid[r].map((v, c) => { const b = grid[r + 1]?.[c]; return v && b ? '█' : v ? '▀' : b ? '▄' : ' ' }).join(''))
+  document.getElementById('term').innerHTML = `<span class="p">forge$</span> sotto-host connect
+Reach this computer from anywhere: on (Sotto’s relay, connect.saysotto.com)
+
+<span class="q">${svgRows.slice(0, 15).join('\n')}</span>
+
+Scan it with Sotto on your iPhone: Add computer › Scan code.
+Or open this link on the iPhone:
+  ${LINK}
+
+<span class="m">Works once, for five minutes. Showing a new link cancels this one.
+A phone paired here can read and reply. To let it answer, start the host
+with --allow-answers. Press Ctrl+C to cancel the link.</span>`
+}
+
+/* ---------- iPhone ---------- */
+const sbIcons = `<span class="icons"><svg width="18" height="12" viewBox="0 0 18 12" fill="currentColor"><rect x="0" y="8" width="3" height="4" rx="1"/><rect x="5" y="5.5" width="3" height="6.5" rx="1"/><rect x="10" y="3" width="3" height="9" rx="1"/><rect x="15" y="0" width="3" height="12" rx="1"/></svg><svg width="27" height="13" viewBox="0 0 27 13"><rect x=".5" y=".5" width="23" height="12" rx="3.5" fill="none" stroke="currentColor" opacity=".4"/><rect x="2" y="2" width="17" height="9" rx="2" fill="currentColor"/></svg></span>`
+const sb = (light) => `<div class="sb" ${light ? 'style="color:#fff"' : ''}><span>9:41</span><span class="island"></span>${sbIcons}</div>`
+const phone = (inner, light) => `<div class="frame"><div class="phone">${sb(light)}${inner}<span class="home"></span></div></div>`
+const cell = (inner, title, text, light) => `<figure class="cell">${phone(inner, light)}<figcaption class="cap"><b>${title}</b><span>${text}</span></figcaption></figure>`
+const sw = (on, dis) => `<span class="sw${on ? ' on' : ''}${dis ? ' dis' : ''}" role="switch" aria-checked="${on}"></span>`
+
+const computersScreen = `<div class="ph-nav"><span></span><b></b>${ic('plus', 24)}</div><h1 class="ph-h1">Computers</h1>
+  <div class="ph-group">
+    <div class="r">${ic('laptop', 24)}<div class="grow"><b>Zach-PC</b><small class="ph-path ph-new"><span class="dot s-online"></span>through Sotto Connect</small></div>${ic('chev', 18, 'muted')}</div>
+    <div class="r">${ic('server', 24)}<div class="grow"><b>forge</b><small class="ph-path ph-new"><span class="dot s-online"></span>on your tailnet</small></div>${ic('chev', 18, 'muted')}</div>
+    <div class="r">${ic('laptop', 24)}<div class="grow"><b>Studio Mac</b><small class="warn ph-new">Its key has changed. Pair again to keep reaching it.</small></div>${ic('chev', 18, 'muted')}</div>
+  </div>
+  <p class="ph-note">Sotto tries your tailnet first, and goes through Sotto Connect when the tailnet doesn’t answer.</p>`
+
+const chooser = `<div class="ph-nav"><span>Cancel</span><b></b><span></span></div>
+  <div class="ph-step" style="padding-bottom:0"><div><h2>Add computer</h2><p class="det">Pair this iPhone with Sotto on a computer.</p></div></div>
+  <div class="ph-choice ph-new" style="margin-top:22px">
+    <button class="first"><span class="icb">${ic('scan', 24)}</span><span><b>Scan code</b><small>Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts &amp; phones › Pair a phone.</small></span></button>
+    <button><span class="icb">${ic('keyb', 24)}</span><span><b>Type a machine name</b><small>On your tailnet. Needs Tailscale on this iPhone and the computer.</small></span></button>
+  </div>`
+
+const camera = withType => `<div class="cam"><div class="desk"><div class="mini">${qr(7)}</div></div><div class="reticle"></div></div>
+  <div class="cam-top"><span>${withType ? 'Cancel' : `${ic('back', 22)}`}</span><b>${withType ? 'Add computer' : 'Scan code'}</b><span style="width:44px"></span></div>
+  <div class="cam-copy"><h2>Scan the Connect link</h2><p>On the computer: Settings › Hosts &amp; phones › Pair a phone. For a server, run <span class="mono" style="font-size:13px">sotto-host connect</span> there.</p></div>
+  <div class="cam-foot">${withType ? `<button class="btn">Type a machine name instead</button><p>On your tailnet, with Tailscale on this iPhone</p>` : `<p>The link works once, for five minutes.</p>`}</div>`
+
+const confirm = `<div class="ph-nav"><span>${ic('back', 22)}</span><b></b><span></span></div>
+  <div class="ph-confirm"><span class="bigic">${ic('laptop', 36)}</span><div><h2>Pair with Zach-PC?</h2><p style="margin-top:8px">This iPhone will read its threads, reply, and answer questions and permissions.</p></div>
+  <div class="ph-facts ph-new"><div><span>Reached</span><span>from anywhere</span></div><div><span>Relay</span><span class="mono">connect.saysotto.com</span></div><div><span>Also on your tailnet</span><span>when it answers</span></div></div>
+  <p style="font-size:14px">The relay passes along sealed data it cannot read.</p></div>
+  <div style="padding:0 24px 34px;margin-top:auto"><button class="btn accent" style="width:100%">Pair</button></div>`
+
+const alertsScreen = `<div class="ph-nav"><span>${ic('back', 22)}</span><b>Alerts</b><span></span></div>
+  <p class="ph-sec">Alert me when a thread</p>
+  <div class="ph-group"><div class="r"><div class="grow"><b>Needs you</b></div>${sw(true)}</div><div class="r"><div class="grow"><b>Finishes</b></div>${sw(true)}</div><div class="r"><div class="grow"><b>Stops with an error</b></div>${sw(false)}</div><div class="r"><div class="grow"><b>Play a sound</b></div>${sw(true)}</div></div>
+  <div class="ph-group ph-new" style="margin-top:14px"><div class="r"><div class="grow"><b>Also when Sotto is closed</b><small>For Zach-PC. Sealed so only this iPhone can read them. Apple and Sotto’s relay see only that an alert was sent.</small></div>${sw(true)}</div>
+  <div class="r"><div class="grow"><small>forge has Sotto Connect off, so its alerts arrive only while Sotto is open.</small></div></div></div>
+  <p class="ph-note">Without it, alerts arrive only while Sotto is open on this iPhone.</p>`
+
+const lockScreen = `<div class="lock"><div class="time">9:41</div><div class="date">Saturday, December 5</div>
+  <div class="notes">
+    <div class="n"><span class="app">S</span><div class="grow"><div class="hd"><b>Zach-PC</b><span>now</span></div><b>Fix the flaky upload test</b><div class="t">Needs you: allow npm test?</div></div></div>
+    <div class="n"><span class="app">S</span><div class="grow"><div class="hd"><b>Sotto</b><span>2m ago</span></div><div class="t">A thread on your computer needs a look.</div></div></div>
+  </div></div>`
+
+function renderPhones() {
+  const add = IPH === '1'
+    ? cell(camera(true), '1 · Add computer opens the camera', 'Scan code is the whole first screen. Typing a machine name for Tailscale is one button below it. Fastest for a new user; the tailnet way is quieter.', true)
+    : cell(chooser, '2 · Add computer asks first', 'Two rows, Scan code first. Each says what it needs, so a Tailscale user sees their way is still there. Scan code then opens the camera.')
+  document.getElementById('phones').innerHTML = [
+    add,
+    ...(IPH === '2' ? [cell(camera(false), '2 · Scan code', 'The camera, after Scan code.', true)] : []),
+    cell(confirm, 'Before pairing', 'Names the computer and its relay before anything is sent. Pair runs the handshake, then today’s pairing inside it. A wrong or spent link fails here, saying so.'),
+    cell(computersScreen, 'Computers, with each path', 'Each row says how it is reached now: on your tailnet, or through Sotto Connect. A computer that answers through the relay with another key gets nothing, and the row asks to pair again.'),
+    cell(alertsScreen, 'Alerts › Also when Sotto is closed', 'Off until turned on, and needs an alert kind on. It covers each computer with Sotto Connect on and says which do not.'),
+    cell(lockScreen, 'A pushed alert, with Sotto closed', 'Top: the extension opened the sealed alert and shows its real words. Below: what shows when it cannot, the fixed line Apple carries.', true),
+  ].join('')
+}
+
+/* ---------- render, switcher, actions ---------- */
+function render() {
+  renderDesktop(); renderPhones()
+  document.getElementById('lab').textContent = `${VAR} — ${VARIANTS[VAR]}`
+  document.getElementById('scenes').innerHTML = [['local', 'This computer'], ['host', 'forge’s dialog']].map(([id, l]) => `<button type="button" data-scene="${id}" aria-pressed="${SCENE === id}">${l}</button>`).join('')
+  document.getElementById('states').innerHTML = STATES.map(([id, label], i) => `<button type="button" data-state="${id}" aria-pressed="${id === ST}" title="Key ${i + 1}">${label}</button>`).join('')
+  document.getElementById('iph').textContent = `iPhone ${IPH === '1' ? '1 → 2' : '2 → 1'}`
+  document.getElementById('theme').textContent = root.dataset.theme === 'dark' ? 'Light' : 'Dark'
+  document.getElementById('motion').textContent = reduced ? 'Motion on' : 'Reduce motion'
+  document.getElementById('size').textContent = small ? '1280×800' : '820×560'
+  root.classList.toggle('rm', reduced)
+  const q = new URLSearchParams({ variant: VAR, state: ST, scene: SCENE, iphone: IPH })
+  if (root.dataset.theme === 'light') q.set('theme', 'light')
+  if (reduced) q.set('motion', 'reduced')
+  if (small) q.set('size', 'min')
+  history.replaceState(null, '', '?' + q)
+}
+function tick() {
+  if (!S.link) return
+  const left = Math.max(0, S.deadline - Date.now())
+  const m = Math.floor(left / 60000), s = Math.floor(left / 1000) % 60
+  document.querySelectorAll('.js-count').forEach(e => { e.textContent = left ? `${m}:${String(s).padStart(2, '0')}` : 'now' })
+  document.querySelectorAll('.js-bar').forEach(e => { e.style.width = `${(left / 300000) * 100}%` })
+}
+setInterval(tick, 1000)
+
+document.getElementById('win').addEventListener('click', e => {
+  const el = e.target.closest('[data-act]')
+  if (!el || el.disabled) return
+  const a = el.dataset.act
+  if (a === 'tail') S.tail = !S.tail
+  else if (a === 'conn') { S.conn = !S.conn; S.link = false; S.editing = false }
+  else if (a === 'pair') { S.link = true; S.deadline = Date.now() + 300000 }
+  else if (a === 'cancel') { S.link = false; S.dialog = false }
+  else if (a === 'dialog') { S.dialog = true; S.link = true; S.deadline = Date.now() + 300000 }
+  else if (a === 'closedialog') { S.dialog = false; S.link = false }
+  else if (a === 'copy') { S.copied = true; setTimeout(() => { S.copied = false; renderDesktop() }, 1500) }
+  else if (a === 'relay-edit') S.editing = true
+  else if (a === 'relay-cancel') S.editing = false
+  else if (a === 'relay-reset') S.own = ''
+  else if (a === 'relay-save') { const v = document.getElementById('relayInput').value.trim(); S.own = /^https:\/\/.+/.test(v) ? v : S.own; S.editing = false }
+  else if (a === 'tab-scan') S.tab = 'scan'
+  else if (a === 'tab-code') S.tab = 'code'
+  else if (a === 'scene-host') { SCENE = 'host'; S.link = false; S.dialog = false }
+  else if (a === 'scene-local') { SCENE = 'local'; S.link = false; S.dialog = false }
+  render()
+  if (a === 'relay-edit') document.getElementById('relayInput')?.focus()
+  else document.querySelector(`#win [data-act="${a}"]`)?.focus()
+})
+const keys = Object.keys(VARIANTS)
+const step = d => { VAR = keys[(keys.indexOf(VAR) + d + keys.length) % keys.length]; preset(ST); render() }
+document.getElementById('prev').onclick = () => step(-1)
+document.getElementById('next').onclick = () => step(1)
+document.getElementById('states').addEventListener('click', e => { const s = e.target.closest('[data-state]'); if (s) { ST = s.dataset.state; preset(ST); render() } })
+document.getElementById('scenes').addEventListener('click', e => { const s = e.target.closest('[data-scene]'); if (s) { SCENE = s.dataset.scene; preset(ST); render() } })
+document.getElementById('iph').onclick = () => { IPH = IPH === '1' ? '2' : '1'; render() }
+document.getElementById('theme').onclick = () => { root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark'; render() }
+document.getElementById('motion').onclick = () => { reduced = !reduced; render() }
+document.getElementById('size').onclick = () => { small = !small; render() }
+document.addEventListener('keydown', e => {
+  if (e.target.closest('input,textarea,select,[contenteditable]')) { if (e.key === 'Escape' && S.editing) { S.editing = false; render() } return }
+  if (e.key === 'Escape') {
+    if (S.dialog) { S.dialog = false; S.link = false; render(); document.querySelector('#win [data-act="dialog"]')?.focus() }
+    else if (S.link) { S.link = false; render(); document.querySelector('#win [data-act="pair"]')?.focus() }
+    else if (SCENE === 'host') { SCENE = 'local'; render(); document.querySelector('#win [data-act="scene-host"]')?.focus() }
+  }
+  if (e.key === 'ArrowLeft' && !e.target.closest('[role=tablist]')) step(-1)
+  if (e.key === 'ArrowRight' && !e.target.closest('[role=tablist]')) step(1)
+  if (/^[1-6]$/.test(e.key)) { ST = STATES[Number(e.key) - 1][0]; preset(ST); render() }
+})
+renderTerm()
+render()
+</script>
+</body>
+</html>
