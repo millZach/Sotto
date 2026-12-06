@@ -147,7 +147,7 @@ const aliasSchema = z.object({
   endedTurn: z.object({ messageId: z.string(), outcome: z.enum(['failed', 'interrupted']) }).optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `opencode-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `opencode-threads.json`. */
 export const parseOpenCodeThreadStore = parseEntries(aliasSchema)
 
 const infoSchema = z.looseObject({ version: z.string().min(1).max(64) })

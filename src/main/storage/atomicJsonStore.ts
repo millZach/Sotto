@@ -27,10 +27,9 @@ type EntrySchema<T> = { safeParse(value: unknown): { success: true; data: T } | 
 
 /**
  * Reads a store of records keyed by ID one entry at a time, so an entry this build cannot read costs only itself
- * rather than the whole file. On a remote host the Rust host program writes the same stores (ADR-0214), and before
- * this one record Node refused set every other thread in the file aside. A store reading with this sets each entry it
- * could not read aside in `<file>.unreadable-<time>-<id>` before anything is written over it. Input that is not an
- * object is still unreadable as a whole.
+ * rather than the whole file. A store reading with this sets each entry it could not read aside in
+ * `<file>.unreadable-<time>-<id>` before anything is written over it. Input that is not an object is still
+ * unreadable as a whole.
  */
 export function parseEntries<T>(entry: EntrySchema<T>): (input: unknown) => Record<string, T> {
   return input => {

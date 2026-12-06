@@ -66,7 +66,7 @@ const aliasSchema = z.object({
   origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `hermes-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `hermes-threads.json`. */
 export const parseHermesThreadStore = parseEntries(aliasSchema)
 const projectStoreSchema = z.array(agentProjectSchema)
 const ANSWERED_KEPT = 128

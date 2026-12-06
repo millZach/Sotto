@@ -3,14 +3,9 @@ import type { GitChangeListing, GitReview, GitReviewRequest } from '../../shared
 import type { SubagentAssignmentsPage, SubagentAssignmentsRequest, SubagentPage, SubagentPageRequest } from '../../shared/subagents'
 import { emptyAntigravitySwarmBoard, type AntigravitySwarmBoard, type AntigravitySwarmImage, type AntigravitySwarmImageRequest, type AntigravitySwarmReadRequest } from '../../shared/antigravitySwarm'
 import type { ToolListRequest, ToolsResult } from '../../shared/tools'
-import { FilesService, type FilesAccelerator, type FilesBinding } from '../files/service'
-import { GitChangesService, type GitChangesAccelerator } from '../tools/gitChanges'
+import { FilesService, type FilesBinding } from '../files/service'
+import { GitChangesService } from '../tools/gitChanges'
 import type { WorkspaceHost } from './workspace'
-
-export interface ThreadToolReadsAccelerator {
-  readonly files?: FilesAccelerator | undefined
-  readonly gitChanges?: GitChangesAccelerator | undefined
-}
 
 /**
  * The reads a client may make of a thread's tools on this host (ADR-0025, October 5 amendment): a folder's entries
@@ -49,7 +44,7 @@ export function threadToolReads(options: {
     read(request: AntigravitySwarmReadRequest): Promise<AntigravitySwarmBoard>
     image(request: AntigravitySwarmImageRequest): Promise<AntigravitySwarmImage>
   } | undefined
-}): HostThreadToolReads & { useAccelerator(accelerator: ThreadToolReadsAccelerator | undefined): void; dispose(): void } {
+}): HostThreadToolReads & { dispose(): void } {
   const files = new FilesService({ resolveBinding: options.resolveBinding, copyPath: notHere, reveal: notHere })
   const git = new GitChangesService({ files, copyPath: notHere, reveal: notHere, emit: () => undefined })
   return {
@@ -63,10 +58,6 @@ export function threadToolReads(options: {
     subagentAssignments: request => options.subagents.subagentAssignments(request),
     antigravitySwarmRead: request => options.antigravitySwarm ? options.antigravitySwarm.read(request) : Promise.resolve(emptyAntigravitySwarmBoard(request.threadId)),
     antigravitySwarmImage: request => options.antigravitySwarm ? options.antigravitySwarm.image(request) : Promise.resolve(null),
-    useAccelerator: accelerator => {
-      files.useAccelerator(accelerator?.files)
-      git.useAccelerator(accelerator?.gitChanges)
-    },
     dispose: () => git.dispose(),
   }
 }

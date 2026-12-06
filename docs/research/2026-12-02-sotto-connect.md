@@ -123,7 +123,9 @@ Nothing binds `0.0.0.0` or uses LAN multicast, and Sotto has no outbound tunnel 
 - Limits: 32 clients, 100 requests a second, 32 unanswered requests per client, 25 s desktop pings and 10 s phone liveness rounds.
 - **Volume matters.** A phone's connect once took 10–30 s on a slow network (`docs/perf/2026-11-01-phone-connect-size.md`), and a thread-list push is about 209 KB on forge. Anything Connect adds must not undo the compression and trimming work.
 
-### Rust host status
+### Rust host status (superseded December 5, 2026)
+
+*Historical note (2026-12-05): ADR-0214 and ADR-0215 were superseded and both the Rust workspace and opt-in Owl wiring were removed; Sotto stays on the Node/TypeScript runtime.*
 
 `crates/sotto-host` with `crates/sotto-core` already mirrors pairing, signed sessions, the credential format, the tailnet listener and phone access through the system Tailscale CLI (`phones.rs`), on protocol v1 unchanged (ADR-0214). It is opt-in per host behind the Owl feature `rust-remote-host`, and Node is still the default. On the desktop, phone access lives in the Node engine (ADR-0210), and ADR-0215's Rust desktop engine does not take it on. **So the process that would own a Connect client is the one that owns the loopback listener: the desktop engine (Node), or the host (Node or Rust).** Until the Rust cutover finishes, host-side Connect means two implementations or a deliberate choice of one.
 

@@ -127,7 +127,7 @@ const aliasSchema = z.object({ codexThreadId: z.string(), projectId: z.string().
   messageIdentities: z.array(codexTurnIdentitySchema).default([]) }).refine(alias => alias.kind === 'personal' ? alias.projectId === undefined : !!alias.projectId, 'A project thread requires its project; a personal chat cannot have one.')
 
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `codex-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `codex-threads.json`. */
 export const parseCodexThreadStore = preserveLegacyAliases(parseEntries(aliasSchema))
 type Origin = z.infer<typeof originSchema>
 /** The text parts of a user message's content, the only shape of it Sotto reads. */

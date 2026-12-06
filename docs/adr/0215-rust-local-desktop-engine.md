@@ -2,7 +2,7 @@
 
 ## Status
 
-**Superseded December 5, 2026.** Zach decided to stop the Rust remote-host and local-engine conversion and stay on the Node/TypeScript runtime. The `crates/sotto-engine` binary, `scripts/build-rust-engine.mjs`, Owl `extraResources` bundling, and Rust engine integration tests have been removed; removal of the opt-in TypeScript accelerator client wiring follows in a separate pull request. What follows is the record of what was decided.
+**Superseded December 5, 2026.** Zach decided to stop the Rust remote-host and local-engine conversion and stay on the Node/TypeScript runtime. The `crates/sotto-engine` binary, `scripts/build-rust-engine.mjs`, Owl `extraResources` bundling, Rust engine integration tests, and the opt-in `rust-local-engine` Owl switch and TypeScript accelerator client wiring have all been removed. What follows is the record of what was decided.
 
 Accepted November 21, 2026, behind the `rust-local-engine` Owl feature (`sentToStable: false`, [ADR-0072](0072-sotto-owl-is-a-windows-preview-release-track.md)). Implements Phase 4 of `docs/plans/2026-11-20-out-of-process-engine-and-rust-daemon.md`, building directly on [ADR-0210](0210-the-desktop-engine-runs-in-its-own-process.md) and [ADR-0214](0214-rust-sotto-host-for-remote-machines.md).
 

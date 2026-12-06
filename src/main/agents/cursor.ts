@@ -78,7 +78,7 @@ const aliasSchema = z.object({
   origins: z.array(originSchema).default([]), answeredRequestIds: z.array(z.string()).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `cursor-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `cursor-threads.json`. */
 export const parseCursorThreadStore = parseEntries(aliasSchema)
 /**
  * How many answered request IDs a thread keeps. A request's ID carries the nonce of the process that asked, so one from

@@ -9,7 +9,7 @@ const FILE = 'watcher-told.json'
 const KEPT_MAX = 200
 const fileSchema = z.object({ version: z.literal(1), events: z.array(watcherEventSchema).max(KEPT_MAX) }).strict()
 type File = z.infer<typeof fileSchema>
-/** Reads `watcher-told.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `watcher-told.json`. */
 export const parseWatcherToldFile = (input: unknown): File => fileSchema.parse(input)
 const empty = (): File => ({ version: 1, events: [] })
 

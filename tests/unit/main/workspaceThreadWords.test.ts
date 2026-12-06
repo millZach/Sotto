@@ -2,7 +2,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { AgentMessage } from '../../../src/shared/agents'
 import { WorkspaceHost } from '../../../src/main/agents/workspace'
 import type { ThreadStore } from '../../../src/main/agents/threadStore'
@@ -66,43 +66,20 @@ describe('Search threads’ words on a host', () => {
     adapter.emit()
     expect(writer.waiting).toBeGreaterThan(0)
     expect(store.threadWords('lantern').found).toEqual([])
-    let askedWhileHeld = false
-    host.useThreadWordsAccelerator(async query => {
-      askedWhileHeld = writer.waiting > 0
-      return {
-        found: [
-          ...store.threadWords(query).found,
-          { threadId: 'deleted-thread', messageId: 'gone', role: 'assistant', quote: 'Should be filtered out', more: 0 },
-        ],
-      }
-    })
     const pending = host.threadWords('lantern')
     while (writer.waiting) writer.release()
     expect(await pending).toEqual({ found: [{ threadId: 'session-workshop', messageId: 'u1', role: 'user', quote: 'Hang the lantern by the door.', more: 0 }] })
-    expect(askedWhileHeld).toBe(false)
-    host.useThreadWordsAccelerator(async () => undefined)
-    expect(await host.threadWords('lantern')).toEqual({ found: [{ threadId: 'session-workshop', messageId: 'u1', role: 'user', quote: 'Hang the lantern by the door.', more: 0 }] })
   })
 
-  it('names only the threads this host lists, and nothing while the store cannot be read', async () => {
+  it('answers nothing while the store cannot be read or a worker’s writes are held, and reads in-memory when history is off', async () => {
     const { host } = await opened([
       { id: 'u0', role: 'user', text: 'Make the owl blink every few seconds.', createdAt: at },
       { id: 'a0', role: 'assistant', text: 'The owl blinks on a random 3 to 6 s timer.', createdAt: at },
     ])
-    const listed = { threadId: 'session-workshop', messageId: 'a0', role: 'assistant' as const, quote: 'The owl blinks on a random 3 to 6 s timer.', more: 1 }
-    let asked = 0
-    host.useThreadWordsAccelerator(async () => {
-      asked += 1
-      return { found: [listed, { threadId: 'deleted-thread', messageId: 'x', role: 'user', quote: 'The owl again', more: 0 }] }
-    })
-    expect(await host.threadWords('owl')).toEqual({ found: [listed] })
     ;(host as unknown as { storeUnavailable: boolean }).storeUnavailable = true
     expect(await host.threadWords('owl')).toBeNull()
-    expect(asked).toBe(1)
-  })
 
-  it('answers nothing, and does not read the file, while a worker’s writes are held', async () => {
-    const { host } = await opened([
+    const { host: heldHost } = await opened([
       { id: 'u0', role: 'user', text: 'Make the owl blink every few seconds.', createdAt: at },
     ], {
       storeWriter: store => {
@@ -111,29 +88,12 @@ describe('Search threads’ words on a host', () => {
         return Object.assign(held, { writesHeld: true })
       },
     })
-    const search = vi.fn(async () => ({ found: [] }))
-    host.useThreadWordsAccelerator(search)
-    expect(await host.threadWords('owl')).toBeNull()
-    expect(search).not.toHaveBeenCalled()
-  })
-
-  it('reads the store when the file read cannot answer, and leaves the file alone when history is off', async () => {
-    const { host } = await opened([
-      { id: 'u0', role: 'user', text: 'Make the owl blink every few seconds.', createdAt: at },
-      { id: 'a0', role: 'assistant', text: 'The owl blinks on a random 3 to 6 s timer.', createdAt: at },
-    ])
-    const absent = vi.fn(async () => undefined)
-    host.useThreadWordsAccelerator(absent)
-    expect(await host.threadWords('owl')).toEqual({ found: [{ threadId: 'session-workshop', messageId: 'a0', role: 'assistant', quote: 'The owl blinks on a random 3 to 6 s timer.', more: 1 }] })
-    expect(absent).toHaveBeenCalledOnce()
+    expect(await heldHost.threadWords('owl')).toBeNull()
 
     const { host: memory } = await opened([
       { id: 'u0', role: 'user', text: 'Make the owl blink every few seconds.', createdAt: at },
       { id: 'a0', role: 'assistant', text: 'The owl blinks on a random 3 to 6 s timer.', createdAt: at },
     ], { historyEnabled: () => false })
-    const skipped = vi.fn(async () => ({ found: [] }))
-    memory.useThreadWordsAccelerator(skipped)
     expect(await memory.threadWords('owl')).toEqual({ found: [{ threadId: 'session-workshop', messageId: 'a0', role: 'assistant', quote: 'The owl blinks on a random 3 to 6 s timer.', more: 1 }] })
-    expect(skipped).not.toHaveBeenCalled()
   })
 })

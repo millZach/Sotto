@@ -182,7 +182,6 @@ import { MeshyModels } from '../tools/meshy/service'
 import { modelBytes, modelView, modelViewOf } from '../tools/meshy/view'
 import { FilesBindingsTracker } from './filesBindingsMirror'
 import { EngineIpcRegistry } from './ipcRegistry'
-import { startRustLocalEngine } from './rustLocalEngineClient'
 import type { DesktopEngine, DesktopEngineOptions, EngineShellBridge, EngineWindowFocus, GitChangesMethod, HostedGitChangesMethod } from './types'
 
 /**
@@ -521,30 +520,6 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
   // This computer's histories reach the window with their long bodies cut, as a paired host's do, and a record is read
   // whole when its row opens (#2737).
   const localHistories = windowHistories(agentControl)
-  // On Owl builds, start the native Rust `sotto-engine` sidecar in read-only `--accelerator` mode over the
-  // ADR-0210 OS IPC transport (ADR-0215) to offload read-only SQLite, Git, Files, and host-facts sampling off
-  // the Node event loop. Each offload runs behind TS authority/workspace/settle guards and falls back transparently
-  // to TypeScript if the binary is absent, times out, or exits.
-  const rustLocalEngine = owlFeatures['rust-local-engine'] && startupSettings.localHostEnabled && e2eConfiguration === null && env['SOTTO_DESIGN_CAPTURE'] !== '1'
-    ? await startRustLocalEngine({ userDataPath, isPackaged, log })
-    : undefined
-  const rustFilesAccelerator = rustLocalEngine ? {
-    list: (workspace: Parameters<typeof rustLocalEngine.threadFiles>[0], path: string) => rustLocalEngine.threadFiles(workspace, path),
-    preview: (workspace: Parameters<typeof rustLocalEngine.threadFilePreview>[0], path: string) => rustLocalEngine.threadFilePreview(workspace, path),
-  } : undefined
-  const rustGitChangesAccelerator = rustLocalEngine ? {
-    list: (workspace: Parameters<typeof rustLocalEngine.threadChanges>[0]) => rustLocalEngine.threadChanges(workspace),
-    review: (workspace: Parameters<typeof rustLocalEngine.threadChangesReview>[0], scope: Parameters<typeof rustLocalEngine.threadChangesReview>[1], ignoreWhitespace: boolean) =>
-      rustLocalEngine.threadChangesReview(workspace, scope, ignoreWhitespace),
-  } : undefined
-  if (rustLocalEngine) {
-    agentHost.useThreadWordsAccelerator?.(query => agentHistoryEnabled ? rustLocalEngine.searchThreadWords(query) : Promise.resolve(undefined))
-    agentHost.useGitRefsAccelerator?.((folder, options) => rustLocalEngine.gitRefs(folder, options))
-    agentHost.useGitChangedFilesAccelerator?.(folder => rustLocalEngine.gitChangedFiles(folder))
-    localRuntime.useHostFactsAccelerator?.(live => rustLocalEngine.hostFacts(0, live))
-    localRuntime.useToolReadsAccelerator?.({ files: rustFilesAccelerator, gitChanges: rustGitChangesAccelerator })
-    localRuntime.useUsageQueryAccelerator?.(query => rustLocalEngine.usageQuery(query))
-  }
   if (startupSettings.localHostEnabled) hostRouter.add({
     hostId: agentControl.hostId()!, name: 'This computer', kind: 'local', service: hostService,
     detail: localHistories.detail,
@@ -605,8 +580,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     localHostEnabled: () => workingCopySettings.localHostEnabled,
     localHostId: () => agentControl.hostId(),
     restart: () => shellBridge.relaunchApp(),
-    rustHostChoice: owlFeatures['rust-remote-host'],
-    ...(sshStandIn ? { launcher: (useRustHost?: boolean) => new SshHostLauncher({ spawn: sshStandIn, ...(useRustHost === undefined ? {} : { useRustHost }) }) } : {}),
+    ...(sshStandIn ? { launcher: () => new SshHostLauncher({ spawn: sshStandIn }) } : {}),
     ...(tailnetStandIn ? { resolveTailnet: tailnetStandIn } : {}),
     openExternal: async url => { if (e2eConfiguration === null) await shellBridge.openExternal(url); else shellBridge.onE2EExternalLink?.(url) },
   })
@@ -756,7 +730,6 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
       const error = await shellBridge.openPath(path)
       if (error) throw new Error('No app opened this file.')
     },
-    accelerator: rustFilesAccelerator,
   })
   const fileDownloads = new FileDownloads({
     part: request => hostRouter.threadLinkedFile(request),
@@ -1141,7 +1114,6 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     control: agentControl,
     registry: threadRegistry,
     report: () => { log('checkpoint-unavailable') },
-    ...(rustLocalEngine ? { inspectAccelerator: (blobsDir, pairs) => rustLocalEngine.checkpointInspectBlobs(blobsDir, pairs) } : {}),
   })
   agentHost.setMutationGuard(checkpointIntegration.canMutate)
 
@@ -1153,7 +1125,6 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
     copyPath: path => shellBridge.clipboardWrite(path),
     reveal: path => shellBridge.revealInFolder(path),
     emit: event => { shellBridge.sendToMain(GIT_CHANGES_EVENT, event) },
-    accelerator: rustGitChangesAccelerator,
   })
 
   if (worktreeCleanup) {
@@ -1544,7 +1515,6 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
       councilTools?.close(),
       secretTools?.close(),
       pictureMaker?.close(),
-      rustLocalEngine?.close(),
     ])
     hostRouter.dispose()
     disposeIpc()

@@ -2,6 +2,8 @@
 
 Recorded November 20, 2026.
 
+> **Status (December 5, 2026):** Phases 1 and 2 (the Node out-of-process desktop engine, ADR-0210) remain active. **Phases 3 and 4 (the Rust `sotto-host` and `sotto-engine` conversion, ADR-0214 and ADR-0215) are superseded and removed**—Sotto stays on the Node/TypeScript runtime.
+
 ## Goals and non-goals
 
 - **Goal 1 (fast win):** Eliminate Sotto's Electron main-thread freezes by moving the backend engine out of Electron's main UI/input process into a dedicated local child process, gated behind an Owl feature (`out-of-process-engine` in `src/shared/owlFeatures.ts`).

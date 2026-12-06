@@ -65,7 +65,7 @@ const heardSchema = z.object({
   }).strict())),
 }).strict()
 type Heard = z.infer<typeof heardSchema>
-/** Reads `plugin-meshy-spending.json` and `plugin-elevenlabs-spending.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `plugin-meshy-spending.json` and `plugin-elevenlabs-spending.json`. */
 export const parseHeardSpending = (value: unknown): Heard => heardSchema.parse(value)
 
 /**

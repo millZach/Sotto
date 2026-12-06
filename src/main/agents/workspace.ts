@@ -366,7 +366,7 @@ const workspaceSchema = z.object({
   }).strict()).max(10_000).optional(),
 })
 type Workspace = z.infer<typeof workspaceSchema>
-/** Reads `workspace.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `workspace.json`. */
 export const parseWorkspaceFile = workspaceSchema.parse
 
 /** Construction policies, read once; omitted choices keep the existing workspace defaults. */
@@ -503,20 +503,6 @@ const NOTHING_BROUGHT_BACK = 'Nothing was brought back.'
 export class WorkspaceHost implements AgentHost, BabysitStore {
   private watcherPrObserver: ((read: PullRequestObservation) => void) | undefined
   setWatcherPrObserver(observer: (read: PullRequestObservation) => void): void { if (this.watcherEnabled) this.watcherPrObserver = observer }
-  private threadWordsAccelerator: ((query: string) => Promise<AgentThreadWords | undefined>) | undefined
-  useThreadWordsAccelerator(accelerator: ((query: string) => Promise<AgentThreadWords | undefined>) | undefined): void {
-    this.threadWordsAccelerator = accelerator
-  }
-  private gitRefsAccelerator: ((folder: string, options: Omit<GitRefsRequest, 'threadId'>) => Promise<GitRefsPage | undefined>) | undefined
-  private readonly gitRefsAcceleratedAtChange = new Map<string, number>()
-  useGitRefsAccelerator(accelerator: ((folder: string, options: Omit<GitRefsRequest, 'threadId'>) => Promise<GitRefsPage | undefined>) | undefined): void {
-    this.gitRefsAccelerator = accelerator
-    this.gitRefsAcceleratedAtChange.clear()
-  }
-  private gitChangedFilesAccelerator: ((folder: string) => Promise<GitChangedFiles | undefined>) | undefined
-  useGitChangedFilesAccelerator(accelerator: ((folder: string) => Promise<GitChangedFiles | undefined>) | undefined): void {
-    this.gitChangedFilesAccelerator = accelerator
-  }
   private observePullRequest(view: GitPullRequestView): void {
     if (view.state === 'merged') this.pullRequestMerged(view.url)
     if (!this.watcherPrObserver) return
@@ -1299,15 +1285,6 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const folder = this.threadRepositoryFolder(request.threadId, 'branches')
     const options = { ...request } as Partial<GitRefsRequest>
     delete options.threadId
-    if (this.gitRefsAccelerator) {
-      const changeEpoch = this.gitChanges
-      const forceRefresh = options.refresh === true || this.gitRefsAcceleratedAtChange.get(folder) !== changeEpoch
-      const accelerated = await this.gitRefsAccelerator(folder, forceRefresh ? { ...options, refresh: true } : options).catch(() => undefined)
-      if (accelerated !== undefined) {
-        this.gitRefsAcceleratedAtChange.set(folder, changeEpoch)
-        return accelerated
-      }
-    }
     return this.gitStatus.listRefs(folder, options)
   }
   /** The changed files of the folder a thread works in, for the commit dialog; a draft's folder answers too, as it does for branches. */
@@ -1315,15 +1292,6 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     await this.initialize()
     if (!this.gitStatus?.listChangedFiles) throw new Error('Changed files are unavailable on this host.')
     const folder = this.threadRepositoryFolder(request.threadId, 'changed files')
-    if (this.gitChangedFilesAccelerator) {
-      // Track accelerated reads under `gitStatus.runInFolder` so `idle()` waits before worktree
-      // reclaim (#766) and a held folder skips starting Rust git.
-      const run = (): Promise<GitChangedFiles | undefined> =>
-        this.gitChangedFilesAccelerator!(folder).catch(() => undefined)
-      const tracked = this.gitStatus.runInFolder ? this.gitStatus.runInFolder(folder, run) : run()
-      const accelerated = tracked ? await tracked : undefined
-      if (accelerated !== undefined) return accelerated
-    }
     return this.gitStatus.listChangedFiles(folder)
   }
   /** The folder a thread's repository reads come from: its ready worktree, the worktree a draft points at, or its project's folder. */
@@ -4459,32 +4427,21 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
    * The threads whose messages hold `query`, for Search threads: the user's messages and the agents' replies, wake-ups
    * left out, each found thread with a quote of its newest match. Only threads this host lists are named; a thread the
    * store still holds words of after it was deleted is not. What a publish was still holding is posted first, so the
-   * read finds the messages it just added. A file read (`useThreadWordsAccelerator`) may answer once that has committed,
-   * including the appends a write window was holding, and only while the store can be read. Otherwise the read is on
-   * the store worker, as `threadPrompts` is, and on main only with no worker. Null when the store cannot answer, and
-   * while a worker's writes are held. With Keep local history off the file is not the record, and it is not asked.
-   * Read only when a search asks, and never published.
+   * read finds the messages it just added. The read runs on the store worker, as `threadPrompts` is, and on main only
+   * with no worker. Null when the store cannot answer, and while a worker's writes are held. Read only when a search
+   * asks, and never published.
    */
   async threadWords(query: string): Promise<AgentThreadWords | null> {
     if (this.storeUnavailable || this.writes.writesHeld) return null
     // What waits to be written is posted first, so the read, behind it, finds the messages a publish just added.
-    // A file read also takes the appends the write window was holding, which are not in the file until then.
-    // Keep local history off, the file is not the record: the messages are in memory, and a file read would miss them.
-    const search = this.historyEnabled() && !this.threadStore.ephemeral ? this.threadWordsAccelerator : undefined
-    await this.settled(undefined, search !== undefined)
+    await this.settled()
     if (this.storeUnavailable || this.writes.writesHeld) return null
     let read: AgentThreadWords | null = null
-    if (search) {
-      const accelerated = await search(query).catch(() => undefined)
-      if (accelerated !== undefined) read = accelerated
-    }
-    if (read === null) {
-      const offMain = this.writes.readWords?.(query)
-      if (offMain) {
-        const answer = await offMain
-        if ('words' in answer) read = answer.words
-        else if ('unreadable' in answer) return null
-      }
+    const offMain = this.writes.readWords?.(query)
+    if (offMain) {
+      const answer = await offMain
+      if ('words' in answer) read = answer.words
+      else if ('unreadable' in answer) return null
     }
     if (read === null) {
       if (this.storeUnavailable) return null

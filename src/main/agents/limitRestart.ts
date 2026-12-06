@@ -45,7 +45,7 @@ const recordSchema = z.object({
 const fileSchema = z.object({ version: z.literal(1), threads: z.array(recordSchema).max(RECORDS_MAX) }).strict()
 type LimitRecord = z.infer<typeof recordSchema>
 type LimitFile = z.infer<typeof fileSchema>
-/** Reads `limit-restarts.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `limit-restarts.json`. */
 export const parseLimitRestartFile = (input: unknown): LimitFile => fileSchema.parse(input)
 
 /** What the restart reads of the coordinator, by thread ID and without copying its state. */

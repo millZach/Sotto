@@ -411,12 +411,11 @@ export class HostSelfUpdate {
     return found
   }
 
-  private async readVersionManifest(versionDir: string): Promise<{ readonly node?: string; readonly rustBinary?: string } | null> {
+  private async readVersionManifest(versionDir: string): Promise<{ readonly node?: string } | null> {
     try {
-      const parsed = JSON.parse(await readFile(join(versionDir, 'runtime-manifest.json'), 'utf8')) as { node?: unknown; rustBinary?: unknown }
+      const parsed = JSON.parse(await readFile(join(versionDir, 'runtime-manifest.json'), 'utf8')) as { node?: unknown }
       return {
         ...(typeof parsed.node === 'string' && parsed.node.trim() ? { node: parsed.node.trim() } : {}),
-        ...(typeof parsed.rustBinary === 'string' && parsed.rustBinary.trim() ? { rustBinary: parsed.rustBinary.trim() } : {}),
       }
     } catch { return null }
   }
@@ -435,8 +434,7 @@ export class HostSelfUpdate {
     if (!this.take('install')) return busy()
     // Unpacking carries on when the client's socket closes, as it does over SSH: it is never stopped partway.
     try {
-      const configuration = this.configuration({ op: 'update-install', version, file: request.file, sha256: request.sha256,
-        ...(request.useRustHost !== undefined ? { useRustHost: request.useRustHost } : {}) })
+      const configuration = this.configuration({ op: 'update-install', version, file: request.file, sha256: request.sha256 })
       const result = await this.script(configuration, context.onStep, HOST_UPDATE_INSTALL_BUDGET_MS)
       const parsed = installResult.safeParse(result).data ?? { type: 'error' as const, reason: 'update-failed' }
       if (parsed.type === 'error' && parsed.reason === 'node-unsupported' && parsed.range) {
@@ -454,9 +452,7 @@ export class HostSelfUpdate {
     const version = this.newer(request.version)
     if (!version) return invalid()
     const versionDir = join(this.installation.installPath, 'versions', version)
-    const rustBinName = (this.options.platform ?? process.platform) === 'win32' ? 'sotto-host.exe' : 'sotto-host'
     const hasEntry = await access(join(versionDir, 'host', 'index.js')).then(() => true, () => false)
-      || (request.useRustHost === true && await access(join(versionDir, 'host', rustBinName)).then(() => true, () => false))
     if (!hasEntry) return { type: 'error', reason: 'update-missing' }
     if (!this.take('restart')) return busy()
     try {
@@ -471,12 +467,8 @@ export class HostSelfUpdate {
       await this.forgetOldAttempts()
       const manifest = await this.readVersionManifest(versionDir)
       const node = await this.nodeForManifest(manifest)
-      const useRustHost = request.useRustHost === true
-        ? (manifest?.rustBinary === `host/${rustBinName}` ? true : undefined)
-        : request.useRustHost
       const attempt = randomBytes(8).toString('hex')
-      const configuration = this.configuration({ op: 'update-restart', version, resultFile: this.statusPath, attempt, answerWaitMs: HOST_UPDATE_ANSWER_WAIT_MS,
-        ...(useRustHost !== undefined ? { useRustHost } : {}) })
+      const configuration = this.configuration({ op: 'update-restart', version, resultFile: this.statusPath, attempt, answerWaitMs: HOST_UPDATE_ANSWER_WAIT_MS })
       const unit = await (this.options.runByUnit ?? (() => runByBootUnit(this.options.platform)))()
       const ended = unit ? (await this.restartInUnit(configuration, node)).ended : this.restartDetached(configuration, node)
       const answer = await this.awaitRestart(version, attempt, ended)

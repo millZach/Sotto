@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { PLUGIN_USE_KEPT, pluginUseSchema, type PluginUse } from '../../shared/plugins'
 
 const fileSchema = z.object({ version: z.literal(1), uses: z.array(z.unknown()) })
-/** Reads `plugin-use.json`: every entry this version can read, and a file it cannot read throws. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `plugin-use.json`: every entry this version can read, and a file it cannot read throws. */
 export const parsePluginUses = (value: unknown): PluginUse[] => fileSchema.parse(value).uses.flatMap(entry => { const use = pluginUseSchema.safeParse(entry); return use.success ? [use.data] : [] })
 
 /** What a tool reports of one use. The record adds when, and an ID of its own. */

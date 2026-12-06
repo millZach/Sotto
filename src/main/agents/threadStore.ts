@@ -638,7 +638,7 @@ export class ThreadStore {
         const activity = ownBuiltActivity(storedActivity(row))
         records.set(activity.id, { position: Number(row.position), activity })
       }
-      // More rows than the limit, as the Rust host program's writes once left (ADR-0214): the newest are held, the rest go at the next save.
+      // More rows than the limit: the newest are held, the rest go at the next save.
       const overflow = all.length > rows.length ? all.slice(0, all.length - rows.length).map(row => String(row.activity_id)) : undefined
       state = { known: epochRow !== undefined, epoch: epoch === undefined || epoch === null ? undefined : String(epoch), resetSequence: epochRow?.message_reset_seq === null || epochRow?.message_reset_seq === undefined ? undefined : Number(epochRow.message_reset_seq), records, ...(overflow ? { overflow } : {}) }
       this.activityStates.set(threadId, state)

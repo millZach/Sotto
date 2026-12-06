@@ -58,7 +58,7 @@ const aliasSchema = z.object({
   reasoningEffort: z.string().optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `devin-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `devin-threads.json`. */
 export const parseDevinThreadStore = parseEntries(aliasSchema)
 type Origin = z.infer<typeof originSchema>
 const optionSchema = z.object({ value: z.string().min(1), name: z.string().min(1), description: z.string().max(2_000).optional() })
