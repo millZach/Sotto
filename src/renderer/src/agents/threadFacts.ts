@@ -808,7 +808,7 @@ export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: Re
  * that delegated to it, whose row says when it waits on you. The Needs you queue is described from the same rows
  * before the search narrows them, so searching never changes it (ADR-0135).
  */
-export function organizeWorkspace(state: AgentState, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
+export function organizeWorkspace(state: { readonly host: { readonly threads: readonly AgentThread[]; readonly projects: readonly AgentProject[] } }, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
   const tops = delegation ? delegationTops(state.host.threads, swarms) : undefined
   const { listed: rows, needsRows } = delegation ? withoutDelegated(allRows, tops!, now, swarms) : { listed: allRows, needsRows: allRows }
   const { matching, listed, wordOnly } = listThreads(rows, query, words)

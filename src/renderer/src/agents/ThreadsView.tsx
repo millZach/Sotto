@@ -189,7 +189,13 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   useWakeWhenNeeded(rows, snoozes)
   // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
   const threadWords = useThreadWords(query)
-  const organization = useShared(useMemo(() => state === null ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 } : organizeWorkspace(state, sidebarRows, query, state.activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches), [state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
+  const hostThreads = state?.host.threads
+  const hostProjects = state?.host.projects
+  const activeProjectId = state?.activeProjectId ?? null
+  const organization = useShared(useMemo(() => hostThreads === undefined || hostProjects === undefined
+    ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 }
+    : organizeWorkspace({ host: { threads: hostThreads, projects: hostProjects } }, sidebarRows, query, activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches),
+    [hostThreads, hostProjects, activeProjectId, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
   const originalStored = useSplitLayout(layoutStore)
   const stored = useMemo(() => qualifyLegacyLayout(originalStored, state?.hostId), [originalStored, state?.hostId])
   useEffect(() => { if (stored !== originalStored) layoutStore.set(stored) }, [stored, originalStored, layoutStore])
@@ -287,37 +293,39 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   // from Settings → Threads, selected and focused; a refusal shows in the sidebar's own error place.
   // Settles once the thread has opened or been refused.
   const createThreadIn = useCallback((project: AgentProject, carried?: CarriedDraft): Promise<void> => {
-    if (state === null) return Promise.resolve()
+    const current = stateRef.current
+    if (current === null) return Promise.resolve()
     setNewThreadError(null)
-    const unused = unusedNewThread(state, project, dynamicThreads && app?.settings?.dynamicThreads?.newThreads === true, store.submissions(),
+    const unused = unusedNewThread(current, project, dynamicThreads && app?.settings?.dynamicThreads?.newThreads === true, store.submissions(),
       modelRouter && app?.settings?.modelRouter?.newThreads === true)
     if (unused) {
       store.restoreRefusedCreation(unused.id, project.id)
       if (carried) placeCarriedDraft(unused.id, carried)
       openThread(unused.id); focusNewComposer(); return Promise.resolve()
     }
-    return beginNewThread(state, command, project, undefined, modelRouter).then(start => {
+    return beginNewThread(current, command, project, undefined, modelRouter).then(start => {
       if ('error' in start) { setNewThreadError(start.error); return }
       handleCreationStart(start, carried)
     })
-  }, [state, command, handleCreationStart, openThread, store, placeCarriedDraft, dynamicThreads, app?.settings?.dynamicThreads?.newThreads, modelRouter, app?.settings?.modelRouter?.newThreads])
+  }, [command, handleCreationStart, openThread, store, placeCarriedDraft, dynamicThreads, app?.settings?.dynamicThreads?.newThreads, modelRouter, app?.settings?.modelRouter?.newThreads])
   // A new thread in this project, or the chooser when there is none; with a draft, the thread opens with it.
   const startNewThread = useCallback((projectId?: string, carried?: CarriedDraft): Promise<void> => {
     setNewThreadError(null)
-    const project = projectId !== undefined ? state?.host.projects.find(item => item.id === projectId) : undefined
+    const project = projectId !== undefined ? stateRef.current?.host.projects.find(item => item.id === projectId) : undefined
     if (project) return createThreadIn(project, carried)
     setChooser(carried ? { carried } : {})
     return Promise.resolve()
-  }, [state, createThreadIn])
+  }, [createThreadIn])
   const openNewThread = useCallback((projectId?: string): void => { void startNewThread(projectId) }, [startNewThread])
   // A New thread pressed in the sidebar beside another page lands here, once, after the navigation to Threads; one asked
   // for while this page is already open (an activity recording's Attach to a thread) lands at once. A carried draft opens
   // in the new thread's composer, unsent.
+  const hasState = state !== null
   useEffect(() => {
     const take = (): void => { const intent = takeNewThreadIntent(); if (intent !== null) void startNewThread(intent.projectId, intent.carried) }
     take()
     return onNewThreadIntent(take)
-  }, [startNewThread])
+  }, [hasState, startNewThread])
   // New thread (Ctrl+Shift+N, Cmd+Shift+N on a Mac, until changed on Settings › Keyboard, ADR-0133): a new thread
   // in the focused thread's project, or the chooser when none is focused. Checked against the dictation hotkey
   // like every other chord; an open dialog or a terminal keeps its keys.
