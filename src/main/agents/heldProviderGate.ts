@@ -148,16 +148,19 @@ export function heldProviderOfThreadRecord(thread: Pick<AgentThread, 'providerId
   return heldOf(thread.providerId, held) ?? heldOfScoped(thread.modelId, held)
 }
 
+/** Records a single thread if it belongs to a held provider, keeping later rows' ownership when IDs repeat. */
+export function rememberDormantProviderThread(into: Map<string, DormantProviderThread>, thread: AgentThread, snapshot: AgentHostSnapshot, held: HeldProviders): void {
+  const provider = heldProviderOfThread(thread, snapshot, held)
+  if (!provider) return
+  // An unchanged thread keeps its entry: this runs on every published state.
+  const known = into.get(thread.id)
+  if (known?.provider !== provider || known.projectId !== thread.projectId) into.set(thread.id, { projectId: thread.projectId, provider })
+}
+
 /** Remembers a shell's dormant threads of held providers, which stay dormant when a later shell omits them. */
 export function rememberDormantProviderThreads(into: Map<string, DormantProviderThread>, snapshot: AgentHostSnapshot, held: HeldProviders): Map<string, DormantProviderThread> {
   if (!held.size) return into
-  for (const thread of snapshot.threads) {
-    const provider = heldProviderOfThread(thread, snapshot, held)
-    if (!provider) continue
-    // An unchanged thread keeps its entry: this runs on every published state.
-    const known = into.get(thread.id)
-    if (known?.provider !== provider || known.projectId !== thread.projectId) into.set(thread.id, { projectId: thread.projectId, provider })
-  }
+  for (const thread of snapshot.threads) rememberDormantProviderThread(into, thread, snapshot, held)
   return into
 }
 
