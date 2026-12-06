@@ -12,21 +12,23 @@ function sameThreadList(previous: readonly AgentThread[] | undefined, next: read
   return true
 }
 
+export interface WorkspaceOrganizationInput {
+  readonly state: AgentState | null
+  readonly sidebarRows: readonly ThreadRow[]
+  readonly query: string
+  readonly delegation: boolean
+  readonly now: number
+  readonly swarms: boolean
+  readonly snoozes: ReadonlyMap<string, number>
+  readonly words: number
+  readonly threadWords: { readonly matches: ReadonlyMap<string, unknown> } | null | undefined
+}
+
 /**
  * Organises the sidebar's threads into open, snoozed and settled folders without re-running on same-project
  * selection changes — even when Watcher/owlet filtering creates a fresh wrapper array around the same thread records.
  */
-export function useWorkspaceOrganization(
-  state: AgentState | null,
-  sidebarRows: readonly ThreadRow[],
-  query: string,
-  delegation: boolean,
-  now: number,
-  swarms: boolean,
-  snoozes: ReadonlyMap<string, number>,
-  words: number,
-  threadWords: { readonly matches: ReadonlyMap<string, unknown> } | null | undefined,
-): WorkspaceOrganization {
+export function useWorkspaceOrganization({ state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords }: WorkspaceOrganizationInput): WorkspaceOrganization {
   const threadsRef = useRef<readonly AgentThread[] | undefined>(undefined)
   const nextThreads = state?.host.threads
   if (!sameThreadList(threadsRef.current, nextThreads)) threadsRef.current = nextThreads

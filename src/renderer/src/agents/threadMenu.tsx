@@ -7,7 +7,7 @@ import type { PaneMenuItem } from './PaneMenu'
 import { rowMenuPressed } from './RowMenu'
 import type { ThreadRow } from './threadFacts'
 import { openBesidePressed, type ThreadChordLabel } from './threadShortcuts'
-import type { PaneActions, RowMenuPanes, RowPaneActions } from './ThreadSidebar'
+import type { RowMenuPanes, RowPaneActions } from './ThreadSidebar'
 
 /** A menu row's keys, from a chord's label. */
 export const menuKeys = (label: ThreadChordLabel | undefined): PaneMenuItem['shortcut'] => label === undefined ? undefined : { plain: label.plain, keys: label.keys }
@@ -38,10 +38,6 @@ export function rowOffers(row: ThreadRow, panes: RowPaneActions, focused: boolea
     shelfKeys: focused,
     renameKey: panes.rowKeys?.rename ?? true,
   }
-}
-
-export function threadOffers(row: ThreadRow, panes: PaneActions): ThreadOffers {
-  return rowOffers(row, { ...panes, hasFocused: panes.currentThreadId !== null }, panes.currentThreadId === row.thread.id)
 }
 
 /**

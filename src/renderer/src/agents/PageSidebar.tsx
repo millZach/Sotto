@@ -60,7 +60,7 @@ export function PageSidebar({ now: fixedNow }: {
   useWakeWhenNeeded(rows, snoozes)
   // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
   const threadWords = useThreadWords(query)
-  const organization = useWorkspaceOrganization(state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords)
+  const organization = useWorkspaceOrganization({ state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords })
   const navigate = app?.actions.navigate
   const command = agents.command
   const openThread = useCallback((threadId: string): void => {

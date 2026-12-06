@@ -1,7 +1,7 @@
 import { focusedComposerField } from './promptSelection'
 import { useThreadWords } from './useThreadWords'
 import { Marked } from '../components/marks'
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import { useListedRows } from './unsentThreads'
@@ -168,8 +168,9 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   const roomWatcher = useRoomWatcherThreadId()
   const state = useMemo(() => threadsPageState(published, drafts, watcherEnabled, roomWatcher),
     [published, drafts, watcherEnabled, roomWatcher])
-  // Keep stateRef current before child effects (such as useAddProject's onAdded) invoke new-thread handlers.
-  stateRef.current = state
+  // Publish committed state before passive child effects (such as useAddProject's onAdded) invoke new-thread handlers,
+  // without leaking an uncommitted transition render into stateRef.
+  useLayoutEffect(() => { stateRef.current = state }, [state])
   const command = useMemo(() => gateOnCreation(agents.command), [agents.command])
   useEffect(() => { publishedRef.current = published; draftThreads.reconcile(published) }, [published])
   // Derived facts are shared with the ones on screen: an update that did not touch a thread leaves its row,
@@ -192,7 +193,7 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   useWakeWhenNeeded(rows, snoozes)
   // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
   const threadWords = useThreadWords(query)
-  const organization = useWorkspaceOrganization(state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords)
+  const organization = useWorkspaceOrganization({ state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords })
   const originalStored = useSplitLayout(layoutStore)
   const stored = useMemo(() => qualifyLegacyLayout(originalStored, state?.hostId), [originalStored, state?.hostId])
   useEffect(() => { if (stored !== originalStored) layoutStore.set(stored) }, [stored, originalStored, layoutStore])

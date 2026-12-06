@@ -3,20 +3,21 @@
  * and timed with `SOTTO_PERF_BENCH=1`.
  *
  * With 200 open threads across 10 projects (plus a hidden room Watcher thread and a swarm lead with two angles,
- * with Owl's `sidebar-rail`, `needs-you-queue`, `thread-delegation` and `worker-swarms` enabled while the sidebar
- * stands expanded):
+ * with Owl's `sidebar-rail`, `needs-you-queue`, `thread-delegation`, `worker-swarms` and `thread-snooze` enabled):
  * - Switching the focused thread between two threads re-renders only the 2 rows whose selection changed, not all 200,
  *   does not build the collapsed rail while the sidebar is expanded, and does not re-run `organizeWorkspace` for a
- *   same-project switch even when Watcher filtering creates a fresh wrapper array.
- * - Streaming a chunk on one thread re-renders only that thread's row (even with worker swarms enabled) and runs
- *   `groupByStatus` at most once (not twice for `statusGroups` and `openOrder`).
+ *   same-project switch even when Watcher filtering and thread-snooze are both on.
+ * - Streaming a chunk on one thread re-renders only that thread's row (even with worker swarms on), never walks swarm
+ *   angle `messages` when an angle updates, and runs `groupByStatus` at most once (not twice for `statusGroups` and `openOrder`).
+ * - While the sidebar stands collapsed on Owl's rail, switching threads redraws only the 2 tiles whose selection
+ *   changed (0 rail `rowStatus` calls) and streaming a chunk redraws only that thread's tile (1 rail `rowStatus` call).
  *
  *   PowerShell:  $env:SOTTO_PERF_BENCH = '1'; npx vitest run tests/perf/sidebarSwitchWork.perf.test.tsx --maxWorkers=1 --disable-console-intercept
  *   sh:          SOTTO_PERF_BENCH=1 npx vitest run tests/perf/sidebarSwitchWork.perf.test.tsx --maxWorkers=1 --disable-console-intercept
  */
 import React, { Profiler, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defaultAgentConfiguration, EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentProject, type AgentState, type AgentThread } from '../../src/shared/agents'
 import { DEFAULT_SETTINGS, type AppSettings } from '../../src/shared/settings'
@@ -30,7 +31,7 @@ import { useOptionalApp, type AppContextValue } from '../../src/renderer/src/sta
 import { agentContextFixture } from '../fixtures/agentContext'
 import { median, PERF_BENCH, round } from '../fixtures/perfBench'
 
-vi.mock('../../src/renderer/src/agents/AgentContext', () => ({ useAgents: vi.fn() }))
+vi.mock('../../src/renderer/src/agents/AgentContext', () => ({ useAgents: vi.fn(), useOptionalAgents: vi.fn(() => null) }))
 vi.mock('../../src/renderer/src/state/AppContext', async importOriginal => ({
   ...await importOriginal<typeof import('../../src/renderer/src/state/AppContext')>(),
   useOptionalApp: vi.fn(),
@@ -39,11 +40,23 @@ vi.mock('../../src/renderer/src/state/AppContext', async importOriginal => ({
 const counts = vi.hoisted(() => ({
   measuring: false,
   rowRenders: 0,
+  railTileRenders: 0,
   rowStatusCalls: 0,
   rowStatusIds: [] as string[],
   organizeCalls: 0,
   groupByStatusCalls: 0,
 }))
+
+vi.mock('../../src/renderer/src/agents/RailTile', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../src/renderer/src/agents/RailTile')>()
+  return {
+    ...actual,
+    RailTile: (props: Parameters<typeof actual.RailTile>[0]) => {
+      if (counts.measuring) counts.railTileRenders += 1
+      return actual.RailTile(props)
+    },
+  }
+})
 
 vi.mock('../../src/renderer/src/agents/ThreadWorkingCopy', async importOriginal => {
   const actual = await importOriginal<typeof import('../../src/renderer/src/agents/ThreadWorkingCopy')>()
@@ -97,6 +110,7 @@ function mockApp(grouping: AppSettings['threadListGrouping']): void {
         'sidebar-rail': true,
         'thread-delegation': true,
         'worker-swarms': true,
+        'thread-snooze': true,
       },
     },
   } as unknown as AppContextValue)
@@ -228,6 +242,7 @@ function openAllProjectFolders(): void {
 
 interface MeasuredCounts {
   readonly rowRenders: number
+  readonly railTileRenders: number
   readonly rowStatusCalls: number
   readonly rowStatusIds: readonly string[]
   readonly organizeCalls: number
@@ -236,6 +251,7 @@ interface MeasuredCounts {
 
 function measure(work: () => void): MeasuredCounts {
   counts.rowRenders = 0
+  counts.railTileRenders = 0
   counts.rowStatusCalls = 0
   counts.rowStatusIds = []
   counts.organizeCalls = 0
@@ -245,6 +261,7 @@ function measure(work: () => void): MeasuredCounts {
     work()
     return {
       rowRenders: counts.rowRenders,
+      railTileRenders: counts.railTileRenders,
       rowStatusCalls: counts.rowStatusCalls,
       rowStatusIds: [...counts.rowStatusIds],
       organizeCalls: counts.organizeCalls,
@@ -263,20 +280,23 @@ function stubDom(): void {
   } as typeof canvas)
 }
 
-describe('sidebar work budget on thread switches and streaming updates', () => {
-  beforeEach(() => {
-    vi.mocked(useOptionalApp).mockReset()
-    sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
-    stubDom()
-  })
+beforeEach(() => {
+  vi.mocked(useOptionalApp).mockReset()
+  sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
+  localStorage.removeItem('sotto.threadWorkspace.sidebar')
+  stubDom()
+})
 
-  afterEach(() => {
-    counts.measuring = false
-    cleanup()
-    sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
-    vi.restoreAllMocks()
-    vi.unstubAllGlobals()
-  })
+afterEach(() => {
+  counts.measuring = false
+  cleanup()
+  sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
+  localStorage.removeItem('sotto.threadWorkspace.sidebar')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe('sidebar work budget on thread switches and streaming updates', () => {
 
   it('re-renders only the two changed rows on a status-group switch and avoids expanded rail and double sort work', () => {
     mockApp('status')
@@ -368,22 +388,105 @@ describe('sidebar work budget on thread switches and streaming updates', () => {
     expect(streamChunk.rowStatusCalls).toBeLessThanOrEqual(1)
     expect(streamChunk.rowStatusIds).toEqual(['thread-0'])
   })
+
+  it('redraws only changed tiles on the collapsed Owl rail for switches and streaming chunks', () => {
+    mockApp('status')
+    let state = buildState(200)
+    const command = vi.fn(async () => state)
+    const store = new ThreadDraftStore(command)
+    store.receive(state)
+    vi.mocked(useAgents).mockImplementation(() => agentContextFixture(state, command, { threadDrafts: store }))
+
+    const layoutStore = new SplitLayoutStore()
+    const view = (): ReactNode => <ThreadsView now={NOW} layoutStore={layoutStore} paneAreaWidth={1200} paneAreaHeight={800} />
+    const rendered = render(view())
+    act(() => { screen.getByRole('button', { name: 'Collapse sidebar' }).click() })
+
+    // Same-project switch on the collapsed rail touches only the 2 tiles whose selection changed and calls rowStatus 0 times.
+    const sameProjectTarget = state.host.threads[11]!
+    const railSwitch = measure(() => {
+      state = share(state, { ...state, activeThreadId: sameProjectTarget.id, activeProjectId: sameProjectTarget.projectId })
+      act(() => { rendered.rerender(view()) })
+    })
+
+    // Streaming chunk on thread-0 updates only thread-0's rail tile and calls rowStatus once.
+    const railStream = measure(() => {
+      state = streamChunkOnFirst(state)
+      act(() => { rendered.rerender(view()) })
+    })
+
+    if (PERF_BENCH) {
+      console.info(`sidebar collapsed rail counts: ${JSON.stringify({ railSwitch, railStream })}`)
+    }
+
+    // SidebarFrame keeps the expanded list mounted with `hidden` while collapsed so expanding preserves state:
+    // switching updates only the 2 changed rail tiles (0 rail rowStatus calls) and the 2 hidden rows.
+    expect(railSwitch.railTileRenders).toBeLessThanOrEqual(2)
+    expect(railSwitch.rowRenders).toBeLessThanOrEqual(2)
+    expect(railSwitch.rowStatusCalls).toBeLessThanOrEqual(2)
+    expect(railSwitch.rowStatusIds).toEqual(['thread-1', 'thread-11'])
+    expect(railSwitch.organizeCalls).toBe(0)
+
+    // Streaming updates only thread-0's rail tile (1 rail rowStatus call) and thread-0's hidden row (1 rowStatus call).
+    expect(railStream.railTileRenders).toBeLessThanOrEqual(1)
+    expect(railStream.rowRenders).toBeLessThanOrEqual(1)
+    expect(railStream.rowStatusCalls).toBeLessThanOrEqual(2)
+    expect(railStream.rowStatusIds).toEqual(['thread-0', 'thread-0'])
+  })
+
+  it('updates only the swarm lead row without walking swarm angle messages when an angle streams', () => {
+    mockApp('status')
+    let state = buildState(200)
+    const command = vi.fn(async () => state)
+    const store = new ThreadDraftStore(command)
+    store.receive(state)
+    vi.mocked(useAgents).mockImplementation(() => agentContextFixture(state, command, { threadDrafts: store }))
+
+    const layoutStore = new SplitLayoutStore()
+    const view = (): ReactNode => <ThreadsView now={NOW} layoutStore={layoutStore} paneAreaWidth={1200} paneAreaHeight={800} />
+    const rendered = render(view())
+
+    // Build an updated swarm-angle-1 thread with older messages whose `text` getter detects any O(messages) structural walk.
+    let olderMessageReads = 0
+    const angleUpdatedAt = new Date(NOW + 2_000).toISOString()
+    const olderMessages: AgentThread['messages'] = Array.from({ length: 20 }, (_, index) => {
+      const message = { id: `angle-old-${index}`, role: 'assistant' as const, text: `Older step ${index}`, createdAt: angleUpdatedAt }
+      Object.defineProperty(message, 'text', {
+        enumerable: true,
+        configurable: true,
+        get() {
+          olderMessageReads += 1
+          return `Older step ${index}`
+        },
+      })
+      return message
+    })
+    const updatedAngle: AgentThread = {
+      ...state.host.threads.find(thread => thread.id === 'swarm-angle-1')!,
+      status: 'running',
+      updatedAt: angleUpdatedAt,
+      messages: [
+        ...olderMessages,
+        { id: 'angle-u', role: 'user', text: 'Run slice', createdAt: angleUpdatedAt },
+        { id: 'angle-a', role: 'assistant', text: 'Working on slice', createdAt: angleUpdatedAt },
+      ],
+    }
+    const nextThreads = state.host.threads.map(thread => thread.id === 'swarm-angle-1' ? updatedAngle : thread)
+    state = { ...state, host: { ...state.host, threads: nextThreads } }
+
+    const angleStream = measure(() => {
+      act(() => { rendered.rerender(view()) })
+    })
+
+    // Swarm angle updates must preserve identity without deep-walking the angle's message history.
+    expect(olderMessageReads).toBe(0)
+    expect(angleStream.rowRenders).toBeLessThanOrEqual(1)
+    expect(angleStream.rowStatusCalls).toBeLessThanOrEqual(1)
+    expect(angleStream.rowStatusIds).toEqual(['thread-5'])
+  })
 })
 
 describe.skipIf(!PERF_BENCH)('sidebar switch wall-clock benchmark (requires SOTTO_PERF_BENCH=1)', () => {
-  beforeEach(() => {
-    vi.mocked(useOptionalApp).mockReset()
-    sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
-    stubDom()
-  })
-
-  afterEach(() => {
-    counts.measuring = false
-    cleanup()
-    sessionStorage.removeItem(FOLDER_TOGGLES_KEY)
-    vi.restoreAllMocks()
-    vi.unstubAllGlobals()
-  })
 
   it('times 15 switches with 500 open rows in status-group mode', () => {
     mockApp('status')

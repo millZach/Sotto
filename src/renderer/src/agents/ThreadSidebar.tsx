@@ -18,7 +18,7 @@ import { useSidebarSize } from './sidebarSize'
 import type { AgentConnection } from './AgentContext'
 import { ProjectSettleAction, SidebarFrame } from './SidebarFrame'
 import { groupByStatus, holdSettledRows, SETTLED_SHELF_PAGE, settledShelfRows, settledWords, snoozedShelfRows, type NeedsYouEntry, type SettledShelfRow, type StatusGroupName, rowStatus, unseenFailures, workingLabel, type ProjectFolder, type ThreadRow, type WorkspaceOrganization } from './threadFacts'
-import { useShared } from './stateSharing'
+import { restartRowWords } from './restartWords'
 import { THREAD_DRAG_TYPE } from './splitLayout'
 import { HostBadge, hostIdOf, listedHosts, type ListedHost } from './HostBadge'
 import { MainCheckoutLine } from './MainCheckoutLine'
@@ -179,6 +179,14 @@ function openMatcher(openKey: OpenMembership): (threadId: string) => boolean {
   return threadId => ids.has(threadId)
 }
 
+function countOpenMembership(openKey: OpenMembership): number {
+  if (openKey === '') return 0
+  let count = 1
+  let index = -1
+  while ((index = openKey.indexOf('\0', index + 1)) !== -1) count += 1
+  return count
+}
+
 function scopeSelection<T>(
   items: readonly T[],
   idOf: (item: T) => string,
@@ -186,6 +194,7 @@ function scopeSelection<T>(
   focused: string | null,
   openLookup: OpenLookup,
   swarmLead: string | null = null,
+  skipIds?: ReadonlyMap<string, unknown>,
 ): SelectionScope {
   if (listed === null && focused === null && openLookup.count === 0 && swarmLead === null) return EMPTY_SELECTION
   let listedId: string | null = null
@@ -195,6 +204,7 @@ function scopeSelection<T>(
   const { single, set } = openLookup
   for (const item of items) {
     const id = idOf(item)
+    if (skipIds?.has(id)) continue
     if (id === listed) listedId = listed
     if (id === focused) focusedId = focused
     if (id === swarmLead) swarmLeadId = swarmLead
@@ -207,11 +217,49 @@ function scopeSelection<T>(
   return { listedId, focusedId, openKey, swarmLeadId, swarmCurrentId: swarmLeadId !== null ? focused : null }
 }
 
+/** Preserves the previous swarm-angle map and each lead's array by thread reference identity without walking messages. */
+function shareSwarmAnglesByIdentity(
+  previous: ReadonlyMap<string, readonly AgentThread[]> | undefined,
+  next: ReadonlyMap<string, readonly AgentThread[]> | undefined,
+): ReadonlyMap<string, readonly AgentThread[]> | undefined {
+  if (next === undefined || previous === undefined) return next
+  let sameMap = previous.size === next.size
+  let borrowed = false
+  const merged = new Map<string, readonly AgentThread[]>()
+  for (const [leadId, angles] of next) {
+    const prevAngles = previous.get(leadId)
+    if (prevAngles !== undefined && prevAngles.length === angles.length && prevAngles.every((angle, index) => angle === angles[index])) {
+      merged.set(leadId, prevAngles)
+      borrowed = true
+    } else {
+      sameMap = false
+      merged.set(leadId, angles)
+    }
+  }
+  return sameMap ? previous : borrowed ? merged : next
+}
+
 const rowIdOf = (row: ThreadRow): string => row.thread.id
 const settledRowIdOf = (item: SettledShelfRow): string => item.row.thread.id
 
+type RailStatus = ReturnType<typeof rowStatus>
+
+function sameRowStatus(left: RailStatus, right: RailStatus): boolean {
+  return left.text === right.text && left.finished === right.finished && left.babysitting === right.babysitting
+    && left.prototype === right.prototype && left.background === right.background && left.restart === right.restart
+}
+
 /** One tile on Owl's rail: what waits on you and what rests are told apart by position and by look. */
-type RailItem = { readonly row: ThreadRow; readonly status: ReturnType<typeof rowStatus>; readonly waiting: boolean; readonly resting: boolean }
+type RailItem = { readonly row: ThreadRow; readonly status: RailStatus; readonly waiting: boolean; readonly resting: boolean }
+
+/** Per-row rail status cache so streaming one thread reuses every unchanged tile's `status` and `RailItem` reference. */
+interface CachedRailEntry {
+  readonly row: ThreadRow
+  readonly restartOn: boolean
+  readonly locale: string
+  readonly status: RailStatus
+  readonly owlItem: RailItem | undefined
+}
 
 /** Memoised Owl rail tile so switching threads redraws only the tiles whose selection changed. */
 const OwlRailTile = memo(function OwlRailTile({ item, panes, current, focused, open, busy, watched, pops, cardOpen, railCardId, onOpen, onToggleCard, onCloseCard, command, settle }: {
@@ -490,13 +538,14 @@ function WordQuote({ id, match, query, provider }: { readonly id: string; readon
 
 /**
  * One place in a folder or a status group: the row, or the held gap of a settled one (ADR-0167), the settled row's height
- * of nothing, with no control and no name, so a click on it does nothing.
+ * of nothing, with no control and no name, so a click on it does nothing. Rendered as a plain helper rather than a
+ * component so switches only reconcile memoised `ThreadNavRow` fibers without intermediate wrappers.
  */
-function ListPlace({ row, gap, listedId, focusedId, open, panes, onOpen, busyThreadIds, ...rest }: Omit<React.ComponentProps<typeof ThreadNavRow>, 'current' | 'focused' | 'busy'> & {
+function renderListPlace({ row, gap, listedId, focusedId, open, panes, onOpen, busyThreadIds, ...rest }: Omit<React.ComponentProps<typeof ThreadNavRow>, 'current' | 'focused' | 'busy'> & {
   readonly gap: HeldGap | undefined; readonly listedId: string | null; readonly focusedId: string | null; readonly busyThreadIds: readonly string[] | undefined
 }): ReactNode {
-  if (gap !== undefined) return <li className="thread-nav__gap" aria-hidden="true" data-closing={gap.closing || undefined} style={{ height: gap.height }} />
-  return <ThreadNavRow row={row} current={listedId === row.thread.id} focused={focusedId === row.thread.id} open={open} busy={isThreadBusy({ busyThreadIds }, row.thread.id)}
+  if (gap !== undefined) return <li key={row.thread.id} className="thread-nav__gap" aria-hidden="true" data-closing={gap.closing || undefined} style={{ height: gap.height }} />
+  return <ThreadNavRow key={row.thread.id} row={row} current={listedId === row.thread.id} focused={focusedId === row.thread.id} open={open} busy={isThreadBusy({ busyThreadIds }, row.thread.id)}
     panes={panes} onOpen={onOpen} {...rest} />
 }
 
@@ -645,9 +694,9 @@ const FolderView = memo(function FolderView({ folder, section, panes, active, li
   }
   const isOpen = openMatcher(openKey)
   const renderRows = (open: (threadId: string) => void, rowPanes: RowPaneActions): ReactNode => folder.rows.map(row =>
-    <ListPlace key={row.thread.id} row={row} gap={gaps?.get(row.thread.id)} listedId={listedId} focusedId={focusedId} open={isOpen(row.thread.id)} panes={rowPanes} onOpen={open} busyThreadIds={busyThreadIds}
-      liveClock={liveClock} command={command} settle={settle} angles={swarmAngles?.get(row.thread.id)} swarmCurrentId={row.thread.id === swarmLeadId ? swarmCurrentId : null} snoozedUntil={snoozes?.get(row.thread.id)}
-      queued={queuedIds?.has(row.thread.id) === true} />)
+    renderListPlace({ row, gap: gaps?.get(row.thread.id), listedId, focusedId, open: isOpen(row.thread.id), panes: rowPanes, onOpen: open, busyThreadIds,
+      liveClock, command, settle, angles: swarmAngles?.get(row.thread.id), swarmCurrentId: row.thread.id === swarmLeadId ? swarmCurrentId : null, snoozedUntil: snoozes?.get(row.thread.id),
+      queued: queuedIds?.has(row.thread.id) === true }))
   return <div ref={rootRef} className="thread-folder" data-section={section} data-active={active || undefined} {...{ [ROVING_GROUP]: '' }}
     onPointerEnter={event => { if (fineHover(event.pointerType)) { hoverRef.current = true; schedulePreview('hover') } }}
     onPointerLeave={() => { hoverRef.current = false; scheduleHide('hover') }}
@@ -717,9 +766,9 @@ const SnoozedShelfRows = memo(function SnoozedShelfRows({ rows, panes, listedId,
 }): ReactNode {
   const isOpen = openMatcher(openKey)
   return <ul className="thread-folder__rows thread-nav__shelf-rows">
-    {rows.map(row => <ListPlace key={row.thread.id} row={row} gap={undefined} listedId={listedId} focusedId={focusedId} open={isOpen(row.thread.id)} panes={panes} onOpen={onOpen} busyThreadIds={busyThreadIds}
-      liveClock={liveClock} command={command} settle={settle} queued={queuedIds?.has(row.thread.id) === true} snoozedUntil={snoozes?.get(row.thread.id)}
-      place={row.project?.title ?? row.provider} host={remoteHostOf(hosts, row)} />)}
+    {rows.map(row => renderListPlace({ row, gap: undefined, listedId, focusedId, open: isOpen(row.thread.id), panes, onOpen, busyThreadIds,
+      liveClock, command, settle, queued: queuedIds?.has(row.thread.id) === true, snoozedUntil: snoozes?.get(row.thread.id),
+      place: row.project?.title ?? row.provider, host: remoteHostOf(hosts, row) }))}
   </ul>
 })
 
@@ -741,9 +790,9 @@ const SettledShelfRows = memo(function SettledShelfRows({ rows, all, panes, list
   const limit = all ? rows.length : Math.min(shown, rows.length)
   const more = Math.min(SETTLED_SHELF_PAGE, rows.length - limit)
   return <ul className="thread-folder__rows thread-nav__shelf-rows">
-    {rows.slice(0, limit).map(({ row, settledAt }) => <ListPlace key={row.thread.id} row={row} gap={undefined} listedId={listedId} focusedId={focusedId} open={isOpen(row.thread.id)} panes={panes} onOpen={onOpen} busyThreadIds={busyThreadIds}
-      liveClock={liveClock} command={command} settle={settle} queued={queuedIds?.has(row.thread.id) === true} settledAt={settledAt} projectRestore projectBusy={projectBusy && row.settledBy === 'project'}
-      place={row.project?.title ?? row.provider} host={remoteHostOf(hosts, row)} />)}
+    {rows.slice(0, limit).map(({ row, settledAt }) => renderListPlace({ row, gap: undefined, listedId, focusedId, open: isOpen(row.thread.id), panes, onOpen, busyThreadIds,
+      liveClock, command, settle, queued: queuedIds?.has(row.thread.id) === true, settledAt, projectRestore: true, projectBusy: projectBusy && row.settledBy === 'project',
+      place: row.project?.title ?? row.provider, host: remoteHostOf(hosts, row) }))}
     {/* A row's place in the list, so the keys reach it after the last row and a scroll rests on it as on a row. */}
     {more > 0 ? <li className="thread-nav__row thread-nav__more">
       <button type="button" className="thread-nav__show-more tt-focusable" {...{ [ROVING_KEY]: 'settled-more' }} onClick={() => setShown(limit + SETTLED_SHELF_PAGE)}
@@ -790,10 +839,10 @@ const StatusGroupView = memo(function StatusGroupView({ group, label, rows, pane
       </button>
     </div>
     {expanded ? <ul className="thread-folder__rows" id={listId}>
-      {rows.map(row => <ListPlace key={row.thread.id} row={row} gap={gaps.get(row.thread.id)} listedId={listedId} focusedId={focusedId} open={isOpen(row.thread.id)} panes={panes} onOpen={onOpen} busyThreadIds={busyThreadIds}
-        liveClock={liveClock} command={command} settle={settle} angles={swarmAngles?.get(row.thread.id)} swarmCurrentId={row.thread.id === swarmLeadId ? swarmCurrentId : null} queued={queuedIds?.has(row.thread.id) === true}
-        place={row.project?.title ?? row.provider} onRenaming={onRenaming}
-        host={remoteHostOf(hosts, row)} />)}
+      {rows.map(row => renderListPlace({ row, gap: gaps.get(row.thread.id), listedId, focusedId, open: isOpen(row.thread.id), panes, onOpen, busyThreadIds,
+        liveClock, command, settle, angles: swarmAngles?.get(row.thread.id), swarmCurrentId: row.thread.id === swarmLeadId ? swarmCurrentId : null, queued: queuedIds?.has(row.thread.id) === true,
+        place: row.project?.title ?? row.provider, onRenaming,
+        host: remoteHostOf(hosts, row) }))}
     </ul> : null}
   </div>
 })
@@ -887,12 +936,14 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
   const swarmsOn = useOwlFeature('worker-swarms')
   const hostThreads = state.host.threads
   const listedAs = organization.listedAs
-  const rawSwarmAngles = useMemo(() => {
-    if (!swarmsOn) return undefined
-    const angles = swarmAnglesByLead(hostThreads, listedAs)
-    return angles.size ? angles : undefined
+  const swarmAnglesRef = useRef<ReadonlyMap<string, readonly AgentThread[]> | undefined>(undefined)
+  const swarmAngles = useMemo(() => {
+    const next = swarmsOn ? swarmAnglesByLead(hostThreads, listedAs) : undefined
+    const nonEmpty = next !== undefined && next.size > 0 ? next : undefined
+    const shared = shareSwarmAnglesByIdentity(swarmAnglesRef.current, nonEmpty)
+    swarmAnglesRef.current = shared
+    return shared
   }, [swarmsOn, hostThreads, listedAs])
-  const swarmAngles = useShared(rawSwarmAngles)
   const { collapsed: railStands, over, closeOver } = useSidebarSize()
   // The rail alone: the sidebar is collapsed and not standing open over the thread.
   const collapsed = railStands && !over
@@ -1113,14 +1164,16 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
     if (scope.listedId !== null) openMatched.listed = true
     if (scope.focusedId !== null) openMatched.focused = true
     if (scope.swarmLeadId !== null) openMatched.swarm = true
-    if (scope.openKey !== '') openMatched.openCount += scope.openKey.includes('\0') ? scope.openKey.split('\0').length : 1
+    openMatched.openCount += countOpenMembership(scope.openKey)
     return scope
   }
   const allTrackedInOpen = (): boolean => openMatched.listed && openMatched.focused && openMatched.openCount >= openLookup.count && openMatched.swarm
-  const workingSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.working, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)) : undefined
-  const recentSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.recent, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)) : undefined
+  // Held settle gaps render empty placeholders in open work; skip them so the real settled row keeps its selection.
+  const heldGapIds = held.placed.size > 0 ? held.placed : undefined
+  const workingSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.working, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead, heldGapIds)) : undefined
+  const recentSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.recent, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead, heldGapIds)) : undefined
   const openFolderSelections = !statusGroups
-    ? held.open.map(folder => recordMatch(scopeSelection(folder.rows, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)))
+    ? held.open.map(folder => recordMatch(scopeSelection(folder.rows, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead, heldGapIds)))
     : undefined
   const folderView = (section: Section) => (folder: ProjectFolder, index: number): ReactNode => {
     const key = folderKey(section, folder.id)
@@ -1178,11 +1231,12 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
     }
     return undefined
   }, [railStands, listed, open, settled])
-  const railModel = useMemo(() => {
+  const railPool = useMemo(() => {
     if (!railStands) return null
     const railRows = railSettledListed !== undefined ? [...open.flatMap(folder => folder.rows), railSettledListed] : open.flatMap(folder => folder.rows)
     if (!railOn) {
-      return { kind: 'plain' as const, entries: railRows.map(row => ({ row, status: rowStatus(row, { restart: restartOn }) })) }
+      const restarting = restartOn ? railRows.filter(row => row.state !== 'working' && row.thread.scheduledRestart?.at !== undefined) : []
+      return { kind: 'plain' as const, rows: railRows, waitingIds: undefined, restarting }
     }
     // Owl's rail (ADR-0146, Zach's pick C of November 5, 2026): the threads that wait on you or are moving, in a tray for
     // each project with its name at the head, then the resting ones together in one tray at the foot, smaller. The
@@ -1192,12 +1246,54 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
     const queued = organization.needsYou.entries.map(entry => entry.row)
     const waitingIds = new Set(queued.map(row => row.thread.id))
     const pool = [...new Map([...queued, ...railRows, ...settled.flatMap(folder => folder.rows).filter(row => watchedIds.has(row.thread.id))].map(row => [row.thread.id, row])).values()]
-    const items: RailItem[] = pool.map(row => {
-      const status = rowStatus(row, { restart: restartOn })
+    const restarting = restartOn ? pool.filter(row => row.state !== 'working' && row.thread.scheduledRestart?.at !== undefined) : []
+    return { kind: 'owl' as const, rows: pool, waitingIds, restarting }
+  }, [railStands, railOn, open, settled, railSettledListed, organization.needsYou.entries, watchedIds, restartOn])
+  // Re-evaluate time-dependent restart labels only for the threads that actually carry a scheduled restart time.
+  const railRestartKey = railPool !== null && railPool.restarting.length > 0
+    ? railPool.restarting.map(row => `${row.thread.id}:${restartRowWords(row.thread) ?? ''}`).join('\0')
+    : ''
+  const railCacheRef = useRef(new Map<string, CachedRailEntry>())
+  const railModel = useMemo(() => {
+    if (railPool === null) {
+      railCacheRef.current.clear()
+      return null
+    }
+    const previous = railCacheRef.current
+    const nextCache = new Map<string, CachedRailEntry>()
+    const statusFor = (row: ThreadRow): { readonly cached: CachedRailEntry | undefined; readonly status: RailStatus } => {
+      const cached = previous.get(row.thread.id)
+      const timeDependent = restartOn && row.state !== 'working' && row.thread.scheduledRestart?.at !== undefined
+      if (cached !== undefined && cached.row === row && cached.restartOn === restartOn && cached.locale === locale && !timeDependent) {
+        return { cached, status: cached.status }
+      }
+      const computed = rowStatus(row, { restart: restartOn })
+      const status = cached !== undefined && sameRowStatus(cached.status, computed) ? cached.status : computed
+      return { cached, status }
+    }
+    if (railPool.kind === 'plain') {
+      const entries = railPool.rows.map(row => {
+        const { status } = statusFor(row)
+        nextCache.set(row.thread.id, { row, restartOn, locale, status, owlItem: undefined })
+        return { row, status }
+      })
+      railCacheRef.current = nextCache
+      return { kind: 'plain' as const, entries }
+    }
+    const waitingIds = railPool.waitingIds
+    const items: RailItem[] = railPool.rows.map(row => {
+      const { cached, status } = statusFor(row)
       const waiting = waitingIds.has(row.thread.id)
       const moving = row.state === 'working' || status.finished || status.prototype || status.background || status.restart
-      return { row, status, waiting, resting: !waiting && !moving }
+      const resting = !waiting && !moving
+      const prevItem = cached?.owlItem
+      const item = prevItem !== undefined && prevItem.row === row && prevItem.status === status && prevItem.waiting === waiting && prevItem.resting === resting
+        ? prevItem
+        : { row, status, waiting, resting }
+      nextCache.set(row.thread.id, { row, restartOn, locale, status, owlItem: item })
+      return item
     })
+    railCacheRef.current = nextCache
     const awake = [...items.filter(item => item.waiting), ...items.filter(item => !item.waiting && !item.resting)]
     const projects = new Map<string, RailItem[]>()
     for (const item of awake) {
@@ -1208,7 +1304,7 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
     }
     const resting = items.filter(item => item.resting)
     return { kind: 'owl' as const, projects: [...projects], resting }
-  }, [railStands, railOn, open, settled, railSettledListed, organization.needsYou.entries, watchedIds, restartOn])
+  }, [railPool, restartOn, locale, railRestartKey])
   let collapsedContent: ReactNode = undefined
   if (railModel !== null) {
     const isRailOpen = (id: string): boolean => openLookup.single !== undefined ? id === openLookup.single : openLookup.set !== undefined && openLookup.set.has(id)

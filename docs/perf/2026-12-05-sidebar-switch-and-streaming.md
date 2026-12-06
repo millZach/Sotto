@@ -10,14 +10,14 @@ Clicking another thread in the sidebar previously rebuilt the shared `PaneAction
 
 ## What changed
 
-- **Scoped primitive selection props (`ThreadSidebar.tsx`, `threadMenu.tsx`, `RailTile.tsx`).** Split `RowPaneActions` (stable across switches) from per-group primitive selection props (`listedId`, `focusedId`, `openKey`, `swarmLeadId`, `swarmCurrentId`) computed from a single shared `OpenLookup` per render, and skipped snoozed/settled scans once open work already accounts for every tracked ID. Memoised collapsed-rail items and `OwlRailTile` / `PlainRailTile` as well, and skipped rail computation altogether while the sidebar stands expanded.
-- **Stable streaming boundaries (`ThreadsView.tsx`, `PageSidebar.tsx`, `threadFacts.ts`, `ThreadSidebar.tsx`).** Shared `useWorkspaceOrganization` preserves the `threads` array reference when elements are identical (including across `withoutRoomWatcher` filtering), `createThreadIn` / `startNewThread` read a render-synced `stateRef`, `openOrder` reuses `statusGroups` when no rows are held or renaming, `swarmAngles` is structurally shared with `useShared`, and `useWordCut` skips no-op `setCut` calls.
+- **Scoped primitive selection props (`ThreadSidebar.tsx`, `threadMenu.tsx`, `RailTile.tsx`).** Split `RowPaneActions` (stable across switches) from per-group primitive selection props (`listedId`, `focusedId`, `openKey`, `swarmLeadId`, `swarmCurrentId`) computed from a single shared `OpenLookup` per render, skipped held settle gaps when matching open work so settled rows keep their selection, skipped snoozed/settled scans once open work already accounts for every tracked ID, and replaced the non-memo `<ListPlace>` wrapper component with a direct render helper. Memoised `OwlRailTile` / `PlainRailTile` with a per-row rail status cache (re-evaluating time-dependent scheduled restarts when due), and skipped rail computation altogether while the sidebar stands expanded.
+- **Stable streaming boundaries (`ThreadsView.tsx`, `PageSidebar.tsx`, `workspaceOrganization.ts`, `threadSnooze.tsx`, `threadFacts.ts`, `ThreadSidebar.tsx`).** Shared `useWorkspaceOrganization` preserves the `threads` array reference when elements are identical (including across `withoutRoomWatcher` filtering), `useThreadSnoozes` preserves its `Map` reference when snooze entries are unchanged, `createThreadIn` / `startNewThread` read a `useLayoutEffect`-synced `stateRef`, `openOrder` reuses `statusGroups` when no rows are held or renaming, `swarmAngles` preserves lead array identity by thread reference without walking message histories, and `useWordCut` skips no-op `setCut` calls.
 
 ## Before and after
 
 Measured on the Windows development laptop (Node `v24.14.1`, single-worker `--maxWorkers=1`) with `tests/perf/sidebarSwitchWork.perf.test.tsx`:
 
-### Deterministic work counts (200 open threads across 10 projects, Owl `sidebar-rail` + `needs-you-queue` on)
+### Deterministic work counts (200 open threads across 10 projects, Owl `sidebar-rail`, `needs-you-queue`, `thread-delegation`, `worker-swarms` and `thread-snooze` on)
 
 | Scenario | Metric | Before | After | Change |
 | --- | --- | ---: | ---: | ---: |
@@ -31,13 +31,16 @@ Measured on the Windows development laptop (Node `v24.14.1`, single-worker `--ma
 | Expanded project-folder switch | `ThreadNavRow` renders | 400 | 2 | **200× fewer** |
 | Expanded project-folder switch | `rowStatus` calls | 600 | 2 | **300× fewer** |
 | Expanded project-folder streaming chunk | `rowStatus` calls | 201 | 1 | **201× fewer** |
+| Collapsed Owl rail switch | `RailTile` renders | 200 | 2 | **100× fewer** |
+| Collapsed Owl rail streaming chunk | `RailTile` renders | 200 | 1 | **200× fewer** |
+| Streaming swarm angle chunk | Older angle `message.text` reads | O(messages) | 0 | **Zero deep walk** |
 
 ### Wall-clock switch timing (15 `flushSync` switches after 5 warm-ups, 500 open rows in status-group mode)
 
 | Measurement | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
-| Switch wall-clock median (min–max) | 293.24 ms (188.11–758.59 ms) | 36.00–51.87 ms (27.49–117.80 ms) | **5.7–8.1× faster** |
-| React Profiler render per switch | 276.24 ms | 26.65–45.11 ms | **6.1–10.4× faster** |
+| Switch wall-clock median (min–max) | 293.24 ms (188.11–758.59 ms) | 23.74–39.52 ms (13.01–76.16 ms) | **7.4–12.4× faster** |
+| React Profiler render per switch | 276.24 ms | 13.77–29.39 ms | **9.4–20.1× faster** |
 
 ## Re-run
 

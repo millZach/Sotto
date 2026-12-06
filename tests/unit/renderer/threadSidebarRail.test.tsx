@@ -2,6 +2,7 @@ import React from 'react'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '../../../src/shared/settings'
+import { RESTART_STOPPED_FEATURE } from '../../../src/shared/limitRestart'
 import type { AgentState } from '../../../src/shared/agents'
 import { E2E_THREADS_NOW as NOW } from '../../../src/shared/e2e'
 import { describeThreads, organizeWorkspace } from '../../../src/renderer/src/agents/threadFacts'
@@ -243,6 +244,50 @@ describe('the collapsed rail (ADR-0146)', () => {
       expect(button.querySelector('.thread-nav__rail-provider')).toHaveAttribute('data-provider', provider)
       expect(button.querySelector('.thread-nav__rail-provider svg')).not.toBeNull()
       expect(button.querySelector('.thread-nav__ring')).not.toBeNull()
+    }
+  })
+
+  it('refreshes a collapsed rail tile\'s scheduled restart wording once its reset time passes', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW)
+    try {
+      vi.mocked(useOptionalApp).mockReturnValue({
+        navigation: 'threads',
+        actions: { navigate },
+        update: {
+          currentVersion: '0.1.40',
+          phase: { phase: 'up-to-date' },
+          checkedAt: null,
+          owlFeatures: { 'sidebar-rail': true, watcher: true, 'needs-you-queue': false, [RESTART_STOPPED_FEATURE]: true },
+        },
+      } as unknown as AppContextValue)
+      const base = threadsStateFixture()
+      const stoppedAt = new Date(NOW).toISOString()
+      const restartAtIso = new Date(NOW + 10 * 60_000).toISOString()
+      const state: AgentState = {
+        ...base,
+        host: {
+          ...base.host,
+          threads: base.host.threads.map(thread => thread.id === 'weekly-note'
+            ? { ...thread, status: 'error', scheduledRestart: { provider: 'grok', stoppedAt, at: restartAtIso } }
+            : thread),
+        },
+      }
+      const organization = organizeWorkspace(state, describeThreads(state, NOW), '', state.activeProjectId, false, NOW)
+      const view = (currentThreadId: string | null) => <ThreadSidebar state={state} organization={organization}
+        command={vi.fn(async () => state)} query="" onQuery={vi.fn()} onOpen={vi.fn()} onNewThread={vi.fn()}
+        currentThreadId={currentThreadId} openThreadIds={[]} onOpenBeside={vi.fn()} onDragThread={vi.fn()} />
+      const rendered = render(view('footer-links'))
+      act(() => { screen.getByRole('button', { name: 'Collapse sidebar' }).click() })
+      const rail = document.querySelector<HTMLElement>('.thread-nav__rail')!
+      expect(tile(rail, 'Weekly note').getAttribute('title')).toMatch(/Restarts at /)
+
+      // Advance the clock past the reset time and switch threads (same organization reference): the tile refreshes.
+      vi.setSystemTime(NOW + 11 * 60_000)
+      rendered.rerender(view('weekly-note'))
+      expect(tile(rail, 'Weekly note').getAttribute('title')).toContain('Restarts soon')
+    } finally {
+      vi.useRealTimers()
     }
   })
 })
