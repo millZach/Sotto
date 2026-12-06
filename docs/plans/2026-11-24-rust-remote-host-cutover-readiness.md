@@ -1,5 +1,7 @@
 # Rust remote host cutover readiness
 
+> **Stopped December 5, 2026 (historical).** Zach decided to stop the Rust remote-host and local-engine conversion and stay on the Node/TypeScript runtime. [ADR-0214](../adr/0214-rust-sotto-host-for-remote-machines.md) and [ADR-0215](../adr/0215-rust-local-desktop-engine.md) are superseded, and the Rust workspace, parity suite (`rustHostParity.test.ts`), gap list (`rustHostParityGaps.json`), and Rust CI job have been removed. This plan is retained for historical context only.
+
 November 24, 2026. Tracking issue: [#2874](https://github.com/millZach/Sotto/issues/2874). Decision record: [ADR-0214](../adr/0214-rust-sotto-host-for-remote-machines.md) and its November 24 amendment.
 
 ## Why this plan exists

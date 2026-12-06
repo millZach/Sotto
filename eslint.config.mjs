@@ -11,6 +11,7 @@ export default tseslint.config(
       'artifacts/macos-dock-icon-padding/**',
       'artifacts/agent-speed/**',
       'native/coreml-asr/.build/**',
+      'target/**',
       'artifacts/watcher-room-state/**',
       'artifacts/worker-swarms/**',
       'artifacts/next-prompt-quiet-composer/**',

@@ -60,6 +60,9 @@ jobs:
           ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|\.github/workflows/ci\.yml$)'
           # The Core ML speech helper job reads only the Swift helper, its build script and this file.
           coreml_paths='^(native/coreml-asr/|scripts/build-coreml-asr\.mjs$|\.github/workflows/ci\.yml$)'
+          emit_areas() {
+            printf 'host=%s\nios=%s\ncoreml=%s\npackage=%s\ndesktop=%s\ntests=%s\n' "$1" "$2" "$3" "$4" "$5" "$6" >> "$GITHUB_OUTPUT"
+          }
           if [ "$EVENT" = "push" ]; then
             # A push to main runs every job, the backstop for two pull requests that break each other, except the
             # iOS job when nothing it reads changed since the last push run on main that ran: that run's iOS job
@@ -76,18 +79,18 @@ jobs:
               unproven=$(git diff --no-renames --name-only "$previous" HEAD)
               if ! grep -qE "$ios_paths" <<< "$unproven"; then ios=false; fi
             fi
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"
+            emit_areas true "$ios" true true true full
             echo "Push to main: every job runs. iOS job: $ios (changes since ${previous:-no earlier run})."
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
+            emit_areas true true true true true full; exit 0
           fi
           # A pull request checks out its merge commit; its first parent is the base branch.
           # --no-renames lists a moved file at both paths, so moving one into a skipped area still counts its old area.
           files=$(git diff --no-renames --name-only HEAD^1 HEAD)
           if [ -z "$files" ]; then
-            echo "host=true" >> "$GITHUB_OUTPUT"; echo "ios=true" >> "$GITHUB_OUTPUT"; echo "coreml=true" >> "$GITHUB_OUTPUT"; echo "package=true" >> "$GITHUB_OUTPUT"; echo "desktop=true" >> "$GITHUB_OUTPUT"; echo "tests=full" >> "$GITHUB_OUTPUT"; exit 0
+            emit_areas true true true true true full; exit 0
           fi
           host=false; ios=false; coreml=false; package=false
           # Each test reads the list from a here-string, not a pipe: the step runs under pipefail, and grep -q stops
@@ -108,7 +111,7 @@ jobs:
           # evidence notes, notices, file encoding). Anything else, including a new top-level file, runs it all.
           tests=docs
           if grep -qvE '^(docs/|artifacts/|design/|handoff/|[^/]+\.md$|\.gitignore$)' <<< "$files"; then tests=full; fi
-          echo "host=$host" >> "$GITHUB_OUTPUT"; echo "ios=$ios" >> "$GITHUB_OUTPUT"; echo "coreml=$coreml" >> "$GITHUB_OUTPUT"; echo "package=$package" >> "$GITHUB_OUTPUT"; echo "desktop=$desktop" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          emit_areas "$host" "$ios" "$coreml" "$package" "$desktop" "$tests"
           echo "Host job: $host. iOS job: $ios. Core ML helper job: $coreml. Package job: $package. Desktop job: $desktop. Tests: $tests."
 
   # The suite took 24 to 27 minutes as one step (#895). Six runners each take a sixth of the test files,
