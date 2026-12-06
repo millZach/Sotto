@@ -7,7 +7,7 @@ import { ANTIGRAVITY_APP_DATA, type AntigravityFolders } from './antigravityFold
 import { withCliPath } from './cliLookup'
 import { ANTIGRAVITY_SIGN_IN_METHODS, type AntigravitySignInMethod } from '../../shared/antigravity'
 export { ANTIGRAVITY_SIGN_IN_METHODS, type AntigravitySignInMethod }
-import { ACP_MAX_WRITE_BYTES, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /** Antigravity's `agy acp` over stdio, as T3 Code drives it (the research note, "Launch" and "The protocol"). */
 export { ANTIGRAVITY_CLI_FLOOR, compareAntigravityVersions, meetsAntigravityFloor } from './antigravityRelease'
@@ -138,7 +138,7 @@ export type AntigravityFrame = AcpFrame
 const ANTIGRAVITY_MESSAGES = acpRpcMessages('Antigravity')
 
 /** One `agy acp` process over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class AntigravityRpc extends StdioJsonRpc<AntigravityFrame> {
+export class AntigravityRpc extends AcpStdioJsonRpc<AntigravityFrame> {
   constructor(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: AntigravityFrame) => Promise<void> | void, lost: () => void) {
     super({

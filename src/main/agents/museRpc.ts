@@ -63,12 +63,10 @@ const MUSE_MESSAGES = {
 } as const
 
 /** Bounded stdio transport for one `muse serve` host. A timeout never retries: the adapter reconciles instead. */
-export class MuseRpc {
-  private readonly rpc: StdioJsonRpc<MuseFrame>
-  readonly closed: Promise<void>
+export class MuseRpc extends StdioJsonRpc<MuseFrame> {
   constructor(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: MuseFrame) => Promise<void> | void, lost: () => void) {
-    this.rpc = new StdioJsonRpc({
+    super({
       child: spawnStdioRpcProcess(executable, args, cwd, env),
       timeoutMs,
       parseFrame: value => frameSchema.parse(value),
@@ -81,12 +79,7 @@ export class MuseRpc {
       dropPendingOnTimeout: () => true,
       writeErrorMode: 'reject-and-fail',
     })
-    this.closed = this.rpc.closed
   }
-  /** The client process's ID, for telling one thread's process from another's. */
-  get pid(): number | undefined { return this.rpc.pid }
-  request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> { return this.rpc.requestValue(method, params, timeoutMs) }
-  notify(method: string, params?: unknown): void { this.rpc.notify(method, params) }
-  write(frame: unknown): void { this.rpc.write(frame) }
-  close(): void { this.rpc.close() }
+  request(method: string, params: unknown, timeoutMs = this.timeoutMs): Promise<unknown> { return this.requestValue(method, params, timeoutMs) }
+  notify(method: string, params?: unknown): void { this.notifyFrame(method, params) }
 }

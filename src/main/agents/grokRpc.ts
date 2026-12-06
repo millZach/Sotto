@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 import type { InteractiveProcess } from './git/gitLauncher'
-import { pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS } from './stdioJsonRpc'
+import { pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type RpcWaiterApply } from './stdioJsonRpc'
 
 /**
  * Grok Build's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
@@ -82,4 +82,9 @@ export class GrokRpc extends StdioJsonRpc<GrokFrame> {
       writeErrorMode: 'reject-and-fail',
     })
   }
+  /** `timeoutMs` replaces this process's deadline for one request; its reply, if it comes later, is ignored. */
+  request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false, timeoutMs = this.timeoutMs): Promise<void> {
+    return this.requestApplied(method, params, apply, completionOnly, timeoutMs)
+  }
+  reply(id: string | number, result: unknown): Promise<void> { return this.replyFrame(id, result) }
 }

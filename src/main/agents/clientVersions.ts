@@ -35,18 +35,26 @@ export function clientVersionOf(reported: string): string {
 
 /** A semver string `X.Y.Z`, with an optional `-name.N` prerelease such as `-rc.2` sorting before its own release. */
 const PRERELEASE_VERSION = /^(\d+)\.(\d+)\.(\d+)(?:-([a-z]+)\.(\d+))?$/u
-export function parsePrereleaseVersion(value: string): { release: number; name: string | undefined; pre: number } | undefined {
+export interface ParsedPrereleaseVersion {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly name: string | undefined
+  readonly pre: number
+}
+export function parsePrereleaseVersion(value: string): ParsedPrereleaseVersion | undefined {
   const match = PRERELEASE_VERSION.exec(value.trim())
   if (!match) return undefined
   const [, major, minor, patch, name, pre] = match
-  return { release: Number(major) * 1_000_000 + Number(minor) * 1_000 + Number(patch), name, pre: pre === undefined ? 0 : Number(pre) }
+  return { major: Number(major), minor: Number(minor), patch: Number(patch), name, pre: pre === undefined ? 0 : Number(pre) }
 }
 
 /** Negative when `a` is older. A version Sotto cannot read sorts before every one it can, so it never passes a floor. */
 export function comparePrereleaseVersions(a: string, b: string): number {
   const left = parsePrereleaseVersion(a), right = parsePrereleaseVersion(b)
   if (!left || !right) return left ? 1 : right ? -1 : 0
-  if (left.release !== right.release) return left.release - right.release
+  const releaseDiff = left.major - right.major || left.minor - right.minor || left.patch - right.patch
+  if (releaseDiff !== 0) return releaseDiff
   // A release sorts after its prereleases, and prereleases by name first, so alpha and beta come before rc.
   if (left.name === undefined || right.name === undefined) return left.name === right.name ? 0 : left.name === undefined ? 1 : -1
   return left.name < right.name ? -1 : left.name > right.name ? 1 : left.pre - right.pre

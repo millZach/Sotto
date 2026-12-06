@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 import { comparePrereleaseVersions, parsePrereleaseVersion } from './clientVersions'
-import { ACP_MAX_WRITE_BYTES, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /**
  * DeepSeek's floor: the oldest client Sotto connects (ADR-0042, ADR-0138). 0.2.1-rc.2 is the version whose
@@ -68,7 +68,7 @@ export type DeepSeekFrame = AcpFrame
 const DEEPSEEK_MESSAGES = acpRpcMessages('DeepSeek')
 
 /** One `dsh --profile acp` process over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class DeepSeekRpc extends StdioJsonRpc<DeepSeekFrame> {
+export class DeepSeekRpc extends AcpStdioJsonRpc<DeepSeekFrame> {
   constructor(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: DeepSeekFrame) => Promise<void> | void, lost: () => void) {
     super({

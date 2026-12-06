@@ -47,9 +47,9 @@ export interface JsonRpcFrameLike {
 export type RpcWaiterApply = (value: unknown) => Promise<void> | void
 type Waiter = {
   operation: string
-  resolve(): void
+  resolve(value: unknown): void
   reject(error: Error): void
-  apply: RpcWaiterApply
+  apply: RpcWaiterApply | undefined
   timer: ReturnType<typeof setTimeout> | undefined
 }
 
@@ -95,6 +95,7 @@ export interface StdioJsonRpcOptions<Frame extends JsonRpcFrameLike> {
   readonly rejected: (error: Frame['error'], operation: string) => Error
   readonly applyError?: (error: unknown) => Error
   readonly failOnApplyError?: boolean
+  readonly failOnEncodeError?: boolean
   readonly ignoreNonJsonLines?: boolean
   readonly maxWriteBytes?: number
   readonly closeKillMs?: number
@@ -126,10 +127,13 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
   private serial = 0
   private stopped = false
   private frames = Promise.resolve()
+  /** Stored directly on the instance so test fixtures that adjust `timeoutMs` on a live transport still take effect. */
+  protected readonly timeoutMs: number
   readonly closed: Promise<void>
 
   constructor(private readonly options: StdioJsonRpcOptions<Frame>) {
     this.child = options.child
+    this.timeoutMs = options.timeoutMs
     this.closed = new Promise(resolve => this.child.once('close', () => { this.fail(); void this.frames.then(resolve, resolve) }))
     // A Windows leader can inherit a short-lived proxy's output handles; destroy on exit so shutdown never stalls.
     this.child.once('exit', () => { this.child.stdout.destroy(); this.child.stderr.destroy() })
@@ -140,12 +144,14 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
     this.child.stdout.on('data', (data: Buffer | string) => {
       if (this.stopped) return
       const chunk = data as string
+      // Start scanning for `\n` at the boundary where the new chunk begins so fragmented frames stay O(n).
+      let scanFrom = buffer.length
       buffer += chunk
       bufferedBytes += Buffer.byteLength(chunk)
       if (bufferedBytes > MAX_RPC_FRAME_BYTES) { this.fail(); return }
       let end: number
-      while ((end = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1)
+      while ((end = buffer.indexOf('\n', scanFrom)) >= 0) {
+        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); scanFrom = 0
         const size = Buffer.byteLength(line); bufferedBytes -= size + 1
         const trimmed = line.trim()
         if (options.ignoreNonJsonLines ? !trimmed.startsWith('{') : !trimmed) continue
@@ -161,8 +167,9 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
               if (!waiter) return
               clearTimeout(waiter.timer); this.pending.delete(key)
               if (frame.error !== undefined) waiter.reject(options.rejected(frame.error, waiter.operation))
+              else if (waiter.apply === undefined) waiter.resolve(frame.result)
               else {
-                try { await waiter.apply(frame.result); waiter.resolve() }
+                try { await waiter.apply(frame.result); waiter.resolve(undefined) }
                 catch (error) {
                   waiter.reject(options.applyError ? options.applyError(error) : options.uncertain(options.messages.closedBeforeAnswer))
                   if (options.failOnApplyError) this.fail()
@@ -180,9 +187,9 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
 
   /** The client process's ID, for telling one thread's process from another's. */
   get pid(): number | undefined { return this.child.pid }
-  get alive(): boolean { return !this.stopped }
+  protected get isAlive(): boolean { return !this.stopped }
 
-  request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false, timeoutMs = this.options.timeoutMs): Promise<void> {
+  private sendRequest(method: string, params: unknown, apply: RpcWaiterApply | undefined, completionOnly: boolean, timeoutMs: number): Promise<unknown> {
     const { messages, uncertain, dropPendingOnTimeout, writeErrorMode = 'cleanup' } = this.options
     return new Promise((resolve, reject) => {
       if (this.stopped) { reject(uncertain(messages.disconnected)); return }
@@ -196,31 +203,29 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
       this.pending.set(key, { operation: method, resolve, reject, apply, timer })
       try { this.write({ jsonrpc: '2.0', id, method, params }) }
       catch (error) {
-        if (writeErrorMode === 'fail') {
-          this.fail()
-          clearTimeout(timer); this.pending.delete(key); reject(error instanceof Error ? error : uncertain(messages.disconnected))
-        } else if (writeErrorMode === 'reject-and-fail') {
-          clearTimeout(timer); this.pending.delete(key); reject(error instanceof Error ? error : uncertain(messages.disconnected)); this.fail()
-        } else {
-          clearTimeout(timer); this.pending.delete(key); reject(error instanceof Error ? error : uncertain(messages.disconnected))
-        }
+        if (writeErrorMode === 'fail') { this.fail(); return }
+        clearTimeout(timer); this.pending.delete(key)
+        reject(error instanceof Error ? error : uncertain(messages.disconnected))
+        if (writeErrorMode === 'reject-and-fail') this.fail()
       }
     })
   }
 
-  /** Sends a request and resolves directly with the raw JSON-RPC `result`. */
-  async requestValue(method: string, params: unknown, timeoutMs = this.options.timeoutMs): Promise<unknown> {
-    let value: unknown
-    await this.request(method, params, result => { value = result }, false, timeoutMs)
-    return value
+  protected requestApplied(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false, timeoutMs = this.timeoutMs): Promise<void> {
+    return this.sendRequest(method, params, apply, completionOnly, timeoutMs) as Promise<void>
+  }
+
+  protected requestValue(method: string, params: unknown, timeoutMs = this.timeoutMs): Promise<unknown> {
+    return this.sendRequest(method, params, undefined, false, timeoutMs)
   }
 
   private encode(frame: unknown): string {
-    const { messages, uncertain, maxWriteBytes } = this.options
+    const { messages, uncertain, maxWriteBytes, failOnEncodeError } = this.options
     if (this.stopped || this.child.stdin.destroyed) throw uncertain(messages.closedBeforeSend)
     let line: string
-    if (messages.encodeFailed) {
-      try { line = JSON.stringify(frame) + '\n' } catch { this.fail(); throw uncertain(messages.encodeFailed) }
+    if (failOnEncodeError) {
+      try { line = JSON.stringify(frame) + '\n' }
+      catch { this.fail(); throw uncertain(messages.encodeFailed ?? messages.closedBeforeSend) }
     } else {
       line = JSON.stringify(frame) + '\n'
     }
@@ -237,18 +242,22 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
 
   write(frame: unknown): void { this.child.stdin.write(this.encode(frame)) }
 
-  notify(method: string, params?: unknown): void {
+  protected notifyFrame(method: string, params?: unknown): void {
     this.write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params })
   }
 
-  reply(id: string | number, result: unknown): Promise<void> {
-    const { messages, uncertain, timeoutMs } = this.options
+  protected replyFrame(id: string | number, result: unknown): Promise<void> {
+    const { messages, uncertain, maxWriteBytes } = this.options
     const uncertainMessage = messages.replyUncertain ?? messages.closedBeforeAnswer
     return new Promise((resolve, reject) => {
-      if (messages.closedBeforeReply && this.stopped) { reject(uncertain(messages.closedBeforeReply)); return }
       let line: string
-      try { line = this.encode({ jsonrpc: '2.0', id, result }) } catch (error) { reject(error); return }
-      const timer = setTimeout(() => reject(uncertain(uncertainMessage)), timeoutMs)
+      if (maxWriteBytes === undefined) {
+        if (this.stopped) { reject(uncertain(messages.closedBeforeReply ?? messages.closedBeforeSend)); return }
+        line = JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'
+      } else {
+        try { line = this.encode({ jsonrpc: '2.0', id, result }) } catch (error) { reject(error); return }
+      }
+      const timer = setTimeout(() => reject(uncertain(uncertainMessage)), this.timeoutMs)
       this.child.stdin.write(line, error => {
         clearTimeout(timer)
         if (error) reject(uncertain(uncertainMessage))
@@ -257,7 +266,7 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
     })
   }
 
-  refuse(id: string | number, code = -32601): void {
+  protected refuseFrame(id: string | number, code = -32601): void {
     try { this.child.stdin.write(this.encode({ jsonrpc: '2.0', id, error: { code, message: 'Sotto does not handle this request.' } })) }
     catch { /* A closed pipe answers nothing. */ }
   }
@@ -282,4 +291,14 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
     this.child.kill()
     this.options.lost()
   }
+}
+
+/** Shared ACP stdio transport surface for providers exposing `alive`, `request`, `reply` and `refuse`. */
+export class AcpStdioJsonRpc<Frame extends JsonRpcFrameLike = AcpFrame> extends StdioJsonRpc<Frame> {
+  get alive(): boolean { return this.isAlive }
+  request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false, timeoutMs = this.timeoutMs): Promise<void> {
+    return this.requestApplied(method, params, apply, completionOnly, timeoutMs)
+  }
+  reply(id: string | number, result: unknown): Promise<void> { return this.replyFrame(id, result) }
+  refuse(id: string | number, code = -32601): void { this.refuseFrame(id, code) }
 }

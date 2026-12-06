@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { environmentFolder, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
-import { acpFrameSchema, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { acpFrameSchema, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, type AcpFrame, type RpcWaiterApply } from './stdioJsonRpc'
 
 /**
  * Devin's floor: the oldest client Sotto connects (ADR-0042), and what a host's tile says an update needs
@@ -73,11 +73,16 @@ export class DevinRpc extends StdioJsonRpc<DevinFrame> {
       rejected: (error, operation) => new DevinRejected(error?.code, operation),
       applyError: error => error instanceof DevinRefusal ? error : new DevinUncertain('Devin sent an invalid response.'),
       failOnApplyError: true,
+      failOnEncodeError: true,
       maxWriteBytes: DEVIN_MAX_WRITE_BYTES,
       closeKillMs: 200,
       writeErrorMode: 'fail',
     })
   }
+  request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false): Promise<void> {
+    return this.requestApplied(method, params, apply, completionOnly)
+  }
+  reply(id: string | number, result: unknown): Promise<void> { return this.replyFrame(id, result) }
 }
 
 /** The native --version banner, not ACP agentInfo, establishes the tested CLI build. */

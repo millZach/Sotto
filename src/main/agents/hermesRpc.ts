@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 import { comparePrereleaseVersions, parsePrereleaseVersion } from './clientVersions'
-import { ACP_MAX_WRITE_BYTES, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, StdioJsonRpc, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /** The oldest Hermes this adapter was tested with; a newer one runs and is shown as past the verified version. */
 export const HERMES_CLI_VERSION = '0.23.0'
@@ -125,7 +125,7 @@ export type HermesFrame = AcpFrame
 const HERMES_MESSAGES = acpRpcMessages('Hermes')
 
 /** One `hermes acp` viewer over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class HermesRpc extends StdioJsonRpc<HermesFrame> {
+export class HermesRpc extends AcpStdioJsonRpc<HermesFrame> {
   constructor(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: HermesFrame) => Promise<void> | void, lost: () => void, pathExecutable = executable) {
     super({
