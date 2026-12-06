@@ -1,13 +1,11 @@
 import { homedir } from 'node:os'
 import { preserveLegacyAliases } from './legacyAliases'
 import { ProviderUnavailable } from './providerProblem'
-import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
-import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
+import { BROWSER_MCP_SERVER } from './browserAgentServer'
+import { scopedThreadServers } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
+import { ProviderHostBase } from './providerHostBase'
 import type { MediaCapture } from './threadMedia'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { NativeUsage, type NativeUsageContext } from './nativeUsage'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
 import { exhaustedQuotaReset, parseGrokQuota, unavailableProviderQuota } from './providerQuota'
@@ -18,7 +16,7 @@ import { attachmentReferences, agentAttachmentReferenceSchema, type AgentHostSna
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpProjectListSchema, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
+import type { AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ShortTextTarget, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
 import { watcherMayWrite } from './host'
 import { subagentRoleInstructions } from '../../shared/workerRoles'
 import { DELEGATE_MCP_SERVER } from '../../shared/delegation'
@@ -29,9 +27,6 @@ import { MARKDOWN_LINK_INSTRUCTIONS, questionInstructions } from './questionInst
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { GrokSubscriptionClient, sweepLeftoverSessions } from './subscriptionGrok'
-import { ThreadMessageLog } from './threadMessageLog'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { discoverGrokSkills, grokSkillPrompt } from './grokSkills'
 import { verifyFileMentions } from './promptFiles'
@@ -208,7 +203,7 @@ export interface GrokAcpOptions {
 }
 
 /** Grok owns credentials, tools and durable sessions. Only alias/origin metadata belongs to Sotto. */
-export class GrokAcpHost implements ProviderHost {
+export class GrokAcpHost extends ProviderHostBase {
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   readonly visitUsage?: (id: string, visitor: (record: UsageTokenObservation) => void) => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean, background?: boolean) => Promise<UsageQuotaRead>
@@ -223,10 +218,8 @@ export class GrokAcpHost implements ProviderHost {
   private readonly quotaProbes = new Set<GrokRpc>()
   private readonly usagePromptStarts = new Map<string, string>()
   private readonly usageEnabled: boolean
-  private launchProfiles: ThreadLaunchProfiles | undefined
   /** Last supplied endpoint, used only to revoke when main can no longer resolve the profile. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   profileRefusalHandler(id: string) {
     const generation = this.generation, entry = this.processes.get(id)
     if (!entry) return undefined
@@ -284,10 +277,6 @@ export class GrokAcpHost implements ProviderHost {
   }
   /** Whether this Grok client takes HTTP MCP servers, which is how every one of Sotto's tool servers is reached. */
   private httpToolServers = false
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   private workerRoles: WorkerRoleSource | undefined
   useWorkerRoles(roles: WorkerRoleSource): void { this.workerRoles = roles }
   /**
@@ -355,7 +344,6 @@ export class GrokAcpHost implements ProviderHost {
   private aliasesLoaded = false
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
-  private readonly threads = new Map<string, AgentThread>()
   private readonly pending = new Map<string, Pending>()
   /** Duplicate guards belong to their process and do not retain a process after it closes. */
   private readonly answeredRequests = new WeakMap<GrokRpc, Set<string>>()
@@ -372,19 +360,6 @@ export class GrokAcpHost implements ProviderHost {
   private readonly liveStatus = new Map<string, { eventKey: string; status: AgentThread['status'] }>()
   private readonly selections = new Map<string, { model: string; effort: string | undefined }>()
   private readonly seenUpdates = new Set<string>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
   /**
    * One ACP process per thread session, the way T3 Code runs Grok. The provider itself holds none between a
    * connect and the next: each thread's live work and requests go to its own process, one process exiting
@@ -409,10 +384,6 @@ export class GrokAcpHost implements ProviderHost {
   private readonly histories = new Map<string, HistoryRead>()
   /** Threads the coordinator just read for a send (#765): that read stands for the send's own first one. */
   private readonly readsBeforeSend = new ReadsBeforeSend(id => this.readState(id))
-  /** This adapter's append path: every change to what a thread said leaves through it as an event. */
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  /** What the host's event store already holds, so a session read from its start is not added twice. */
-  private history: ThreadHistorySource | undefined
   /** Watched set: the threads the coordinator asked for. Their sessions are loaded eagerly, never reaped. */
   private readonly observed = new Set<string>()
   /** The sessions this connection has loaded; only these are polled for history. */
@@ -421,8 +392,8 @@ export class GrokAcpHost implements ProviderHost {
   private readonly reaper: SessionReaper
   private pollTimer: ReturnType<typeof setInterval> | undefined
   private generation = 0
-  private state: AgentHostSnapshot = { connected: false, name: 'Grok', version: '', projects: [], models: [], threads: [], capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: false, skills: true } }
   constructor(private readonly userDataDirectory: string, private readonly options: GrokAcpOptions = {}) {
+    super({ connected: false, name: 'Grok', version: '', projects: [], models: [], threads: [], capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: false, skills: true } }, { filterProjectThreads: true })
     this.usageEnabled = options.usageEnabled === true
     this.usage = new NativeUsage(userDataDirectory, 'grok', options.usageEnabled)
     if (options.usageEnabled) {
@@ -767,45 +738,7 @@ export class GrokAcpHost implements ProviderHost {
       }).catch(() => { if (generation === this.generation && this.processes.get(id) === entry) this.outdated.add(id) })
     }
   }
-  /** The public snapshot: a copy of everything, held threads' messages included. A caller that keeps history
-   * from this adapter's events is handed every thread with its summary and no messages, as an activity
-   * subscriber that asks for it is (#368). */
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.log.publishedThread(thread)) })
-  }
-  /** What activity subscribers are handed. One that keeps history from this adapter's events gets each
-   * thread's summary and no messages: those already left as events (#322). */
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()]
-      .filter((thread): thread is AgentThread => 'projectId' in thread).map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread || !('projectId' in thread)) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `thread`, which most paths that
-   * write into a thread take it from, marks it, and a path that writes after a publication may have gone marks it again
-   * once it has. One that writes into every thread marks them all. What goes through the message log and the
-   * open-session set is marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   private persist(): Promise<void> { this.writing = this.aliasStore.write(structuredClone(this.aliases)); return this.writing }
   /**
    * ADR-0140: stop the thread's own process if it has one, remove its alias and every per-thread record this

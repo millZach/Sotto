@@ -9,11 +9,9 @@ import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDa
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { compareClientVersions } from './clientVersions'
 import { museVersionForExecutable } from './museClientInstall'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
+import type { AgentHostCommand, AgentHostResult, ShortTextPrompt, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
 import { preserveLegacyAliases } from './legacyAliases'
 import { MuseBackgroundWork } from './museBackgroundWork'
 import { museItemActivity, museItemDeltaSchema, museItemEventSchema, museItemSchema, musePlanActivity, museTerminal, museTurnCompletedSchema, museTurnEventSchema, type MuseItem } from './museActivity'
@@ -27,15 +25,11 @@ import { OpenSessions } from './openSessions'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { providerTakesNoSkills } from './providerSwitch'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
+import { ProviderHostBase } from './providerHostBase'
 import { ReadsBeforeSend } from './readsBeforeSend'
 import { holdTurnEnd, markSendStage, type TurnEndTimings } from './sendStages'
 import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
-import type { BrowserAgentTools } from './browserAgentServer'
-import { ThreadMessageLog } from './threadMessageLog'
-import { scopedThreadServers, TOOL_WAIT_HEADER, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
+import { scopedThreadServers, TOOL_WAIT_HEADER, type ThreadMcpServer } from './threadToolServer'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { existingWorkingDirectory } from './threadWorktrees'
@@ -347,11 +341,9 @@ export interface MuseMspOptions {
 const MUSE_LIMIT_KINDS: ReadonlySet<string> = new Set(['usageLimit', 'usageLimitExceeded', 'usageLimitReached', 'quotaExceeded'])
 
 /** Muse owns its sign-in, tools and durable sessions. Only alias and origin metadata belongs to Sotto. */
-export class MuseMspHost implements ProviderHost {
-  private launchProfiles: ThreadLaunchProfiles | undefined
+export class MuseMspHost extends ProviderHostBase {
   /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
   profileRefusalHandler(id: string) {
     const generation = this.generation, entry = this.processes.get(id)
     if (!entry) return undefined
@@ -432,10 +424,6 @@ export class MuseMspHost implements ProviderHost {
     if (entry) this.closeProcess(entry)
     try { profile?.revoke(reason) } finally { this.emit() }
   }
-  private browserTools: BrowserAgentTools | undefined
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  private threadTools: readonly ScopedThreadTools[] = []
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
   /**
    * What the next `session/start` or `session/resume` on this host carries: Sotto's own tool servers for the thread
    * (the browser's, and each scoped server that answers for it, ADR-0056) the first time the host builds the session's
@@ -534,7 +522,6 @@ export class MuseMspHost implements ProviderHost {
   private aliasesLoaded = false
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   private readonly forgottenAliasIds = new Set<string>()
-  private readonly threads = new Map<string, AgentThread>()
   private readonly pending = new Map<string, Pending>()
   /** Only the current processes' request facts; a pending-list reply cannot overwrite a newer stream fact. */
   private readonly requestChanges = new Map<string, Map<string, number>>()
@@ -565,19 +552,6 @@ export class MuseMspHost implements ProviderHost {
   private readonly activeTurns = new Map<string, { turnId: string; messageId?: string }>()
   private readonly turnTimes = new Map<string, TurnTimes>()
   private readonly folds = new Map<string, Fold>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
   /** One `muse serve` process per thread session (ADR-0038): one ending fails only its own thread. */
   private readonly processes = new Map<string, ThreadProcess>()
   private readonly outdated = new Set<string>()
@@ -590,18 +564,12 @@ export class MuseMspHost implements ProviderHost {
   /** The permission modes this machine's client let a probe select, which is all its threads may be offered. */
   private offeredModes: readonly MuseRuntimeMode[] = ['approval-required']
   private writing = Promise.resolve()
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  private history: ThreadHistorySource | undefined
   private readonly observed = new Set<string>()
   private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
   private readonly loading = new Map<string, Promise<void>>()
   private readonly readsBeforeSend = new ReadsBeforeSend(id => this.readState(id))
   private readonly reaper: SessionReaper
   private generation = 0
-  private state: AgentHostSnapshot = {
-    connected: false, name: 'Muse', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: true, skills: false, steer: true, compact: true },
-  }
   /** Present only where Usage is on: each model call's tokens, under the thread's own ID. */
   readonly subscribeUsage?: (listener: (record: UsageTokenObservation) => void) => () => void
   readonly readProviderQuota?: (providerId: ProviderId, refresh: boolean) => Promise<UsageQuotaRead>
@@ -615,6 +583,10 @@ export class MuseMspHost implements ProviderHost {
   /** When each running turn was seen to start, by MSP turn ID: a live start is what lets its work count after Clear usage. */
   private readonly usageTurnStarts = new Map<string, string>()
   constructor(private readonly userDataDirectory: string, private readonly options: MuseMspOptions = {}) {
+    super({
+      connected: false, name: 'Muse', version: '', projects: [], models: [], threads: [],
+      capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: true, configureThreadModel: true, skills: false, steer: true, compact: true },
+    })
     if (options.usageEnabled === true) {
       const observed = new ObservedUsage('muse')
       this.observedUsage = observed
@@ -676,28 +648,6 @@ export class MuseMspHost implements ProviderHost {
     return this.holds.has(id) || this.activePrompts.has(id) || this.activeTurns.has(id) || this.loading.has(id) || this.threads.get(id)?.status === 'running'
   }
   private asking(id: string): boolean { return !!this.threads.get(id)?.requests.length }
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
-  }
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `thread`, which most paths that
-   * write into a thread take it from, marks it; a frame from the thread's host marks it again once applied; and a path
-   * that writes without it, or after a publication may have gone, marks it where it writes. One that writes into every
-   * thread marks them all. What goes through the message log and the open-session set is marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
   private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated(); for (const wake of this.turnEndWaits) wake() }
   /** Each stop waiting for the turn it stopped to end (`untilStoppedTurnEnds`), woken whenever an update is published. */
   private readonly turnEndWaits = new Set<() => void>()
@@ -717,15 +667,6 @@ export class MuseMspHost implements ProviderHost {
       this.turnEndWaits.add(wake)
     })
   }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
   private persist(): Promise<void> { this.writing = this.aliasStore.write(structuredClone(this.aliases)); return this.writing }
   /**
    * Saves the threads as they are when the write starts, sharing one write with every call before it, and copies

@@ -2,10 +2,6 @@
   "src/host/socketServer.ts": {
     "shell()": 7
   },
-  "src/main/agents/acpSessionHost.ts": {
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
-  },
   "src/main/agents/activitySnapshots.ts": {
     "cloneHostSnapshot(": 2,
     "cloneActivitySnapshot(": 2,
@@ -24,9 +20,7 @@
     "clonePlainData(": 2
   },
   "src/main/agents/devin.ts": {
-    "structuredClone(": 1,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
+    "structuredClone(": 1
   },
   "src/main/agents/devinThinking.ts": {
     "structuredClone(": 1
@@ -35,9 +29,7 @@
     "structuredClone(": 3
   },
   "src/main/agents/grok.ts": {
-    "structuredClone(": 1,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
+    "structuredClone(": 1
   },
   "src/main/agents/heldProviderGate.ts": {
     "structuredClone(": 2
@@ -49,12 +41,12 @@
     "shell()": 1
   },
   "src/main/agents/muse.ts": {
-    "structuredClone(": 1,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
+    "structuredClone(": 1
   },
   "src/main/agents/opencode.ts": {
-    "structuredClone(": 1,
+    "structuredClone(": 1
+  },
+  "src/main/agents/providerHostBase.ts": {
     "cloneHostSnapshot(": 1,
     "cloneActivitySnapshot(": 1
   },
@@ -67,14 +59,10 @@
     "clonePlainData(": 1
   },
   "src/main/agents/providers/claude/claude.ts": {
-    "structuredClone(": 1,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
+    "structuredClone(": 1
   },
   "src/main/agents/providers/codex/codex.ts": {
-    "structuredClone(": 3,
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
+    "structuredClone(": 3
   },
   "src/main/agents/questionPages.ts": {
     "structuredClone(": 1

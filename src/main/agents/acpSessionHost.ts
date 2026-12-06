@@ -2,28 +2,16 @@ import { isAbsolute } from 'node:path'
 import type { AgentHostSnapshot, AgentRequest, AgentRuntimeMode, AgentThread } from '../../shared/agents'
 import type { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { forgetUnloadedAcpAlias, type AcpLiveTurn, type AcpOriginLike } from './acpAdapterState'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
-import type { BrowserAgentTools } from './browserAgentServer'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
 import type {
-  ActivitySubscriptionOptions,
   AgentHostCommand,
   AgentHostResult,
-  ProviderHost,
-  ThreadHistorySource,
-  ThreadHostEvent,
-  ThreadLaunchProfiles,
   ThreadReadPurpose,
   ThreadSessionDraft,
 } from './host'
 import { OpenSessions } from './openSessions'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
+import { ProviderHostBase } from './providerHostBase'
 import { markSendStage } from './sendStages'
 import { busyHolds, SessionReaper, type HeldSession, type SessionBusyHold } from './sessionReaper'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
-import { ThreadMessageLog } from './threadMessageLog'
-import type { ScopedThreadTools } from './threadToolServer'
 import { WatcherHistoryRefusal } from './watcherProfile'
 
 export interface AcpAliasRecord {
@@ -81,7 +69,7 @@ export abstract class AcpSessionHost<
   Connection extends AcpSessionConnection<Rpc>,
   Turn extends AcpLiveTurn<AcpOriginLike>,
   Pending extends AcpPendingRequest<Connection>,
-> implements ProviderHost {
+> extends ProviderHostBase {
   protected readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
   protected readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
   protected aliases: Record<string, Alias> = {}
@@ -90,7 +78,6 @@ export abstract class AcpSessionHost<
   /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
   protected readonly forgottenAliasIds = new Set<string>()
   protected readonly indexes = new Map<string, Index>()
-  protected readonly threads = new Map<string, AgentThread>()
   protected readonly connections = new Map<string, Connection>()
   protected readonly loading = new Map<string, Promise<Connection>>()
   protected readonly stopping = new Map<string, Promise<void>>()
@@ -100,48 +87,26 @@ export abstract class AcpSessionHost<
   protected readonly observed = new Set<string>()
   protected readonly outdated = new Set<string>()
   protected readonly processes = new Set<Rpc>()
-  protected readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  protected readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  protected readonly threadChanges: AdapterThreadChanges
-  protected readonly log: ThreadMessageLog
   protected readonly loaded: OpenSessions
-  protected readonly publisher: ProviderSnapshotPublisher
   protected readonly reaper: SessionReaper
-  protected history: ThreadHistorySource | undefined
-  protected launchProfiles: ThreadLaunchProfiles | undefined
-  protected browserTools: BrowserAgentTools | undefined
-  protected threadTools: readonly ScopedThreadTools[] = []
   protected clientRevision = 0
   protected httpToolServers = false
   protected generation = 0
   protected writing = Promise.resolve()
-  protected state: AgentHostSnapshot
   private readonly getRequestTimeoutMs: (() => number | undefined) | undefined
   private readonly processLostMessage: string
   private readonly openFailedMessage: string
   private readonly suppressWatcherHistoryError: boolean
 
   protected constructor(config: AcpSessionHostConfig<Alias>) {
-    this.state = config.state
+    super(config.state)
     this.aliasStore = config.aliasStore
     this.projectStore = config.projectStore
     this.getRequestTimeoutMs = config.requestTimeoutMs
     this.processLostMessage = config.processLostMessage
     this.openFailedMessage = config.openFailedMessage
     this.suppressWatcherHistoryError = config.suppressWatcherHistoryError ?? false
-    this.threadChanges = new AdapterThreadChanges({
-      view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-      thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-      rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-    })
-    this.log = new ThreadMessageLog(id => this.threadChanges.mark(id))
     this.loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
-    this.publisher = new ProviderSnapshotPublisher(() => {
-      for (const listener of this.listeners) listener(this.current())
-      this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-      this.threadChanges.publish()
-    }, () => adapterItemCount(this.log, this.threads.values()))
     this.reaper = new SessionReaper({
       ...(config.reaperSweepMs === undefined ? {} : { sweepEveryMs: config.reaperSweepMs }),
       ...(config.sessionIdleMs === undefined ? {} : { idleAfterMs: config.sessionIdleMs }),
@@ -167,49 +132,9 @@ export abstract class AcpSessionHost<
     return this.reaper.held(id => this.connections.get(id)?.rpc.pid)
   }
 
-  // ---- Publishing and subscriptions ----------------------------------------------------------------------------------
+  // ---- Publishing ----------------------------------------------------------------------------------------------------
 
-  protected current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
-  }
-
-  protected activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-
-  protected activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-
-  protected changed(id: string): void { this.threadChanges.mark(id) }
   protected emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
-
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
-  }
-
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void {
-    return this.log.subscribeEvents(listener)
-  }
-
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
 
   /** The store serializes what it is given before it returns, so the aliases are written as they are, never copied. */
   protected persist(): Promise<void> {
