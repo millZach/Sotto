@@ -206,7 +206,8 @@ export class WatcherRecords {
     const leaving = new Set(ids.filter(id => allowed.has(id) && archive.holds(id, current(id))))
     if (leaving.size === 0 || this.options.disposed()) return 0
     // A request that holds a thread stays as a request alone; only its work leaves (`watcherArchiveChoice`).
-    await this.update(record => removeArchivedWork(record, leaving, held))
+    // The record lets go at once and is saved after; a failed save leaves it changed in memory all the same.
+    const saved = this.update(record => removeArchivedWork(record, leaving, held))
     // A read back left out the requests the record held then. One that has left the record since, without another batch
     // written, is read again, so its conversation shows it from the archive rather than not at all.
     let stale = false
@@ -214,6 +215,7 @@ export class WatcherRecords {
       this.watcherRecalls.set(threadId, { ...recalled, revision: -1 }); stale = true
     }
     if (stale) this.options.reshow()
+    await saved
     return leaving.size
   }
   /** Settles once whatever was asked of Watcher's archive has settled. */
