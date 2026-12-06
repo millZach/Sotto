@@ -1,0 +1,103 @@
+{
+  "about": "Sotto Connect key and Connect link vectors (ADR-0224, decisions 3 to 5), for every implementation. A Connect key is an Ed25519 signing half and an X25519 handshake half, each its 32 raw private bytes. The relay ID is the first 16 bytes of SHA-256 over the signing half's public key. To attach, the computer signs with Ed25519 the bytes \"sotto-connect attach v1\n\", then the relay ID, then the relay's 32-byte challenge. A Connect link is \"sotto://connect#\" then v, relay (the https origin, percent-encoded), id, key, link, secret (base64url without padding) and code, in that order, joined by \"&\". A reader refuses a link with any part missing, repeated, malformed or unknown, naming the part.",
+  "key": {
+    "signing_private": "bb8cdbb41d24b49e252ddbc3a42f567716b9364c95920359fb12ac666c53dce8",
+    "handshake_private": "ce030c12f479ecafdbd44eded3e31f49837bda26279d6358fdf2152bffa7c7b5",
+    "signing_public": "44a9f3c3f7b883dd06531e0a582f3e2140141663dd91a7e21bd88875285283e8",
+    "handshake_public": "b4edd2811738fc93c4439e32b72fcd527e2fdcee196aca37f5dc55ec9a8b6d75",
+    "relay_id": "5d1db1443cf06f06cfbb3cabded1f220"
+  },
+  "attach": {
+    "challenge": "7b4a9bb685f1e0c17f652f6c1533464b791b43c1903ae0f9c506552e76911907",
+    "message": "736f74746f2d636f6e6e656374206174746163682076310a5d1db1443cf06f06cfbb3cabded1f2207b4a9bb685f1e0c17f652f6c1533464b791b43c1903ae0f9c506552e76911907",
+    "signature": "d120e963cda409e4fe6295b6809f3ad151d83d649ab6a63ac5bea10287ec632f7e560912f02921dd92b31d71b4a43ec8ec6d3f894be59aa40bca1094b493d109"
+  },
+  "links": [
+    {
+      "relay": "https://connect.saysotto.com",
+      "link_id": "127431f4327987773712bcbea6bae100",
+      "secret": "52677ed48d61f392cb2b9782efab6d3851edf9bcb3a51517bfc4e9be43a60ac9",
+      "code": "K7MN2PQR",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR"
+    },
+    {
+      "relay": "https://sotto-connect.example.workers.dev",
+      "link_id": "64977fd9a3d775274616578d938f6fad",
+      "secret": "ca16998ce12141cbb1d428fe0d9ca5fbddb72d818c6dc3d7dc8a5f7f918c6729",
+      "code": "23456789",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fsotto-connect.example.workers.dev&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=ZJd_2aPXdSdGFleNk49vrQ&secret=yhaZjOEhQcux1Cj-DZyl-923LYGMbcPX3Ipff5GMZyk&code=23456789"
+    }
+  ],
+  "refused": [
+    {
+      "why": "another scheme",
+      "text": "https://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "link"
+    },
+    {
+      "why": "an unknown part",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR&extra=1",
+      "part": "link"
+    },
+    {
+      "why": "a version Sotto does not read",
+      "text": "sotto://connect#v=2&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "version"
+    },
+    {
+      "why": "no relay address",
+      "text": "sotto://connect#v=1&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay address"
+    },
+    {
+      "why": "an http relay address",
+      "text": "sotto://connect#v=1&relay=http%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay address"
+    },
+    {
+      "why": "a relay address with a path",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com%2Frelay&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay address"
+    },
+    {
+      "why": "no relay ID",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay ID"
+    },
+    {
+      "why": "a relay ID one byte short",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=HbFEPPBvBs-7PKve0fIg&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay ID"
+    },
+    {
+      "why": "a computer key with padding",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4/JPEQ54yty/NUn4v3O4Zaso39dxV7JqLbXU=&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "computer key"
+    },
+    {
+      "why": "no link ID",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "link ID"
+    },
+    {
+      "why": "the secret twice",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR&secret=52677ed48d61f392cb2b9782efab6d3851edf9bcb3a51517bfc4e9be43a60ac9",
+      "part": "secret"
+    },
+    {
+      "why": "a secret not in base64url",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=!!!!&code=K7MN2PQR",
+      "part": "secret"
+    },
+    {
+      "why": "a pairing code with a letter codes never use",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQO",
+      "part": "pairing code"
+    },
+    {
+      "why": "a pairing code in lower case",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=k7mn2pqr",
+      "part": "pairing code"
+    }
+  ]
+}
