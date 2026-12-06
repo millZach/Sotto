@@ -9,9 +9,8 @@ import { BACKGROUND_WORK_LABELS, type AgentBackgroundWork } from '../../shared/a
 import { compactionPending, idleMark } from '../../shared/compaction'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import { AcpSessionHost } from './acpSessionHost'
 import { antigravityActivities, antigravityReadCallInfo, antigravityReadImagePath, antigravityToolCallSignal, antigravityToolId, ANTIGRAVITY_THINKING_ID_PREFIX, parseAntigravitySystemWakeup, type AntigravityReadCallInfo } from './antigravityActivity'
 import { AntigravityBackgroundTasks, antigravityBackgroundCommand, mergeAntigravityBackgroundWork, sanitizeAntigravityWorkLabel } from './antigravityBackgroundWork'
 import { antigravityEdits, placeAntigravityEdits, type AntigravityEdit } from './antigravityEditLines'
@@ -30,33 +29,26 @@ import { antigravityArguments, antigravityEnvironment, antigravitySignInIssue, A
   writeAntigravitySettings, ANTIGRAVITY_ACP_VERSION, ANTIGRAVITY_CLI_FLOOR, GOOGLE_ACCOUNT, type AntigravityFrame, type AntigravitySignIn } from './antigravityRpc'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import { BackgroundCommandWatch } from './backgroundCommandWatch'
-import type { BrowserAgentTools } from './browserAgentServer'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
 import { markCompactionActivity, type CompactionMark } from './compactionActivity'
 import { childProcesses, type ChildProcessRow } from './detachedRunScan'
-import type { ActivitySubscriptionOptions, AgentHostCommand, AgentHostResult, AgentSkillScope, PromptImage, ProviderHost, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent,
-  ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
+import type { AgentHostCommand, AgentHostResult, AgentSkillScope, PromptImage, ShortTextPrompt, WatcherLaunchProfile } from './host'
 import { watcherMayWrite } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
-import { OpenSessions } from './openSessions'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
 import { questionInstructions } from './questionInstructions'
 import { markSendStage } from './sendStages'
-import { busyHolds, SessionReaper, type HeldSession } from './sessionReaper'
+import { busyHolds, type SessionBusyHold } from './sessionReaper'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import type { UsageHistorySink } from './usageHistory/sink'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
-import { ThreadMessageLog } from './threadMessageLog'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
-import { scopedThreadServers, type ScopedThreadTools } from './threadToolServer'
+import { scopedThreadServers } from './threadToolServer'
 import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
-import { validateWatcherProfile, WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
+import { validateWatcherProfile, WatcherProfileRefusal } from './watcherProfile'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { watcherRequestLine } from './watcherRequestNote'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
@@ -284,20 +276,7 @@ export interface AntigravityAcpOptions {
   lookBeforeEndMs?: number
 }
 
-export class AntigravityAcpHost implements ProviderHost {
-  private readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
-  private readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
-  private aliases: Record<string, Alias> = {}
-  private aliasesLoaded = false
-  private readonly forgottenAliasIds = new Set<string>()
-  private readonly indexes = new Map<string, ThreadIndex>()
-  private readonly threads = new Map<string, AgentThread>()
-  private readonly connections = new Map<string, Connection>()
-  private readonly loading = new Map<string, Promise<Connection>>()
-  private readonly stopping = new Map<string, Promise<void>>()
-  private readonly turns = new Map<string, LiveTurn>()
-  private readonly pending = new Map<string, Pending>()
-  private readonly dispatching = new Set<string>()
+export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, AntigravityRpc, Connection, LiveTurn, Pending> {
   /** Each thread's `/compact` in flight, by its command, and the boundary each thread's next context size closes. */
   private readonly compactions = new Map<string, string>()
   private readonly compactedSince = new Map<string, CompactionMark>()
@@ -311,82 +290,37 @@ export class AntigravityAcpHost implements ProviderHost {
   private readonly backgroundTasks = new Map<string, AntigravityBackgroundTasks>()
   private readonly lookingBeforeEnd = new Map<string, { depth: number; changed: boolean }>()
   private readonly reactiveTurnCounts = new Map<string, number>()
-  private readonly observed = new Set<string>()
-  private readonly outdated = new Set<string>()
   private readonly readingMedia = new Set<string>()
   private readonly pendingReads = new Map<string, AntigravityReadCallInfo>()
-  private readonly processes = new Set<AntigravityRpc>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
-  private readonly reaper: SessionReaper
-  private history: ThreadHistorySource | undefined
-  private launchProfiles: ThreadLaunchProfiles | undefined
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  private browserTools: BrowserAgentTools | undefined
-  private threadTools: readonly ScopedThreadTools[] = []
   private facts = new Map<string, AntigravityModelFacts>()
   private commands: AgentSkillCatalog['skills'] | undefined
   private executable: string | undefined
-  private clientRevision = 0
-  private httpToolServers = false
   private appendsSystemPrompt = false
-  private generation = 0
-  private writing = Promise.resolve()
-  private state: AgentHostSnapshot = { connected: false, name: 'Antigravity', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
-      reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: true, compact: true } }
   readonly folders: AntigravityFolders
   private readonly usage: AntigravityUsageHooks | undefined
   readonly scanUsageHistory?: (sink: UsageHistorySink, signal: AbortSignal) => Promise<void>
 
   constructor(directory: string, private readonly options: AntigravityAcpOptions = {}) {
+    super({
+      state: { connected: false, name: 'Antigravity', version: '', projects: [], models: [], threads: [],
+        capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
+          reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: true, compact: true } },
+      aliasStore: new AtomicJsonStore(join(directory, 'antigravity-threads.json'), parseAntigravityThreadStore, () => ({})),
+      projectStore: new AtomicJsonStore(join(directory, 'antigravity-projects.json'), acpProjectListSchema.parse, () => []),
+      requestTimeoutMs: () => options.requestTimeoutMs,
+      reaperSweepMs: options.reaperSweepMs,
+      sessionIdleMs: options.sessionIdleMs,
+      processLostMessage: PROCESS_LOST,
+      openFailedMessage: 'An Antigravity thread could not be opened. Your thread is kept. Reconnect Antigravity to try again.',
+      suppressWatcherHistoryError: true,
+    })
     this.folders = antigravityFolders(directory)
     // Usage knows each session Sotto owns by its `agy` session ID, so Sotto's own threads count as Sotto's, not Antigravity's app.
     this.usage = options.usageEnabled ? antigravityUsageHooks({ directory, owned: () => new Map(Object.entries(this.aliases).flatMap(([id, alias]) => alias.antigravitySessionId ? [[alias.antigravitySessionId, id] as const] : [])) }) : undefined
     if (this.usage) { const usage = this.usage; this.scanUsageHistory = (sink, signal) => usage.scanUsageHistory(sink, signal) }
-    this.aliasStore = new AtomicJsonStore(join(directory, 'antigravity-threads.json'), parseAntigravityThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(directory, 'antigravity-projects.json'), acpProjectListSchema.parse, () => [])
-    this.reaper = new SessionReaper({
-      ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
-      ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
-      isWatched: id => this.observed.has(id),
-      isBusy: id => this.busy(id),
-      whyBusy: id => busyHolds({ busy: this.foregroundWorking(id), request: this.asking(id), background: this.backgroundWorking(id) }),
-      stop: id => this.stopSession(id),
-    })
   }
-  heldSessions(): HeldSession[] { return this.reaper.held(id => this.connections.get(id)?.rpc.pid) }
 
-  // ---- What the adapter publishes ------------------------------------------------------------------------------------
-
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
-  }
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  private changed(id: string): void { this.threadChanges.mark(id) }
-  private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
   /** The program this adapter starts, so the row's sign-in uses the same client with the same folder. */
   async clientExecutable(): Promise<string | undefined> { return this.executable ?? this.options.executable ?? findAntigravityExecutable(this.options.environment, await this.options.lookup?.()) }
   /** Read-only swarm session identity for an Antigravity thread (ADR-0223): appData root and conversation ID, never mutating or copying state. */
@@ -396,34 +330,16 @@ export class AntigravityAcpHost implements ProviderHost {
     return { appData: this.folders.appData, ...(alias.antigravitySessionId ? { conversationId: alias.antigravitySessionId } : {}) }
   }
   async signInNow(): Promise<AntigravitySignIn> { return await this.options.signIn?.() ?? GOOGLE_ACCOUNT }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
-  private persist(): Promise<void> { this.writing = this.aliasStore.write(this.aliases); return this.writing }
-  /** ADR-0140: stop the thread's process, remove its alias and every per-thread record, and persist. */
-  async forgetThread(id: string): Promise<void> {
-    this.forgottenAliasIds.add(id)
-    if (!this.aliasesLoaded) {
-      await forgetUnloadedAcpAlias(this.aliasStore, id)
-      return
-    }
-    if (!this.aliases[id]) return
-    await this.loading.get(id)?.catch(() => undefined)
-    await this.stopSession(id)
-    this.reaper.forget(id)
-    this.observed.delete(id); this.outdated.delete(id); this.dispatching.delete(id); this.loaded.delete(id)
-    this.backgroundGone(id)
-    this.endTurn(id, 'interrupted')
-    this.turns.delete(id)
+  protected sessionIdOf(alias: Alias): string | undefined { return alias.antigravitySessionId }
+  protected createIndex(alias: Alias): ThreadIndex { return new AcpThreadIndex(alias, KEPT) }
+  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
+  protected declinePending(pending: Pending): unknown { return antigravityDecline(pending) }
+  protected override working(id: string): boolean { return this.foregroundWorking(id) || this.backgroundWorking(id) }
+  protected override whyReaperBusy(id: string): readonly SessionBusyHold[] { return busyHolds({ busy: this.foregroundWorking(id), request: this.asking(id), background: this.backgroundWorking(id) }) }
+  protected override onStopSession(id: string): void { this.backgroundGone(id) }
+  protected override beforeProcessLostClearRequests(id: string): void { this.backgroundGone(id) }
+  protected override onForgetBeforeEndTurn(id: string): void { this.backgroundGone(id) }
+  protected override onForgetThread(id: string): void {
     this.reactiveTurnCounts.delete(id)
     this.backgroundCommands.delete(id)
     this.backgroundTasks.delete(id)
@@ -431,35 +347,28 @@ export class AntigravityAcpHost implements ProviderHost {
     this.compactions.delete(id); this.compactedSince.delete(id); this.compactionAnswered.delete(id)
     for (const [rowId, watch] of [...this.children]) if (watch.threadId === id) this.children.delete(rowId)
     if (!this.children.size && !this.readingChildren && this.childTimer) { clearInterval(this.childTimer); this.childTimer = undefined }
-    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) this.pending.delete(requestId)
     this.knownLaunchProfiles.delete(id)
-    this.indexes.delete(id)
-    this.log.forget(id)
-    this.threads.delete(id)
-    delete this.aliases[id]
-    await this.persist()
-    if (this.state.connected) this.emit()
   }
-  private indexOf(id: string, alias: Alias): ThreadIndex {
-    let index = this.indexes.get(id)
-    if (!index || index.alias !== alias) { index = new AcpThreadIndex(alias, KEPT); this.indexes.set(id, index) }
-    return index
+  protected override onInterruptAfterCancel(id: string): void {
+    const turn = this.turns.get(id)
+    if (turn?.reactive && !turn.ended) this.endTurn(id, 'interrupted')
   }
-  private thread(id: string): AgentThread {
-    const alias = this.aliases[id]
-    if (!alias) throw new Error('This Antigravity thread does not exist.')
-    let thread = this.threads.get(id)
-    if (!thread) {
-      thread = { id, projectId: alias.projectId, title: alias.title, workingDirectory: alias.cwd, modelId: alias.modelId, runtimeMode: alias.runtimeMode,
-        ...(alias.reasoningEffort ? { reasoningEffort: alias.reasoningEffort } : {}),
-        status: alias.antigravitySessionId ? 'idle' : 'error', messages: [], requests: [] }
-      this.threads.set(id, thread)
-      if (this.connections.has(id) && !this.loading.has(id)) this.loaded.add(id)
-    }
-    this.changed(id)
-    return thread
+  protected override beforeDisconnectEndTurns(): void {
+    for (const turn of this.turns.values()) this.clearReactiveTimers(turn)
+    for (const watch of this.backgroundCommands.values()) watch.stop()
+    this.backgroundCommands.clear(); this.backgroundTasks.clear(); this.lookingBeforeEnd.clear(); this.reactiveTurnCounts.clear(); this.readingMedia.clear(); this.pendingReads.clear()
   }
-  private assertGeneration(generation: number): void {
+  protected override afterDisconnectEndTurns(): void {
+    // Published once, with the rest of the disconnect.
+    for (const [id, commandId] of [...this.compactions]) this.settleCompaction(id, commandId, undefined, COMPACTION_LOST, false)
+    this.compactedSince.clear(); this.compactionAnswered.clear()
+    this.children.clear(); if (this.childTimer) { clearInterval(this.childTimer); this.childTimer = undefined }
+  }
+  protected override clearThreadOnDisconnect(thread: AgentThread): void {
+    thread.requests = []
+    delete thread.backgroundWork
+  }
+  protected assertGeneration(generation: number): void {
     if (generation !== this.generation) throw new AntigravityUncertain('Antigravity’s connection changed before this could finish.')
   }
 
@@ -496,7 +405,7 @@ export class AntigravityAcpHost implements ProviderHost {
     return profile
   }
   private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed')
+    this.endTurn(id, 'failed', undefined, false)
     const connection = this.connections.get(id)
     this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
     for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
@@ -604,7 +513,6 @@ export class AntigravityAcpHost implements ProviderHost {
     void alias
     return connection
   }
-  private close(connection: Connection): void { connection.closing = true; connection.rpc.close() }
 
   // ---- Connecting ----------------------------------------------------------------------------------------------------
 
@@ -752,13 +660,6 @@ export class AntigravityAcpHost implements ProviderHost {
     await this.accountProcess(rpc => rpc.request('logout', {}))
       .catch((error: unknown) => { throw new Error('Antigravity could not sign out. Your threads are kept. Try Sign out again.', { cause: error }) })
   }
-  private markOpenFailed(id: string, error: unknown): void {
-    if (!this.aliases[id]) return
-    this.thread(id).status = 'error'
-    if (error instanceof WatcherHistoryRefusal) { this.emit(); return }
-    this.state.error = error instanceof Error && error.message ? error.message : 'An Antigravity thread could not be opened. Your thread is kept. Reconnect Antigravity to try again.'
-    this.emit()
-  }
   /**
    * `agy` on disk was updated while Sotto stayed connected (ADR-0042): each thread moves onto it as it goes idle, and the
    * account's models are read again from the new client (parity slice 8), as a connect reads them, so the menus offer what
@@ -782,32 +683,16 @@ export class AntigravityAcpHost implements ProviderHost {
     for (const [id, connection] of this.connections) if (connection.clientRevision < this.clientRevision) this.outdated.add(id)
     this.emit()
   }
-  private stopOutdated(): void {
-    if (!this.outdated.size) return
-    for (const id of [...this.outdated]) {
-      const connection = this.connections.get(id)
-      if (!connection || connection.clientRevision === this.clientRevision) { this.outdated.delete(id); continue }
-      if (this.busy(id)) continue
-      this.outdated.delete(id)
-      const generation = this.generation
-      void this.stopSession(id).then(() => {
-        if (generation === this.generation && this.observed.has(id) && this.aliases[id]?.antigravitySessionId) return this.open(id).then(() => undefined)
-      }).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-    }
-  }
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------
 
-  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
   private foregroundWorking(id: string): boolean {
-    const turn = this.turns.get(id)
-    return this.dispatching.has(id) || this.loading.has(id) || this.stopping.has(id) || this.compactions.has(id) || (turn !== undefined && !turn.ended)
+    return super.working(id) || this.compactions.has(id)
   }
   private backgroundWorking(id: string): boolean {
     return [...this.children.values()].some(watch => watch.threadId === id && watch.answeredAt === undefined)
       || Boolean(this.threads.get(id)?.backgroundWork?.length)
   }
-  private working(id: string): boolean { return this.foregroundWorking(id) || this.backgroundWorking(id) }
   private backgroundWatch(id: string): BackgroundCommandWatch {
     let watch = this.backgroundCommands.get(id)
     if (!watch) {
@@ -944,17 +829,7 @@ export class AntigravityAcpHost implements ProviderHost {
     this.endTurn(id, 'completed')
     this.emit()
   }
-  private asking(id: string): boolean { return (this.threads.get(id)?.requests.length ?? 0) > 0 }
-  private open(id: string): Promise<Connection> {
-    const stopping = this.stopping.get(id)
-    if (stopping) return stopping.then(() => this.open(id))
-    const loading = this.loading.get(id); if (loading) return loading
-    const existing = this.connections.get(id); if (existing) return Promise.resolve(existing)
-    const work = this.load(id).finally(() => { if (this.loading.get(id) === work) { this.loading.delete(id); if (this.connections.has(id)) { this.loaded.add(id); this.emit() } } })
-    this.loading.set(id, work)
-    return work
-  }
-  private async load(id: string): Promise<Connection> {
+  protected async load(id: string): Promise<Connection> {
     const generation = this.generation
     const profile = await this.launchProfile(id)
     this.assertGeneration(generation)
@@ -984,53 +859,6 @@ export class AntigravityAcpHost implements ProviderHost {
       if (error instanceof AntigravityRejected) throw new Error('Antigravity could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.', { cause: error })
       throw error
     }
-  }
-  private stopSession(id: string): Promise<void> {
-    const previous = this.stopping.get(id); if (previous) return previous
-    const connection = this.connections.get(id)
-    if (!connection) return Promise.resolve()
-    const work = (async () => {
-      this.connections.delete(id); this.outdated.delete(id)
-      this.backgroundGone(id)
-      if (this.loaded.delete(id)) this.emit()
-      this.log.release(id); this.reaper.forget(id)
-      this.close(connection); await connection.rpc.closed
-    })().finally(() => { if (this.stopping.get(id) === work) this.stopping.delete(id) })
-    this.stopping.set(id, work)
-    return work
-  }
-  private processLost(id: string, connection: Connection): void {
-    if (connection.closing || this.connections.get(id) !== connection) return
-    this.connections.delete(id); this.outdated.delete(id); this.loaded.delete(id); this.log.release(id); this.reaper.forget(id)
-    this.backgroundGone(id)
-    this.clearRequests(id)
-    this.endTurn(id, 'failed', PROCESS_LOST)
-    this.emit()
-  }
-  async startThreadSession(id: string, draft?: ThreadSessionDraft): Promise<void> {
-    void draft
-    const generation = this.generation
-    await this.checkLaunchProfile(id)
-    this.assertGeneration(generation)
-    if (!this.state.connected || !this.aliases[id]?.antigravitySessionId) return
-    await this.open(id)
-    this.reaper.touch(id)
-  }
-  observeThreads(ids: readonly string[]): void {
-    this.observed.clear(); for (const id of ids) this.observed.add(id)
-    this.log.observe(ids)
-    if (!this.state.connected) return
-    const generation = this.generation
-    for (const id of ids) if (this.aliases[id]?.antigravitySessionId) void this.open(id).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-  }
-  async snapshot(): Promise<AgentHostSnapshot> { return this.current() }
-  async refreshThread(id: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
-    if (!this.aliases[id]?.antigravitySessionId) throw new Error('This Antigravity thread has no confirmed session.')
-    const generation = this.generation
-    await this.checkLaunchProfile(id)
-    this.assertGeneration(generation)
-    await this.open(id)
-    return this.current(purpose?.historyFromEvents)
   }
 
   // ---- What Antigravity says -----------------------------------------------------------------------------------------
@@ -1485,15 +1313,13 @@ export class AntigravityAcpHost implements ProviderHost {
       this.changed(id); this.emit()
     })
   }
-  private taken(id: string): void {
-    const turn = this.turns.get(id)
-    if (turn && !turn.taken) { turn.taken = true; turn.wake?.() }
-  }
-  private endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
+  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string, acknowledged = true): void {
     const turn = this.turns.get(id)
     if (!turn || turn.ended) return
     this.clearReactiveTimers(turn)
-    turn.ended = true; turn.taken = true; turn.wake?.()
+    turn.ended = true
+    if (acknowledged) turn.taken = true
+    turn.wake?.()
     if (status === 'completed') this.backgroundTasks.get(id)?.turnEnded(turn.places.key, turn.reactive, this.backgroundCommands.get(id)?.holds ?? false)
     else this.backgroundTasks.get(id)?.clear()
     this.syncBackgroundWork(id)
@@ -1514,9 +1340,7 @@ export class AntigravityAcpHost implements ProviderHost {
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  async execute(command: AgentHostCommand): Promise<AgentHostResult> { return this.executeGuarded(command) }
-  executeFromWatcher(command: AgentHostCommand, guard: () => void): Promise<AgentHostResult> { return this.executeGuarded(command, guard) }
-  private async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
     const generation = this.generation
     let profile: WatcherLaunchProfile | undefined
     if ('threadId' in command) {
@@ -1533,14 +1357,7 @@ export class AntigravityAcpHost implements ProviderHost {
   }
   private async run(command: AgentHostCommand, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
     try {
-      if (command.type === 'create-project') {
-        if (!isAbsolute(command.path)) throw new Error('Antigravity projects need an absolute folder.')
-        if (!this.state.projects.some(project => project.id === command.projectId)) {
-          this.state.projects.push({ id: command.projectId, title: command.title, path: command.path })
-          await this.projectStore.write(this.state.projects)
-        }
-        this.emit(); return { accepted: true }
-      }
+      if (command.type === 'create-project') return await this.createProject(command)
       if (command.type === 'create-thread') return await this.create(command, generation, profile, watcherGuard)
       if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
       const id = command.threadId, alias = this.aliases[id]
@@ -1752,24 +1569,9 @@ export class AntigravityAcpHost implements ProviderHost {
     }, true).catch((error: unknown) => {
       if (superseded() || turn.ended) return
       this.closeForms(id)
-      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof AntigravityRejected ? 'Antigravity refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST)
+      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof AntigravityRejected ? 'Antigravity refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST, connection.rpc.alive)
       this.emit()
     })
-  }
-  private async awaitTaken(commandId: string, turn: LiveTurn, generation: number): Promise<AgentHostResult> {
-    const deadline = Date.now() + (this.options.requestTimeoutMs ?? 30_000)
-    while (!turn.taken) {
-      if (generation !== this.generation) return { accepted: false, uncertain: true }
-      const left = deadline - Date.now()
-      if (left <= 0) return { accepted: false, uncertain: true }
-      await new Promise<void>(resolve => {
-        const done = (): void => { clearTimeout(timer); if (turn.wake === done) turn.wake = undefined; resolve() }
-        const timer = setTimeout(done, left); timer.unref()
-        turn.wake = done
-      })
-    }
-    markSendStage(commandId, 'acknowledged')
-    return { accepted: true }
   }
   /** A message into the running turn, as T3 steers `agy` 1.5: a new prompt in the same session. */
   private async steer(command: Extract<AgentHostCommand, { type: 'steer' }>, alias: Alias, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
@@ -1881,37 +1683,20 @@ export class AntigravityAcpHost implements ProviderHost {
     }
     this.emit(); return { accepted: true }
   }
-  private async interrupt(id: string, alias: Alias, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const connection = this.connections.get(id)
-    if (!watcherGuard) for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id && !pending.answering) {
-      this.removeRequest(requestId); await pending.connection.rpc.reply(pending.wireId, antigravityDecline(pending)).catch(() => undefined)
-    }
-    watcherGuard?.()
-    if (connection) connection.rpc.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: alias.antigravitySessionId } })
-    const turn = this.turns.get(id)
-    if (turn?.reactive && !turn.ended) this.endTurn(id, 'interrupted')
-    this.emit(); return { accepted: true }
-  }
   /** `agy`'s forms still open when the thread's turn ended, as on a Stop that only cancelled: cancelled, their cards gone. */
   private closeForms(id: string): void {
     for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id && pending.form && !pending.answering) {
       this.removeRequest(requestId); void pending.connection.rpc.reply(pending.wireId, antigravityDecline(pending)).catch(() => undefined)
     }
   }
-  private removeRequest(requestId: string): void {
-    const pending = this.pending.get(requestId); if (!pending) return
-    this.pending.delete(requestId)
-    const thread = this.threads.get(pending.threadId)
-    if (thread) { thread.requests = thread.requests.filter(request => request.id !== requestId); this.changed(pending.threadId) }
+  protected override removeRequest(requestId: string): Pending | undefined {
+    const pending = super.removeRequest(requestId); if (!pending) return undefined
     const turn = this.turns.get(pending.threadId)
     if (turn?.reactive && !turn.ended && !this.asking(pending.threadId)) {
       this.armReactiveSettle(pending.threadId, turn)
       this.armReactiveMaxTimer(pending.threadId, turn)
     }
-  }
-  private clearRequests(id: string): void {
-    for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    const thread = this.threads.get(id); if (thread) { thread.requests = []; this.changed(id) }
+    return pending
   }
 
   // ---- Skills and short text -----------------------------------------------------------------------------------------
@@ -1985,32 +1770,6 @@ export class AntigravityAcpHost implements ProviderHost {
       await writer.closed; await this.removeScratchSession(undefined, sessionId)
     }
   }
-
-  // ---- Disconnecting -------------------------------------------------------------------------------------------------
-
-  disconnect(): void {
-    this.generation++; this.reaper.dispose()
-    for (const pending of this.pending.values()) if (!pending.answering) {
-      try { pending.connection.rpc.write({ jsonrpc: '2.0', id: pending.wireId, result: antigravityDecline(pending) }) } catch { /* A closed pipe grants nothing. */ }
-    }
-    this.pending.clear()
-    for (const turn of this.turns.values()) this.clearReactiveTimers(turn)
-    for (const watch of this.backgroundCommands.values()) watch.stop()
-    this.backgroundCommands.clear(); this.backgroundTasks.clear(); this.lookingBeforeEnd.clear(); this.reactiveTurnCounts.clear(); this.readingMedia.clear(); this.pendingReads.clear()
-    for (const id of this.turns.keys()) this.endTurn(id, 'interrupted')
-    // Published once, with the rest of the disconnect.
-    for (const [id, commandId] of [...this.compactions]) this.settleCompaction(id, commandId, undefined, COMPACTION_LOST, false)
-    this.compactedSince.clear(); this.compactionAnswered.clear()
-    this.children.clear(); if (this.childTimer) { clearInterval(this.childTimer); this.childTimer = undefined }
-    this.turns.clear()
-    for (const thread of this.threads.values()) { thread.requests = []; delete thread.backgroundWork }
-    this.threadChanges.markAll()
-    for (const connection of this.connections.values()) this.close(connection)
-    for (const rpc of this.processes) rpc.close()
-    this.connections.clear(); this.loading.clear(); this.loaded.clear(); this.outdated.clear()
-    this.state.connected = false; this.emit()
-  }
-  async closed(): Promise<void> { await Promise.all([...this.processes].map(rpc => rpc.closed)); await Promise.all([...this.stopping.values()].map(work => work.catch(() => undefined))); await this.writing }
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')

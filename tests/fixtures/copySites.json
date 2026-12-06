@@ -2,15 +2,15 @@
   "src/host/socketServer.ts": {
     "shell()": 7
   },
+  "src/main/agents/acpSessionHost.ts": {
+    "cloneHostSnapshot(": 1,
+    "cloneActivitySnapshot(": 1
+  },
   "src/main/agents/activitySnapshots.ts": {
     "cloneHostSnapshot(": 2,
     "cloneActivitySnapshot(": 2,
     "copyUnshared(": 1,
     "copyOver(": 1
-  },
-  "src/main/agents/antigravity.ts": {
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
   },
   "src/main/agents/cloneHostSnapshot.ts": {
     "cloneHostSnapshot(": 1
@@ -18,14 +18,6 @@
   "src/main/agents/control.ts": {
     "structuredClone(": 17,
     "clonePlainData(": 1
-  },
-  "src/main/agents/cursor.ts": {
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
-  },
-  "src/main/agents/deepseek.ts": {
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
   },
   "src/main/agents/detailSends.ts": {
     "structuredClone(": 1,
@@ -49,10 +41,6 @@
   },
   "src/main/agents/heldProviderGate.ts": {
     "structuredClone(": 2
-  },
-  "src/main/agents/hermes.ts": {
-    "cloneHostSnapshot(": 1,
-    "cloneActivitySnapshot(": 1
   },
   "src/main/agents/hostService.ts": {
     "shell()": 3
