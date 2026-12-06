@@ -122,12 +122,22 @@ interface PullRequestLife { linkedEnded?: true; merged?: true; state?: NonNullab
 
 /** How long a pull request's or working copy's fact stays fresh after it was read, while its thread is connected. */
 const FRESH_MS = 5 * 60_000
+const ISO_UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/u
+const EMPTY_IDS_DIGEST = observationDigest([])
 /** One thread's facts by slot. It counts its changes, so a read made since the last one can be handed out again. */
 class EvidenceSlots extends Map<string, WatcherEvidence> {
   revision = 0
-  override set(slot: string, item: WatcherEvidence): this { this.revision++; return super.set(slot, item) }
-  override delete(slot: string): boolean { const had = super.delete(slot); if (had) this.revision++; return had }
-  override clear(): void { this.revision++; super.clear() }
+  idsRevision = 0
+  hasLandingSlot = false
+  override set(slot: string, item: WatcherEvidence): this {
+    const previous = this.get(slot)
+    this.revision++
+    if (!previous || previous.id !== item.id) this.idsRevision++
+    if (item.fact === 'merge-observed' || item.fact === 'auto-merge-observed' || item.fact === 'landing-action') this.hasLandingSlot = true
+    return super.set(slot, item)
+  }
+  override delete(slot: string): boolean { const had = super.delete(slot); if (had) { this.revision++; this.idsRevision++ }; return had }
+  override clear(): void { this.revision++; this.idsRevision++; this.hasLandingSlot = false; super.clear() }
 }
 /**
  * What `read` made of one thread's facts, connected or not: the list, the slots' revision it was made at, and the span of
@@ -146,6 +156,7 @@ export class WatcherEvidenceStore {
    * list again was most of what a room build grew by since the Owl before.
    */
   private readonly reads = new WeakMap<EvidenceSlots, { connected?: EvidenceRead; disconnected?: EvidenceRead }>()
+  private readonly idsDigests = new WeakMap<EvidenceSlots, { readonly idsRevision: number; readonly digest: string }>()
   private readonly attending = new Map<string, Map<string, PullRequestAttention>>()
   /**
    * Each attention fact of a thread, whether it holds now and how often it came back after it was gone (#1190). In memory
@@ -241,6 +252,31 @@ export class WatcherEvidenceStore {
     this.reads.set(entries, { ...reads, [connected ? 'connected' : 'disconnected']: { revision: entries.revision, from, until, items } })
     return items
   }
+  /** Digest of the projected evidence IDs (sorted), cached across clock-only `observedAt` refreshes while slot IDs stay unchanged. */
+  readIdsDigest(target: WatcherThreadTarget, key = targetKey(target)): string {
+    const entries = this.entries.get(key)
+    if (!entries || entries.size === 0) return EMPTY_IDS_DIGEST
+    const cached = this.idsDigests.get(entries)
+    if (cached && cached.idsRevision === entries.idsRevision) return cached.digest
+    const digest = observationDigest([...entries.values()].slice(-EVIDENCE_PROJECTION_MAX).map(item => item.id).sort())
+    this.idsDigests.set(entries, { idsRevision: entries.idsRevision, digest })
+    return digest
+  }
+  /** Fresh landing fact for `withLanding`, skipping full `read()` array materialization when no landing slot exists. */
+  landing(target: WatcherThreadTarget, connected: boolean, now: number, key = targetKey(target)): WatcherEvidence | undefined {
+    const entries = this.entries.get(key)
+    if (!entries || !entries.hasLandingSlot) return undefined
+    return this.read(target, connected, now, key).find(item => item.freshness === 'fresh'
+      && (item.fact === 'merge-observed' || item.fact === 'auto-merge-observed' || item.fact === 'landing-action'))
+  }
+  /** Advances a native-turn fact's `observedAt` in place without reordering, hashing, or re-parsing (ADR-0073 clock-only refresh). */
+  refreshTurnObservedAt(key: string, observedAt: string): boolean {
+    if (!ISO_UTC_TIMESTAMP.test(observedAt)) return false
+    const entries = this.entries.get(key), priorTurn = entries?.get('turn')
+    if (!priorTurn || priorTurn.source !== 'native-turn') return false
+    if (priorTurn.observedAt !== observedAt) entries!.set('turn', { ...priorTurn, observedAt })
+    return true
+  }
   private notePassing(key: string, slot: string, item: WatcherEvidence, previous: WatcherEvidence | undefined): void {
     const passing = this.passing.get(key) ?? new Map<string, { head: string | undefined; since: string }>()
     const kept = passing.get(slot)
@@ -270,8 +306,14 @@ export class WatcherEvidenceStore {
   }
   /** A thread said its pull request is READY TO MERGE at `head` (#2229): it joins the train, if it had not, and keeps the newest such word. */
   noteReady(target: WatcherThreadTarget, url: string, head: string, at: string): void {
-    const pr = pullRequestKey(url) ?? url, entry = this.joinTrain(targetKey(target), pr, at).get(pr)!
-    if (!entry.ready || Date.parse(entry.ready.at) <= Date.parse(at)) entry.ready = { head, at }
+    const key = targetKey(target), pr = pullRequestKey(url) ?? url, train = this.trains.get(key), existed = train?.has(pr) === true
+    const entry = this.joinTrain(key, pr, at).get(pr)!
+    let moved = !existed
+    if (!entry.ready || Date.parse(entry.ready.at) <= Date.parse(at)) {
+      if (entry.ready?.head !== head || entry.ready?.at !== at) moved = true
+      entry.ready = { head, at }
+    }
+    if (moved) this.bumpThread(key)
   }
   /**
    * Each pull request Sotto read merged or closed, keyed by its `pullRequestKey` (or its link where it has none) with
@@ -280,14 +322,16 @@ export class WatcherEvidenceStore {
    */
   endReady(ended: ReadonlyMap<string, number>): void {
     for (const [key, train] of this.trains) {
+      let moved = false
       for (const [pr, entry] of train) {
         const at = ended.get(pr)
         if (at === undefined || !entry.ready) continue
         // A READY TO MERGE sent after the close is kept, but the place it holds starts with it, not before the close.
-        if (Date.parse(entry.ready.at) > at) { if (Date.parse(entry.since) <= at) entry.since = entry.ready.at; continue }
-        train.delete(pr)
+        if (Date.parse(entry.ready.at) > at) { if (Date.parse(entry.since) <= at) { entry.since = entry.ready.at; moved = true } continue }
+        train.delete(pr); moved = true
       }
       if (!train.size) this.trains.delete(key)
+      if (moved) this.bumpThread(key)
     }
   }
   /** Since when a pull request has been in the merge train, and the newest READY TO MERGE its thread sent, or undefined while it is not in it. */
@@ -478,8 +522,11 @@ export class WatcherEvidenceStore {
       const fact = turn.status === 'failed' ? 'turn-failed' as const : 'turn-finished' as const
       const failureCategory = turn.status === 'failed' ? 'provider-turn-failed' as const : undefined
       const priorTurn = entries?.get('turn')
-      if (!priorTurn || priorTurn.source !== 'native-turn' || priorTurn.turnId !== turn.id || priorTurn.fact !== fact
-        || priorTurn.failureCategory !== failureCategory || priorTurn.freshness !== 'fresh' || priorTurn.availability !== 'available') {
+      if (priorTurn && priorTurn.source === 'native-turn' && priorTurn.turnId === turn.id && priorTurn.fact === fact
+        && priorTurn.failureCategory === failureCategory && priorTurn.freshness === 'fresh' && priorTurn.availability === 'available'
+        && ISO_UTC_TIMESTAMP.test(observedAt)) {
+        if (priorTurn.observedAt !== observedAt) entries!.set('turn', { ...priorTurn, observedAt })
+      } else {
         changed = this.put('turn', { target, source: 'native-turn', observedAt, freshness: 'fresh', availability: 'available',
           turnId: turn.id, fact, ...(failureCategory ? { failureCategory } : {}) }) || changed
         entries = this.entries.get(key)

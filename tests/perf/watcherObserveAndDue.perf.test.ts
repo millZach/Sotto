@@ -19,6 +19,7 @@ import { WatcherWakeUp, receiptRevision } from '../../src/main/agents/watcherWak
 import { HostThreadIndex, type HostThreadsChange } from '../../src/main/agents/hostThreadIndex'
 import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentMessage, type AgentThread } from '../../src/shared/agents'
 import type { WatcherOperation, WatcherRequest } from '../../src/shared/watcher'
+import { pullRequestKey } from '../../src/shared/gitPullRequests'
 import { WATCHER_AT_REST_MS } from '../../src/shared/watcherOverview'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 import { PERF_BENCH, median, round } from '../fixtures/perfBench'
@@ -129,10 +130,10 @@ async function createObserveRig(options: {
       projectId: 'project',
       modelId: 'model',
       title: `Worker ${i}`,
-      status: i === watchCount ? 'running' : 'idle',
+      status: i === watchCount || i === 0 ? 'running' : 'idle',
       clientConnected: true,
       lastUserMessageId: head,
-      lastTurn: { id: `turn-${i}`, messageId: head, status: i === watchCount ? 'running' : 'completed' },
+      lastTurn: { id: `turn-${i}`, messageId: head, status: i === watchCount || i === 0 ? 'running' : 'completed' },
       requests: [],
       messages: msgs,
     })
@@ -173,11 +174,13 @@ async function createObserveRig(options: {
     record.requests.push(req)
   }
 
-  // 495 historical accepted+answered operations (whose deliveries aged out of sends.deliveries!) + 5 active working ops
+  // 465 historical accepted+answered operations + 30 historical failed operations (half with messageId, half without) + 5 active working ops.
+  // Keep worker-0 (running standing watch) with 0 operations so humanTurnRunning proves O(1) empty-index lookup.
   for (let o = 0; o < operationCount; o++) {
-    const targetIdx = o % watchCount
+    const targetIdx = 1 + (o % Math.max(1, watchCount - 1))
     const reqIdx = o % requestCount
-    const settled = o < operationCount - 5
+    const isWorking = o >= operationCount - 5
+    const isFailed = !isWorking && o >= operationCount - 35
     const op: WatcherOperation = {
       ...templateOp,
       id: uuid('40000000', o + 1),
@@ -185,12 +188,12 @@ async function createObserveRig(options: {
       retryKey: uuid('50000000', o + 1),
       target: { hostId: centerHostId, threadId: `worker-${targetIdx}` },
       draftId: uuid('60000000', o + 1),
-      messageId: `old-op-msg-${o}`,
-      deliveryState: 'accepted',
-      outcome: settled ? 'answered' : 'working',
+      ...(isFailed && o % 2 === 0 ? {} : { messageId: `old-op-msg-${o}` }),
+      deliveryState: isFailed ? 'failed' : 'accepted',
+      ...(isFailed ? { refusalCode: 'THREAD_BUSY' } : { outcome: isWorking ? 'working' : 'answered' }),
       turnMessageId: `head-${targetIdx}`,
       nativeTurnId: `turn-${targetIdx}`,
-      ...(settled ? { replyMessageId: `reply-${targetIdx}` } : {}),
+      ...(!isWorking && !isFailed ? { replyMessageId: `reply-${targetIdx}` } : {}),
     }
     record.operations.push(op)
   }
@@ -340,6 +343,7 @@ function createWakeUpRig() {
     threads.push({
       id: `unwatched-${i}`,
       hostId: centerHostId,
+      ...(i >= UNWATCHED - 20 ? { kind: 'watcher-history' as const } : {}),
       providerId: 'codex',
       projectId: 'project',
       modelId: 'model',
@@ -408,6 +412,8 @@ function createWakeUpRig() {
     snapshot: () => hosts.snapshot(),
     hosts,
     record: () => record,
+    // Mirror production WatcherService wiring: returns undefined for local threads and a digest for remote threads.
+    progress: target => (target.hostId === centerHostId ? undefined : 'remote-progress'),
     prune: async () => undefined,
     schedule: () => () => undefined,
     deliver: async () => undefined,
@@ -508,7 +514,7 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(attentionSpy).not.toHaveBeenCalled()
       expect(putSpy).not.toHaveBeenCalled()
 
-      // 2. 50 x observeSoon() while an unwatched thread streams: defers without running observePass or observeThread.
+      // 2. 50 x observeSoon() while an unwatched thread streams: defers without running observePass, observeThread, or index.watchers().
       wake.wakes.observe()
       observeThreadSpy.mockClear()
       putSpy.mockClear()
@@ -527,7 +533,7 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(wake.wakes.observedChanges).toBe(passesBefore + 1)
       expect(wake.wakes.news().some(event => event.kind === 'turn-finished' && event.target.threadId === 'watched-0')).toBe(true)
 
-      // 3. 50 x observe() while 1 watched thread streams and 39 watched threads stay idle:
+      // 3. 50 x observe() while 1 watched thread streams and 39 watched threads stay idle (with production local progress => undefined):
       //    only the 1 streaming thread runs observeThread (50 calls, not 40 x 50 = 2,000), and zero evidence puts.
       wake.wakes.observe()
       observeThreadSpy.mockClear()
@@ -538,6 +544,31 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       }
       expect(observeThreadSpy).toHaveBeenCalledTimes(50)
       expect(putSpy).not.toHaveBeenCalled()
+
+      // 4. Native-turn clock-only refresh advances observedAt while preserving fact id, order, and zero put() calls (ADR-0073).
+      const beforeFacts = wake.wakes.evidence.read({ hostId: centerHostId, threadId: 'watched-10' }, true, BASE_MS)
+      const beforeTurn = beforeFacts.find(item => item.source === 'native-turn')
+      expect(beforeTurn).toBeDefined()
+      putSpy.mockClear()
+      wake.advance(60_000)
+      wake.wakes.observe()
+      const afterFacts = wake.wakes.evidence.read({ hostId: centerHostId, threadId: 'watched-10' }, true, BASE_MS + 60_000)
+      const afterTurn = afterFacts.find(item => item.source === 'native-turn')
+      expect(afterTurn?.id).toBe(beforeTurn?.id)
+      expect(afterTurn?.observedAt).not.toBe(beforeTurn?.observedAt)
+      expect(afterFacts.map(item => item.id)).toEqual(beforeFacts.map(item => item.id))
+      expect(putSpy).not.toHaveBeenCalled()
+
+      // 5. Merge-train mutations (noteReady / endReady) bump threadVersion().
+      const trainTarget = { hostId: centerHostId, threadId: 'watched-10' }
+      const trainKey = JSON.stringify([centerHostId, 'watched-10'])
+      const trainPr = 'https://github.com/millZach/Sotto/pull/3110'
+      const v0 = wake.wakes.evidence.threadVersion(trainKey)
+      wake.wakes.evidence.noteReady(trainTarget, trainPr, 'deadbeef', iso(10))
+      const v1 = wake.wakes.evidence.threadVersion(trainKey)
+      expect(v1).toBeGreaterThan(v0)
+      wake.wakes.evidence.endReady(new Map([[pullRequestKey(trainPr)!, BASE_MS + 100_000]]))
+      expect(wake.wakes.evidence.threadVersion(trainKey)).toBeGreaterThan(v1)
     } finally {
       attentionSpy.mockRestore()
       putSpy.mockRestore()
@@ -663,10 +694,154 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       wakes2.observe()
       const afterObs = wakes2.observations.get(JSON.stringify([centerHostId, 'w-1']))?.lastProgressAt
       expect(afterObs).not.toBe(beforeObs)
+
+      // Disconnect -> reconnect across an idle gap invalidates steady cache and refreshes connectedAt.
+      const beforeConnectedAt = wakes2.observations.get(JSON.stringify([centerHostId, 'w-1']))?.connectedAt
+      const disconnectedSnap: AgentHostSnapshot = { ...localSnap2, connected: false }
+      const disconnectedIdx = buildLocalIndex(disconnectedSnap.threads, centerHostId)
+      const hostsReconnect = new WatcherHosts({
+        local: () => currentSnapReconnect,
+        localThreads: s => (s === disconnectedSnap ? disconnectedIdx : localIdx2),
+        remote: () => undefined,
+      })
+      let currentSnapReconnect: AgentHostSnapshot = localSnap2
+      let reconnectClock = BASE_MS
+      const wakesReconnect = new WatcherWakeUp({
+        now: () => reconnectClock,
+        snapshot: () => hostsReconnect.snapshot(),
+        hosts: hostsReconnect,
+        record: () => rec,
+        progress: () => undefined,
+        prune: async () => undefined,
+        schedule: () => () => undefined,
+        deliver: async () => undefined,
+        remember: async () => undefined,
+        canDeliver: () => false,
+      })
+      try {
+        wakesReconnect.start()
+        wakesReconnect.observe()
+        const savedEvents = wakesReconnect.news()
+        const initialConnAt = wakesReconnect.observations.get(JSON.stringify([centerHostId, 'w-1']))?.connectedAt
+        expect(initialConnAt).toBeDefined()
+        // Drop connection and advance across an idle gap.
+        reconnectClock += 60_000
+        currentSnapReconnect = disconnectedSnap
+        wakesReconnect.observe()
+        expect(wakesReconnect.observations.get(JSON.stringify([centerHostId, 'w-1']))?.fresh).toBe(false)
+        // Reconnect: must break steady cache, mark fresh again, and advance connectedAt.
+        reconnectClock += 60_000
+        currentSnapReconnect = localSnap2
+        wakesReconnect.observe()
+        const reconnectedObs = wakesReconnect.observations.get(JSON.stringify([centerHostId, 'w-1']))
+        expect(reconnectedObs?.fresh).toBe(true)
+        expect(reconnectedObs?.connectedAt).not.toBe(initialConnAt)
+        expect(beforeConnectedAt).toBeDefined()
+
+        // Restart: new WatcherWakeUp instance initialized with restored wakeEventIds & restoredEvents stays consistent.
+        const restartRec = structuredClone(rec)
+        restartRec.wakeEventIds = savedEvents.map(event => event.id)
+        freezePlainData(restartRec)
+        const restartedHosts = new WatcherHosts({
+          local: () => localSnap2,
+          localThreads: s => (s === localSnap2 ? localIdx2 : undefined),
+          remote: () => undefined,
+        })
+        const wakesRestarted = new WatcherWakeUp({
+          now: () => reconnectClock,
+          snapshot: () => restartedHosts.snapshot(),
+          hosts: restartedHosts,
+          record: () => restartRec,
+          progress: () => undefined,
+          restoredEvents: () => savedEvents,
+          prune: async () => undefined,
+          schedule: () => () => undefined,
+          deliver: async () => undefined,
+          remember: async () => undefined,
+          canDeliver: () => false,
+        })
+        try {
+          wakesRestarted.start()
+          wakesRestarted.observe()
+          // Already-remembered turn-finished event is not duplicated after restart.
+          expect(wakesRestarted.news().filter(e => e.kind === 'turn-finished')).toHaveLength(0)
+          // Advancing past WATCHER_AT_REST_MS after restart emits at-rest cleanly.
+          reconnectClock += WATCHER_AT_REST_MS + 1_000
+          wakesRestarted.observe()
+          expect(wakesRestarted.news().some(e => e.kind === 'at-rest' && e.target.threadId === 'w-1')).toBe(true)
+        } finally {
+          wakesRestarted.close()
+        }
+      } finally {
+        wakesReconnect.close()
+      }
     } finally {
       wakes2.close()
     }
   })
+
+  it('reconciles creationUncertain accepted start via visible user message when delivery receipt aged out (ADR-0073)', async () => {
+    const workspace = await workspaceFixture(undefined, { history: false, watcherEnabled: true })
+    const f = await agentControlFixture({
+      directory: workspace.root,
+      host: workspace.host,
+      credentialOptions: { mode: 'unavailable' },
+      control: { historyEnabled: () => false, watcherEnabled: true, streamingPublishCost: true },
+    })
+    const hostIdSpy = vi.spyOn(f.control, 'hostId').mockReturnValue(centerHostId)
+    const sendsSpy = vi.spyOn(f.control, 'watcherSendRecords').mockReturnValue({ followups: [], deliveries: [] })
+    const pendingSpy = vi.spyOn(f.control, 'hasPendingThreadWork').mockReturnValue(false)
+    let watcher: WatcherService | undefined
+    try {
+      const rec = watcherRecordFixture()
+      const op = rec.operations[0]!
+      op.action = 'start'
+      op.deliveryState = 'accepted'
+      op.creationUncertain = true
+      op.messageId = 'delivered-start-msg'
+      op.draftId = uuid('61000000', 1)
+      f.control.watcherRecords.mutate(next => Object.assign(next, rec))
+
+      const snap: AgentHostSnapshot = {
+        ...structuredClone(EMPTY_AGENT_HOST),
+        connected: true,
+        hostId: centerHostId,
+        capabilities: { ...EMPTY_AGENT_HOST.capabilities, observe: true },
+        projects: [{ id: 'project', title: 'P', path: workspace.root }],
+        threads: [
+          { id: rec.current!.target.threadId, hostId: centerHostId, kind: 'watcher', providerId: 'codex', projectId: 'project', modelId: 'model', title: 'Watcher', status: 'idle', clientConnected: true, requests: [], messages: [] },
+          {
+            id: op.target.threadId, hostId: centerHostId, providerId: 'codex', projectId: 'project', modelId: 'model', title: 'Worker',
+            status: 'idle', clientConnected: true, lastUserMessageId: 'delivered-start-msg', requests: [],
+            messages: [
+              { id: 'delivered-start-msg', role: 'user', text: 'Start work', createdAt: iso(1) },
+              { id: 'worker-reply-1', role: 'assistant', text: 'Done', createdAt: iso(2) },
+            ],
+          },
+        ],
+      }
+      const snapSpy = vi.spyOn(f.control, 'watcherSnapshot').mockReturnValue(snap)
+      try {
+        watcher = new WatcherService({ directory: workspace.root, host: workspace.host, control: f.control, historyEnabled: () => false, streamingPublishCost: true })
+        watcher.observe(snap, new Set())
+        const after = f.control.watcherRecords.view().operations.find(item => item.id === op.id)!
+        // Must clear creationUncertain, restore accepted delivery, and not leave promptRefunded set.
+        expect(after.creationUncertain).toBeUndefined()
+        expect(after.deliveryState).toBe('accepted')
+        expect(after.promptRefunded).toBeUndefined()
+      } finally {
+        snapSpy.mockRestore()
+      }
+    } finally {
+      watcher?.close()
+      pendingSpy.mockRestore()
+      sendsSpy.mockRestore()
+      hostIdSpy.mockRestore()
+      await f.dispose()
+      await workspace.stop()
+      await workspace.remove()
+    }
+  }, 30_000)
 
   it('reuses detailShownLength closure per presented Watcher message list so DetailRevisions hits O(1) short-circuit (SBB-3025-1)', async () => {
     const workspace = await workspaceFixture(undefined, { history: false, watcherEnabled: true })

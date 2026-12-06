@@ -124,11 +124,11 @@ interface RecordIndex {
   readonly activeWithoutWorkers: readonly { readonly request: WatcherRequest; readonly index: number }[]
   /** Active requests with at least one participant (candidates for `requestDone`). */
   readonly activeWithWorkers: readonly WatcherRequest[]
-  /** Local operations whose delivery is not settled-accepted or still carries `creationUncertain`. */
+  /** Local operations whose delivery is not settled-accepted/settled-failed or still carries `creationUncertain`. */
   readonly openLocalDeliveries: readonly WatcherOperation[]
-  /** Local accepted operations without `creationUncertain`, keyed by `threadId\ndraftId` and by `draftId`, for O(deliveries) checks. */
-  readonly acceptedLocalByDraftKey: ReadonlyMap<string, readonly WatcherOperation[]>
-  readonly acceptedLocalByDraftId: ReadonlyMap<string, readonly WatcherOperation[]>
+  /** Local settled-accepted or message-less failed operations without `creationUncertain`, keyed by `threadId\ndraftId` and by `draftId`. */
+  readonly settledLocalByDraftKey: ReadonlyMap<string, readonly WatcherOperation[]>
+  readonly settledLocalByDraftId: ReadonlyMap<string, readonly WatcherOperation[]>
   /** Local accepted start/send operations whose outcome is not yet final. */
   readonly openLocalOutcomes: readonly WatcherOperation[]
   /** Operations whose deliveryState is queued, dispatching, or uncertain, grouped by requestId. */
@@ -626,6 +626,8 @@ export class WatcherService implements WatcherControlHooks {
   /** Active local operations whose `outcomeChange` was `undefined` on the last pass for the same record and thread snapshot. */
   private outcomeUnchangedRecord: Readonly<WatcherRecord> | undefined
   private readonly outcomeUnchanged = new Map<string, { readonly thread: AgentThread; readonly connected: boolean; readonly swarmMessageId: string | undefined; readonly swarmOutcome: string | undefined; readonly swarmPending: boolean | undefined }>()
+  /** Local failed operations with a `messageId` whose `deliveryChange` was unchanged on the last pass for the same record and thread. */
+  private readonly failedDeliveryUnchanged = new Map<string, AgentThread | null>()
   /** The room's target keys, for the record they were built from (`roomKeys`). */
   private roomKeyed: RoomKeys | undefined
   /** Every recorded operation's request and retry key, for the record they were read from (`recorded`). */
@@ -1032,7 +1034,7 @@ export class WatcherService implements WatcherControlHooks {
     const watches = new Map<string, WatcherStandingWatch>(), parkedParticipants = new Set<string>()
     const requestsById = new Map<string, WatcherRequest>(), opRequestIds = new Set<string>()
     const openLocalDeliveries: WatcherOperation[] = [], openLocalOutcomes: WatcherOperation[] = []
-    const acceptedLocalByDraftKey = new Map<string, WatcherOperation[]>(), acceptedLocalByDraftId = new Map<string, WatcherOperation[]>()
+    const settledLocalByDraftKey = new Map<string, WatcherOperation[]>(), settledLocalByDraftId = new Map<string, WatcherOperation[]>()
     const unresolvedByRequestId = new Map<string, WatcherOperation[]>(), watcherMessages = new Set<string>()
     const latestPromptTurnByWatcher = new Map<string, NonNullable<WatcherRecord['promptTurns']>[number]>()
     const add = <T>(map: Map<string, T[]>, k: string, item: T) => { const list = map.get(k); if (list) list.push(item); else map.set(k, [item]) }
@@ -1044,11 +1046,13 @@ export class WatcherService implements WatcherControlHooks {
       }
       if (operation.target.hostId === hostId) {
         add(operations, operation.target.threadId, operation)
-        if (operation.deliveryState !== 'accepted' || operation.creationUncertain) {
+        const settledDelivery = !operation.creationUncertain
+          && (operation.deliveryState === 'accepted' || operation.deliveryState === 'failed' && operation.messageId === undefined)
+        if (!settledDelivery) {
           openLocalDeliveries.push(operation)
         } else if (operation.draftId !== undefined) {
-          add(acceptedLocalByDraftKey, `${operation.target.threadId}\n${operation.draftId}`, operation)
-          add(acceptedLocalByDraftId, operation.draftId, operation)
+          add(settledLocalByDraftKey, `${operation.target.threadId}\n${operation.draftId}`, operation)
+          add(settledLocalByDraftId, operation.draftId, operation)
         }
         if ((operation.action === 'start' || operation.action === 'send') && operation.deliveryState === 'accepted'
           && !(operation.outcome && WATCHER_FINAL_OUTCOMES.has(operation.outcome))) {
@@ -1074,7 +1078,7 @@ export class WatcherService implements WatcherControlHooks {
     for (const turn of record.promptTurns ?? []) latestPromptTurnByWatcher.set(`${turn.watcher.hostId}\n${turn.watcher.threadId}`, turn)
     return this.indexed = {
       record, hostId, participating, operations, watches, parkedParticipants,
-      activeWithoutWorkers, activeWithWorkers, openLocalDeliveries, acceptedLocalByDraftKey, acceptedLocalByDraftId,
+      activeWithoutWorkers, activeWithWorkers, openLocalDeliveries, settledLocalByDraftKey, settledLocalByDraftId,
       openLocalOutcomes, unresolvedByRequestId, watcherMessages, requestsById, latestPromptTurnByWatcher,
     }
   }
@@ -3772,9 +3776,10 @@ export class WatcherService implements WatcherControlHooks {
       ?? record.requests.flatMap(request => request.participants).findLast(participant => sameTarget(participant.target, target) && participant.lastUserMessageId)?.lastUserMessageId ?? null
     // Watcher's own message, or one Sotto sent itself, such as a wake-up or a delegated brief, is never the user's. Asked
     // on every update for each watched thread, so targets are compared without building keys.
-    const ops = index?.record === record && target.hostId === index.hostId ? index.operations.get(thread.id) : undefined
-    const machineMessage = (id: string) => (ops !== undefined
-      ? ops.some(operation => operation.messageId === id)
+    const indexedLocal = index?.record === record && target.hostId === index.hostId
+    const ops = indexedLocal ? index.operations.get(thread.id) : undefined
+    const machineMessage = (id: string) => (indexedLocal
+      ? ops?.some(operation => operation.messageId === id) === true
       : record.operations.some(operation => sameTarget(operation.target, target) && operation.messageId === id))
       || this.options.control.watcherRecords.archive?.sentMessage(target, id) === true || this.sottoMessage(thread, id)
     if (!head || !machineMessage(head)) return true
@@ -5066,9 +5071,9 @@ export class WatcherService implements WatcherControlHooks {
     const stopAccepted = operation.action === 'stop' && operation.deliveryState === 'uncertain' && Boolean(operation.commandId && !this.active.has(operation.id)
       && !this.options.control.watcherCommandOutstanding(operation.commandId) && thread && this.connected(thread) && thread.status === 'idle')
     const creationFailed = Boolean(operation.creationUncertain && thread && this.connected(thread) && this.options.host.watcherCreationPhase(thread.id) !== 'starting')
-    // Already-accepted operations only care about `seen()` when an uncertain delivery or failed draft could supersede it;
-    // otherwise `then` is either `'accepted'` (no change) or `undefined` (no change), avoiding an O(messages) scan.
-    const needsSeen = operation.deliveryState !== 'accepted' || sent?.status === 'uncertain' || failedDrafts.has(operation.draftId)
+    // Already-accepted operations only care about `seen()` when creation uncertainty is clearing or an uncertain
+    // delivery / failed draft could supersede it; otherwise `then` cannot change the operation, avoiding an O(messages) scan.
+    const needsSeen = operation.deliveryState !== 'accepted' || creationFailed || sent?.status === 'uncertain' || failedDrafts.has(operation.draftId)
     const seen = () => Boolean(needsSeen && operation.messageId && thread?.messages.some(item => item.role === 'user' && item.id === operation.messageId))
     const then = sent?.status === 'accepted' || seen() ? 'accepted' as const : sent?.status === 'uncertain' && !this.active.has(operation.id) ? 'uncertain' as const
       : failedDrafts.has(operation.draftId) ? 'queue-failure' as const : undefined
@@ -5096,25 +5101,37 @@ export class WatcherService implements WatcherControlHooks {
     deliveries: ReadonlyMap<string, Readonly<AgentDelivery>>, failedDrafts: ReadonlySet<string | undefined>, passHost: string | undefined,
     aside: ReadonlySet<string>, changedIds?: ReadonlySet<string>): boolean {
     const index = this.recordIndex(record)
-    if (this.outcomeUnchangedRecord !== record) { this.outcomeUnchanged.clear(); this.outcomeUnchangedRecord = record }
+    if (this.outcomeUnchangedRecord !== record) { this.outcomeUnchanged.clear(); this.failedDeliveryUnchanged.clear(); this.outcomeUnchangedRecord = record }
     if (index.hostId === passHost) {
       for (const operation of index.openLocalDeliveries) {
-        if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
+        const thread = threads(operation.target.threadId), sent = delivery(operation)
+        const cacheableFailed = operation.deliveryState === 'failed' && !operation.creationUncertain && sent === undefined && !failedDrafts.has(operation.draftId)
+        if (cacheableFailed && changedIds !== undefined && !changedIds.has(operation.target.threadId)
+          && this.failedDeliveryUnchanged.get(operation.id) === (thread ?? null)) continue
+        if (this.deliveryChange(operation, thread, sent, failedDrafts).changes) {
+          this.failedDeliveryUnchanged.delete(operation.id)
+          return false
+        }
+        if (cacheableFailed) {
+          if (this.failedDeliveryUnchanged.size > 500) this.failedDeliveryUnchanged.clear()
+          this.failedDeliveryUnchanged.set(operation.id, thread ?? null)
+        }
       }
-      if (deliveries.size > 0 && index.acceptedLocalByDraftKey.size > 0) {
+      if (deliveries.size > 0 && index.settledLocalByDraftKey.size > 0) {
         for (const [draftKey, sent] of deliveries) {
-          if (sent.status !== 'uncertain') continue
-          const ops = index.acceptedLocalByDraftKey.get(draftKey)
+          if (sent.status !== 'uncertain' && sent.status !== 'accepted') continue
+          const ops = index.settledLocalByDraftKey.get(draftKey)
           if (!ops) continue
           for (const operation of ops) {
+            if (sent.status === 'accepted' && operation.deliveryState === 'accepted') continue
             if (this.deliveryChange(operation, threads(operation.target.threadId), sent, failedDrafts).changes) return false
           }
         }
       }
-      if (failedDrafts.size > 0 && index.acceptedLocalByDraftId.size > 0) {
+      if (failedDrafts.size > 0 && index.settledLocalByDraftId.size > 0) {
         for (const draftId of failedDrafts) {
           if (draftId === undefined) continue
-          const ops = index.acceptedLocalByDraftId.get(draftId)
+          const ops = index.settledLocalByDraftId.get(draftId)
           if (!ops) continue
           for (const operation of ops) {
             if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false

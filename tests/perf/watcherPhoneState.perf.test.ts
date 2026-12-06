@@ -965,18 +965,20 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       expect(parseSpy).not.toHaveBeenCalled()
       expect(dateParseSpy).not.toHaveBeenCalled()
 
-      // Mutating each remoteOrigin field invalidates the cache immediately and matches an uncached build.
+      // Prime baseline before EACH single-field edit so removing any one comparison fails independently.
       for (const patch of [
         { clientId: 'client-beta' },
         { masterHostId: REMOTE_ID },
         { masterCreationOperationId: uuid('90000000', 2) },
         { masterCreatedAt: iso(60) },
       ]) {
+        rig.setStandingWatches(makeWatches())
+        const baseline = rig.phone.state(true, true, true)
         parseSpy.mockClear()
         rig.setStandingWatches(makeWatches(patch))
         const updated = rig.phone.state(true, true, true)
         expect(parseSpy).toHaveBeenCalledTimes(1)
-        expect(updated.standingWatches).not.toBe(primed.standingWatches)
+        expect(updated.standingWatches).not.toBe(baseline.standingWatches)
         expect(updated).toStrictEqual(rig.freshUncachedState(true, true, true, updated.observedAt))
       }
     } finally {
