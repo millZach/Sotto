@@ -39,10 +39,6 @@
    onto two lines well before the window is actually narrow. The label column gives up the space instead. */
 .account-rows > .account-row--chips { grid-template-columns: minmax(160px, 1fr) minmax(0, auto); }
 .account-rows input:not([type='checkbox'], [type='range']), .account-rows select { width: 100%; min-width: 0; height: 36px; padding: 6px 14px; border: 1px solid var(--tt-hairline); border-radius: var(--tt-radius-control); background: var(--tt-field); color: var(--tt-text); font: inherit; font-size: var(--tt-type-small); }
-.account-rows .agent-checkbox { display: flex; }
-.account-connection { display: flex; align-items: center; gap: 20px; padding: 16px 0; }
-.account-connection p { flex: 1; color: var(--tt-text-muted); }
-.side-sheet .account-rows > label { grid-template-columns: 1fr; }
 .account-row__heading { display: block; }
 .account-row__heading strong { display: block; font-weight: 600; }
 .account-row__heading span { display: block; margin-top: 2px; color: var(--tt-text-muted); font-size: var(--tt-type-small); }
@@ -199,13 +195,7 @@
 .settings-view .account-rows > label, .settings-view .account-rows > .account-row { grid-template-columns: minmax(0, 1fr) minmax(140px, 240px); gap: 12px 22px; padding: 18px 0; font-size: var(--tt-type-reading); }
 .settings-view .account-rows > .account-row--chips { grid-template-columns: minmax(160px, 1fr) minmax(0, auto); }
 .settings-view .account-rows input:not([type='checkbox'], [type='range']), .settings-view .account-rows select { min-height: 38px; padding: 7px 12px; border-radius: var(--tt-radius-control); font-size: var(--tt-type-body); }
-.settings-view .account-connection { flex-wrap: wrap; }
-.settings-view .account-connection p { flex: 1 1 230px; font-size: var(--tt-type-body); line-height: 1.5; }
-.settings-view .agent-fields label, .settings-view .agent-checkbox, .settings-view .agent-voice-license summary { font-size: var(--tt-type-body); }
-.settings-view .agent-hint, .settings-view .agent-billing p, .settings-view .agent-error { font-size: var(--tt-type-small); line-height: 1.55; }
-.settings-view .agent-voice-settings { min-width: 0; margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--tt-hairline); }
-.settings-view .agent-voice-settings .agent-fields { gap: 16px; }
-.settings-view .agent-voice-settings .agent-fields input, .settings-view .agent-voice-settings .agent-fields select { min-width: 0; font-size: var(--tt-type-body); }
+.settings-view .agent-error { font-size: var(--tt-type-small); line-height: 1.55; }
 @keyframes settings-arrive { from { opacity: .6; transform: translateY(3px); } to { opacity: 1; transform: none; } }
 @media (max-width: 1100px) {
   .settings-view .settings-scroll { padding: 32px 36px; }
@@ -253,33 +243,11 @@
 
 .settings-view .tt-toggle[aria-checked='true'] .tt-toggle__track { border-color: var(--tt-accent); background: var(--tt-accent); }
 .settings-view .tt-toggle[aria-checked='true'] .tt-toggle__thumb { background: var(--tt-on-accent); }
-.settings-view .agent-wake-advanced { margin-top: 24px; border-top: 1px solid var(--tt-hairline); }
-.settings-view .agent-wake-advanced > summary { padding: 18px 0; color: var(--tt-text-muted); font-size: var(--tt-type-body); }
-.settings-view .agent-wake-advanced > summary:hover, .settings-view .agent-wake-advanced[open] > summary { color: var(--tt-text); }
-.settings-view .agent-wake-advanced > summary:focus-visible { outline: 2px solid var(--tt-focus-ring); outline-offset: 3px; }
 .settings-view #settings-agents > .account-settings > .account-settings .account-rows > label:first-child { border-top: 0; }
 @media (max-height: 650px) {
   .settings-view .account-rows > label, .settings-view .account-rows > .account-row { padding-block: 13px; }
-  .settings-view .agent-voice-settings { margin-top: 12px; padding-top: 16px; }
 }
-
-/* Voice settings also render before the lazy Agents workspace stylesheet loads. */
-.settings-view .agent-voice-settings { display: grid; gap: 12px; padding-bottom: 16px; border-bottom: 0; }
-.settings-view .agent-voice-settings > .tt-toggle { display: flex; align-items: center; justify-content: space-between; gap: 22px; min-height: 38px; padding: 0; text-align: left; }
-.settings-view .agent-voice-settings > .tt-toggle .tt-toggle__copy { flex: 1; }
-.settings-view .agent-voice-settings > .tt-toggle .tt-toggle__track { order: 2; margin: 0; }
-.settings-view .agent-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.settings-view .agent-fields > label { display: grid; align-content: start; gap: 7px; min-width: 0; font-size: var(--tt-type-body); }
-.settings-view .agent-field-wide { grid-column: 1 / -1; }
-.settings-view .agent-fields input, .settings-view .agent-fields select { width: 100%; min-width: 0; min-height: 38px; padding: 7px 12px; border: 1px solid var(--tt-hairline); border-radius: var(--tt-radius-control); background: var(--tt-field); color: var(--tt-text); font: inherit; font-size: var(--tt-type-body); }
-.settings-view .agent-fields input::placeholder { color: var(--tt-text-muted); opacity: 1; }
-.settings-view .agent-fields input:focus-visible, .settings-view .agent-fields select:focus-visible { outline: 2px solid var(--tt-focus-ring); outline-offset: 2px; }
-.settings-view .agent-voice-actions, .settings-view .agent-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-.settings-view .agent-voice-settings .agent-hint { margin: 0; color: var(--tt-text-muted); font-weight: 400; }
-.settings-view .agent-voice-license { color: var(--tt-text-muted); font-size: var(--tt-type-small); }
-.settings-view .agent-voice-license pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.6; }
-.settings-view .agent-voice-settings progress { width: 100%; accent-color: var(--theme-accent); }
-@media (max-width: 620px) { .settings-view .agent-fields { grid-template-columns: minmax(0, 1fr); } }
+.settings-view .agent-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 
 /* The speech model's download and status (ADR-0071), in Settings → Dictation and setup. */
 .speech-model-status { display: grid; gap: 8px; justify-items: start; margin-top: 10px; }

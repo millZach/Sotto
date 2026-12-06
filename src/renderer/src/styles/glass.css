@@ -13,7 +13,6 @@
 :root .model-picker__dialog,
 :root .new-thread-dialog,
 :root .followup-editor,
-:root .side-sheet,
 :root .working-copy__panel {
   background: var(--tt-glass);
   -webkit-backdrop-filter: var(--tt-glass-filter);
@@ -35,7 +34,6 @@
   :root .model-picker__dialog,
   :root .new-thread-dialog,
   :root .followup-editor,
-  :root .side-sheet,
   :root .working-copy__panel {
     background: var(--tt-surface-overlay);
     -webkit-backdrop-filter: none;
