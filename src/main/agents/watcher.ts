@@ -5424,7 +5424,8 @@ export class WatcherService implements WatcherControlHooks {
         if (archive) {
           await archive.ready()
           const retried = archive.retryOperation(input.requestId, input.retryKey)
-          if (archive.hasRequest(input.requestId)) archivedWork = await this.readArchive({ requests: [input.requestId], operations: retried === undefined ? [] : [retried] })
+          // A new call under a closed request the record holds needs nothing archived: it is refused as before.
+          if (archive.hasRequest(input.requestId) && (!request || retried !== undefined)) archivedWork = await this.readArchive({ requests: [input.requestId], operations: retried === undefined ? [] : [retried] })
         }
         request ??= archivedWork?.requests.find(item => item.id === input.requestId)
       }
