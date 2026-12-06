@@ -28,6 +28,7 @@ export default tseslint.config(
       '.zstack/**',
       'artifacts/omarchy-theme/**',
       'artifacts/omarchy-muted/**',
+      'workers/connect/.wrangler/**',
       'artifacts/builtin-palette-contrast/**',
       'artifacts/watcher-benchmark/**',
       'artifacts/watcher-rename/**',

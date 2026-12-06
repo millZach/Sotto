@@ -1,0 +1,74 @@
+# Sotto Connect relay
+
+The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decision 3: a Cloudflare Worker that joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. It reads none of them and stores nothing about anyone. This is part 0's spike, slice 5 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
+
+It has its own `package.json`, outside the app's dependencies. Its tests run inside workerd, Cloudflare's runtime:
+
+```sh
+npm ci
+npm run typecheck
+npm test
+```
+
+## The wire
+
+Two WebSocket paths, each for one relay ID written as the Connect link writes it (16 bytes, base64url without padding):
+
+- `GET /v1/relay/<relay ID>/computer`: the computer that holds the relay ID.
+- `GET /v1/relay/<relay ID>/phone`: a phone reaching that computer.
+
+Anything else is `404`; a request that is not a WebSocket upgrade is `426`.
+
+**A phone's socket** carries records and nothing else: one binary message is one Noise transport message, at most 65,535 bytes, sent on as it is. Text, an empty message or a longer one closes the socket.
+
+**The computer's socket** carries frames, one binary message each: a kind byte, then for every kind but `challenge`, `attached` and `proof` a connection number (4 bytes, big-endian) naming one phone connection, then the body.
+
+| Kind | Way | Body |
+|---|---|---|
+| `0x00` challenge | relay → computer | 32 random bytes, sent as soon as the socket opens |
+| `0x80` proof | computer → relay | The signing half's 32-byte Ed25519 public key, then its 64-byte signature over the attach message |
+| `0x01` attached | relay → computer | None: this socket holds the relay ID |
+| `0x02` phone opened | relay → computer | None |
+| `0x03` phone record | relay → computer | One record from that phone |
+| `0x83` record | computer → relay | One record for that phone |
+| `0x85` admit | computer → relay | None: the computer opened that phone's first sealed record after the handshake, so it may stay |
+| `0x86` close | computer → relay | None: close that phone, as the computer does for every failed handshake |
+| `0x04` phone closed | relay → computer | None. It can arrive for a connection the computer already closed |
+
+The attach message is the desktop's `attachMessage` in `src/main/connect/keys.ts`: `sotto-connect attach v1\n`, the relay's origin as UTF-8 after its length (2 bytes, big-endian), the relay ID and the challenge. The relay takes the origin from the address it was reached at, so a signature for one relay attaches nowhere else. The proof holds when the first 16 bytes of the key's SHA-256 are the relay ID and the signature verifies. A computer that proves the relay ID again, after a reconnect, replaces the one before, whose phones are closed.
+
+## Refusals
+
+Every refusal is a WebSocket close with a code and its name as the reason, which the apps word themselves. An attach refused before it reaches the relay ID's object is accepted and closed at once, so the apps read every refusal the same way.
+
+| Code | Reason | When |
+|---|---|---|
+| 4000 | `relay-off` | The kill switch, `RELAY_OFF`, is `"true"` |
+| 4001 | `too-many-attaches` | Its address made 30 attaches in the last minute |
+| 4002 | `too-many-relays` | Its address holds 4 relay IDs already |
+| 4003 | `over-budget` | The whole relay is past today's `DAILY_BYTE_BUDGET` (UTC). Open phones close at their relay's next report |
+| 4004 | `relay-full` | The relay ID has 8 phones |
+| 4005 | `no-computer` | No computer holds the relay ID |
+| 4006 | `not-admitted` | The computer did not admit the phone within 10 seconds |
+| 4007 | `closed-by-computer` | The computer closed it |
+| 4008 | `idle` | The phone carried nothing for 5 minutes |
+| 4009 | `too-much-data` | Its relay ID moved 64 MiB this minute, or its address 128 MiB |
+| 4010 | `not-proven` | The computer's proof failed, or it did not come within 10 seconds |
+| 4011 | `replaced` | The relay ID's key holder attached again |
+| 4012 | `malformed` | Text, or a frame the relay does not take |
+| 4013 | `record-too-large` | A record over 65,535 bytes |
+| 4014 | `computer-gone` | The phone's computer went away |
+
+## Limits and what is kept
+
+The numbers are ADR-0224's, to be tuned on the personal stage (`src/wire.ts`, `LIMITS`). Each limit is held three times, since a relay ID costs nothing to make: per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
+
+- The per-relay and per-address counts live in memory, so an object evicted while quiet forgets them, which can only loosen a limit for a moment. A relay reports its bytes to its addresses every MiB and to the budget every 16 MiB, and once a minute while phones are connected.
+- An address's hold on a relay ID lapses after 10 minutes without a word from that relay. A computer's idle socket hibernates and sends no such word, so a computer holds its place only for its first 10 minutes. That loosens the per-address limit for long-lived computers rather than locking an address out after an eviction lost a release.
+- Only the day's byte count is stored, in `RelayBudget`. Nothing keeps a relay ID, an address, a record or a time.
+- Every attach asks `RelayBudget` first. That is one object for the whole relay, fine for the spike's numbers and worth measuring on the stage.
+- Logs carry event names and counts only (`logEvent`), and Cloudflare's own request logs are off in `wrangler.jsonc`, since they would name relay IDs and addresses.
+
+## The personal stage
+
+Measuring the spike needs a Cloudflare account and an API token in Zach's hands: `npx wrangler deploy` from this folder puts it on that account's `workers.dev` address. Connect time against the tailnet's, cost per active hour and the logs' contents are measured there and written to `docs/perf/`. `connect.saysotto.com` and the deploy from CI come with slice 13.

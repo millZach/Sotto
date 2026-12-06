@@ -1,0 +1,218 @@
+import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test'
+import { describe, expect, it } from 'vitest'
+import vectors from '../../../tests/fixtures/connect/link-vectors.json'
+import worker from '../src/worker'
+import { attachMessage, CLOSE, FROM_COMPUTER, LIMITS, MAX_RECORD, provesRelayId, TO_COMPUTER } from '../src/wire'
+import { attachComputer, attachPhone, Client, freshAddress, makeComputerKey, open, ORIGIN, proofFor, toPhone } from './clients'
+
+const hex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], pair => parseInt(pair, 16))
+const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+
+/** Moves every socket's clock back by `ms`, as if that much time had passed, then runs the relay's alarm. */
+async function afterMs(relayId: string, ms: number): Promise<void> {
+  const stub = env.RELAY.getByName(relayId)
+  await runInDurableObject(stub, (_instance, state) => {
+    for (const socket of state.getWebSockets()) {
+      const attachment = socket.deserializeAttachment() as { opened: number; lastActive?: number } | null
+      if (!attachment) continue
+      socket.serializeAttachment({ ...attachment, opened: attachment.opened - ms, ...(attachment.lastActive === undefined ? {} : { lastActive: attachment.lastActive - ms }) })
+    }
+  })
+  expect(await runDurableObjectAlarm(stub)).toBe(true)
+}
+
+describe('the attach proof', () => {
+  it('signs the same message as the desktop and proves the relay ID with its signature', async () => {
+    const { attach, key } = vectors
+    const relayId = hex(key.relay_id)
+    expect(attachMessage(attach.relay, relayId, hex(attach.challenge))).toEqual(hex(attach.message))
+    const proof = Uint8Array.from([...hex(key.signing_public), ...hex(attach.signature)])
+    expect(await provesRelayId(attach.relay, relayId, hex(attach.challenge), proof)).toBe(true)
+    // The same signature proves nothing at another relay, for another challenge or for another relay ID.
+    expect(await provesRelayId('https://other.example', relayId, hex(attach.challenge), proof)).toBe(false)
+    expect(await provesRelayId(attach.relay, relayId, new Uint8Array(32), proof)).toBe(false)
+    expect(await provesRelayId(attach.relay, new Uint8Array(16), hex(attach.challenge), proof)).toBe(false)
+  })
+
+  it('refuses a computer that signs for another relay or does not hold the relay ID', async () => {
+    const key = await makeComputerKey()
+    const elsewhere = await open(key.relayId, 'computer')
+    elsewhere.send(await proofFor(key, await elsewhere.message(), 'https://other.example'))
+    expect(await elsewhere.closeReason()).toBe('not-proven')
+
+    const stranger = await makeComputerKey()
+    const squatter = await open(key.relayId, 'computer')
+    squatter.send(await proofFor(stranger, await squatter.message(), ORIGIN, key.relayId))
+    expect(await squatter.closeReason()).toBe('not-proven')
+  })
+
+  it('closes a computer that has not proven itself within ten seconds', async () => {
+    const key = await makeComputerKey()
+    const computer = await open(key.relayId, 'computer')
+    await computer.message()
+    await afterMs(key.relayId, LIMITS.proveWithinMs)
+    expect(await computer.closeReason()).toBe('not-proven')
+  })
+})
+
+describe('forwarding', () => {
+  it('passes records both ways as they are, reading none of them', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+
+    // A record that happens to look like JSON is still only bytes to the relay.
+    const fromPhone = json({ op: 'hello', token: 'not read' })
+    phone.send(fromPhone)
+    expect(await computer.message()).toEqual(toPhone(TO_COMPUTER.phoneRecord, connection, fromPhone))
+
+    const fromComputer = crypto.getRandomValues(new Uint8Array(MAX_RECORD))
+    computer.send(toPhone(FROM_COMPUTER.record, connection, fromComputer))
+    expect(await phone.message()).toEqual(fromComputer)
+  })
+
+  it('never takes text from a phone', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    phone.send(JSON.stringify({ op: 'hello' }))
+    expect(await phone.closeReason()).toBe('malformed')
+    expect(await computer.message()).toEqual(toPhone(TO_COMPUTER.phoneClosed, connection))
+  })
+
+  it('refuses a record longer than one Noise message', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone } = await attachPhone(computer, key.relayId)
+    phone.send(new Uint8Array(MAX_RECORD + 1))
+    expect(await phone.closeReason()).toBe('record-too-large')
+  })
+
+  it('refuses a phone when no computer holds the relay ID', async () => {
+    const key = await makeComputerKey()
+    expect(await (await open(key.relayId, 'phone')).closeReason()).toBe('no-computer')
+    // A computer that has not proven itself yet holds nothing.
+    await open(key.relayId, 'computer')
+    expect(await (await open(key.relayId, 'phone')).closeReason()).toBe('no-computer')
+  })
+
+  it('takes eight phones on a relay ID and refuses the ninth', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    for (let index = 0; index < LIMITS.phonesPerRelay; index++) await attachPhone(computer, key.relayId)
+    expect(await (await open(key.relayId, 'phone')).closeReason()).toBe('relay-full')
+  })
+})
+
+describe('admission and the computer', () => {
+  it('closes a phone the computer has not admitted within ten seconds, and keeps one it has', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const waiting = await attachPhone(computer, key.relayId)
+    const admitted = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.admit, admitted.connection))
+    // Let the admit land before the clock moves.
+    computer.send(toPhone(FROM_COMPUTER.record, admitted.connection, Uint8Array.of(1)))
+    await admitted.phone.message()
+
+    await afterMs(key.relayId, LIMITS.admitWithinMs)
+    expect(await waiting.phone.closeReason()).toBe('not-admitted')
+    expect(await computer.message()).toEqual(toPhone(TO_COMPUTER.phoneClosed, waiting.connection))
+    expect(admitted.phone.closed).toBeNull()
+  })
+
+  it('closes a phone that has carried nothing for five minutes', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.admit, connection))
+    computer.send(toPhone(FROM_COMPUTER.record, connection, Uint8Array.of(1)))
+    await phone.message()
+    await afterMs(key.relayId, LIMITS.phoneIdleMs)
+    expect(await phone.closeReason()).toBe('idle')
+  })
+
+  it('closes the phone the computer names', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.close, connection))
+    expect(await phone.closeReason()).toBe('closed-by-computer')
+  })
+
+  it('closes the phones when their computer goes', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone } = await attachPhone(computer, key.relayId)
+    computer.socket.close(1000, 'done')
+    expect(await phone.closeReason()).toBe('computer-gone')
+  })
+
+  it('hands the relay ID to a computer that proves it again, ending the old one and its phones', async () => {
+    const key = await makeComputerKey()
+    const first = await attachComputer(key)
+    const { phone } = await attachPhone(first, key.relayId)
+    const second = await attachComputer(key)
+    expect(await first.closeReason()).toBe('replaced')
+    expect(await phone.closeReason()).toBe('computer-gone')
+    await attachPhone(second, key.relayId)
+  })
+
+  it('closes a computer that sends what is not a frame', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    computer.send(Uint8Array.of(0x42))
+    expect(await computer.closeReason()).toBe('malformed')
+  })
+})
+
+describe('limits', () => {
+  it('refuses an address its thirty-first attach in a minute', async () => {
+    const address = freshAddress()
+    const key = await makeComputerKey()
+    for (let index = 0; index < LIMITS.addressAttachesPerMinute; index++) expect(await (await open(key.relayId, 'phone', address)).closeReason()).toBe('no-computer')
+    expect(await (await open(key.relayId, 'phone', address)).closeReason()).toBe('too-many-attaches')
+  })
+
+  it('refuses an address a fifth relay ID while it holds four', async () => {
+    const address = freshAddress()
+    const held: Client[] = []
+    for (let index = 0; index < LIMITS.addressRelaysAtOnce; index++) held.push(await attachComputer(await makeComputerKey(), address))
+    const fifth = await makeComputerKey()
+    expect(await (await open(fifth.relayId, 'computer', address)).closeReason()).toBe('too-many-relays')
+    // Letting one go frees its place.
+    held[0].socket.close(1000, 'done')
+    await held[0].closeReason()
+    await attachComputer(fifth, address)
+  })
+
+  it('closes a phone once its relay ID has moved its bytes for the minute', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone } = await attachPhone(computer, key.relayId)
+    await runInDurableObject(env.RELAY.getByName(key.relayId), instance => {
+      ;(instance as unknown as { window: { minute: number; bytes: number } }).window = { minute: Math.floor(Date.now() / 60_000), bytes: LIMITS.relayBytesPerMinute }
+    })
+    phone.send(Uint8Array.of(1))
+    expect(await phone.closeReason()).toBe('too-much-data')
+  })
+
+  it('refuses every attach while the kill switch is on', async () => {
+    const key = await makeComputerKey()
+    const request = new Request(`${ORIGIN}/v1/relay/${key.relayId}/computer`, { headers: { Upgrade: 'websocket' } })
+    const response = await worker.fetch(request as Parameters<typeof worker.fetch>[0], { ...env, RELAY_OFF: "true" })
+    const refused = new Client(response.webSocket!)
+    expect(await refused.closeReason()).toBe('relay-off')
+    expect(refused.closed?.code).toBe(CLOSE['relay-off'])
+  })
+})
+
+describe('addresses', () => {
+  it('answers only its two WebSocket paths, for a relay ID in its one spelling', async () => {
+    const key = await makeComputerKey()
+    expect((await SELF.fetch(`${ORIGIN}/v1/relay/${key.relayId}/admin`)).status).toBe(404)
+    // The same 16 bytes would end in A; a B sets bits base64url leaves at zero.
+    expect((await SELF.fetch(`${ORIGIN}/v1/relay/AAAAAAAAAAAAAAAAAAAAAB/phone`, { headers: { Upgrade: 'websocket' } })).status).toBe(404)
+    expect((await SELF.fetch(`${ORIGIN}/v1/relay/${key.relayId}/phone`)).status).toBe(426)
+  })
+})

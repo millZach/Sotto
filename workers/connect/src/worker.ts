@@ -1,0 +1,31 @@
+import { ADDRESS_HEADER, ROLE_HEADER, type Env } from './env'
+import { readRelayId, refuse } from './wire'
+
+export { Relay } from './relay'
+export { AddressLimits, RelayBudget } from './limits'
+
+/** `/v1/relay/<relay ID>/computer` or `/v1/relay/<relay ID>/phone`, each a WebSocket. */
+const PATH = /^\/v1\/relay\/([A-Za-z0-9_-]{22})\/(computer|phone)$/
+
+/**
+ * Sotto Connect's relay (ADR-0224, decision 3). Every attach passes the kill switch, the whole relay's budget and its
+ * address's limits here, before it reaches the relay object for its relay ID.
+ */
+export default {
+  async fetch(request, env): Promise<Response> {
+    const match = PATH.exec(new URL(request.url).pathname)
+    if (!match || !readRelayId(match[1])) return new Response(null, { status: 404 })
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 426, headers: { Upgrade: 'websocket' } })
+    if (env.RELAY_OFF === 'true') return refuse('relay-off')
+    const [, relayId, role] = match
+    // Cloudflare sets this on every request it serves; a run without it shares one address.
+    const address = request.headers.get('CF-Connecting-IP') ?? 'unknown'
+    if (await env.BUDGET.getByName('relay').isOver()) return refuse('over-budget')
+    const refusal = await env.ADDRESSES.getByName(address).attach(relayId)
+    if (refusal) return refuse(refusal)
+    const headers = new Headers(request.headers)
+    headers.set(ROLE_HEADER, role)
+    headers.set(ADDRESS_HEADER, address)
+    return env.RELAY.getByName(relayId).fetch(new Request(request, { headers }))
+  },
+} satisfies ExportedHandler<Env>
