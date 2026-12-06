@@ -14,9 +14,10 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  * socket is its own stream. Any error ends the connection.
  *
  * Each record's body is deflated on its own, with nothing shared between records, and only when that makes it
- * smaller. A record carrying a pairing token or a session is never deflated, so its length says nothing about what it
- * holds: `pair`, `session` and `revoke` on stream 0, which carry the pairing code, a token or a session, and every
- * phone's record on a socket stream, since each request there names its session.
+ * smaller. A record carrying a pairing token or a session is never deflated, so how well a secret compresses never
+ * shows in its length; the relay still sees every record's length, as ADR-0224 says. Never deflated: `pair`,
+ * `session` and `revoke` on stream 0, which carry the pairing code, a token or a session, and every phone's record
+ * on a socket stream, since each request there names its session.
  */
 
 export const CONTROL_STREAM = 0
@@ -57,7 +58,8 @@ export class RecordWriter {
   constructor(private readonly send: Sender, private readonly from: ConnectEnd) {}
 
   /**
-   * The sealed records for one message, in the order they must go. Stream 0 names its call, which decides whether the
+   * The sealed records for one message. Each is sealed with the next nonce, so they must be sent in this order and
+   * before anything else this writer seals. Stream 0 names its call, which decides whether the
    * message may be deflated; a socket stream names none.
    */
   write(stream: number, message: Uint8Array, call?: ControlCall): Buffer[] {
@@ -87,14 +89,17 @@ export interface StreamMessage {
   message: Buffer
 }
 
-/** Opens the other end's records and joins each stream's messages. */
+/**
+ * Opens the other end's records and joins each stream's messages. `from` is the end that wrote them, so the computer
+ * refuses a deflated record on a phone's socket stream, which only a writer breaking the rule could send.
+ */
 export class RecordReader {
-  private readonly partial = new Map<number, Buffer[]>()
-  private readonly partialLength = new Map<number, number>()
+  /** Each stream's message still arriving: its records' bodies so far and their total length. */
+  private readonly partial = new Map<number, { parts: Buffer[]; length: number }>()
   private buffered = 0
   private failed = false
 
-  constructor(private readonly receive: Receiver) {}
+  constructor(private readonly receive: Receiver, private readonly from: ConnectEnd) {}
 
   /**
    * Opens one record. Returns the message it finishes, or null while its stream's message is still arriving. After
@@ -106,6 +111,7 @@ export class RecordReader {
       return this.open(record)
     } catch (error) {
       this.failed = true
+      if (error instanceof RecordError) throw new RecordError(`${error.message} The message was not received and nothing more can be read here. Connect again.`)
       throw error
     }
   }
@@ -116,26 +122,26 @@ export class RecordReader {
     const flags = plain[0]!
     if (flags & ~(ENDS_MESSAGE | DEFLATED)) throw new RecordError('A record has flags this version does not know.')
     const stream = plain.readUInt32BE(1)
+    if (flags & DEFLATED && stream !== CONTROL_STREAM && !mayDeflate(this.from, stream)) throw new RecordError('A record that may carry a session was compressed.')
     const body = flags & DEFLATED ? inflated(plain.subarray(HEADER_LENGTH)) : plain.subarray(HEADER_LENGTH)
 
-    const length = (this.partialLength.get(stream) ?? 0) + body.length
+    const arriving = this.partial.get(stream) ?? { parts: [], length: 0 }
+    const length = arriving.length + body.length
     if (length > MAX_RECORD_MESSAGE) throw new RecordError(`A message is at most ${MAX_RECORD_MESSAGE} bytes.`)
     if (this.buffered + body.length > MAX_RECORD_MESSAGE * 2) throw new RecordError('Too many messages are half read at once.')
-    const parts = this.partial.get(stream) ?? []
-    parts.push(body)
+    arriving.parts.push(body)
+    arriving.length = length
 
     if (!(flags & ENDS_MESSAGE)) {
       // A writer fills every record but a message's last, so a short one is not ours and could pile up streams.
       if (body.length !== MAX_RECORD_BODY) throw new RecordError('A record that does not end its message must be full.')
-      this.partial.set(stream, parts)
-      this.partialLength.set(stream, length)
+      this.partial.set(stream, arriving)
       this.buffered += body.length
       return null
     }
     this.buffered -= length - body.length
     this.partial.delete(stream)
-    this.partialLength.delete(stream)
-    return { stream, message: parts.length === 1 ? parts[0]! : Buffer.concat(parts, length) }
+    return { stream, message: arriving.parts.length === 1 ? arriving.parts[0]! : Buffer.concat(arriving.parts, length) }
   }
 }
 
@@ -143,6 +149,6 @@ function inflated(body: Buffer): Buffer {
   try {
     return inflateRawSync(body, { maxOutputLength: MAX_RECORD_BODY })
   } catch {
-    throw new RecordError('A record\'s compressed body did not open. Connect again.')
+    throw new RecordError('A record\'s compressed body did not open.')
   }
 }

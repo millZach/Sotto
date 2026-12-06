@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 
 import { CipherState, Handshake, NoiseError, x25519PublicKey, type Receiver } from '../../../../src/main/connect/noise'
@@ -14,11 +15,12 @@ interface Transcript {
   computer_ephemeral: string
   handshake: [string, string]
   handshake_hash: string
-  exchange: { from: ConnectEnd; stream: number; call?: ControlCall; text: string; repeat?: number; records: string[] }[]
+  exchange: { from: ConnectEnd; stream: number; call?: ControlCall; parts: { text: string; repeat?: number }[]; records: string[] }[]
 }
 
 const transcript = JSON.parse(readFileSync(join(__dirname, '../../../fixtures/connect/records-transcript.json'), 'utf8')) as Transcript
 const hex = (value: string) => Buffer.from(value, 'hex')
+const messageOf = (item: Transcript['exchange'][number]) => Buffer.from(item.parts.map(part => part.text.repeat(part.repeat ?? 1)).join(''))
 
 /** The transcript's handshake, run again from its fixed keys. */
 function fixedHandshake() {
@@ -31,10 +33,12 @@ function fixedHandshake() {
   return { one, two, phone: phone.split(), computer: computer.split() }
 }
 
-/** Whether a sealed record's body is deflated, read with a cipher that has opened every record before it. */
-function deflatedFlag(open: Receiver, record: Buffer): boolean {
-  return (open.decrypt(record)[0]! & 0x02) !== 0
+/** What opens records each end wrote: the other end's receiving side. */
+function openers(ends: ReturnType<typeof fixedHandshake>): Record<ConnectEnd, Receiver> {
+  return { phone: ends.computer.receive, computer: ends.phone.receive }
 }
+
+const isDeflated = (plain: Buffer) => (plain[0]! & 0x02) !== 0
 
 describe('the records transcript', () => {
   it('runs the same handshake', () => {
@@ -43,50 +47,70 @@ describe('the records transcript', () => {
     expect(phone.handshakeHash.toString('hex')).toBe(transcript.handshake_hash)
   })
 
-  it('writes the same records, opening the deflated ones to the same message', () => {
-    const { phone, computer } = fixedHandshake()
-    const writers = { phone: new RecordWriter(phone.send, 'phone'), computer: new RecordWriter(computer.send, 'computer') }
-    const readers = { phone: new RecordReader(computer.receive), computer: new RecordReader(phone.receive) }
-    const peek = fixedHandshake()
-    const flags = { phone: peek.computer.receive, computer: peek.phone.receive } as Record<ConnectEnd, Receiver>
-    let deflatedCount = 0
+  it('opens the stored records to each message', () => {
+    const ends = fixedHandshake()
+    const readers = { phone: new RecordReader(ends.computer.receive, 'phone'), computer: new RecordReader(ends.phone.receive, 'computer') }
     for (const item of transcript.exchange) {
-      const message = Buffer.from(item.text.repeat(item.repeat ?? 1))
+      const read = item.records.map(record => readers[item.from].read(hex(record)))
+      expect(read.slice(0, -1).every(one => one === null)).toBe(true)
+      expect(read.at(-1)).toEqual({ stream: item.stream, message: messageOf(item) })
+    }
+  })
+
+  it('writes the same records, the deflated ones opening to the same message', () => {
+    const ends = fixedHandshake()
+    const writers = { phone: new RecordWriter(ends.phone.send, 'phone'), computer: new RecordWriter(ends.computer.send, 'computer') }
+    const ours = openers(fixedHandshake()), stored = openers(fixedHandshake())
+    let deflated = 0
+    for (const item of transcript.exchange) {
+      const message = messageOf(item)
       const written = writers[item.from].write(item.stream, message, item.call)
       expect(written).toHaveLength(item.records.length)
-      let read = null
-      for (const [index, sealed] of item.records.map(hex).entries()) {
-        if (deflatedFlag(flags[item.from], sealed)) deflatedCount++
-        else expect(written[index]!.toString('hex')).toBe(item.records[index])
-        read = readers[item.from].read(sealed) ?? read
-      }
-      expect(read).toEqual({ stream: item.stream, message })
+      const bodies: Buffer[] = []
+      written.forEach((record, index) => {
+        const mine = ours[item.from].decrypt(record), theirs = stored[item.from].decrypt(hex(item.records[index]!))
+        expect(isDeflated(mine)).toBe(isDeflated(theirs))
+        if (isDeflated(mine)) {
+          deflated++
+          bodies.push(inflateRawSync(mine.subarray(5)))
+        } else {
+          expect(record.toString('hex')).toBe(item.records[index])
+          bodies.push(mine.subarray(5))
+        }
+      })
+      expect(Buffer.concat(bodies)).toEqual(message)
     }
-    expect(deflatedCount).toBeGreaterThan(0)
+    expect(deflated).toBeGreaterThan(0)
   })
 
   it('never deflates a record that carries a session, however well it would compress', () => {
-    const peek = fixedHandshake()
-    const opens = { phone: peek.computer.receive, computer: peek.phone.receive } as Record<ConnectEnd, Receiver>
+    const opens = openers(fixedHandshake())
     for (const item of transcript.exchange) {
-      const deflated = item.records.map(record => deflatedFlag(opens[item.from], hex(record)))
-      if (!mayDeflate(item.from, item.stream, item.call)) expect(deflated.every(flag => !flag)).toBe(true)
+      const deflated = item.records.map(record => isDeflated(opens[item.from].decrypt(hex(record))))
+      if (!mayDeflate(item.from, item.stream, item.call)) expect(deflated).not.toContain(true)
     }
     expect(transcript.exchange.some(item => item.call === 'session')).toBe(true)
   })
 })
 
-function connected() {
+/** One end's writer and the other end's reader over a fresh key, and a second cipher to look inside what was sealed. */
+function connected(from: ConnectEnd) {
   const key = randomBytes(32)
-  const send = new CipherState(key), receive = new CipherState(key)
-  return { writer: (from: ConnectEnd) => new RecordWriter(send, from), reader: new RecordReader(receive), receive: new CipherState(key) }
+  return { writer: new RecordWriter(new CipherState(key), from), reader: new RecordReader(new CipherState(key), from), inside: new CipherState(key) }
+}
+
+/** A reader, and a way to seal records by hand for it, for records no writer would make. */
+function byHand(from: ConnectEnd) {
+  const key = randomBytes(32)
+  const send = new CipherState(key)
+  return { reader: new RecordReader(new CipherState(key), from), seal: (flags: number, stream: number, body: Buffer = Buffer.alloc(0)) => send.encrypt(Buffer.concat([Buffer.from([flags, 0, 0, 0, stream]), body])) }
 }
 
 describe('records between a phone and a computer', () => {
   it('cuts a message over 65,535 bytes across full records and joins it on arrival', () => {
-    const { writer, reader } = connected()
+    const { writer, reader } = connected('phone')
     const message = randomBytes(MAX_RECORD_BODY * 2 + 10)
-    const records = writer('phone').write(3, message)
+    const records = writer.write(3, message)
     expect(records.map(record => record.length)).toEqual([65_535, 65_535, 10 + 21])
     expect(reader.read(records[0]!)).toBeNull()
     expect(reader.read(records[1]!)).toBeNull()
@@ -94,20 +118,15 @@ describe('records between a phone and a computer', () => {
   })
 
   it('joins messages of streams whose records interleave', () => {
-    const key = randomBytes(32)
-    const send = new CipherState(key), reader = new RecordReader(new CipherState(key))
-    const record = (ends: boolean, stream: number, body: Buffer) => {
-      const header = Buffer.from([ends ? 0x01 : 0x00, 0, 0, 0, stream])
-      return send.encrypt(Buffer.concat([header, body]))
-    }
+    const { reader, seal } = byHand('computer')
     const a = randomBytes(MAX_RECORD_BODY + 1), b = randomBytes(MAX_RECORD_BODY + 2)
-    const sealed = [record(false, 1, a.subarray(0, MAX_RECORD_BODY)), record(false, 2, b.subarray(0, MAX_RECORD_BODY)), record(true, 1, a.subarray(MAX_RECORD_BODY)), record(true, 2, b.subarray(MAX_RECORD_BODY))]
+    const sealed = [seal(0x00, 1, a.subarray(0, MAX_RECORD_BODY)), seal(0x00, 2, b.subarray(0, MAX_RECORD_BODY)), seal(0x01, 1, a.subarray(MAX_RECORD_BODY)), seal(0x01, 2, b.subarray(MAX_RECORD_BODY))]
     expect(sealed.map(one => reader.read(one))).toEqual([null, null, { stream: 1, message: a }, { stream: 2, message: b }])
   })
 
   it('carries an empty message as one record', () => {
-    const { writer, reader } = connected()
-    const records = writer('phone').write(0, Buffer.alloc(0), 'health')
+    const { writer, reader } = connected('phone')
+    const records = writer.write(0, Buffer.alloc(0), 'health')
     expect(records).toHaveLength(1)
     expect(reader.read(records[0]!)).toEqual({ stream: 0, message: Buffer.alloc(0) })
   })
@@ -119,56 +138,55 @@ describe('records between a phone and a computer', () => {
       expect(mayDeflate('phone', 0, call)).toBe(false)
       expect(mayDeflate('computer', 0, call)).toBe(false)
     }
-    expect(mayDeflate('phone', 1, undefined)).toBe(false)
-    expect(mayDeflate('computer', 1, undefined)).toBe(true)
+    expect(mayDeflate('phone', 1)).toBe(false)
+    expect(mayDeflate('computer', 1)).toBe(true)
   })
 
   it('sends a record that may not be compressed whole, however well it would compress', () => {
-    const { writer, receive } = connected()
     const message = Buffer.alloc(4000, 'a')
-    const [record] = writer('phone').write(0, message, 'pair')
-    const plain = receive.decrypt(record!)
-    expect(plain[0]! & 0x02).toBe(0)
+    const pairing = connected('phone')
+    const plain = pairing.inside.decrypt(pairing.writer.write(0, message, 'pair')[0]!)
+    expect(isDeflated(plain)).toBe(false)
     expect(plain.subarray(5)).toEqual(message)
 
-    const fresh = connected()
-    const [answer] = fresh.writer('computer').write(7, message)
-    const opened = fresh.receive.decrypt(answer!)
-    expect(opened[0]! & 0x02).toBe(0x02)
+    const answer = connected('computer')
+    const opened = answer.inside.decrypt(answer.writer.write(7, message)[0]!)
+    expect(isDeflated(opened)).toBe(true)
     expect(opened.length).toBeLessThan(200)
   })
 
+  it('refuses a compressed record on a phone\'s socket stream', () => {
+    const { reader, seal } = byHand('phone')
+    expect(() => reader.read(seal(0x03, 1, deflateRawSync(Buffer.from('{"op":"hello"}'))))).toThrow(/may carry a session/)
+  })
+
   it('refuses a stream without its call, a call off stream 0 and a bad stream number', () => {
-    const { writer } = connected()
-    const out = writer('phone')
-    expect(() => out.write(0, Buffer.from('x'))).toThrow(/names its call/)
-    expect(() => out.write(1, Buffer.from('x'), 'health')).toThrow(/names its call/)
-    expect(() => out.write(-1, Buffer.from('x'))).toThrow(RecordError)
-    expect(() => out.write(2 ** 32, Buffer.from('x'))).toThrow(RecordError)
-    expect(() => out.write(1, Buffer.alloc(MAX_RECORD_MESSAGE + 1))).toThrow(/at most/)
+    const { writer } = connected('phone')
+    expect(() => writer.write(0, Buffer.from('x'))).toThrow(/names its call/)
+    expect(() => writer.write(1, Buffer.from('x'), 'health')).toThrow(/names its call/)
+    expect(() => writer.write(-1, Buffer.from('x'))).toThrow(RecordError)
+    expect(() => writer.write(2 ** 32, Buffer.from('x'))).toThrow(RecordError)
+    expect(() => writer.write(1, Buffer.alloc(MAX_RECORD_MESSAGE + 1))).toThrow(/at most/)
   })
 
   it('refuses a record changed on the way, and everything after it', () => {
-    const { writer, reader } = connected()
-    const out = writer('phone')
-    const [first] = out.write(1, Buffer.from('one'))
-    const [second] = out.write(1, Buffer.from('two'))
+    const { writer, reader } = connected('phone')
+    const [first] = writer.write(1, Buffer.from('one'))
+    const [second] = writer.write(1, Buffer.from('two'))
     first![0]! ^= 1
     expect(() => reader.read(first!)).toThrow(NoiseError)
     expect(() => reader.read(second!)).toThrow(/already failed/)
   })
 
-  it('refuses a short record that claims more of its message follows', () => {
-    const key = randomBytes(32)
-    const send = new CipherState(key), reader = new RecordReader(new CipherState(key))
-    expect(() => reader.read(send.encrypt(Buffer.from([0x00, 0, 0, 0, 1, 0x61])))).toThrow(/must be full/)
+  it('refuses a short record that claims more of its message follows, and says to connect again', () => {
+    const { reader, seal } = byHand('computer')
+    expect(() => reader.read(seal(0x00, 1, Buffer.from('a')))).toThrow(/must be full.*Connect again/)
   })
 
   it('refuses unknown flags and a deflated body that does not open', () => {
-    const key = randomBytes(32)
-    const send = new CipherState(key)
-    expect(() => new RecordReader(new CipherState(key)).read(send.encrypt(Buffer.from([0x05, 0, 0, 0, 1])))).toThrow(/flags/)
-    const again = randomBytes(32)
-    expect(() => new RecordReader(new CipherState(again)).read(new CipherState(again).encrypt(Buffer.from([0x03, 0, 0, 0, 1, 0xff, 0xff])))).toThrow(/did not open/)
+    const flags = byHand('computer')
+    expect(() => flags.reader.read(flags.seal(0x05, 1))).toThrow(/flags/)
+    const broken = byHand('computer')
+    expect(() => broken.reader.read(broken.seal(0x03, 1, Buffer.from([0xff, 0xff])))).toThrow(/did not open/)
   })
 })
