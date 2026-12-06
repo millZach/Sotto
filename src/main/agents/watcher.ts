@@ -59,7 +59,7 @@ import { handoverCounts, handoverPrefix, watcherHandoverProvenance, watcherMessa
 import { watcherHandoverState, type WatcherCarried } from './watcherHandoverState'
 import type { WatcherEvent } from '../../shared/watcherNews'
 import { watcherWakeDiagnostics } from './watcherWakeDiagnostics'
-import { LATER_REQUEST_REACHES, savedUntilTold, watcherCardLine, watcherNewsText, watcherPermissionCardLine, watcherWaitingCardWords, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart } from './watcherNews'
+import { LATER_REQUEST_REACHES, carriesWords, savedUntilTold, watcherCardLine, watcherNewsText, watcherPermissionCardLine, watcherWaitingCardWords, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart } from './watcherNews'
 import { WATCHER_MESSAGES_MAX, WATCHER_NOT_GIT_REASON, WATCHER_ROSTER_MAX, WATCHER_SHARED_REASON_MAX, watcherParkThreadInputSchema, watcherProjectTargetSchema, type WatcherParkThreadOutput, type WatcherProjectTarget } from '../../shared/watcher'
 import { readProjectRepoSlugReads } from './projectOrigins'
 import { WatcherToldNews } from './watcherToldNews'
@@ -1489,8 +1489,9 @@ export class WatcherService implements WatcherControlHooks {
     if (this.closed) return
     this.wakes.settled(events, outcome)
     // Told, or sent in a way that is never sent twice. Anything else goes again, and stays saved until it does.
+    // A watch's end is told again after an unknown send, so it stays saved until that one is told.
     if (outcome === 'told' || outcome === 'unknown') {
-      const told = new Set(events.flatMap(event => savedUntilTold(event) ? [event.id] : []))
+      const told = new Set(events.flatMap(event => (outcome === 'told' ? savedUntilTold(event) : carriesWords(event)) ? [event.id] : []))
       if (told.size) void this.toldSaved.forget(told).catch(() => undefined)
     }
   }
@@ -1508,7 +1509,7 @@ export class WatcherService implements WatcherControlHooks {
     const gone = (item: WatcherReadyPullRequest) => (ended.get(readyKey(item.url)) ?? -Infinity) >= Date.parse(item.at)
     if (this.closed || !ended.size) return
     // The train in memory first: it is read before the record, so a place left there outlived the pull request (SBB-2994-N3).
-    for (const [pr, at] of ended) this.wakes.evidence.endReady(pr, at)
+    this.wakes.evidence.endReady(ended)
     if (!this.view().readyPullRequests?.some(gone)) return
     void this.options.control.watcherRecords.update(record => {
       const kept = (record.readyPullRequests ?? []).filter(item => !gone(item))
@@ -1655,7 +1656,10 @@ export class WatcherService implements WatcherControlHooks {
         record.readyPullRequests = list.length > 200 ? list.slice(-200) : list
       })
       await this.toldSaved.add(event).catch(() => undefined)
-      this.wakes.evidence.noteReady(target, ready.pullRequest, ready.head, event.observedAt)
+      // A close read while the news was saved took it off the record; the train in memory follows the record.
+      if (this.view().readyPullRequests?.some(item => key(item.target) === key(target) && readyKey(item.url) === prKey)) {
+        this.wakes.evidence.noteReady(target, ready.pullRequest, ready.head, event.observedAt)
+      }
       this.wakes.tellSaved([event])
       this.publish()
       return { status: 'told', requestOpened: false }

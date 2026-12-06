@@ -418,8 +418,13 @@ it('saves a watch’s end with the told news, so Watcher still hears it after a 
   await vi.waitFor(async () => expect((await saved()).filter(event => event.kind === 'watch-ended').map(event => event.target.threadId)).toEqual([target.threadId]))
   const again = await restarted(f)
   expect(again.wakes.news().filter(event => event.kind === 'watch-ended').map(event => event.target)).toEqual([target])
+  // A send whose result is unknown tells it again, so it stays saved until that one is told.
+  const ended = again.wakes.news().filter(event => event.kind === 'watch-ended')
+  again.wakeUpSettled(ended, 'unknown')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  expect((await saved()).filter(event => event.kind === 'watch-ended')).toHaveLength(1)
   // Told, it leaves the file.
-  again.wakeUpSettled(again.wakes.news().filter(event => event.kind === 'watch-ended'), 'told')
+  again.wakeUpSettled(ended, 'told')
   await vi.waitFor(async () => expect((await saved()).some(event => event.kind === 'watch-ended')).toBe(false))
 })
 

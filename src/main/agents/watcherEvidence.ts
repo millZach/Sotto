@@ -263,17 +263,19 @@ export class WatcherEvidenceStore {
     if (!entry.ready || Date.parse(entry.ready.at) <= Date.parse(at)) entry.ready = { head, at }
   }
   /**
-   * A pull request Sotto read merged or closed at `at` leaves the train of every thread whose READY TO MERGE for it is no
-   * newer than that read, so a reopened one waits for a new word instead of keeping its old place. `pr` is its
-   * `pullRequestKey`, or its link where it has none.
+   * Each pull request Sotto read merged or closed, keyed by its `pullRequestKey` (or its link where it has none) with
+   * when it was read so, leaves the train of every thread whose READY TO MERGE for it is no newer than that read, so a
+   * reopened one waits for a new word instead of keeping its old place. One pass over the trains, however many ended.
    */
-  endReady(pr: string, at: number): void {
+  endReady(ended: ReadonlyMap<string, number>): void {
     for (const [key, train] of this.trains) {
-      const entry = train.get(pr)
-      if (!entry?.ready) continue
-      // A READY TO MERGE sent after the close is kept, but the place it holds starts with it, not before the close.
-      if (Date.parse(entry.ready.at) > at) { if (Date.parse(entry.since) <= at) entry.since = entry.ready.at; continue }
-      train.delete(pr)
+      for (const [pr, entry] of train) {
+        const at = ended.get(pr)
+        if (at === undefined || !entry.ready) continue
+        // A READY TO MERGE sent after the close is kept, but the place it holds starts with it, not before the close.
+        if (Date.parse(entry.ready.at) > at) { if (Date.parse(entry.since) <= at) entry.since = entry.ready.at; continue }
+        train.delete(pr)
+      }
       if (!train.size) this.trains.delete(key)
     }
   }

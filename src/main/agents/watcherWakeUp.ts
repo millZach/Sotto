@@ -989,17 +989,17 @@ export class WatcherWakeUp {
    * so it is forgotten as seen: if it is true again, as under another request after its own stopped, it is news again.
    */
   private stillDue(events: readonly WatcherEvent[]): WatcherEvent[] {
-    let worked: Set<string> | undefined
+    let rewatched: Set<string> | undefined
     const kept = events.filter(event => {
       if (this.due(event)) return true
       // A watch's end dropped because the thread is watched again is done with, on disk too (SBB-2996-L1).
-      if (event.kind === 'watch-ended' && this.record().current && this.watchedAgain(event.target)) (worked ??= new Set()).add(event.id)
+      if (event.kind === 'watch-ended' && this.record().current && this.watchedAgain(event.target)) (rewatched ??= new Set()).add(event.id)
       // Never told: once it is true again it is news again, under whichever request then tells the thread's news.
       if (TOLD_ONCE.has(event.kind)) this.seen.delete(event.id)
       if (event.kind === 'work-settled') this.oweWorkSettled(workSettledScope(event.target, event.turnId))
       return false
     })
-    if (worked) this.options.forgetSaved?.(worked)
+    if (rewatched) this.options.forgetSaved?.(rewatched)
     return kept
   }
   /** Whether a standing watch or an open request works with the thread now, as the pass's workers say (CONTEXT.md, Watched thread). */
