@@ -48,8 +48,14 @@ export function x25519PublicKey(privateKey: Uint8Array): Buffer {
   return createPublicKey(pem).export({ format: 'der', type: 'spki' }).subarray(X25519_PUBLIC_DER.length)
 }
 
+/** An X25519 key pair as raw 32-byte keys. */
+export interface X25519KeyPair {
+  privateKey: Buffer
+  publicKey: Buffer
+}
+
 /** A new X25519 key pair as raw bytes. */
-export function x25519KeyPair(): { privateKey: Buffer; publicKey: Buffer } {
+export function x25519KeyPair(): X25519KeyPair {
   const pair = generateKeyPairSync('x25519')
   return {
     privateKey: pair.privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(X25519_PRIVATE_DER.length),
@@ -117,49 +123,56 @@ function open(key: Uint8Array, n: bigint, ad: Uint8Array, ciphertext: Uint8Array
 const MAX_NONCE = 2n ** 64n - 1n
 
 /**
- * One direction of a finished handshake. Each record uses the next nonce, so a record replayed, dropped or
- * reordered fails to open. Every `REKEY_EVERY` records the key is replaced by Noise's `Rekey()`, on the sender after
- * sealing and on the receiver after opening, so both ends turn at the same record.
+ * One direction of a finished handshake. Each record uses the next nonce and zero-length associated data, as Noise's
+ * transport does, so a record replayed, dropped or reordered fails to open. Every `REKEY_EVERY` records the key is
+ * replaced by Noise's `Rekey()`, on the sender after sealing and on the receiver after opening, so both ends turn at
+ * the same record. Nothing else can rekey it, so the two ends cannot fall out of step.
  */
 export class CipherState {
   private key: Buffer
   private n = 0n
+  private readonly rekeyEvery: bigint
 
-  constructor(key: Uint8Array, private readonly rekeyEvery = REKEY_EVERY) {
+  /** `rekeyEvery` is for tests alone; everything else uses `REKEY_EVERY`, which both ends must share. */
+  constructor(key: Uint8Array, rekeyEvery: number = REKEY_EVERY) {
+    if (key.length !== KEY_LENGTH) throw new NoiseError('A cipher key must be 32 bytes.')
     this.key = Buffer.from(key)
+    this.rekeyEvery = BigInt(rekeyEvery)
   }
 
   /** How many records this direction has carried. */
   get count(): bigint { return this.n }
 
-  encrypt(plaintext: Uint8Array, ad: Uint8Array = EMPTY): Buffer {
+  encrypt(plaintext: Uint8Array): Buffer {
     if (plaintext.length + TAG_LENGTH > NOISE_MAX_MESSAGE) throw new NoiseError(`A record holds at most ${NOISE_MAX_MESSAGE - TAG_LENGTH} bytes.`)
-    const sealed = seal(this.key, this.next(), ad, plaintext)
+    this.checkNonce()
+    const sealed = seal(this.key, this.n, EMPTY, plaintext)
     this.afterRecord()
     return sealed
   }
 
-  decrypt(ciphertext: Uint8Array, ad: Uint8Array = EMPTY): Buffer {
+  decrypt(ciphertext: Uint8Array): Buffer {
     if (ciphertext.length > NOISE_MAX_MESSAGE) throw new NoiseError(`A record is at most ${NOISE_MAX_MESSAGE} bytes.`)
-    const opened = open(this.key, this.n, ad, ciphertext)
-    this.next()
+    this.checkNonce()
+    const opened = open(this.key, this.n, EMPTY, ciphertext)
     this.afterRecord()
     return opened
   }
 
-  /** Noise's `Rekey()`: the new key is the old one sealing 32 zero bytes at the reserved last nonce. */
-  rekey(): void {
-    this.key = seal(this.key, MAX_NONCE, EMPTY, Buffer.alloc(KEY_LENGTH)).subarray(0, KEY_LENGTH)
-  }
-
-  private next(): bigint {
+  /** The last nonce is Noise's, for `Rekey()`; a direction that reaches it is finished. */
+  private checkNonce(): void {
     if (this.n >= MAX_NONCE) throw new NoiseError('This connection has used every nonce. Connect again.')
-    return this.n++
   }
 
   private afterRecord(): void {
-    if (this.n % BigInt(this.rekeyEvery) === 0n) this.rekey()
+    this.n++
+    if (this.n % this.rekeyEvery === 0n) this.key = rekeyed(this.key)
   }
+}
+
+/** Noise's `Rekey()`: the new key is the old one sealing 32 zero bytes at the reserved last nonce. */
+function rekeyed(key: Buffer): Buffer {
+  return seal(key, MAX_NONCE, EMPTY, Buffer.alloc(KEY_LENGTH)).subarray(0, KEY_LENGTH)
 }
 
 const EMPTY = new Uint8Array(0)
@@ -228,8 +241,6 @@ export interface HandshakeOptions {
   psk?: Uint8Array
   /** Only for test vectors: this end's ephemeral private key. A real handshake makes a new one. */
   ephemeralPrivateKey?: Uint8Array
-  /** Only for tests: records between rekeys on the transport this handshake makes. */
-  rekeyEvery?: number
 }
 
 export interface Transport {
@@ -255,13 +266,14 @@ export interface Transport {
  */
 export class Handshake {
   private readonly state: SymmetricState
-  private readonly s: { privateKey: Buffer; publicKey: Buffer }
-  private e: { privateKey: Buffer; publicKey: Buffer } | null = null
+  private readonly s: X25519KeyPair
+  private e: X25519KeyPair | null = null
   private rs: Buffer | null
   private re: Buffer | null = null
   private psk: Buffer | null
   private step = 0
   private failed = false
+  private wasSplit = false
 
   constructor(private readonly options: HandshakeOptions) {
     const { pattern, initiator, staticPrivateKey, remoteStaticKey, psk } = options
@@ -314,13 +326,17 @@ export class Handshake {
     })
   }
 
-  /** The two directions of the finished handshake. */
+  /**
+   * The two directions of the finished handshake. It can be taken once: a second pair of cipher states would seal
+   * with the same keys and nonces as the first.
+   */
   split(): Transport {
     if (!this.finished) throw new NoiseError('The handshake has not finished.')
+    if (this.wasSplit) throw new NoiseError('This handshake was already split. Start a new one.')
+    this.wasSplit = true
     const [one, two] = this.state.split()
-    const every = this.options.rekeyEvery ?? REKEY_EVERY
     const [send, receive] = this.options.initiator ? [one, two] : [two, one]
-    return { send: new CipherState(send, every), receive: new CipherState(receive, every), handshakeHash: Buffer.from(this.state.h), remoteStaticKey: Buffer.from(this.rs!) }
+    return { send: new CipherState(send), receive: new CipherState(receive), handshakeHash: Buffer.from(this.state.h), remoteStaticKey: Buffer.from(this.rs!) }
   }
 
   /* -> e, es, s, ss */
@@ -339,10 +355,13 @@ export class Handshake {
     if (message.length < KEY_LENGTH + sealedStatic + TAG_LENGTH) throw new NoiseError('The first handshake message is too short.')
     this.re = this.readE(message.subarray(0, KEY_LENGTH))
     this.state.mixKey(dh(this.s.privateKey, this.re))
-    this.rs = this.state.decryptAndHash(message.subarray(KEY_LENGTH, KEY_LENGTH + sealedStatic))
-    publicKeyObject(this.rs)
-    this.state.mixKey(dh(this.s.privateKey, this.rs))
-    return this.state.decryptAndHash(message.subarray(KEY_LENGTH + sealedStatic))
+    const theirStatic = this.state.decryptAndHash(message.subarray(KEY_LENGTH, KEY_LENGTH + sealedStatic))
+    publicKeyObject(theirStatic)
+    this.state.mixKey(dh(this.s.privateKey, theirStatic))
+    const payload = this.state.decryptAndHash(message.subarray(KEY_LENGTH + sealedStatic))
+    // Only a message whose payload opened proves the sender holds this key, so only then is it the remote static key.
+    this.rs = theirStatic
+    return payload
   }
 
   /* <- e, ee, se (, psk) */
@@ -365,25 +384,28 @@ export class Handshake {
     return this.state.decryptAndHash(message.subarray(KEY_LENGTH))
   }
 
-  private makeEphemeral(): { privateKey: Buffer; publicKey: Buffer } {
+  private makeEphemeral(): X25519KeyPair {
     const given = this.options.ephemeralPrivateKey
     this.e = given ? { privateKey: Buffer.from(given), publicKey: x25519PublicKey(given) } : x25519KeyPair()
     return this.e
   }
 
-  /** The `e` token. In a psk handshake it also feeds the chaining key (Noise section 9.2). */
   private writeE(publicKey: Buffer): Buffer {
-    this.state.mixHash(publicKey)
-    if (this.options.pattern === 'IKpsk2') this.state.mixKey(publicKey)
+    this.mixE(publicKey)
     return publicKey
   }
 
   private readE(publicKey: Uint8Array): Buffer {
     const key = Buffer.from(publicKey)
     publicKeyObject(key)
-    this.state.mixHash(key)
-    if (this.options.pattern === 'IKpsk2') this.state.mixKey(key)
+    this.mixE(key)
     return key
+  }
+
+  /** The `e` token. In a psk handshake it also feeds the chaining key (Noise section 9.2). */
+  private mixE(publicKey: Buffer): void {
+    this.state.mixHash(publicKey)
+    if (this.options.pattern === 'IKpsk2') this.state.mixKey(publicKey)
   }
 
   private mixPsk(): void {

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { randomBytes } from 'node:crypto'
+import { createCipheriv, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -68,10 +68,10 @@ describe('Noise against published vectors', () => {
   }
 })
 
-function pair(pattern: NoisePattern, options: { psk?: Buffer; responderPsk?: Buffer; pinned?: Buffer; rekeyEvery?: number } = {}) {
+function pair(pattern: NoisePattern, options: { psk?: Buffer; responderPsk?: Buffer; pinned?: Buffer } = {}) {
   const phone = x25519KeyPair(), computer = x25519KeyPair()
-  const initiator = new Handshake({ pattern, initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: options.pinned ?? computer.publicKey, ...(options.psk ? { psk: options.psk } : {}), ...(options.rekeyEvery ? { rekeyEvery: options.rekeyEvery } : {}) })
-  const responder = new Handshake({ pattern, initiator: false, staticPrivateKey: computer.privateKey, ...(options.responderPsk ? { psk: options.responderPsk } : {}), ...(options.rekeyEvery ? { rekeyEvery: options.rekeyEvery } : {}) })
+  const initiator = new Handshake({ pattern, initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: options.pinned ?? computer.publicKey, ...(options.psk ? { psk: options.psk } : {}) })
+  const responder = new Handshake({ pattern, initiator: false, staticPrivateKey: computer.privateKey, ...(options.responderPsk ? { psk: options.responderPsk } : {}) })
   return { phone, computer, initiator, responder }
 }
 
@@ -94,12 +94,39 @@ describe('Noise between a phone and a computer', () => {
     expect(() => responder.writeMessage()).toThrow(/already failed/)
   })
 
-  it('refuses a wrong pairing secret before any payload is read', () => {
+  it('lets the phone refuse a computer that names another pairing secret', () => {
     const secret = randomBytes(32)
     const { initiator, responder } = pair('IKpsk2', { psk: secret, responderPsk: randomBytes(32) })
     responder.readMessage(initiator.writeMessage())
     expect(() => initiator.readMessage(responder.writeMessage(Buffer.from('pair')))).toThrow(NoiseError)
     expect(initiator.finished).toBe(false)
+  })
+
+  it('lets the computer refuse a phone with another pairing secret at its first record', () => {
+    // The phone holds secret B. Something holding the computer's keys but secret B answers it, so the phone finishes;
+    // the real computer, holding secret A, must refuse the first record that phone sends.
+    const phone = x25519KeyPair(), computer = x25519KeyPair(), answer = x25519KeyPair()
+    const secretA = randomBytes(32), secretB = randomBytes(32)
+    const initiator = new Handshake({ pattern: 'IKpsk2', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey, psk: secretB })
+    const responder = (psk: Buffer) => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, ephemeralPrivateKey: answer.privateKey, psk })
+    const real = responder(secretA), other = responder(secretB)
+    const first = initiator.writeMessage()
+    real.readMessage(first)
+    other.readMessage(first)
+    real.writeMessage()
+    initiator.readMessage(other.writeMessage())
+    expect(initiator.finished).toBe(true)
+    expect(real.finished).toBe(true)
+    const record = initiator.split().send.encrypt(Buffer.from('first request'))
+    expect(() => real.split().receive.decrypt(record)).toThrow(NoiseError)
+  })
+
+  it('learns the phone\'s static key only once its first message has opened', () => {
+    const { initiator, responder } = pair('IK')
+    const one = initiator.writeMessage(Buffer.from('payload'))
+    one[one.length - 1]! ^= 1
+    expect(() => responder.readMessage(one)).toThrow(NoiseError)
+    expect(responder.remoteStaticKey).toBeNull()
   })
 
   it('finishes IKpsk2 when both ends hold the same secret', () => {
@@ -155,26 +182,34 @@ describe('Noise between a phone and a computer', () => {
     expect(() => again.receive.decrypt(changed)).toThrow(NoiseError)
   })
 
-  it('rekeys each direction at the same record on both ends', () => {
-    const { initiator, responder } = pair('IK', { rekeyEvery: 4 })
+  it('takes the transport from a handshake once', () => {
+    const { initiator, responder } = pair('IK')
     responder.readMessage(initiator.writeMessage())
     initiator.readMessage(responder.writeMessage())
-    const a = initiator.split(), b = responder.split()
-    for (let index = 0; index < 13; index++) expect(b.receive.decrypt(a.send.encrypt(Buffer.from(`r${index}`))).toString()).toBe(`r${index}`)
-    expect(a.send.count).toBe(13n)
+    initiator.split()
+    expect(() => initiator.split()).toThrow(/already split/)
+  })
+
+  it('rekeys each direction at the same record on both ends', () => {
+    const key = randomBytes(32)
+    const sender = new CipherState(key, 4), receiver = new CipherState(key, 4)
+    for (let index = 0; index < 13; index++) expect(receiver.decrypt(sender.encrypt(Buffer.from(`r${index}`))).toString()).toBe(`r${index}`)
+    expect(sender.count).toBe(13n)
 
     // A receiver that rekeys at another record cannot open what follows.
-    const key = randomBytes(32)
-    const sender = new CipherState(key, 4), early = new CipherState(key, 3)
-    for (let index = 0; index < 3; index++) early.decrypt(sender.encrypt(Buffer.from('x')))
-    expect(() => early.decrypt(sender.encrypt(Buffer.from('x')))).toThrow(NoiseError)
+    const early = new CipherState(key, 3), again = new CipherState(key, 4)
+    for (let index = 0; index < 3; index++) early.decrypt(again.encrypt(Buffer.from('x')))
+    expect(() => early.decrypt(again.encrypt(Buffer.from('x')))).toThrow(NoiseError)
   })
 
   it('changes the key on rekey the way Noise does', () => {
     const key = randomBytes(32)
-    const plain = new CipherState(key), rekeyed = new CipherState(key)
-    rekeyed.rekey()
-    expect(plain.encrypt(Buffer.from('same'))).not.toEqual(rekeyed.encrypt(Buffer.from('same')))
+    const cipher = new CipherState(key, 1)
+    cipher.encrypt(Buffer.from('first'))
+    // Noise's Rekey(): the next key is the first 32 bytes of the old key sealing 32 zero bytes at nonce 2^64 - 1.
+    const next = chacha(key, Buffer.from('00000000ffffffffffffffff', 'hex'), Buffer.alloc(32)).subarray(0, 32)
+    const nonceOne = Buffer.from('000000000100000000000000', 'hex')
+    expect(cipher.encrypt(Buffer.from('second'))).toEqual(chacha(next, nonceOne, Buffer.from('second')))
   })
 
   it('holds a record to Noise\'s 65,535-byte limit', () => {
@@ -191,3 +226,8 @@ describe('Noise between a phone and a computer', () => {
     expect(() => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: keys.privateKey, psk: randomBytes(16) })).toThrow(/32 bytes/)
   })
 })
+
+function chacha(key: Buffer, nonce: Buffer, plaintext: Buffer): Buffer {
+  const cipher = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 })
+  return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()])
+}
