@@ -79,7 +79,7 @@ function makeWindowThread(
     ...(options.historyEpoch !== undefined ? { historyEpoch: options.historyEpoch } : {}),
     ...(options.earlierAvailable === true ? { earlierAvailable: true } : {}),
     ...(options.activities !== undefined ? { activities: options.activities } : {}),
-  } as AgentThread
+  }
 }
 
 describe('readingWindow and revealLift properties', () => {
@@ -181,34 +181,38 @@ describe('readingWindow and revealLift properties', () => {
               activities,
             })
           } else if (step.kind === 'slide-over-cap') {
-            // Walk step by step past HELD_MESSAGES_MAX so we test the exact boundary transition at 240 -> >240.
+            // Bounded deterministic walk up to HELD_MESSAGES_MAX so any off-by-one cutoff regression fails immediately instead of looping.
             let walk = prev
             let curFirst = first
-            let curEnd = Math.max(end, curFirst + 12)
-            while (walk.held < HELD_MESSAGES_MAX && curEnd - curFirst >= 4) {
-              const bump = Math.min(20, HELD_MESSAGES_MAX - walk.held, curEnd - curFirst - 2)
-              if (bump <= 0) break
+            let curEnd = end
+            let expectedHeld = walk.held
+            const remaining = HELD_MESSAGES_MAX - expectedHeld
+            const overlapWindow = curEnd - curFirst
+            const stepSize = Math.max(1, Math.min(20, overlapWindow - 2))
+            const stepsNeeded = Math.ceil(remaining / stepSize)
+            for (let iter = 0; iter < stepsNeeded; iter++) {
+              const bump = Math.min(stepSize, HELD_MESSAGES_MAX - expectedHeld)
               curFirst += bump
               curEnd += bump
               const s = makeWindowThread(threadId, curFirst, curEnd, { historyEpoch, earlierAvailable: true })
               const w = readingWindow(walk, s, true)
+              expectedHeld += bump
+              expect(w.held).toBe(expectedHeld)
               expect(w.held).toBeLessThanOrEqual(HELD_MESSAGES_MAX)
               walk = w
             }
-            if (walk.held === HELD_MESSAGES_MAX) {
-              const pastFirst = curFirst + 2
-              const pastEnd = curEnd + 2
-              const past = makeWindowThread(threadId, pastFirst, pastEnd, { historyEpoch, earlierAvailable: true })
-              const dropped = readingWindow(walk, past, true)
-              expect(dropped.held).toBe(0)
-              expect(dropped.thread).toBe(past)
-              expect(dropped.work).toEqual([])
-              current = dropped
-              first = pastFirst
-              end = pastEnd
-              continue
-            }
-            nextSource = prev.source
+            expect(walk.held).toBe(HELD_MESSAGES_MAX)
+            const pastFirst = curFirst + 2
+            const pastEnd = curEnd + 2
+            const past = makeWindowThread(threadId, pastFirst, pastEnd, { historyEpoch, earlierAvailable: true })
+            const dropped = readingWindow(walk, past, true)
+            expect(dropped.held).toBe(0)
+            expect(dropped.thread).toBe(past)
+            expect(dropped.work).toEqual([])
+            current = dropped
+            first = pastFirst
+            end = pastEnd
+            continue
           } else if (step.kind === 'widen-partial') {
             const back = prev.held > 1 ? Math.max(1, Math.floor(prev.held / 2)) : 0
             first = Math.max(0, first - back)
@@ -372,8 +376,13 @@ describe('readingWindow and revealLift properties', () => {
           }
           expect(workTurnIds).toEqual(expectedHeldCompleted)
 
-          // No duplicate activity IDs in combined thread activities.
+          // Combined thread activities must include held work followed by main's activities with zero duplicates.
           const combinedIds = (current.thread.activities ?? []).map(record => record.id)
+          const expectedCombinedIds = [
+            ...current.work.map(record => record.id),
+            ...(nextSource.activities ?? []).map(record => record.id),
+          ]
+          expect(combinedIds).toEqual(expectedCombinedIds)
           expect(new Set(combinedIds).size).toBe(combinedIds.length)
         }
 
@@ -400,6 +409,11 @@ describe('readingWindow and revealLift properties', () => {
           }
         }
         const combinedAfterIds = (afterRestore.thread.activities ?? []).map(record => record.id)
+        const expectedAfterIds = [
+          ...afterRestore.work.map(record => record.id),
+          ...(restoredSource.activities ?? []).map(record => record.id),
+        ]
+        expect(combinedAfterIds).toEqual(expectedAfterIds)
         expect(new Set(combinedAfterIds).size).toBe(combinedAfterIds.length)
       },
     })
@@ -425,6 +439,7 @@ describe('readingWindow and revealLift properties', () => {
       readonly control: { readonly top: number }
       readonly opened: { readonly top: number; readonly bottom: number }
       readonly lines: readonly { readonly top: number; readonly bottom: number }[]
+      readonly cutLine?: { readonly top: number; readonly bottom: number }
     }
 
     assertProperty<LiftCase>({
@@ -436,6 +451,10 @@ describe('readingWindow and revealLift properties', () => {
         const viewTop = rng.int(40, 140)
         const viewHeight = rng.int(260, 700)
         const view = { top: viewTop, bottom: viewTop + viewHeight }
+        const distractorsFor = (edge: number): { readonly top: number; readonly bottom: number }[] => [
+          { top: viewTop - 60, bottom: viewTop - 40 },
+          { top: edge + 50, bottom: edge + 70 },
+        ]
 
         if (mode === 'already-visible') {
           const controlTop = rng.int(view.top + 20, view.bottom - 60)
@@ -444,7 +463,7 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 20, bottom: rng.int(controlTop + 24, view.bottom) },
-            lines: [],
+            lines: distractorsFor(view.top),
           }
         }
         if (mode === 'within-tolerance') {
@@ -454,7 +473,7 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 20, bottom: view.bottom + rng.next() * 0.5 },
-            lines: [],
+            lines: distractorsFor(view.top),
           }
         }
         if (mode === 'control-above-gap') {
@@ -464,7 +483,7 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 20, bottom: view.bottom + rng.int(20, 200) },
-            lines: [],
+            lines: distractorsFor(view.top),
           }
         }
         if (mode === 'simple-lift') {
@@ -475,7 +494,7 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 24, bottom: view.bottom + hidden },
-            lines: [],
+            lines: distractorsFor(view.top + hidden),
           }
         }
         if (mode === 'clamped-to-control') {
@@ -487,7 +506,7 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 24, bottom: view.bottom + hidden },
-            lines: [],
+            lines: distractorsFor(view.top + most),
           }
         }
         if (mode === 'cut-line-cleared-past-top') {
@@ -500,7 +519,9 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 20, bottom: view.bottom + hidden },
-            lines: [cutLine],
+            // Place non-cutting distractor lines before `cutLine` so only scanning `lines[0]` fails.
+            lines: [...distractorsFor(edge), cutLine],
+            cutLine,
           }
         }
         if (mode === 'cut-line-tall-stops-short') {
@@ -515,7 +536,8 @@ describe('readingWindow and revealLift properties', () => {
             view,
             control: { top: controlTop },
             opened: { top: controlTop + 20, bottom: view.bottom + hidden },
-            lines: [cutLine],
+            lines: [...distractorsFor(edge), cutLine],
+            cutLine,
           }
         }
         // cut-line-short-keeps-end: `hidden <= most` so opened end fits, but clearing `cut` past top exceeds `most`.
@@ -530,55 +552,43 @@ describe('readingWindow and revealLift properties', () => {
           view,
           control: { top: controlTop },
           opened: { top: controlTop + 20, bottom: view.bottom + hidden },
-          lines: [cutLine],
+          lines: [...distractorsFor(edge), cutLine],
+          cutLine,
         }
       },
-      check: ({ mode, view, control, opened, lines }) => {
+      check: ({ mode, view, control, opened, lines, cutLine }) => {
         const lift = revealLift(view, control, opened, lines)
         expect(lift).toBeGreaterThanOrEqual(0)
 
-        const hidden = opened.bottom - view.bottom
-        const most = control.top - view.top - REVEAL_TOP_GAP_PX
+        // Resulting screen coordinates after scrolling down by `lift`.
+        const finalControlTop = control.top - lift
+        const finalOpenedBottom = opened.bottom - lift
 
-        if (hidden <= 0.5) {
+        if (mode === 'already-visible' || mode === 'within-tolerance' || mode === 'control-above-gap') {
           expect(lift).toBe(0)
           return
         }
 
-        // The pressed control never moves past `view.top + REVEAL_TOP_GAP_PX` when it started at or below that gap.
-        if (most >= 0) {
-          expect(control.top - lift).toBeGreaterThanOrEqual(view.top + REVEAL_TOP_GAP_PX - 1e-9)
+        // Control never crosses above `view.top + REVEAL_TOP_GAP_PX`.
+        expect(finalControlTop).toBeGreaterThanOrEqual(view.top + REVEAL_TOP_GAP_PX - 1e-9)
+
+        if (mode === 'simple-lift') {
+          // Unclamped fold brings `opened.bottom` flush with `view.bottom`.
+          expect(finalOpenedBottom).toBeCloseTo(view.bottom, 9)
+        } else if (mode === 'clamped-to-control') {
+          // Tall fold stops with the pressed control at `view.top + REVEAL_TOP_GAP_PX`.
+          expect(finalControlTop).toBeCloseTo(view.top + REVEAL_TOP_GAP_PX, 9)
+          expect(finalOpenedBottom).toBeGreaterThan(view.bottom)
+        } else if (mode === 'cut-line-cleared-past-top') {
+          // Cut disclosure line moves completely past `view.top` while opened end stays in view.
+          expect(cutLine!.bottom - lift).toBeCloseTo(view.top, 9)
+          expect(finalOpenedBottom).toBeLessThanOrEqual(view.bottom + 1e-9)
+        } else if (mode === 'cut-line-short-keeps-end') {
+          // Clearing `cutLine` past top would clip control, so opened end still lands flush at `view.bottom`.
+          expect(finalOpenedBottom).toBeCloseTo(view.bottom, 9)
         } else {
-          expect(lift).toBe(0)
-        }
-
-        const baseLift = Math.max(0, Math.min(hidden, most))
-        const edge = view.top + baseLift
-        const cut = lines.find(line => line.top < edge - 0.5 && line.bottom > edge + 0.5)
-
-        if (cut === undefined) {
-          expect(lift).toBeCloseTo(baseLift, 9)
-        } else {
-          const past = baseLift + cut.bottom - edge
-          if (past <= most) {
-            expect(lift).toBeCloseTo(past, 9)
-            // After lifting by `past`, the cut disclosure line sits completely above `view.top`.
-            expect(cut.bottom - lift).toBeCloseTo(view.top, 9)
-          } else if (baseLift >= hidden) {
-            expect(lift).toBeCloseTo(baseLift, 9)
-            // Opened fold's bottom comes into view while control remains on screen.
-            expect(opened.bottom - lift).toBeLessThanOrEqual(view.bottom + 1e-9)
-          } else {
-            const expectedShort = Math.max(0, cut.top - view.top - REVEAL_TOP_GAP_PX)
-            expect(lift).toBeCloseTo(expectedShort, 9)
-            if (cut.top >= view.top + REVEAL_TOP_GAP_PX) {
-              expect(cut.top - lift).toBeCloseTo(view.top + REVEAL_TOP_GAP_PX, 9)
-            }
-          }
-        }
-
-        if (mode === 'already-visible' || mode === 'within-tolerance' || mode === 'control-above-gap') {
-          expect(lift).toBe(0)
+          // Tall fold where clearing `cutLine` past top would clip control stops short with `cutLine` whole in view.
+          expect(cutLine!.top - lift).toBeCloseTo(view.top + REVEAL_TOP_GAP_PX, 9)
         }
       },
     })

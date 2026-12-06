@@ -54,6 +54,21 @@ function formatVersion(parts: readonly number[]): string {
   return parts.join('.')
 }
 
+/** Independent numeric part-by-part version oracle (catches lexicographic 5.10 < 5.2 regressions). */
+function compareVersionOracle(left: readonly number[], right: readonly number[]): -1 | 0 | 1 {
+  const len = Math.max(left.length, right.length)
+  for (let index = 0; index < len; index++) {
+    const l = left[index] ?? 0
+    const r = right[index] ?? 0
+    if (l !== r) return l > r ? 1 : -1
+  }
+  return 0
+}
+
+function preferredReady(models: readonly AgentModel[]): AgentModel {
+  return models.find(model => model.recommended) ?? models[0]!
+}
+
 describe('modelLineup properties', () => {
   it('orders versions as a total preorder with trailing-zero equivalence and normalizes model lines across decorations', () => {
     interface VersionCase {
@@ -80,6 +95,10 @@ describe('modelLineup properties', () => {
         upper: rng.bool(),
       }),
       check: ({ a, b, c, family, sep, decoration, upper }) => {
+        // Independent numeric part-by-part order (distinct from lexicographic string order where "5.10" < "5.2").
+        expect(Math.sign(compareVersions(a, b))).toBe(compareVersionOracle(a, b))
+        expect(compareVersions([5, 10], [5, 2])).toBeGreaterThan(0)
+        expect(compareVersions([5, 2], [5, 10])).toBeLessThan(0)
         // Total preorder: reflexive, antisymmetric, transitive.
         expect(compareVersions(a, a)).toBe(0)
         expect(Math.sign(compareVersions(a, b)) + Math.sign(compareVersions(b, a))).toBe(0)
@@ -117,8 +136,8 @@ describe('modelLineup properties', () => {
         const models: AgentModel[] = []
         for (let index = 0; index < count; index++) {
           const line = rng.pick(lines)
-          const major = rng.int(4, 7)
-          const minor = rng.bool(0.7) ? rng.int(0, 6) : undefined
+          const major = rng.int(4, 12)
+          const minor = rng.bool(0.75) ? rng.int(0, 12) : undefined
           const version = minor === undefined ? `${major}` : `${major}.${minor}`
           const recommended = rng.bool(0.16)
           const decoration = provider === 'claude' ? rng.pick(LONG_CONTEXT_DECORATIONS) : ''
@@ -154,7 +173,7 @@ describe('modelLineup properties', () => {
           const hasNewerPeer = models.some(peer =>
             !peer.recommended
             && modelLine(peer.name) === line
-            && compareVersions(modelVersion(peer), version) > 0,
+            && compareVersionOracle(modelVersion(peer), version) > 0,
           )
           const expectedLegacy = !before.recommended && hasNewerPeer
 
@@ -275,14 +294,14 @@ describe('modelLineup properties', () => {
           const retired = makeModel('claude', 'claude-mystery-1', 'Mystery 1', { ready: false })
           const catalog = [...baseCatalog, retired]
           const readyClaude = catalog.filter(m => m.ready && m.providerId === 'claude')
-          const fallback = readyClaude.find(m => m.recommended) ?? readyClaude[0]!
+          const fallback = preferredReady(readyClaude)
           return { mode, models: catalog, chosenId: retired.id, expectedId: fallback.id, expectSuccessorDefined: true }
         }
         if (mode === 'dropped-own-shape-fallback') {
           // Dropped from catalog, no matching line, but ID matches Codex's own shape (`codex-spark-1` / `gpt-5.5`).
           const droppedId = publicProviderEntityId('codex', 'model', rng.bool() ? 'gpt-5.5' : 'codex-spark-1')
           const readyCodex = baseCatalog.filter(m => m.ready && m.providerId === 'codex')
-          const fallback = readyCodex.find(m => m.recommended) ?? readyCodex[0]!
+          const fallback = preferredReady(readyCodex)
           return { mode, models: baseCatalog, chosenId: droppedId, expectedId: fallback.id, expectSuccessorDefined: true }
         }
         if (mode === 'dropped-custom-stays') {
@@ -302,9 +321,12 @@ describe('modelLineup properties', () => {
           const removedId = rng.bool()
             ? publicProviderEntityId('antigravity', 'model', 'claude-opus-5-5')
             : publicProviderEntityId('antigravity', 'model', 'gpt-oss-120b-medium')
-          const readyGemini = baseCatalog.filter(m => m.ready && m.providerId === 'antigravity' && !isRemovedAntigravityModel(m.id, m.providerId))
-          const expected = (readyGemini.find(m => m.recommended) ?? readyGemini[0]!).id
-          return { mode, models: baseCatalog, chosenId: removedId, expectedId: expected, expectSuccessorDefined: false }
+          // Include an unguarded ready non-Gemini Antigravity decoy (even marked recommended) so recovery must filter to Gemini only.
+          const decoyNonGemini = makeModel('antigravity', 'claude-sonnet-5-5', 'Claude Sonnet 5.5', { ready: true, recommended: true })
+          const catalog = [decoyNonGemini, ...baseCatalog]
+          const readyGemini = catalog.filter(m => m.ready && m.providerId === 'antigravity' && /^gemini-/iu.test(m.id.split(':').at(-1) ?? ''))
+          const expected = preferredReady(readyGemini).id
+          return { mode, models: catalog, chosenId: removedId, expectedId: expected, expectSuccessorDefined: false }
         }
         if (mode === 'antigravity-removed-disconnected') {
           const noReadyGemini = baseCatalog.map(m => m.providerId === 'antigravity' ? { ...m, ready: false } : m)

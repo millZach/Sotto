@@ -165,10 +165,18 @@ describe('threadWords properties', () => {
         const expectedStartEllipsis = from > 0
         const expectedEndEllipsis = !whole || truncated
 
+        const expectedEnd = truncated
+          ? (expectedLine.charCodeAt(THREAD_WORDS_QUOTE - 1) >= 0xd800 && expectedLine.charCodeAt(THREAD_WORDS_QUOTE - 1) <= 0xdbff
+              ? THREAD_WORDS_QUOTE - 1
+              : THREAD_WORDS_QUOTE)
+          : expectedLine.length
+        const expectedBody = expectedLine.slice(0, expectedEnd).trim()
+
         expect(quote.startsWith('…')).toBe(expectedStartEllipsis)
         expect(quote.endsWith('…')).toBe(expectedEndEllipsis)
 
         const inner = quote.slice(expectedStartEllipsis ? 1 : 0, expectedEndEllipsis ? quote.length - 1 : quote.length)
+        expect(inner).toBe(expectedBody)
         expect(inner).toBe(inner.trim())
         expect(inner).not.toMatch(/[\t\n\r\u00a0\u2003]|\s{2,}/u)
         expect(inner).not.toMatch(/^[\uDC00-\uDFFF]/u)
@@ -180,7 +188,7 @@ describe('threadWords properties', () => {
   })
 
   it('aligns threadWordHit across collapsed whitespace and case, and bails out when locale lower-casing changes length', () => {
-    const hitModes = ['embedded-match', 'whitespace-query', 'no-match', 'blank-query', 'length-changing-case'] as const
+    const hitModes = ['embedded-match', 'whitespace-query', 'no-match', 'blank-query', 'locale-case-fold'] as const
     type HitMode = (typeof hitModes)[number]
     const seen = new Set<HitMode>()
 
@@ -207,9 +215,10 @@ describe('threadWords properties', () => {
             query: rng.stringFrom(WHITESPACE_TOKENS, 0, 6),
           }
         }
-        if (mode === 'length-changing-case') {
+        if (mode === 'locale-case-fold') {
           const target = rng.pick(asciiWords)
-          // U+0130 ('İ') expands to 'i\u0307' on toLocaleLowerCase(), shifting later UTF-16 indices.
+          // U+0130 ('İ') expands to 'i\u0307' in non-tr/az locales (shifting later UTF-16 indices),
+          // while staying length 1 in Turkish/Azerbaijani locales.
           return {
             mode,
             quote: `İstanbul ${target} report`,
@@ -233,16 +242,7 @@ describe('threadWords properties', () => {
         const needle = query.trim().replace(/\s+/gu, ' ').toLocaleLowerCase()
         const lower = quote.toLocaleLowerCase()
 
-        if (mode === 'blank-query') {
-          expect(hit).toBeUndefined()
-          return
-        }
-        if (mode === 'length-changing-case') {
-          expect(lower.length).not.toBe(quote.length)
-          expect(hit).toBeUndefined()
-          return
-        }
-        if (mode === 'no-match') {
+        if (mode === 'blank-query' || mode === 'no-match' || lower.length !== quote.length) {
           expect(hit).toBeUndefined()
           return
         }

@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 
-import type { AgentProject, AgentRequest, AgentState, AgentThread } from '../../../../src/shared/agents'
+import {
+  defaultAgentConfiguration,
+  threadSummaryOf,
+  type AgentCapabilities,
+  type AgentProject,
+  type AgentProviderStatus,
+  type AgentRequest,
+  type AgentState,
+  type AgentThread,
+} from '../../../../src/shared/agents'
 import {
   delegationTops,
   describeNeedsYou,
@@ -35,11 +44,24 @@ import { assertProperty, type SeededRng } from '../../shared/seededProperty'
  * - Snoozed threads failing to wake when they need the user, or expired snoozes staying asleep.
  * - Word-only search matches sorting ahead of title/row matches in folders, status groups, Snoozed, or Settled.
  * - Disconnected working rows showing in "Working now" instead of "Recent", or status order thrashing on `updatedAt`.
- * - Held settled rows inflating open folder `working`/`needs` counts or leaking whole-project settlements.
+ * - Held settled rows inflating open folder `working`/`needs` counts, leaking whole-project settlements,
+ *   or landing out of activity order inside their home folder.
  */
 
 const NOW = Date.UTC(2026, 11, 6, 12, 0, 0)
 const MINUTE = 60_000
+
+const FULL_CAPABILITIES: AgentCapabilities = {
+  projects: true,
+  threads: true,
+  submit: true,
+  observe: true,
+  questions: true,
+  permissions: true,
+  interrupt: true,
+  messageOrigin: true,
+  reconcile: true,
+}
 
 const iso = (ms: number): string => new Date(ms).toISOString()
 
@@ -49,7 +71,7 @@ function makeProject(id: string, title: string, settledAt?: string): AgentProjec
     title,
     path: `/work/${id}`,
     ...(settledAt !== undefined ? { workspaceSettledAt: settledAt } : {}),
-  } as AgentProject
+  }
 }
 
 function makeRequest(id: string, kind: 'permission' | 'question', sinceMs?: number): AgentRequest {
@@ -57,8 +79,9 @@ function makeRequest(id: string, kind: 'permission' | 'question', sinceMs?: numb
     id,
     kind,
     text: `${kind} ${id}`,
+    options: [],
     ...(sinceMs !== undefined ? { since: iso(sinceMs) } : {}),
-  } as AgentRequest
+  }
 }
 
 type ThreadFlavor = 'approval' | 'question' | 'failed' | 'working' | 'bg-command' | 'done' | 'settled-thread' | 'archived'
@@ -72,6 +95,9 @@ function makeThread(
 ): AgentThread {
   const baseTime = NOW - rng.int(2, 500) * MINUTE
   const runningStarted = baseTime - rng.int(1, 20) * MINUTE
+  const providerId: 'claude' | 'codex' = extra.providerId === 'codex' || extra.providerId === 'claude'
+    ? extra.providerId
+    : rng.bool(0.55) ? 'claude' : 'codex'
   const requests: AgentRequest[] = flavor === 'approval'
     ? [makeRequest(`req-${id}`, 'permission', rng.bool(0.75) ? baseTime : undefined)]
     : flavor === 'question'
@@ -82,7 +108,8 @@ function makeThread(
     id,
     title: `Thread ${id} ${rng.pick(['alpha', 'beta', 'gamma', 'delta'])}`,
     projectId,
-    providerId: rng.bool(0.8) ? 'claude' : 'codex',
+    providerId,
+    modelId: providerId === 'claude' ? 'claude:opus' : 'codex:gpt-6.1-sol',
     status: flavor === 'working' ? 'running' : flavor === 'failed' ? 'error' : 'idle',
     requests,
     messages: [
@@ -92,30 +119,87 @@ function makeThread(
     updatedAt: iso(baseTime + rng.int(0, 10) * MINUTE),
     ...(flavor === 'working' ? { activities: [{ id: `act-${id}`, turnId: `turn-${id}`, sequence: 1, kind: 'turn', status: 'running', title: 'Turn', startedAt: iso(runningStarted) }] } : {}),
     ...(flavor === 'bg-command' ? { backgroundWork: [{ id: `bg-${id}`, type: 'command', label: 'Running check' }] } : {}),
-    ...(flavor === 'failed' ? { failureId: `fail-${id}`, failureSince: rng.bool(0.75) ? iso(baseTime) : undefined } : {}),
+    ...(flavor === 'failed' ? { failureId: `fail-${id}`, ...(rng.bool(0.75) ? { failureSince: iso(baseTime) } : {}) } : {}),
     ...(flavor === 'settled-thread' ? { workspaceSettledAt: iso(baseTime + MINUTE) } : {}),
     ...(flavor === 'archived' ? { archivedAt: iso(baseTime + MINUTE) } : {}),
     ...extra,
-  } as AgentThread
+  }
 }
 
-function makeState(projects: readonly AgentProject[], threads: readonly AgentThread[], connectedProviders: readonly ('claude' | 'codex')[] = ['claude', 'codex']): AgentState {
+function makeProviderStatus(id: 'claude' | 'codex', connected: boolean): AgentProviderStatus {
   return {
+    id,
+    connection: connected ? 'connected' : 'disconnected',
+    name: id === 'claude' ? 'Claude Code' : 'Codex',
+    version: '1.0.0',
+    capabilities: FULL_CAPABILITIES,
+  }
+}
+
+function makeState(
+  projects: readonly AgentProject[],
+  threads: readonly AgentThread[],
+  connectedProviders: readonly ('claude' | 'codex')[] = ['claude', 'codex'],
+): AgentState {
+  const connectedSet = new Set(connectedProviders)
+  const providers: AgentProviderStatus[] = [
+    makeProviderStatus('claude', connectedSet.has('claude')),
+    makeProviderStatus('codex', connectedSet.has('codex')),
+  ]
+  return {
+    configuration: { ...defaultAgentConfiguration(), enabled: true, defaultModelId: 'claude:opus' },
+    connection: connectedProviders.length > 0 ? 'connected' : 'disconnected',
     activeProjectId: projects[0]?.id ?? null,
     activeThreadId: null,
+    draft: '',
+    draftThreadId: null,
+    draftRequestId: null,
+    composing: false,
+    threadDrafts: [],
+    deliveries: [],
+    deliveredDrafts: [],
+    globalLaneBusy: false,
+    notice: '',
+    error: null,
+    credentials: { reasoning: false, secure: true },
+    reasoningAccounts: [],
     host: {
       name: 'This computer',
+      version: 'test',
       connected: connectedProviders.length > 0,
-      providers: connectedProviders.map(id => ({ id, connected: true })),
+      capabilities: FULL_CAPABILITIES,
+      providers,
       projects: [...projects],
       models: [],
       threads: [...threads],
     },
-  } as unknown as AgentState
+  }
 }
 
 const needRankOf = (row: Pick<ThreadRow, 'state' | 'waitingFor'>): number =>
   row.waitingFor === 'approval' ? 3 : row.waitingFor === 'question' ? 2 : row.state === 'needs' ? 1 : 0
+
+function movedAtOf(row: ThreadRow): number {
+  const { lastMessageAt, runningTurnStartedAt } = threadSummaryOf(row.thread)
+  const times = [lastMessageAt ? Date.parse(lastMessageAt) : Number.NaN, runningTurnStartedAt ? Date.parse(runningTurnStartedAt) : Number.NaN].filter(Number.isFinite)
+  return times.length > 0 ? Math.max(...times) : Number.NEGATIVE_INFINITY
+}
+
+function finiteOrNegInf(value: number): number {
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY
+}
+
+function assertActivityOrder(items: readonly { readonly activityAt: number; readonly id: string }[]): void {
+  for (let index = 1; index < items.length; index++) {
+    const prev = items[index - 1]!
+    const curr = items[index]!
+    const diff = finiteOrNegInf(prev.activityAt) - finiteOrNegInf(curr.activityAt)
+    expect(diff).toBeGreaterThanOrEqual(0)
+    if (diff === 0) {
+      expect(prev.id.localeCompare(curr.id)).toBeLessThanOrEqual(0)
+    }
+  }
+}
 
 describe('sidebarOrder and threadFacts properties', () => {
   it('folds delegated trees and cycles safely, preserves swarm leads, isolates orphans, and rolls up wait priority', () => {
@@ -148,12 +232,12 @@ describe('sidebarOrder and threadFacts properties', () => {
         const swarmAngleId = 'swarm-angle'
         const swarmLead = makeThread(rng, swarmLeadId, 'p2', rng.pick(['done', 'working', 'failed']), {
           delegatedBy: 'root-open',
-          swarm: { leadThreadId: swarmLeadId },
-        } as Partial<AgentThread>)
+          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, count: 1, done: 0, failed: 0, queued: 0 },
+        })
         const swarmAngle = makeThread(rng, swarmAngleId, 'p2', rng.pick(flavors), {
           delegatedBy: swarmLeadId,
-          swarm: { leadThreadId: swarmLeadId },
-        } as Partial<AgentThread>)
+          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, index: 0, count: 1, done: 0, failed: 0, queued: 0 },
+        })
 
         // Orphaned delegated threads (missing parent) — one waiting, one non-waiting.
         const orphanWait = makeThread(rng, 'orphan-wait', 'p2', rng.bool() ? 'approval' : 'question', { delegatedBy: 'deleted-parent' })
@@ -323,7 +407,7 @@ describe('sidebarOrder and threadFacts properties', () => {
     })
   })
 
-  it('partitions open/snoozed/settled uniquely, puts title matches before word-only matches everywhere, respects connectivity in status groups, and preserves held-gap counts', () => {
+  it('partitions open/snoozed/settled uniquely, puts title matches before word-only matches everywhere, respects connectivity and recency in status groups, and preserves held-gap order and counts', () => {
     interface SidebarCase {
       readonly projects: readonly AgentProject[]
       readonly threads: readonly AgentThread[]
@@ -378,26 +462,67 @@ describe('sidebarOrder and threadFacts properties', () => {
 
         const connectedProviders: readonly ('claude' | 'codex')[] = rng.pick([['claude', 'codex'], ['claude'], ['codex']])
         const query = rng.pick(['', 'alpha', 'beta', 'zzz-words-only'])
+
+        // Guarantee live connected + disconnected working threads so connectivity and recency ordering are always exercised.
+        const connectedWorking = makeThread(rng, 'wrk-conn', 'p-open-1', 'working', {
+          providerId: connectedProviders[0]!,
+          title: `Active ${query === 'alpha' || query === 'beta' ? query : 'task'} connected`,
+          messages: [
+            { id: 'u-wrk-c', role: 'user', text: 'Run check', createdAt: iso(NOW - 30 * MINUTE) },
+            { id: 'a-wrk-c', role: 'assistant', text: 'Checking', createdAt: iso(NOW - 20 * MINUTE) },
+          ],
+          activities: [{ id: 'act-wrk-c', turnId: 'turn-wrk-c', sequence: 1, kind: 'turn', status: 'running', title: 'Turn', startedAt: iso(NOW - 15 * MINUTE) }],
+        })
+        const otherProvider: 'claude' | 'codex' = connectedProviders[0] === 'claude' ? 'codex' : 'claude'
+        const secondaryWorking = makeThread(rng, 'wrk-other', 'p-open-1', 'working', {
+          providerId: otherProvider,
+          title: `Active ${query === 'alpha' || query === 'beta' ? query : 'task'} other`,
+          messages: [
+            { id: 'u-wrk-o', role: 'user', text: 'Run check', createdAt: iso(NOW - 50 * MINUTE) },
+            { id: 'a-wrk-o', role: 'assistant', text: 'Checking', createdAt: iso(NOW - 40 * MINUTE) },
+          ],
+          activities: [{ id: 'act-wrk-o', turnId: 'turn-wrk-o', sequence: 1, kind: 'turn', status: 'running', title: 'Turn', startedAt: iso(NOW - 35 * MINUTE) }],
+        })
+        // Guarantee a newer individually settled thread in `p-open-1` that is held, so holdSettledRows must re-insert it in activity order (not append).
+        const heldNewer = makeThread(rng, 'held-newest', 'p-open-1', 'settled-thread', {
+          providerId: connectedProviders[0]!,
+          title: `Newest ${query === 'alpha' || query === 'beta' ? query : 'settled'} held`,
+          updatedAt: iso(NOW - MINUTE),
+          workspaceSettledAt: iso(NOW - MINUTE),
+          messages: [{ id: 'u-held-n', role: 'user', text: 'Prompt', createdAt: iso(NOW - MINUTE) }],
+        })
+        threads.push(connectedWorking, secondaryWorking, heldNewer)
+        held.add('held-newest')
+        if (query === 'zzz-words-only') {
+          words.set('wrk-conn', { quote: 'found zzz-words-only' })
+          words.set('wrk-other', { quote: 'found zzz-words-only' })
+          words.set('held-newest', { quote: 'found zzz-words-only' })
+        }
+
         if (query === 'alpha' || query === 'beta') {
           // Ensure Snoozed and Settled shelves contain a newer wordOnly row beside an older title-matched row,
-          // so `titleMatchesFirst` is strictly exercised against chronological order on both shelves.
+          // so `titleMatchesFirst` and direct shelf membership are strictly exercised against chronological order.
           const snoozedTitle = makeThread(rng, 'snz-title', 'p-open-1', 'done', {
+            providerId: connectedProviders[0]!,
             title: `Older ${query} snoozed`,
             updatedAt: iso(NOW - 400 * MINUTE),
             messages: [{ id: 'u-snz-t', role: 'user', text: 'Prompt', createdAt: iso(NOW - 400 * MINUTE) }],
           })
           const snoozedWord = makeThread(rng, 'snz-word', 'p-open-1', 'done', {
+            providerId: connectedProviders[0]!,
             title: 'Newer body-only snoozed',
             updatedAt: iso(NOW - 5 * MINUTE),
             messages: [{ id: 'u-snz-w', role: 'user', text: 'Prompt', createdAt: iso(NOW - 5 * MINUTE) }],
           })
           const settledTitle = makeThread(rng, 'stl-title', 'p-open-2', 'settled-thread', {
+            providerId: connectedProviders[0]!,
             title: `Older ${query} settled`,
             workspaceSettledAt: iso(NOW - 400 * MINUTE),
             updatedAt: iso(NOW - 400 * MINUTE),
             messages: [{ id: 'u-stl-t', role: 'user', text: 'Prompt', createdAt: iso(NOW - 400 * MINUTE) }],
           })
           const settledWord = makeThread(rng, 'stl-word', 'p-open-2', 'settled-thread', {
+            providerId: connectedProviders[0]!,
             title: 'Newer body-only settled',
             workspaceSettledAt: iso(NOW - 5 * MINUTE),
             updatedAt: iso(NOW - 5 * MINUTE),
@@ -426,6 +551,12 @@ describe('sidebarOrder and threadFacts properties', () => {
         const org = organizeWorkspace(state, rows, query, 'p-open-1', false, NOW, false, snoozes, words)
         const wordOnly = org.wordOnly ?? new Set<string>()
 
+        // Verify provider connectivity fixture actually produces connected rows (and disconnected rows when mixed).
+        expect(rows.some(r => r.connected)).toBe(true)
+        if (connectedProviders.length === 1) {
+          expect(rows.some(r => !r.connected)).toBe(true)
+        }
+
         // 1. Disjoint partition across open, snoozed, settled (no thread listed twice).
         const openIds = org.open.flatMap(f => f.rows.map(r => r.thread.id))
         const snoozedIds = (org.snoozed ?? []).flatMap(f => f.rows.map(r => r.thread.id))
@@ -439,7 +570,30 @@ describe('sidebarOrder and threadFacts properties', () => {
           if (row.attention) expect(listedSet.has(row.thread.id)).toBe(true)
         }
 
-        // 3. Snooze wake rule: needs-you rows and expired snoozes never sit in `snoozed`.
+        // 3. Direct membership checks for snoozing and word-only search matches (catches disabling snooze or body search).
+        const snoozedSet = new Set(snoozedIds)
+        const settledSet = new Set(settledIds)
+        if (query === 'alpha' || query === 'beta') {
+          expect(snoozedSet.has('snz-title')).toBe(true)
+          expect(snoozedSet.has('snz-word')).toBe(true)
+          expect(wordOnly.has('snz-title')).toBe(false)
+          expect(wordOnly.has('snz-word')).toBe(true)
+          expect(settledSet.has('stl-title')).toBe(true)
+          expect(settledSet.has('stl-word')).toBe(true)
+          expect(wordOnly.has('stl-title')).toBe(false)
+          expect(wordOnly.has('stl-word')).toBe(true)
+        } else if (query === 'zzz-words-only') {
+          for (const row of rows) {
+            if (words.has(row.thread.id)) {
+              expect(listedSet.has(row.thread.id)).toBe(true)
+              expect(wordOnly.has(row.thread.id)).toBe(true)
+            } else if (!row.attention) {
+              expect(listedSet.has(row.thread.id)).toBe(false)
+            }
+          }
+        }
+
+        // 4. Snooze wake rule: needs-you rows and expired snoozes never sit in `snoozed`; active open non-needs snoozes do.
         for (const folder of org.snoozed ?? []) {
           for (const row of folder.rows) {
             expect(row.state).not.toBe('needs')
@@ -453,7 +607,7 @@ describe('sidebarOrder and threadFacts properties', () => {
           }
         }
 
-        // 4. Title/row matches always precede word-only matches in every folder and shelf (5ef6336d5).
+        // 5. Title/row matches always precede word-only matches in every folder and shelf (5ef6336d5).
         const assertWordOnlyAfter = (orderedRows: readonly ThreadRow[]): void => {
           let sawWordOnly = false
           for (const row of orderedRows) {
@@ -466,11 +620,16 @@ describe('sidebarOrder and threadFacts properties', () => {
           assertWordOnlyAfter(folder.rows)
         }
 
-        // 5. Status grouping (ADR-0201): disconnected working rows belong in Recent; connected before disconnected inside each group.
+        // 6. Status grouping (ADR-0201): connected working rows land in Working now, disconnected working rows land in Recent,
+        //    and each group orders by wordOnly -> connected -> newest movedAt -> id.
         const status = groupByStatus(org.open, pinned, wordOnly)
         assertWordOnlyAfter(status.working)
         assertWordOnlyAfter(status.recent)
         expect(status.working.length + status.recent.length).toBe(openIds.length)
+        // Connected working sentinel must be in `working` unless explicitly pinned to `recent`.
+        if (pinned.get('wrk-conn') !== 'recent') {
+          expect(status.working.some(r => r.thread.id === 'wrk-conn')).toBe(true)
+        }
         for (const row of status.working) {
           const pin = pinned.get(row.thread.id)
           if (pin !== undefined) expect(pin).toBe('working')
@@ -484,40 +643,59 @@ describe('sidebarOrder and threadFacts properties', () => {
           if (pin !== undefined) expect(pin).toBe('recent')
           else expect(row.state === 'working' && row.connected).toBe(false)
         }
-        const assertConnectedOrder = (group: readonly ThreadRow[]): void => {
+        const assertStatusOrder = (group: readonly ThreadRow[]): void => {
           for (let index = 1; index < group.length; index++) {
             const prev = group[index - 1]!
             const curr = group[index]!
-            if (wordOnly.has(prev.thread.id) === wordOnly.has(curr.thread.id)) {
-              expect(Number(prev.connected)).toBeGreaterThanOrEqual(Number(curr.connected))
+            if (wordOnly.has(prev.thread.id) !== wordOnly.has(curr.thread.id)) continue
+            const connDiff = Number(prev.connected) - Number(curr.connected)
+            expect(connDiff).toBeGreaterThanOrEqual(0)
+            if (connDiff !== 0) continue
+            const movedDiff = movedAtOf(prev) - movedAtOf(curr)
+            expect(movedDiff).toBeGreaterThanOrEqual(0)
+            if (movedDiff === 0) {
+              expect(prev.thread.id.localeCompare(curr.thread.id)).toBeLessThanOrEqual(0)
             }
           }
         }
-        assertConnectedOrder(status.working)
-        assertConnectedOrder(status.recent)
+        assertStatusOrder(status.working)
+        assertStatusOrder(status.recent)
 
-        // 6. Snoozed shelf & Settled shelf ordering (5ef6336d5, ADR-0201).
+        // 7. Snoozed shelf & Settled shelf ordering (5ef6336d5, ADR-0201).
         const snoozedFlat = snoozedShelfRows(org.snoozed ?? [], wordOnly)
         assertWordOnlyAfter(snoozedFlat)
         expect(snoozedFlat).toHaveLength(snoozedIds.length)
+        if (query === 'alpha' || query === 'beta') {
+          const idxTitle = snoozedFlat.findIndex(r => r.thread.id === 'snz-title')
+          const idxWord = snoozedFlat.findIndex(r => r.thread.id === 'snz-word')
+          expect(idxTitle).toBeGreaterThanOrEqual(0)
+          expect(idxWord).toBeGreaterThan(idxTitle)
+        }
 
         const settledFlat = settledShelfRows(org.settled, wordOnly)
         assertWordOnlyAfter(settledFlat.map(item => item.row))
         expect(settledFlat).toHaveLength(settledIds.length)
+        if (query === 'alpha' || query === 'beta') {
+          const idxTitle = settledFlat.findIndex(item => item.row.thread.id === 'stl-title')
+          const idxWord = settledFlat.findIndex(item => item.row.thread.id === 'stl-word')
+          expect(idxTitle).toBeGreaterThanOrEqual(0)
+          expect(idxWord).toBeGreaterThan(idxTitle)
+        }
         for (let index = 1; index < settledFlat.length; index++) {
           const prev = settledFlat[index - 1]!
           const curr = settledFlat[index]!
           if (wordOnly.has(prev.row.thread.id) === wordOnly.has(curr.row.thread.id)) {
-            const prevAt = Number.isFinite(prev.settledAt) ? prev.settledAt : Number.NEGATIVE_INFINITY
-            const currAt = Number.isFinite(curr.settledAt) ? curr.settledAt : Number.NEGATIVE_INFINITY
+            const prevAt = finiteOrNegInf(prev.settledAt)
+            const currAt = finiteOrNegInf(curr.settledAt)
             expect(prevAt).toBeGreaterThanOrEqual(currAt)
             expect(prev.settledAt).toBe(settledAtOf(prev.row))
           }
         }
 
-        // 7. Held settle gaps (ADR-0167): only individually settled threads from open projects are placed back,
-        //    and each open folder keeps its original open `working` and `needs` counts.
-        const beforeCounts = new Map(org.open.map(f => [f.id, { working: f.working, needs: f.needs }]))
+        // 8. Held settle gaps (ADR-0167): only individually settled threads from open projects are placed back,
+        //    each open folder keeps its original open `working` and `needs` counts, placed folders sort rows by activity,
+        //    untouched folders keep their reference, and the open folder list stays sorted by activity.
+        const beforeFolders = new Map(org.open.map(f => [f.id, f]))
         const heldResult = holdSettledRows(org.open, org.settled, held)
         const expectedPlaced = new Map<string, string>()
         for (const folder of org.settled) {
@@ -528,20 +706,23 @@ describe('sidebarOrder and threadFacts properties', () => {
             }
           }
         }
+        const placedHomes = new Set(expectedPlaced.values())
         expect(heldResult.placed).toEqual(expectedPlaced)
-        if (expectedPlaced.size === 0) {
-          expect(heldResult.open).toBe(org.open)
-        } else {
-          for (const folder of heldResult.open) {
-            const original = beforeCounts.get(folder.id)
-            expect(folder.working).toBe(original?.working ?? 0)
-            expect(folder.needs).toBe(original?.needs ?? 0)
+        expect(expectedPlaced.get('held-newest')).toBe('p-open-1')
+        assertActivityOrder(heldResult.open)
+        for (const folder of heldResult.open) {
+          const original = beforeFolders.get(folder.id)
+          expect(folder.working).toBe(original?.working ?? 0)
+          expect(folder.needs).toBe(original?.needs ?? 0)
+          if (placedHomes.has(folder.id)) {
+            assertActivityOrder(folder.rows.map(r => ({ activityAt: r.activityAt, id: r.thread.id })))
+          } else {
+            expect(folder).toBe(original)
           }
-          // Every placed thread appears in its home folder in `heldResult.open`.
-          for (const [threadId, homeId] of expectedPlaced) {
-            const folder = heldResult.open.find(f => f.id === homeId)
-            expect(folder?.rows.some(r => r.thread.id === threadId)).toBe(true)
-          }
+        }
+        for (const [threadId, homeId] of expectedPlaced) {
+          const folder = heldResult.open.find(f => f.id === homeId)
+          expect(folder?.rows.some(r => r.thread.id === threadId)).toBe(true)
         }
       },
     })
