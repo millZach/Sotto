@@ -20,6 +20,14 @@ A run takes about half an hour for each side, and about ten minutes more for the
 the idle journeys added on November 10 add about a quarter of an hour a side. The workflow keeps the summaries, the logs
 and the app's own reports as the `ios-benchmarks` artifact for 30 days.
 
+Typing is measured on its own (`docs/perf/2026-12-05-iphone-typing.md`): keys typed into a thread's reply box and
+Watcher's box, with nothing arriving, with other threads' list pushes and while the conversation streams.
+
+```sh
+sh apps/ios/Scripts/bench-typing.sh /tmp/typing/after
+python3 apps/ios/Scripts/bench-typing-summary.py /tmp/typing/before /tmp/typing/after
+```
+
 ## What runs
 
 `Scripts/bench.sh` makes one iPhone 16 Pro Max simulator on the newest iOS runtime and builds the app's Debug
