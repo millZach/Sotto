@@ -19,10 +19,12 @@
  */
 import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { desktopWindowClient } from '../../src/main/agents/hostService'
 import { WatcherHosts, threadsById } from '../../src/main/agents/watcherHosts'
 import { WatcherWakeUp } from '../../src/main/agents/watcherWakeUp'
 import type { HostThreadsView } from '../../src/main/agents/control'
 import { DesktopHostRouter, type DesktopHostConnection } from '../../src/main/hosts/desktopHostRouter'
+import { hostEntityKey } from '../../src/shared/clientIdentity'
 import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
 import type { AgentCommand, AgentHostSnapshot, AgentState, AgentThread, ProviderId } from '../../src/shared/agents'
 import { noteThreadsReplaced } from '../../src/shared/threadListPatches'
@@ -894,8 +896,12 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
       remote.pushPatched([0], thread => ({ ...thread, title: 'Prime rotate' }))
       const baseline = hosts.snapshot()
       void hosts.takeChanges(baseline)
-      const initialPositionMap = (hosts as unknown as { built?: { parts: { list?: { positionById: ReadonlyMap<string, number> } }[] } }).built?.parts[1]?.list?.positionById
-      expect(initialPositionMap).toBeDefined()
+      const remoteIndexStructure = (): unknown => {
+        const built = (hosts as unknown as { built?: { parts: { hostId?: string; list?: { structure?: unknown } }[] } }).built
+        return built?.parts.find(part => part.hostId === REMOTE_ID)?.list?.structure
+      }
+      const initialStructure = remoteIndexStructure()
+      expect(initialStructure).toBeDefined()
 
       tracker.reset()
       for (let i = 0; i < 60; i++) {
@@ -904,8 +910,7 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
         expect(hosts.index(nextSnap)?.thread({ hostId: REMOTE_ID, threadId: `codex:thread-${i}` })?.title).toBe(`Rotate ${i}`)
         expect(hosts.touchedSince(nextSnap)?.keys.size).toBe(1)
         expect(hosts.takeChanges(nextSnap)?.size).toBe(0)
-        const currentPositionMap = (hosts as unknown as { built?: { parts: { list?: { positionById: ReadonlyMap<string, number> } }[] } }).built?.parts[1]?.list?.positionById
-        expect(currentPositionMap).toBe(initialPositionMap)
+        expect(remoteIndexStructure()).toBe(initialStructure)
       }
       expect(tracker.reads()).toBe(0)
     }
@@ -997,8 +1002,8 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
       expect(after.projects).toStrictEqual(fresh.snapshot.projects)
     }
 
-    // 14. Socket-style `watcher-progress` re-broadcast (fresh outer `state` with unchanged `host` and `host.threads`)
-    //     keeps caches warm with 0 idle-thread reads even when dormant threads are present.
+    // 14. Twelve (>8 patch hops) socket-style `watcher-progress` re-broadcasts followed by a real 1-thread push
+    //     keep caches warm AND never exhaust the 8-hop patch chain: 0 idle-thread reads and 1 touched key.
     {
       const held = new Set<ProviderId>(['muse', 'pi'])
       const { remote, router, hosts } = setupWatcherStack(80, { heldProviders: held })
@@ -1010,13 +1015,78 @@ describe('remote-host streaming incremental index (O(N) -> O(K))', () => {
       void hosts.takeChanges(hosts.snapshot())
 
       tracker.reset()
-      for (let i = 0; i < 5; i++) {
+      for (let i = 0; i < 12; i++) {
         remote.pushSameHostWrapper({ notice: `Progress tick ${i}` })
         void hosts.snapshot()
         void router.view()
       }
+      remote.pushPatched([0], thread => ({ ...thread, title: 'After 12 progress ticks' }))
+      const afterProgress = hosts.snapshot()
+      expect(hosts.index(afterProgress)?.thread({ hostId: REMOTE_ID, threadId: 'codex:thread-0' })?.title).toBe('After 12 progress ticks')
+      expect(hosts.touchedSince(afterProgress)?.keys.size).toBe(1)
+      expect(hosts.takeChanges(afterProgress)?.size).toBe(0)
       expect(tracker.reads()).toBe(0)
     }
+
+    // 15. In-place `threadDrafts` mutations (appending a visible draft or retargeting a draft to a dormant thread)
+    //     stay exact beside persistent hidden rows without walking host threads.
+    {
+      const held = new Set<ProviderId>(['muse', 'pi'])
+      const { local, remote, router } = setupWatcherStack(40, { heldProviders: held })
+      router.select(REMOTE_ID)
+      const drafts: NonNullable<AgentState['threadDrafts']> = []
+      remote.pushWhole(next => {
+        next.host.threads[2] = { ...next.host.threads[2]!, providerId: 'muse', title: 'Dormant muse' }
+        next.threadDrafts = drafts
+      })
+      const tracker = instrumentUnchangedThreads(remote.state().host.threads)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'Prime mutable drafts' }))
+
+      tracker.reset()
+      const mutableDraft = { draftId: 'd-mut', threadId: 'codex:thread-0', requestId: null, text: 'Appended visible', attachments: [], updatedAt: '2026-12-06T00:00:00.000Z' }
+      drafts.push(mutableDraft)
+      remote.pushPatched([0], thread => ({ ...thread, title: 'After draft push' }))
+      expect(router.view().threadDrafts?.map(d => d.text)).toEqual(['Appended visible'])
+
+      mutableDraft.threadId = 'codex:thread-2'
+      remote.pushPatched([0], thread => ({ ...thread, title: 'After draft retarget to dormant' }))
+      const retargeted = router.view()
+      expect(tracker.reads()).toBe(0)
+      const freshRetargeted = freshSnapshotAndIndex(local, remote, { heldProviders: held, selectedHostId: REMOTE_ID }).routerShell
+      expect(retargeted.threadDrafts).toEqual([])
+      expect(retargeted.threadDrafts).toStrictEqual(freshRetargeted.threadDrafts)
+    }
+  })
+
+  it('never rolls back a newer host publication when observe-threads waits on a slower peer host', async () => {
+    const local = createMockHost(LOCAL_ID, 'local', 2)
+    let releaseRemoteObserve: (() => void) | undefined
+    const remote = createMockHost(REMOTE_ID, 'remote', 2)
+    const remoteWithDelayedObserve: DesktopHostConnection = {
+      ...remote.connection,
+      observe: () => new Promise<void>(resolve => { releaseRemoteObserve = resolve }),
+    }
+    const router = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: false })
+    routers.push(router)
+    router.add(local.connection)
+    router.add(remoteWithDelayedObserve)
+    router.select(LOCAL_ID)
+    router.subscribe(() => undefined)
+
+    const observePromise = router.command({
+      type: 'observe-threads',
+      threadIds: [hostEntityKey(LOCAL_ID, 'codex:thread-0'), hostEntityKey(REMOTE_ID, 'codex:thread-0')],
+    }, desktopWindowClient())
+
+    // Wait a tick so `local.service.command('observe-threads')` finishes while `remote.observe` is still pending.
+    await Promise.resolve()
+    await Promise.resolve()
+    local.pushPatched([0], thread => ({ ...thread, title: 'Newer published title' }))
+    releaseRemoteObserve?.()
+
+    const reply = await observePromise
+    const localThread = reply.host.threads.find(item => item.id === hostEntityKey(LOCAL_ID, 'codex:thread-0'))
+    expect(localThread?.title).toBe('Newer published title')
   })
 
   it('keeps WatcherWakeUp.observe() O(K) on remote watched threads beside many idle remote threads', () => {

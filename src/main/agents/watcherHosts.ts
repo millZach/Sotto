@@ -26,12 +26,10 @@ interface IndexedThread {
   readonly thread: AgentThread
   readonly at: number
 }
-/** A thread list's threads by ID, the first a search finds, with where each is and what Watcher looks up among them. */
-interface ListIndex {
-  /** Base map of thread ID -> first index in the frozen list, shared across patched pushes with zero map copies. */
+/** Immutable structural metadata of a frozen thread list shared across in-place patched snapshots with zero map copies. */
+interface ListIndexStructure {
+  /** Base map of thread ID -> first index in the frozen list. */
   readonly positionById: ReadonlyMap<string, number>
-  /** Look up the first entry for `id` in O(1). */
-  get(id: string): IndexedThread | undefined
   /** Watcher's current conversations (kind `watcher`), in list order. */
   readonly watchers: readonly string[]
   /** The threads each thread delegated to (ADR-0081), by its ID, in list order. */
@@ -41,17 +39,21 @@ interface ListIndex {
   /** Thread IDs appearing more than once in this list, so O(K) patching falls back only when a duplicate ID is touched. */
   readonly duplicateIds: ReadonlySet<string>
 }
+/** A thread list's threads by ID, the first a search finds, with where each is and what Watcher looks up among them. */
+interface ListIndex {
+  readonly structure: ListIndexStructure
+  /** Look up the first entry for `id` in O(1). */
+  get(id: string): IndexedThread | undefined
+  readonly watchers: readonly string[]
+  readonly children: ReadonlyMap<string, readonly string[]>
+  readonly hostIds: ReadonlySet<string | undefined>
+  readonly duplicateIds: ReadonlySet<string>
+}
 const EMPTY_DUPLICATE_IDS: ReadonlySet<string> = new Set()
-function makeListIndex(
-  threads: readonly AgentThread[],
-  positionById: ReadonlyMap<string, number>,
-  watchers: readonly string[],
-  children: ReadonlyMap<string, readonly string[]>,
-  hostIds: ReadonlySet<string | undefined>,
-  duplicateIds: ReadonlySet<string>,
-): ListIndex {
+function makeListIndex(threads: readonly AgentThread[], structure: ListIndexStructure): ListIndex {
+  const { positionById, watchers, children, hostIds, duplicateIds } = structure
   return {
-    positionById,
+    structure,
     get: id => {
       const at = positionById.get(id)
       return at === undefined ? undefined : { thread: threads[at]!, at }
@@ -130,14 +132,14 @@ function listIndex(threads: readonly AgentThread[]): ListIndex | undefined {
     if (thread.kind === 'watcher') watchers.push(thread.id)
     if (thread.delegatedBy !== undefined) { const siblings = children.get(thread.delegatedBy); if (siblings) siblings.push(thread.id); else children.set(thread.delegatedBy, [thread.id]) }
   })
-  index = makeListIndex(threads, positionById, watchers, children, hostIds, duplicateIds ?? EMPTY_DUPLICATE_IDS)
+  index = makeListIndex(threads, { positionById, watchers, children, hostIds, duplicateIds: duplicateIds ?? EMPTY_DUPLICATE_IDS })
   listIndexes.set(threads, index)
   return index
 }
 /**
  * Builds an O(K) patched `ListIndex` from `prevIndex` when `nextThreads` was made from `prevThreads` in place
  * (`replaced`) and every replaced position preserves `id`, Watcher kind, delegator, and `hostId` (and does not touch
- * a duplicated ID). Shares `prevIndex.positionById` directly with zero map copies regardless of how many distinct
+ * a duplicated ID). Shares `prevIndex.structure` directly with zero map copies regardless of how many distinct
  * threads rotate through updates.
  */
 function patchListIndex(
@@ -162,7 +164,7 @@ function patchListIndex(
       || before.hostId !== after.hostId) return undefined
   }
   if (!anyChanged) return prevIndex
-  return makeListIndex(nextThreads, prevIndex.positionById, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, prevIndex.duplicateIds)
+  return makeListIndex(nextThreads, prevIndex.structure)
 }
 /** Returns the `ListIndex` of `snapshot.threads`, deriving it in O(K) from `previous` (or a recent weak predecessor) when patched in place. */
 function listIndexFor(snapshot: AgentHostSnapshot, previous?: AgentHostSnapshot): ListIndex | undefined {
