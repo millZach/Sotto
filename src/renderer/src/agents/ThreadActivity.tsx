@@ -764,8 +764,9 @@ function StepsButton({ steps }: { readonly steps: StepsDisclosure }): ReactNode 
  * activity record while falling back to the newest user message when no lifecycle record runs.
  */
 export function useLiveTurnId(thread: Pick<AgentThread, 'status' | 'activities' | 'messages'>): string | null {
-  const activeTurn = useMemo(() => runningTurnRecord(thread.activities), [thread.activities])
-  if (thread.status !== 'running') return null
+  const running = thread.status === 'running'
+  const activeTurn = useMemo(() => running ? runningTurnRecord(thread.activities) : undefined, [running, thread.activities])
+  if (!running) return null
   if (activeTurn !== undefined) return activeTurn.turnId
   return liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
 }

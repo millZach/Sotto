@@ -38,7 +38,6 @@ const counts = vi.hoisted(() => ({
   placeActivities: 0,
   splitTurns: 0,
   turnChanges: 0,
-  diffLineCounts: 0,
   workHeadline: 0,
   workSummary: 0,
   groupSummary: 0,
@@ -62,10 +61,6 @@ vi.mock('../../src/renderer/src/agents/threadActivityView', async importOriginal
     turnChanges: (...args: Parameters<typeof actual.turnChanges>) => {
       if (counts.measuring) counts.turnChanges += 1
       return actual.turnChanges(...args)
-    },
-    diffLineCounts: (...args: Parameters<typeof actual.diffLineCounts>) => {
-      if (counts.measuring) counts.diffLineCounts += 1
-      return actual.diffLineCounts(...args)
     },
     workHeadline: (...args: Parameters<typeof actual.workHeadline>) => {
       if (counts.measuring) counts.workHeadline += 1
@@ -342,7 +337,6 @@ interface MeasuredCounts {
   readonly placeActivities: number
   readonly splitTurns: number
   readonly turnChanges: number
-  readonly diffLineCounts: number
   readonly workHeadline: number
   readonly workSummary: number
   readonly groupSummary: number
@@ -355,7 +349,6 @@ function measure(work: () => void): MeasuredCounts {
   counts.placeActivities = 0
   counts.splitTurns = 0
   counts.turnChanges = 0
-  counts.diffLineCounts = 0
   counts.workHeadline = 0
   counts.workSummary = 0
   counts.groupSummary = 0
@@ -369,7 +362,6 @@ function measure(work: () => void): MeasuredCounts {
       placeActivities: counts.placeActivities,
       splitTurns: counts.splitTurns,
       turnChanges: counts.turnChanges,
-      diffLineCounts: counts.diffLineCounts,
       workHeadline: counts.workHeadline,
       workSummary: counts.workSummary,
       groupSummary: counts.groupSummary,
@@ -508,7 +500,7 @@ describe('transcript and activity streaming work budget', () => {
       clearSettledReplies()
       mockApp()
       let state = buildLongStreamingState(finishedTurns, true)
-      // Give the newest assistant reply a turnMessageId pointing at an unshown news wake-up so it opens an unshown turn.
+      // Give the newest assistant reply and its live command an unshown Watcher news turn ID so command output patches `placement.unshown`.
       const thread = state.host.threads[0]!
       const newsReplyId = 'a-news-live'
       const withNews: AgentThread = {
@@ -518,7 +510,7 @@ describe('transcript and activity streaming work budget', () => {
           { id: newsReplyId, role: 'assistant', turnMessageId: 'unshown-wake-1', text: 'Checking news.', createdAt: new Date(NOW - 1_000).toISOString() },
         ],
         activities: (thread.activities ?? []).map((record, index, list) => index === list.length - 1
-          ? { ...record, status: 'running' as const }
+          ? { ...record, turnId: 'unshown-wake-1', afterMessageId: 'unshown-wake-1', status: 'running' as const }
           : record),
       }
       state = { ...state, host: { ...state.host, threads: [withNews] } }

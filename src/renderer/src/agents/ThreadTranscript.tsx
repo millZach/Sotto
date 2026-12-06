@@ -219,70 +219,139 @@ function samePlacementActivity(left: AgentActivity, right: AgentActivity): boole
   )
 }
 
-function patchGroupRecords(group: ActivityGroup, replacements: ReadonlyMap<string, AgentActivity>): ActivityGroup {
-  const candidateTurn = group.turn === undefined ? undefined : replacements.get(group.turn.id)
-  const nextTurn = candidateTurn !== undefined && candidateTurn !== group.turn ? candidateTurn : undefined
-  let nextRecords: AgentActivity[] | undefined
-  for (let index = 0; index < group.records.length; index += 1) {
-    const record = group.records[index]!
-    const replaced = replacements.get(record.id)
-    if (replaced !== undefined && replaced !== record) {
-      if (nextRecords === undefined) nextRecords = [...group.records]
-      nextRecords[index] = replaced
-    }
-  }
-  if (nextTurn === undefined && nextRecords === undefined) return group
-  const turn = nextTurn ?? group.turn
-  return {
-    key: group.key,
-    turnId: group.turnId,
-    anchorMessageId: group.anchorMessageId,
-    records: nextRecords ?? group.records,
-    ...(turn !== undefined ? { turn } : {}),
-  }
+type PlacementBucket = 'after' | 'unshown' | 'before' | 'leading' | 'trailing'
+interface ActivityLocation {
+  readonly bucket: PlacementBucket
+  readonly key: string | undefined
+  readonly groupIndex: number
+  readonly recordIndex: number | 'turn'
 }
 
-function patchGroupList(groups: readonly ActivityGroup[], replacements: ReadonlyMap<string, AgentActivity>): readonly ActivityGroup[] {
-  let next: ActivityGroup[] | undefined
-  for (let index = 0; index < groups.length; index += 1) {
-    const group = groups[index]!
-    const patched = patchGroupRecords(group, replacements)
-    if (patched !== group) {
-      if (next === undefined) next = [...groups]
-      next[index] = patched
+/** Indexes every placed activity record ID to its bucket/group slot so in-place payload patches touch only that group. */
+function indexPlacementActivities(placement: ActivityPlacement): ReadonlyMap<string, readonly ActivityLocation[]> {
+  const index = new Map<string, ActivityLocation[]>()
+  const add = (id: string, location: ActivityLocation): void => {
+    let list = index.get(id)
+    if (list === undefined) { list = []; index.set(id, list) }
+    list.push(location)
+  }
+  const indexList = (bucket: PlacementBucket, key: string | undefined, groups: readonly ActivityGroup[]): void => {
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+      const group = groups[groupIndex]!
+      if (group.turn !== undefined) add(group.turn.id, { bucket, key, groupIndex, recordIndex: 'turn' })
+      for (let recordIndex = 0; recordIndex < group.records.length; recordIndex += 1) {
+        add(group.records[recordIndex]!.id, { bucket, key, groupIndex, recordIndex })
+      }
     }
   }
-  return next ?? groups
-}
-
-function patchGroupMap(
-  map: ReadonlyMap<string, readonly ActivityGroup[]>,
-  replacements: ReadonlyMap<string, AgentActivity>,
-): ReadonlyMap<string, readonly ActivityGroup[]> {
-  let next: Map<string, readonly ActivityGroup[]> | undefined
-  for (const [key, groups] of map) {
-    const patched = patchGroupList(groups, replacements)
-    if (patched !== groups) {
-      if (next === undefined) next = new Map(map)
-      next.set(key, patched)
-    }
-  }
-  return next ?? map
+  for (const [key, groups] of placement.after) indexList('after', key, groups)
+  for (const [key, groups] of placement.unshown) indexList('unshown', key, groups)
+  for (const [key, groups] of placement.before) indexList('before', key, groups)
+  indexList('leading', undefined, placement.leading)
+  indexList('trailing', undefined, placement.trailing)
+  return index
 }
 
 function patchPlacementActivities(
   placement: ActivityPlacement,
+  locationIndex: ReadonlyMap<string, readonly ActivityLocation[]>,
   replacements: ReadonlyMap<string, AgentActivity>,
 ): ActivityPlacement {
-  const after = patchGroupMap(placement.after, replacements)
-  const unshown = patchGroupMap(placement.unshown, replacements)
-  const before = patchGroupMap(placement.before, replacements)
-  const leading = patchGroupList(placement.leading, replacements)
-  const trailing = patchGroupList(placement.trailing, replacements)
-  if (after === placement.after && unshown === placement.unshown && before === placement.before && leading === placement.leading && trailing === placement.trailing) {
+  let after: Map<string, ActivityGroup[]> | undefined
+  let unshown: Map<string, ActivityGroup[]> | undefined
+  let before: Map<string, ActivityGroup[]> | undefined
+  let leading: ActivityGroup[] | undefined
+  let trailing: ActivityGroup[] | undefined
+
+  const mutableGroup = (loc: ActivityLocation): { readonly group: ActivityGroup; readonly write: (next: ActivityGroup) => void } | null => {
+    if (loc.bucket === 'leading') {
+      const list = leading ?? placement.leading
+      const group = list[loc.groupIndex]
+      if (group === undefined) return null
+      return { group, write: next => { leading ??= [...placement.leading]; leading[loc.groupIndex] = next } }
+    }
+    if (loc.bucket === 'trailing') {
+      const list = trailing ?? placement.trailing
+      const group = list[loc.groupIndex]
+      if (group === undefined) return null
+      return { group, write: next => { trailing ??= [...placement.trailing]; trailing[loc.groupIndex] = next } }
+    }
+    const key = loc.key!
+    if (loc.bucket === 'after') {
+      const list = after?.get(key) ?? placement.after.get(key)
+      const group = list?.[loc.groupIndex]
+      if (group === undefined) return null
+      return {
+        group,
+        write: next => {
+          after ??= new Map([...placement.after].map(([k, v]) => [k, v as ActivityGroup[]]))
+          const existing = after.get(key)!
+          const copy = existing === placement.after.get(key) ? [...existing] : existing
+          copy[loc.groupIndex] = next
+          after.set(key, copy)
+        },
+      }
+    }
+    if (loc.bucket === 'unshown') {
+      const list = unshown?.get(key) ?? placement.unshown.get(key)
+      const group = list?.[loc.groupIndex]
+      if (group === undefined) return null
+      return {
+        group,
+        write: next => {
+          unshown ??= new Map([...placement.unshown].map(([k, v]) => [k, v as ActivityGroup[]]))
+          const existing = unshown.get(key)!
+          const copy = existing === placement.unshown.get(key) ? [...existing] : existing
+          copy[loc.groupIndex] = next
+          unshown.set(key, copy)
+        },
+      }
+    }
+    const list = before?.get(key) ?? placement.before.get(key)
+    const group = list?.[loc.groupIndex]
+    if (group === undefined) return null
+    return {
+      group,
+      write: next => {
+        before ??= new Map([...placement.before].map(([k, v]) => [k, v as ActivityGroup[]]))
+        const existing = before.get(key)!
+        const copy = existing === placement.before.get(key) ? [...existing] : existing
+        copy[loc.groupIndex] = next
+        before.set(key, copy)
+      },
+    }
+  }
+
+  for (const [id, replacement] of replacements) {
+    const locations = locationIndex.get(id)
+    if (locations === undefined) continue
+    for (const loc of locations) {
+      const slot = mutableGroup(loc)
+      if (slot === null) continue
+      const { group, write } = slot
+      if (loc.recordIndex === 'turn') {
+        if (group.turn === replacement) continue
+        write({ key: group.key, turnId: group.turnId, anchorMessageId: group.anchorMessageId, records: group.records, turn: replacement })
+      } else {
+        if (group.records[loc.recordIndex] === replacement) continue
+        const nextRecords = [...group.records]
+        nextRecords[loc.recordIndex] = replacement
+        write({ key: group.key, turnId: group.turnId, anchorMessageId: group.anchorMessageId, records: nextRecords, ...(group.turn !== undefined ? { turn: group.turn } : {}) })
+      }
+    }
+  }
+
+  if (after === undefined && unshown === undefined && before === undefined && leading === undefined && trailing === undefined) {
     return placement
   }
-  return { ...placement, after, unshown, before, leading, trailing }
+  return {
+    ...placement,
+    after: after ?? placement.after,
+    unshown: unshown ?? placement.unshown,
+    before: before ?? placement.before,
+    leading: leading ?? placement.leading,
+    trailing: trailing ?? placement.trailing,
+  }
 }
 
 /**
@@ -303,6 +372,7 @@ function useActivityPlacement(
     historyLoading: boolean
     earlierAvailable: boolean
     placement: ActivityPlacement
+    locationIndex: ReadonlyMap<string, readonly ActivityLocation[]>
   } | undefined>(undefined)
   return useMemo(() => {
     const previous = held.current
@@ -329,17 +399,25 @@ function useActivityPlacement(
           replacements.set(nextRecord.id, nextRecord)
         }
         if (sameStructure) {
-          const placement = replacements.size === 0 ? previous.placement : patchPlacementActivities(previous.placement, replacements)
-          held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement }
+          const placement = replacements.size === 0 ? previous.placement : patchPlacementActivities(previous.placement, previous.locationIndex, replacements)
+          held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement, locationIndex: previous.locationIndex }
           return placement
         }
       }
     }
     const computed = placeActivities(allMessages, rendered, activities, historyLoading, earlierAvailable)
     const placement = previous === undefined ? computed : share(previous.placement, computed)
-    held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement }
+    const locationIndex = indexPlacementActivities(placement)
+    held.current = { allMessages, rendered, activities, historyLoading, earlierAvailable, placement, locationIndex }
     return placement
   }, [allMessages, rendered, activities, historyLoading, earlierAvailable])
+}
+
+function sameMapKeys(left: ReadonlyMap<string, unknown>, right: ReadonlyMap<string, unknown>): boolean {
+  if (left === right) return true
+  if (left.size !== right.size) return false
+  for (const key of left.keys()) if (!right.has(key)) return false
+  return true
 }
 
 export const TRANSCRIPT_PAGE = 80
@@ -1006,7 +1084,7 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
     const previous = turnsState.current
     if (
       previous !== undefined
-      && previous.unshown === placement.unshown
+      && sameMapKeys(previous.unshown, placement.unshown)
       && previous.messages.length === messages.length
       && messages.length > 0
     ) {
@@ -1020,7 +1098,7 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
       if (prefixSame && prevLast === nextLast) {
         if (previous.placement === placement) return { turns: previous.turns, turnPlacements: previous.turnPlacements }
         const { turnPlacements: nextPlacements, nextCache } = scopeTurnPlacements(previous.turns, placement, previous.turnPlacementCache)
-        turnsState.current = { ...previous, messages, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
+        turnsState.current = { ...previous, messages, unshown: placement.unshown, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
         return { turns: previous.turns, turnPlacements: nextPlacements }
       } else if (
         prefixSame

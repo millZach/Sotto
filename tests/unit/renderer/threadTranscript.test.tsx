@@ -396,13 +396,15 @@ describe('cached activity placement and turn scoping parity', () => {
       { id: 'r2', turnId: 'turn-1', afterMessageId: 'a2', sequence: 2, kind: 'tool', status: 'completed', title: 'Grep', text: '{"pattern":"second"}' },
     ]
     const idleContext: ActivityContext = { liveTurn: null, running: false, connected: true, provider: 'Claude Code', onDisclosure: () => undefined }
-    const rendered = render(<MessageList messages={firstMsgs} provider="Claude Code" running={false} placement={placeActivities(firstMsgs, firstMsgs, acts)} context={idleContext} />)
+    // Reuse the exact same placement reference across the rerender so `scopeTurnPlacement` must detect the order change.
+    const placement = placeActivities(firstMsgs, firstMsgs, acts)
+    const rendered = render(<MessageList messages={firstMsgs} provider="Claude Code" running={false} placement={placement} context={idleContext} />)
     expect(screen.getByRole('button', { name: /Used Read and Grep/u })).toBeInTheDocument()
 
     // Swap a1 and a2 so Grep's anchor now precedes Read's anchor in the turn.
     const swappedMsgs: AgentMessage[] = [firstMsgs[0]!, firstMsgs[2]!, firstMsgs[1]!, firstMsgs[3]!]
     act(() => {
-      rendered.rerender(<MessageList messages={swappedMsgs} provider="Claude Code" running={false} placement={placeActivities(swappedMsgs, swappedMsgs, acts)} context={idleContext} />)
+      rendered.rerender(<MessageList messages={swappedMsgs} provider="Claude Code" running={false} placement={placement} context={idleContext} />)
     })
     expect(screen.getByRole('button', { name: /Used Grep and Read/u })).toBeInTheDocument()
   })
