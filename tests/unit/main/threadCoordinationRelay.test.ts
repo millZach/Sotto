@@ -20,6 +20,7 @@ import {
 import {
   DesktopCoordinationRelay, HostCoordinationRelay, type CoordinationRelayConnection, type CoordinationRelayHostSource,
 } from '../../../src/main/agents/threadCoordinationRelay'
+import { AtomicJsonStore } from '../../../src/main/storage/atomicJsonStore'
 
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => {
@@ -667,5 +668,338 @@ describe('cross-machine coordination relay regressions (L1-L8, N1-N6)', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 15))
     expect(applySpy).toHaveBeenCalledWith('t-d', expect.anything(), undefined, expect.objectContaining({ peerMachine: 'NewName', peerHostId: renamedHostId }), renamedHostId)
+  })
+
+  it('INV-2.5: keeps remote exchange untold before RPC reply crosses the socket so reconnect replays lost wake-up without double-waking on happy path', async () => {
+    const sender = await createServiceHarness({ threads: [makeThread('t-caller')] })
+    const target = await createServiceHarness({ threads: [makeThread('t-target')] })
+    const hostRelay = new HostCoordinationRelay({ recorded: () => true, mayAnswer: () => true, localMachineName: () => 'Forge' })
+    hostRelay.useService(target.service)
+    cleanups.push(() => { hostRelay.close() })
+
+    const connectDesktop = (clientId: string) => {
+      const pushed: Array<{ callerThreadId: string; news: CoordinationNews; replies?: readonly CoordinationRelayedReply[] | undefined; exchange?: CoordinationExchangeView | undefined }> = []
+      hostRelay.desktopConnected({
+        clientId,
+        pushAsk: () => true,
+        pushRemoteNews: payload => {
+          pushed.push(payload)
+          void sender.service.applyRelayedNews(payload.callerThreadId, payload.news, payload.replies, payload.exchange, target.hostId)
+          return true
+        },
+      })
+      return pushed
+    }
+
+    // 1. Socket drops while target is executing under wait_seconds > 0 -> AbortSignal exits waitForOutcome early,
+    //    target answers offline, and replayUntoldRemoteNews delivers the wake-up once desktop reconnects.
+    const dropController = new AbortController()
+    let deliveredExchangeId = ''
+    let targetAskDone: Promise<Record<string, unknown>> | undefined
+    sender.service.useRelay({
+      localMachineName: () => 'MacBook',
+      ask: async ask => {
+        if (ask.type === 'send') {
+          deliveredExchangeId = ask.exchangeId
+          targetAskDone = hostRelay.handleRemoteAsk('desktop-1', {
+            type: 'send',
+            exchangeId: ask.exchangeId,
+            caller: ask.caller,
+            input: ask.input,
+          }, dropController.signal)
+          await vi.waitFor(() => { expect(target.commands).toHaveLength(1) })
+          dropController.abort()
+          return { status: 'refused', code: 'HOST_UNAVAILABLE', uncertain: true, message: 'Socket dropped.' }
+        }
+        return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+      },
+    })
+
+    const sendRes = await sender.service.sendToThread('t-caller', {
+      threadId: 't-target',
+      hostId: target.hostId,
+      message: 'Run remote check while waiting.',
+      wait_seconds: 60,
+    })
+    expect(sendRes).toMatchObject({ status: 'ok', exchangeId: deliveredExchangeId, deliveryState: 'uncertain', outcome: 'unknown' })
+    await targetAskDone!
+
+    target.finishTurn('t-target', 'All tests green.')
+    const pushed = connectDesktop('desktop-1')
+    await vi.waitFor(() => {
+      expect(pushed).toHaveLength(1)
+      expect(sender.wakeUps).toHaveLength(1)
+    })
+    expect(sender.wakeUps[0]?.text).toContain('All tests green.')
+
+    // 2. Even if target answers BEFORE the socket drops (RPC reply lost on the wire AFTER waitForOutcome resolved),
+    //    target must NOT have prematurely set record.told = 'answered', so reconnect still replays and wakes the caller!
+    let lostExchangeId = ''
+    sender.service.useRelay({
+      localMachineName: () => 'MacBook',
+      ask: async ask => {
+        if (ask.type === 'send') {
+          lostExchangeId = ask.exchangeId
+          const askPromise = hostRelay.handleRemoteAsk('desktop-2', {
+            type: 'send',
+            exchangeId: ask.exchangeId,
+            caller: ask.caller,
+            input: ask.input,
+          })
+          await vi.waitFor(() => { expect(target.commands).toHaveLength(2) })
+          target.finishTurn('t-target', 'Lost-on-wire reply.')
+          const answer = await askPromise
+          expect(answer).toMatchObject({ status: 'ok', outcome: 'answered' })
+          return { status: 'refused', code: 'HOST_UNAVAILABLE', uncertain: true, message: 'Write failed.' }
+        }
+        return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+      },
+    })
+
+    const sendRes2 = await sender.service.sendToThread('t-caller', {
+      threadId: 't-target',
+      hostId: target.hostId,
+      message: 'Answer right before socket write fails.',
+      wait_seconds: 60,
+    })
+    expect(sendRes2).toMatchObject({ status: 'ok', exchangeId: lostExchangeId, deliveryState: 'uncertain', outcome: 'unknown' })
+
+    // Even if a remote read_exchange reply is ALSO lost on the wire before reaching desktop, target must still keep it untold!
+    const lostRead = await hostRelay.handleRemoteAsk('desktop-2', {
+      type: 'read-exchange',
+      caller: { threadId: 't-caller', hostId: sender.hostId, title: 'Caller', projectId: 'proj-1', runtimeMode: 'auto-accept-edits' },
+      exchangeId: lostExchangeId,
+    })
+    expect(lostRead).toMatchObject({ status: 'ok', outcome: 'answered' })
+
+    const pushed2 = connectDesktop('desktop-2')
+    await vi.waitFor(() => {
+      expect(pushed2.some(item => item.news.items.some(i => i.exchangeId === lostExchangeId))).toBe(true)
+      expect(sender.wakeUps).toHaveLength(2)
+    })
+    expect(sender.wakeUps[1]?.text).toContain('Lost-on-wire reply.')
+
+    // 3. Happy path: when desktop DOES receive the answered RPC reply directly, a later reconnect replay deduplicates cleanly (zero duplicate wake-ups!).
+    let happyExchangeId = ''
+    sender.service.useRelay({
+      localMachineName: () => 'MacBook',
+      ask: async ask => {
+        if (ask.type === 'send') {
+          happyExchangeId = ask.exchangeId
+          const askPromise = hostRelay.handleRemoteAsk('desktop-3', {
+            type: 'send',
+            exchangeId: ask.exchangeId,
+            caller: ask.caller,
+            input: ask.input,
+          })
+          await vi.waitFor(() => { expect(target.commands).toHaveLength(3) })
+          target.finishTurn('t-target', 'Delivered directly.')
+          return await askPromise
+        }
+        return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+      },
+    })
+
+    const happyRes = await sender.service.sendToThread('t-caller', {
+      threadId: 't-target',
+      hostId: target.hostId,
+      message: 'Happy path wait.',
+      wait_seconds: 60,
+    })
+    expect(happyRes).toMatchObject({ status: 'ok', exchangeId: happyExchangeId, outcome: 'answered', reply: { text: 'Delivered directly.' } })
+
+    const pushed3 = connectDesktop('desktop-3')
+    await vi.waitFor(() => {
+      expect(pushed3.some(item => item.news.items.some(i => i.exchangeId === happyExchangeId))).toBe(true)
+    })
+    expect(sender.wakeUps).toHaveLength(2)
+
+    // 4. First remote send whose calling tool disconnects (AbortSignal aborts while relay.ask is in flight):
+    //    mirror must NOT be marked told='answered' and must wake the caller instead of dropping the reply.
+    const callerAbort = new AbortController()
+    sender.service.useRelay({
+      localMachineName: () => 'MacBook',
+      ask: async ask => {
+        if (ask.type === 'send') {
+          const askPromise = hostRelay.handleRemoteAsk('desktop-4', {
+            type: 'send',
+            exchangeId: ask.exchangeId,
+            caller: ask.caller,
+            input: ask.input,
+          })
+          await vi.waitFor(() => { expect(target.commands).toHaveLength(4) })
+          callerAbort.abort()
+          target.finishTurn('t-target', 'Aborted caller wake-up.')
+          return await askPromise
+        }
+        return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+      },
+    })
+
+    await sender.service.sendToThread('t-caller', {
+      threadId: 't-target',
+      hostId: target.hostId,
+      message: 'Caller disconnects mid-remote-send.',
+      wait_seconds: 60,
+    }, { signal: callerAbort.signal })
+    await vi.waitFor(() => {
+      expect(sender.wakeUps).toHaveLength(3)
+    })
+    expect(sender.wakeUps[2]?.text).toContain('Aborted caller wake-up.')
+
+    // 5. Caller AbortSignal fires DURING sendToRemoteThread's await persist() -> must NOT mark told='answered', must wake caller!
+    const midPersistAbort = new AbortController()
+    const origWrite = AtomicJsonStore.prototype.write
+    let abortedMidPersist = false
+    const writeSpy = vi.spyOn(AtomicJsonStore.prototype, 'write').mockImplementation(async function (this: AtomicJsonStore<unknown>, value: unknown) {
+      if (!abortedMidPersist) {
+        abortedMidPersist = true
+        midPersistAbort.abort()
+      }
+      return await origWrite.call(this, value)
+    })
+    try {
+      sender.service.useRelay({
+        localMachineName: () => 'MacBook',
+        ask: async ask => {
+          if (ask.type === 'send') {
+            return {
+              status: 'ok',
+              exchangeId: ask.exchangeId,
+              delivery: 'started',
+              deliveryState: 'accepted',
+              outcome: 'answered',
+              reply: { messageId: randomUUID(), text: 'Mid-persist abort reply.', truncated: false },
+            }
+          }
+          return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+        },
+      })
+      await sender.service.sendToThread('t-caller', {
+        threadId: 't-target-5',
+        hostId: target.hostId,
+        message: 'Abort during persist.',
+        wait_seconds: 60,
+      }, { signal: midPersistAbort.signal })
+      await vi.waitFor(() => {
+        expect(sender.wakeUps).toHaveLength(4)
+      })
+      expect(sender.wakeUps[3]?.text).toContain('Mid-persist abort reply.')
+    } finally {
+      writeSpy.mockRestore()
+    }
+
+    // 6. Final news pushed while sendToRemoteThread RPC is still active, then RPC fails (markUncertain) + caller aborted -> must wake caller!
+    const newsRaceAbort = new AbortController()
+    sender.service.useRelay({
+      localMachineName: () => 'MacBook',
+      ask: async ask => {
+        if (ask.type === 'send') {
+          await sender.service.applyRelayedNews(
+            't-caller',
+            { source: 'coordination', items: [{ exchangeId: ask.exchangeId, threadId: 't-target-6', outcome: 'answered' }] },
+            [{ exchangeId: ask.exchangeId, messageId: randomUUID(), text: 'Pushed before RPC failed.', truncated: false }],
+            undefined,
+            target.hostId,
+          )
+          newsRaceAbort.abort()
+          return { status: 'refused', code: 'HOST_UNAVAILABLE', uncertain: true, message: 'RPC failed after push.' }
+        }
+        return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+      },
+    })
+    await sender.service.sendToThread('t-caller', {
+      threadId: 't-target-6',
+      hostId: target.hostId,
+      message: 'News arrives before RPC fails.',
+      wait_seconds: 60,
+    }, { signal: newsRaceAbort.signal })
+    await vi.waitFor(() => {
+      expect(sender.wakeUps).toHaveLength(5)
+    })
+    expect(sender.wakeUps[4]?.text).toContain('Pushed before RPC failed.')
+  })
+
+  it('INV-2.5: DesktopCoordinationRelay.onHostAvailable reconciles uncertain mirrors and reruns if a second reconnect lands while an earlier read fails', async () => {
+    const desktop = await createServiceHarness({ threads: [makeThread('t-caller')] })
+    const target = await createServiceHarness({ threads: [makeThread('t-target')] })
+    const relay = new DesktopCoordinationRelay({
+      service: desktop.service,
+      localHostId: () => desktop.hostId,
+      localMachineName: () => 'MacBook',
+    })
+    cleanups.push(() => { relay.close() })
+
+    let online = true
+    let notifySub: ((state: AgentState) => void) | undefined
+    let deliveredExchangeId = ''
+    let readAttempts = 0
+    let failFirstRead!: () => void
+    let firstReadStarted!: () => void
+    const firstReadStartedPromise = new Promise<void>(resolve => { firstReadStarted = resolve })
+    const firstReadGate = new Promise<void>((_, reject) => { failFirstRead = () => reject(new Error('stale socket dropped')) })
+
+    const conn: CoordinationRelayConnection = {
+      kind: 'remote',
+      hostId: target.hostId,
+      name: 'Forge',
+      available: () => online,
+      service: {
+        supportsCoordinationRelay: true,
+        subscribe: listener => { notifySub = listener; return () => { notifySub = undefined } },
+        coordinationRemoteAsk: async ask => {
+          if (ask.type === 'send') {
+            deliveredExchangeId = ask.exchangeId
+            await target.service.sendToThreadForRemote('desktop-1', ask.caller, ask.exchangeId, ask.input)
+            online = false
+            notifySub?.({} as AgentState)
+            throw new Error('socket closed')
+          }
+          if (ask.type === 'read-exchange') {
+            readAttempts++
+            if (readAttempts === 1) {
+              firstReadStarted()
+              await firstReadGate
+            }
+            return await target.service.readExchangeForRemote('desktop-1', ask.caller.hostId, ask.caller.threadId, ask.exchangeId)
+          }
+          return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'unexpected' }
+        },
+      },
+    }
+    relay.useHosts({ subscribeConnected: () => () => undefined, remoteConnections: () => [conn] })
+
+    const sendRes = await desktop.service.sendToThread('t-caller', {
+      threadId: 't-target',
+      hostId: target.hostId,
+      message: 'Work while offline.',
+      wait_seconds: 0,
+    })
+    expect(sendRes).toMatchObject({ status: 'ok', exchangeId: deliveredExchangeId, deliveryState: 'uncertain', outcome: 'unknown' })
+
+    target.finishTurn('t-target', 'Reconciled on reconnect.')
+
+    // First reconnect starts a read on a stale connection that is about to fail.
+    online = true
+    notifySub?.({} as AgentState)
+    await firstReadStartedPromise
+
+    // A second reconnect arrives while the first read is still pending!
+    online = false
+    notifySub?.({} as AgentState)
+    online = true
+    notifySub?.({} as AgentState)
+
+    // Now the stale first read fails -> reconcileRemoteMirrors must rerun on the live connection and wake the caller!
+    failFirstRead()
+    await vi.waitFor(() => {
+      expect(readAttempts).toBe(2)
+      expect(desktop.wakeUps).toHaveLength(1)
+    })
+    expect(desktop.wakeUps[0]?.text).toContain('Reconciled on reconnect.')
+
+    // Re-running reconcileRemoteMirrors is a clean no-op (no duplicate wake-up).
+    await desktop.service.reconcileRemoteMirrors(target.hostId)
+    expect(desktop.wakeUps).toHaveLength(1)
   })
 })

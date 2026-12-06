@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { startHeadlessHost } from '../../src/host'
 import { startSocketServer } from '../../src/host/socketServer'
 import { desktopWindowClient, LocalHostService } from '../../src/main/agents/hostService'
@@ -641,5 +641,76 @@ describe('parent-to-parent cross-machine coordination (ADR-0216, Slice 3)', () =
     const phoneSocket = await unrecordedHost.connectDesktop({ parentCoordinationEnabled: true })
     expect(phoneSocket.supportsCoordinationViews).toBe(false)
     expect(phoneSocket.supportsCoordinationRelay).toBe(false)
+  })
+
+  it('aborts target wait on real socket drop during wait_seconds and delivers the reply wake-up on reconnect', async () => {
+    const desktop = await startDesktopStack()
+    const forge = await startPairedHost({ name: 'Forge' })
+    const socket1 = await forge.connectDesktop()
+    desktop.attachHost(forge.hostId, 'Forge', socket1)
+
+    const localA = await desktop.createParent('claude', 'Desktop Caller')
+    const remoteB = await forge.createParent('codex', 'Forge Target')
+
+    // Capture the target-side handleRemoteAsk promise + AbortSignal to prove socketServer aborts it promptly on socket close.
+    let targetAskPromise: Promise<Record<string, unknown>> | undefined
+    let targetAskSignal: AbortSignal | undefined
+    const origHandle = HostCoordinationRelay.prototype.handleRemoteAsk
+    const handleSpy = vi.spyOn(HostCoordinationRelay.prototype, 'handleRemoteAsk').mockImplementation(function (
+      this: HostCoordinationRelay,
+      clientId,
+      raw,
+      signal,
+    ) {
+      const promise = origHandle.call(this, clientId, raw, signal)
+      if (raw.type === 'send') {
+        targetAskPromise = promise
+        targetAskSignal = signal
+      }
+      return promise
+    })
+
+    try {
+      // Start a cross-machine send with wait_seconds: 60 over the real socket.
+      const sendPromise = desktop.callTool(localA.threadId, COORDINATE_SEND_TOOL, {
+        threadId: remoteB.threadId,
+        hostId: forge.hostId,
+        message: 'Check status while socket drops.',
+        wait_seconds: 60,
+      })
+
+      // Wait until Forge receives the incoming peer message, then drop the real socket while Forge is still working!
+      await remoteB.waitForIncomingMessage('Check status while socket drops.')
+      expect(targetAskSignal).toBeDefined()
+      expect(targetAskSignal?.aborted).toBe(false)
+      socket1.close()
+
+      // Prove target-side handleRemoteAsk aborted and settled promptly BEFORE remoteB replies (not hanging for 60s)!
+      await targetAskPromise!
+      expect(targetAskSignal?.aborted).toBe(true)
+
+      const sendRes = await sendPromise
+      expect(sendRes).toMatchObject({ status: 'ok', deliveryState: 'uncertain', outcome: 'unknown' })
+      const exchangeId = String(sendRes.exchangeId)
+
+      // Forge finishes its turn while desktop is disconnected.
+      await remoteB.reply('Recovered after real socket reconnect.')
+
+      // Desktop reconnects on a fresh socket -> Forge replays untold news / desktop reconciles mirror -> Desktop Caller wakes with the reply!
+      desktop.router.remove(forge.hostId)
+      const socket2 = await forge.connectDesktop()
+      desktop.attachHost(forge.hostId, 'Forge', socket2)
+
+      await waitFor(() => localA.messages().find(m => m.role === 'user' && m.text.includes('Recovered after real socket reconnect.')))
+      const read = await desktop.callTool(localA.threadId, COORDINATE_READ_EXCHANGE_TOOL, { exchangeId })
+      expect(read).toMatchObject({
+        status: 'ok',
+        exchangeId,
+        outcome: 'answered',
+        reply: { text: 'Recovered after real socket reconnect.' },
+      })
+    } finally {
+      handleSpy.mockRestore()
+    }
   })
 })

@@ -2862,7 +2862,7 @@ export async function startSocketServer(options: SocketServerOptions) {
         if (!options.coordinationRelay || !peer.coordinationRelay) throw new Refusal('invalid_request')
         await options.watcherDesktops?.refresh().catch(() => undefined)
         if (options.watcherDesktops?.has(peer.client.clientId) !== true) throw new Refusal('forbidden')
-        try { return { result: await options.coordinationRelay.handleRemoteAsk(peer.client.clientId, request.ask) } } catch { throw new Refusal('unavailable') }
+        try { return { result: await options.coordinationRelay.handleRemoteAsk(peer.client.clientId, request.ask, peer.gone.signal) } } catch { throw new Refusal('unavailable') }
       }
       case 'host-update': {
         // A host update the host runs on itself (ADR-0088): a recorded desktop that may answer, after its hello, and only

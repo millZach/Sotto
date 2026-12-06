@@ -325,6 +325,10 @@ export class ThreadCoordinationService {
   private readonly relayedReplies = new Map<string, { readonly messageId: string; readonly text: string; readonly truncated: boolean }>()
   /** Remote mirrors currently awaiting their initial relay.ask; excluded from disk persists and counted in in-flight limits (L3, N4). */
   private readonly provisionalMirrors = new Set<string>()
+  /** Uncertain or non-final remote mirrors indexed by ID so reconnect reconciliation stays O(open mirrors), independent of history. */
+  private readonly openRemoteMirrors = new Map<string, ExchangeRecord>()
+  /** Remote mirrors currently being reconciled on reconnect; `'rerun'` requests one follow-up read after an in-flight read settles. */
+  private readonly reconcilingMirrors = new Map<string, 'active' | 'rerun'>()
   private relay: CoordinationRelayAdapter | undefined
   private messagesVersion = 0
   private closed = false
@@ -389,6 +393,55 @@ export class ThreadCoordinationService {
     }
   }
 
+  private needsRemoteMirrorReconcile(record: ExchangeRecord): boolean {
+    return record.remoteMirror === true
+      && record.peerHostId !== undefined
+      && (record.deliveryState === 'uncertain' || !WATCHER_FINAL_OUTCOMES.has(effectiveOutcome(record)))
+  }
+
+  private syncOpenRemoteMirror(record: ExchangeRecord): void {
+    if (this.needsRemoteMirrorReconcile(record)) this.openRemoteMirrors.set(record.id, record)
+    else this.openRemoteMirrors.delete(record.id)
+  }
+
+  /** Reconciles uncertain or still-open remote mirrors once a host reconnects, waking callers for outcomes missed while offline. */
+  async reconcileRemoteMirrors(targetHostId?: string): Promise<void> {
+    if (this.closed || !this.relay) return
+    const candidates: ExchangeRecord[] = []
+    for (const mirror of this.openRemoteMirrors.values()) {
+      if (targetHostId !== undefined && mirror.peerHostId !== targetHostId) continue
+      if (this.provisionalMirrors.has(mirror.id) || this.activeSendCalls.has(mirror.id)) continue
+      if (!this.needsRemoteMirrorReconcile(mirror)) {
+        this.openRemoteMirrors.delete(mirror.id)
+        continue
+      }
+      candidates.push(mirror)
+    }
+    for (const mirror of candidates) {
+      if (this.closed) return
+      if (this.reconcilingMirrors.has(mirror.id)) {
+        // Another reconnect arrived while an earlier read was in flight (possibly on a stale socket): rerun once it settles.
+        this.reconcilingMirrors.set(mirror.id, 'rerun')
+        continue
+      }
+      this.reconcilingMirrors.set(mirror.id, 'active')
+      try {
+        let rerun = true
+        while (rerun && !this.closed) {
+          this.reconcilingMirrors.set(mirror.id, 'active')
+          await this.refreshRemoteMirror(mirror.senderThreadId, mirror)
+          const outcome = effectiveOutcome(mirror)
+          if (mirror.expectReply && WATCHER_FINAL_OUTCOMES.has(outcome) && outcome !== 'unknown' && mirror.told !== outcome) {
+            this.maybeDeliverNews(mirror)
+          }
+          rerun = this.needsRemoteMirrorReconcile(mirror) && this.reconcilingMirrors.get(mirror.id) === 'rerun'
+        }
+      } finally {
+        this.reconcilingMirrors.delete(mirror.id)
+      }
+    }
+  }
+
   private rememberRelayedReply(exchangeId: string, reply: { readonly messageId: string; readonly text: string; readonly truncated: boolean }): void {
     this.relayedReplies.delete(exchangeId)
     this.relayedReplies.set(exchangeId, reply)
@@ -427,6 +480,7 @@ export class ThreadCoordinationService {
           record.updatedAt = stamp
           changed = true
         }
+        this.syncOpenRemoteMirror(record)
         continue
       }
       if (record.deliveryState === 'queued') {
@@ -515,6 +569,8 @@ export class ThreadCoordinationService {
     this.pendingTexts.clear()
     this.relayedReplies.clear()
     this.provisionalMirrors.clear()
+    this.openRemoteMirrors.clear()
+    this.reconcilingMirrors.clear()
     for (const cancel of this.newsRetryCancels.values()) cancel()
     this.newsRetryCancels.clear()
     for (const waiter of [...this.waiters]) {
@@ -558,11 +614,15 @@ export class ThreadCoordinationService {
     this.ownedMessages.clear()
     this.recordByMessageId.clear()
     this.recordByDraftId.clear()
+    this.openRemoteMirrors.clear()
     for (const ids of this.ownedByTarget.values()) {
       for (const messageId of ids) this.ownedMessages.add(messageId)
     }
     for (const record of this.records) {
-      if (record.remoteMirror) continue
+      if (record.remoteMirror) {
+        this.syncOpenRemoteMirror(record)
+        continue
+      }
       this.ownedMessages.add(record.messageId)
       this.recordByMessageId.set(record.messageId, record)
       this.recordByDraftId.set(record.draftId, record)
@@ -1110,12 +1170,16 @@ export class ThreadCoordinationService {
           if (existing.expectReply && waitMs > 0 && !WATCHER_FINAL_OUTCOMES.has(effectiveOutcome(existing))) {
             await this.waitForOutcome(existing.id, waitMs, context.signal)
           }
-          return this.receiptOf(existing, true)
+          const remoteAborted = existing.remoteMirror === true && context.signal?.aborted === true
+          if (remoteAborted && existing.expectReply) {
+            this.maybeDeliverNews(existing)
+          }
+          return this.receiptOf(existing, !remoteAborted)
         }
       }
 
       if (isRemote) {
-        return await this.sendToRemoteThread(callerId, targetHostId!, rawThreadId, input, expectReply, requestedDelivery, inputDigest)
+        return await this.sendToRemoteThread(callerId, targetHostId!, rawThreadId, input, expectReply, requestedDelivery, inputDigest, context.signal)
       }
 
       const snapshot = this.options.control.watcherSnapshot()
@@ -1234,6 +1298,7 @@ export class ThreadCoordinationService {
     expectReply: boolean,
     requestedDelivery: 'queue' | 'steer' | 'auto',
     inputDigest: string,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     if (!this.relay) {
       refuse('HOST_UNAVAILABLE', 'Cross-machine parent-thread coordination is not connected right now. Nothing was sent.')
@@ -1292,8 +1357,10 @@ export class ThreadCoordinationService {
       updatedAt: stamp,
     }
     this.records.push(mirror)
+    this.syncOpenRemoteMirror(mirror)
     this.provisionalMirrors.add(exchangeId)
     this.activeSendCalls.add(exchangeId)
+    let settledMirror: ExchangeRecord | undefined
     const markUncertain = async (): Promise<Record<string, unknown>> => {
       // Delivery is unconfirmed after forwarding: keep the mirror charged & open for late news/read_exchange (L1).
       const at = this.nowIso()
@@ -1305,9 +1372,11 @@ export class ThreadCoordinationService {
         mirror.outcomeAt ??= at
       }
       mirror.updatedAt = at
+      this.syncOpenRemoteMirror(mirror)
+      settledMirror = mirror
       await this.persist()
       this.notifyViewsChanged([callerId])
-      return this.receiptOf(mirror, true)
+      return this.receiptOf(mirror, !signal?.aborted)
     }
     const timeoutMs = Math.min(COORDINATION_RELAY_SEND_TIMEOUT_MS, ((input.wait_seconds ?? 0) + 30) * 1000)
     try {
@@ -1326,6 +1395,7 @@ export class ThreadCoordinationService {
         // Definite pre-forward refusal: remove provisional mirror and refund its reserved rate slot cleanly (L1, L3).
         const index = this.records.indexOf(mirror)
         if (index !== -1) this.records.splice(index, 1)
+        this.openRemoteMirrors.delete(exchangeId)
         this.relayedReplies.delete(exchangeId)
         this.refundRateSlot(callerId, now)
         return result
@@ -1333,6 +1403,7 @@ export class ThreadCoordinationService {
       // If the target deduplicated a retry_key and returned an earlier exchangeId, adopt it so late news and read_exchange match (L2).
       const parsedReturnedId = uuidSchema.safeParse(result.exchangeId)
       const returnedId = parsedReturnedId.success ? parsedReturnedId.data : exchangeId
+      let targetMirror = mirror
       if (returnedId !== mirror.id) {
         const existingMirror = this.records.find(record =>
           record !== mirror && record.id === returnedId && record.senderThreadId === callerId && record.remoteMirror === true)
@@ -1344,33 +1415,38 @@ export class ThreadCoordinationService {
         if (existingMirror) {
           const index = this.records.indexOf(mirror)
           if (index !== -1) this.records.splice(index, 1)
+          this.openRemoteMirrors.delete(exchangeId)
           this.refundRateSlot(callerId, now)
-          this.applyRemoteReceiptToMirror(existingMirror, result)
-          existingMirror.charged = true
-          const existingOutcome = effectiveOutcome(existingMirror)
-          if (WATCHER_FINAL_OUTCOMES.has(existingOutcome)) existingMirror.told = existingOutcome
-          await this.persist()
-          this.notifyViewsChanged([callerId])
-          return this.receiptOf(existingMirror, true)
+          targetMirror = existingMirror
+        } else {
+          this.activeSendCalls.delete(currentExchangeId)
+          this.openRemoteMirrors.delete(currentExchangeId)
+          mirror.id = returnedId
+          currentExchangeId = returnedId
+          this.activeSendCalls.add(currentExchangeId)
         }
-        this.activeSendCalls.delete(currentExchangeId)
-        mirror.id = returnedId
-        currentExchangeId = returnedId
-        this.activeSendCalls.add(currentExchangeId)
       }
-      this.applyRemoteReceiptToMirror(mirror, result)
-      mirror.charged = true
-      const outcome = effectiveOutcome(mirror)
-      if (WATCHER_FINAL_OUTCOMES.has(outcome)) mirror.told = outcome
+      this.applyRemoteReceiptToMirror(targetMirror, result)
+      targetMirror.charged = true
+      this.syncOpenRemoteMirror(targetMirror)
+      settledMirror = targetMirror
       await this.persist()
       this.notifyViewsChanged([callerId])
-      return this.receiptOf(mirror, true)
+      // Check abort state synchronously after persist so a disconnect mid-write never marks the reply told before returning.
+      return this.receiptOf(targetMirror, !signal?.aborted)
     } catch {
       this.provisionalMirrors.delete(exchangeId)
       return await markUncertain()
     } finally {
       this.provisionalMirrors.delete(exchangeId)
       this.activeSendCalls.delete(currentExchangeId)
+      if (expectReply && settledMirror) {
+        const settledOutcome = effectiveOutcome(settledMirror)
+        if (WATCHER_FINAL_OUTCOMES.has(settledOutcome) && settledOutcome !== 'unknown'
+          && (signal?.aborted === true || settledMirror.told !== settledOutcome)) {
+          this.maybeDeliverNews(settledMirror)
+        }
+      }
     }
   }
 
@@ -1462,7 +1538,8 @@ export class ThreadCoordinationService {
           if (existing.expectReply && waitMs > 0 && !WATCHER_FINAL_OUTCOMES.has(effectiveOutcome(existing))) {
             await this.waitForOutcome(existing.id, waitMs, context.signal)
           }
-          return this.receiptOf(existing, true)
+          // Do not mark remote-caller exchanges told before the RPC reply crosses the socket; the origin deduplicates via mirror.told.
+          return this.receiptOf(existing, false)
         }
       }
 
@@ -1539,9 +1616,13 @@ export class ThreadCoordinationService {
         if (expectReply && waitMs > 0 && !WATCHER_FINAL_OUTCOMES.has(effectiveOutcome(record))) {
           await this.waitForOutcome(record.id, waitMs, context.signal)
         }
-        return this.receiptOf(record, true)
+        // Do not mark remote-caller exchanges told before the RPC reply crosses the socket; replayUntoldRemoteNews needs them untold if the transport drops.
+        return this.receiptOf(record, false)
       } finally {
         this.activeSendCalls.delete(record.id)
+        if (context.signal?.aborted && expectReply) {
+          this.maybeDeliverNews(record)
+        }
       }
     } catch (error) {
       if (error instanceof CoordinationRefusalError) return { ...error.refusal }
@@ -1927,6 +2008,7 @@ export class ThreadCoordinationService {
         mirror.failure = item.outcome === 'paused' ? 'paused' : item.outcome === 'stopped' ? 'stopped' : 'provider'
       }
       mirror.updatedAt = stamp
+      this.syncOpenRemoteMirror(mirror)
       changed = true
       this.notifyWaiters(mirror.id)
       if (mirror.expectReply && WATCHER_FINAL_OUTCOMES.has(effectiveOutcome(mirror)) && mirror.told !== effectiveOutcome(mirror)) {
@@ -2134,8 +2216,10 @@ export class ThreadCoordinationService {
       if (result.status === 'ok') {
         const prevOutcome = mirror.outcome
         const prevReply = mirror.replyMessageId
+        const prevDeliveryState = mirror.deliveryState
         this.applyRemoteReceiptToMirror(mirror, result)
-        if (mirror.outcome !== prevOutcome || mirror.replyMessageId !== prevReply) {
+        this.syncOpenRemoteMirror(mirror)
+        if (mirror.outcome !== prevOutcome || mirror.replyMessageId !== prevReply || mirror.deliveryState !== prevDeliveryState) {
           await this.persist()
           this.notifyViewsChanged([callerId])
         }
@@ -2164,7 +2248,8 @@ export class ThreadCoordinationService {
         record.updatedAt = this.nowIso()
         void this.persist()
       }
-      return this.receiptOf(record, true)
+      // Do not mark remote-caller exchanges told before the RPC reply crosses the socket.
+      return this.receiptOf(record, false)
     } catch (error) {
       if (error instanceof CoordinationRefusalError) return { ...error.refusal }
       throw error

@@ -85,6 +85,7 @@ export class HostCoordinationRelay implements CoordinationRelayAdapter {
     setImmediate(() => {
       if (this.closed || !this.desktops.includes(desktop)) return
       this.service?.replayUntoldRemoteNews({ clientId: desktop.clientId })
+      void this.service?.reconcileRemoteMirrors()
     })
   }
 
@@ -135,7 +136,7 @@ export class HostCoordinationRelay implements CoordinationRelayAdapter {
   }
 
   /** Incoming ask from a connected recorded desktop (`coordination-remote-ask`), served by this host's local service. */
-  async handleRemoteAsk(clientId: string, raw: CoordinationRemoteAsk): Promise<Record<string, unknown>> {
+  async handleRemoteAsk(clientId: string, raw: CoordinationRemoteAsk, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const service = this.service
     if (!service || this.closed) {
       return { status: 'refused', code: 'HOST_UNAVAILABLE', message: 'Parent-thread coordination is unavailable on this machine. Nothing was sent.' }
@@ -170,7 +171,7 @@ export class HostCoordinationRelay implements CoordinationRelayAdapter {
       return await service.readThreadForRemote(caller, ask.input)
     }
     if (ask.type === 'send') {
-      return await service.sendToThreadForRemote(clientId, caller, ask.exchangeId, ask.input)
+      return await service.sendToThreadForRemote(clientId, caller, ask.exchangeId, ask.input, signal ? { signal } : {})
     }
     return await service.readExchangeForRemote(clientId, caller.hostId, caller.threadId, ask.exchangeId)
   }
@@ -550,6 +551,7 @@ export class DesktopCoordinationRelay implements CoordinationRelayAdapter {
     if (this.closed) return
     void this.flushPendingHostNews(hostId)
     this.options.service.replayUntoldRemoteNews({ callerHostId: hostId })
+    void this.options.service.reconcileRemoteMirrors(hostId)
   }
 
   private clearPendingHostNews(hostId: string): void {
