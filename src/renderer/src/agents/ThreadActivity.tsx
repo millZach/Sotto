@@ -12,7 +12,7 @@ import { CodeBlock, MessageContent } from './MessageContent'
 import { isTerminalActivity } from '../../../shared/agentActivity'
 import {
   activityChanges, activityInput, activityLabel, activityLineCounts, agentStatusLabel, changeDiffIsCut, changeLeadKind, changesLineCounts, changeVerb, compactionSummary, displayDiff, fenced, formatDuration, groupSummary, inputDetail,
-  isTurnRecord, liveTurnId, nestActivities, newestPlan, openActivityLabel, recordsLineCounts, spokenLineCounts, statusText, stepsLabel, timingNote, turnHeadline, turnSteps, workingNow, workSummary, type ActivityGroup, type ActivityNode, type LineCounts, type TurnChange,
+  isTurnRecord, liveTurnId, nestActivities, newestPlan, openActivityLabel, recordsLineCounts, runningTurnRecord, spokenLineCounts, statusText, stepsLabel, timingNote, turnHeadline, turnSteps, workingNow, workSummary, type ActivityGroup, type ActivityNode, type LineCounts, type TurnChange,
   activityLeadKind, commandCut, quickStep, spokenActivity, stepDescription, summaryBody, type ActivityLabel, type ActivityLeadKind, type CommandPart, type WorkingNow,
 } from './threadActivityView'
 import { useActivityBodies, useActivityBody } from './activityBodies'
@@ -729,7 +729,7 @@ function OwnServerLine({ actions, server, mark, startedAt, steps }: {
  * stays the words alone (ADR-0134, October 26 amendment); the time is one press away. It counts up once a second while the
  * steps are open, and only while the provider is connected.
  */
-function WorkingFor({ startedAt, connected, steps }: {
+const WorkingFor = memo(function WorkingFor({ startedAt, connected, steps }: {
   readonly startedAt: string | undefined; readonly connected: boolean; readonly steps: readonly AgentActivity[]
 }): ReactNode {
   const { t } = useLingui()
@@ -745,7 +745,7 @@ function WorkingFor({ startedAt, connected, steps }: {
     : took ? t({ message: `Working for ${took}`, comment: '{took} is how long the running turn has worked so far, such as 2m 14s.' })
       : t({ message: 'Working', comment: 'A turn that is running.' })
   return <p className="thread-activity-live__head">{headline} · {stepsLabel(steps.length)}{did ? ` · ${did}` : null}</p>
-}
+})
 
 /** A running turn's folded steps, as the line that holds them offers them. */
 interface StepsDisclosure {
@@ -757,6 +757,18 @@ interface StepsDisclosure {
 function StepsButton({ steps }: { readonly steps: StepsDisclosure }): ReactNode {
   return <button type="button" className="thread-activity-live__stop tt-focusable" aria-expanded={steps.open} aria-controls={steps.open ? steps.id : undefined}
     onClick={steps.onToggle}>{steps.label}<ChevronRight className="thread-activity__chevron" size={14} aria-hidden="true" /></button>
+}
+
+/**
+ * The running turn's ID, memoising the scan over `thread.activities` so text streaming chunks never re-scan every
+ * activity record while falling back to the newest user message when no lifecycle record runs.
+ */
+export function useLiveTurnId(thread: Pick<AgentThread, 'status' | 'activities' | 'messages'>): string | null {
+  const running = thread.status === 'running'
+  const activeTurn = useMemo(() => running ? runningTurnRecord(thread.activities) : undefined, [running, thread.activities])
+  if (!running) return null
+  if (activeTurn !== undefined) return activeTurn.turnId
+  return liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
 }
 
 /** How a running turn's working line starts: as the user left it, or else folded. */
@@ -786,14 +798,18 @@ export function LiveActivity({ thread, connected, provider, onDisclosure, sendin
 }): ReactNode {
   const { t, i18n } = useLingui()
   const stepsId = useId()
-  const turnId = liveTurnId(thread)
+  const activities = thread.activities
+  const turnId = useLiveTurnId(thread)
   // The line stays mounted between turns and threads. Each turn holds what the user chose on its line, kept for the
   // window's life so it holds when the thread is shown again; until then it starts folded.
   const [held, setHeld] = useState(() => lineStart(thread.id, turnId))
   const start = held.threadId === thread.id && held.turnId === turnId ? held : lineStart(thread.id, turnId)
   if (start !== held) setHeld(start)
-  const turn = turnId === null ? undefined : thread.activities?.find(record => record.turnId === turnId && isTurnRecord(record))
-  const activities = thread.activities
+  // Keep first-matching lifecycle semantics when two lifecycle records share one turnId, memoised on activities.
+  const turn = useMemo(
+    () => turnId === null ? undefined : activities?.find(record => record.turnId === turnId && isTurnRecord(record)),
+    [turnId, activities],
+  )
   // On Owl the calls a browser line stands for are in the transcript already (ADR-0154), so they are not here too. A call
   // under a subagent keeps its row, under that subagent.
   const quiet = useOwlFeature('quiet-browser')
@@ -836,13 +852,18 @@ export function LiveActivity({ thread, connected, provider, onDisclosure, sendin
   const pictureScope = usePictureScope(steps)
   const pictures = useStepPictures(steps, !open)
   const checklist = plan ? <PlanSteps record={plan} live /> : null
+  // Stable group object for the memoised ActivityGroupView so text chunks that leave `steps` unchanged skip redrawing it.
+  const liveGroup = useMemo<ActivityGroup | null>(
+    () => turnId === null || !steps.length ? null : { key: `live:${turnId}`, turnId, anchorMessageId: null, records: steps },
+    [turnId, steps],
+  )
   // The line holds the user's choice, and the turn's Worked for line takes it over once the turn ends.
   const choose = (turnId: string, open: boolean): void => { setHeld({ threadId: thread.id, turnId, open }); chooseSteps(thread.id, turnId, open) }
-  const disclosure: StepsDisclosure | undefined = turnId === null || !steps.length ? undefined : {
+  const disclosure: StepsDisclosure | undefined = liveGroup === null || turnId === null ? undefined : {
     id: stepsId, label: stepsLabel(steps.length), open,
     opened: <Fold open={open}><div id={stepsId} className="thread-activity-live__steps">
       <WorkingFor startedAt={turn?.startedAt ?? sendingSince} connected={connected} steps={steps} />
-      <ActivityGroupView group={{ key: `live:${turnId}`, turnId, anchorMessageId: null, records: steps }} live threadRunning connected={connected} provider={provider} onDisclosure={onDisclosure} />
+      <ActivityGroupView group={liveGroup} live threadRunning connected={connected} provider={provider} onDisclosure={onDisclosure} />
     </div></Fold>,
     onToggle: event => { onDisclosure?.(event.currentTarget); choose(turnId, !open) },
     onKeyDown: foldOnEscape(open, summary => { onDisclosure?.(summary); choose(turnId, false) }),

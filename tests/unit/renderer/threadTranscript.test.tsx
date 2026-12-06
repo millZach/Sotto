@@ -3,10 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgentActivity } from '../../../src/shared/agentActivity'
-import type { AgentMessage } from '../../../src/shared/agents'
-import { MessageList, type ActivityContext } from '../../../src/renderer/src/agents/ThreadTranscript'
+import { defaultAgentConfiguration, EMPTY_AGENT_HOST, type AgentMessage, type AgentState, type AgentThread } from '../../../src/shared/agents'
+import { LiveActivity } from '../../../src/renderer/src/agents/ThreadActivity'
+import { clearSettledReplies, MessageList, ThreadTranscript, type ActivityContext } from '../../../src/renderer/src/agents/ThreadTranscript'
 import { placeActivities } from '../../../src/renderer/src/agents/threadActivityView'
-import { clockLabel } from '../../../src/renderer/src/agents/threadFacts'
+import { clockLabel, describeThreads } from '../../../src/renderer/src/agents/threadFacts'
+import { ThreadDraftStore } from '../../../src/renderer/src/agents/threadDraftStore'
 
 const context: ActivityContext = { liveTurn: 'turn-1', running: true, connected: true, provider: 'codex', onDisclosure: () => undefined }
 const at = '2026-09-20T10:44:00.000Z'
@@ -257,5 +259,172 @@ describe('questions a folded reply asked (#1019)', () => {
     const [lifted] = screen.getAllByRole('region', { name: /asked while working/u })
     expect(lifted!.querySelectorAll('blockquote > p')).toHaveLength(4)
     expect(lifted).toHaveTextContent('2 more questions in that reply.')
+  })
+})
+
+describe('cached activity placement and turn scoping parity', () => {
+  const buildState = (threadMessages: AgentMessage[], activities: AgentActivity[], status: AgentThread['status'] = 'idle'): AgentState => ({
+    configuration: { ...defaultAgentConfiguration(), enabled: true },
+    connection: 'connected',
+    host: {
+      ...EMPTY_AGENT_HOST,
+      hostId: 'laptop',
+      connected: true,
+      projects: [{ id: 'p1', title: 'Sotto', path: 'C:/workspace/sotto', providerId: 'claude' }],
+      models: [{ id: 'claude:sonnet', name: 'Claude Sonnet', provider: 'Claude Code', providerId: 'claude', ready: true, defaultReasoningEffort: 'medium', reasoningEfforts: ['low', 'medium', 'high'] }],
+      threads: [{
+        id: 't1',
+        title: 'Parity thread',
+        projectId: 'p1',
+        providerId: 'claude',
+        modelId: 'claude:sonnet',
+        status,
+        updatedAt: at,
+        messages: threadMessages,
+        activities,
+        requests: [],
+      }],
+    },
+    activeThreadId: 't1',
+    activeProjectId: 'p1',
+    draft: '',
+    draftThreadId: null,
+    draftAttachments: [],
+    draftRequestId: null,
+    threadDrafts: [],
+    composing: false,
+    globalLaneBusy: false,
+    busyThreadIds: [],
+    credentials: { reasoning: false, secure: false },
+    reasoningAccounts: [],
+    historyEnabled: true,
+    notice: '',
+    error: null,
+  })
+
+  it('patches activity output by activity ID even after a snapshot refresh replaced activity object instances', () => {
+    clearSettledReplies()
+    const command = vi.fn(async () => state)
+    const initialMessages: AgentMessage[] = [
+      { id: 'u1', role: 'user', text: 'Run checks', createdAt: at },
+      { id: 'a1', role: 'assistant', text: 'Done.', createdAt: '2026-09-20T10:44:05.000Z' },
+    ]
+    const makeCmd = (output: string): AgentActivity => ({
+      id: 'cmd-1',
+      turnId: 'turn-1',
+      afterMessageId: 'u1',
+      sequence: 1,
+      kind: 'command',
+      status: 'completed',
+      title: 'Run command',
+      command: 'npm test',
+      output,
+    })
+    let state = buildState(initialMessages, [makeCmd('initial output')])
+    const store = new ThreadDraftStore(command)
+    store.receive(state)
+    const view = (s: AgentState) => <ThreadTranscript row={describeThreads(s, Date.parse(at))[0]!} state={s} command={command} store={store} followSignal={0} />
+    const rendered = render(view(state))
+
+    // Open the bare turn fold, then the command row inside it.
+    fireEvent.click(screen.getByRole('button', { name: /Worked/u }))
+    fireEvent.click(screen.getByRole('button', { name: /npm test/u }))
+    expect(document.body.textContent).toContain('initial output')
+
+    // Snapshot refresh: appends a second turn with a brand-new, structurally equal activity object instance (retained by share()).
+    const refreshedMessages: AgentMessage[] = [
+      ...initialMessages,
+      { id: 'u2', role: 'user', text: 'Next check', createdAt: '2026-09-20T10:44:08.000Z' },
+      { id: 'a2', role: 'assistant', text: 'Summary.', createdAt: '2026-09-20T10:44:10.000Z' },
+    ]
+    state = buildState(refreshedMessages, [makeCmd('initial output')])
+    act(() => { rendered.rerender(view(state)) })
+
+    // In-place output update: must patch by activity ID so the new output renders instead of stale cached text.
+    state = buildState(refreshedMessages, [makeCmd('updated output after refresh')])
+    act(() => { rendered.rerender(view(state)) })
+    expect(document.body.textContent).toContain('updated output after refresh')
+  })
+
+  it('patches a file-change diff after swapping anchors between two file-change records', () => {
+    clearSettledReplies()
+    const command = vi.fn(async () => state)
+    const threadMessages: AgentMessage[] = [
+      { id: 'u1', role: 'user', text: 'Edit files', createdAt: at },
+      { id: 'a1', role: 'assistant', text: 'Step 1', createdAt: '2026-09-20T10:44:05.000Z' },
+      { id: 'a2', role: 'assistant', text: 'Done.', createdAt: '2026-09-20T10:44:10.000Z' },
+    ]
+    const edit = (id: string, afterMessageId: string, path: string, diff?: string): AgentActivity => ({
+      id,
+      turnId: 'turn-1',
+      afterMessageId,
+      sequence: id === 'edit-1' ? 1 : 2,
+      kind: 'file-change',
+      status: 'completed',
+      title: 'Edit',
+      changes: [{ path, kind: 'update', ...(diff !== undefined ? { diff } : {}) }],
+    })
+    let state = buildState(threadMessages, [edit('edit-1', 'u1', 'src/one.ts'), edit('edit-2', 'a1', 'src/two.ts')])
+    const store = new ThreadDraftStore(command)
+    store.receive(state)
+    const view = (s: AgentState) => <ThreadTranscript row={describeThreads(s, Date.parse(at))[0]!} state={s} command={command} store={store} followSignal={0} />
+    const rendered = render(view(state))
+
+    // Swap anchors between the two file-change records.
+    state = buildState(threadMessages, [edit('edit-1', 'a1', 'src/one.ts'), edit('edit-2', 'u1', 'src/two.ts')])
+    act(() => { rendered.rerender(view(state)) })
+
+    // Now add a diff to edit-1: TurnChangedFiles must show the line counts from the added diff.
+    state = buildState(threadMessages, [
+      edit('edit-1', 'a1', 'src/one.ts', '--- a/src/one.ts\n+++ b/src/one.ts\n@@ -1 +1,2 @@\n-old\n+new\n+added\n'),
+      edit('edit-2', 'u1', 'src/two.ts', '--- a/src/two.ts\n+++ b/src/two.ts\n@@ -1 +1 @@\n-a\n+b\n'),
+    ])
+    act(() => { rendered.rerender(view(state)) })
+    expect(document.body.textContent).toContain('+3')
+    expect(document.body.textContent).toContain('−2')
+  })
+
+  it('reorders turn activity groups when replies carrying distinct anchored groups are reordered', () => {
+    const firstMsgs: AgentMessage[] = [
+      { id: 'u1', role: 'user', text: 'Check both', createdAt: at },
+      { id: 'a1', role: 'assistant', text: 'First', createdAt: '2026-09-20T10:44:02.000Z' },
+      { id: 'a2', role: 'assistant', text: 'Second', createdAt: '2026-09-20T10:44:04.000Z' },
+      { id: 'a3', role: 'assistant', text: 'Final.', createdAt: '2026-09-20T10:44:06.000Z' },
+    ]
+    const acts: AgentActivity[] = [
+      { id: 'r1', turnId: 'turn-1', afterMessageId: 'a1', sequence: 1, kind: 'tool', status: 'completed', title: 'Read', text: '{"file_path":"first.ts"}' },
+      { id: 'r2', turnId: 'turn-1', afterMessageId: 'a2', sequence: 2, kind: 'tool', status: 'completed', title: 'Grep', text: '{"pattern":"second"}' },
+    ]
+    const idleContext: ActivityContext = { liveTurn: null, running: false, connected: true, provider: 'Claude Code', onDisclosure: () => undefined }
+    // Reuse the exact same placement reference across the rerender so `scopeTurnPlacement` must detect the order change.
+    const placement = placeActivities(firstMsgs, firstMsgs, acts)
+    const rendered = render(<MessageList messages={firstMsgs} provider="Claude Code" running={false} placement={placement} context={idleContext} />)
+    expect(screen.getByRole('button', { name: /Used Read and Grep/u })).toBeInTheDocument()
+
+    // Swap a1 and a2 so Grep's anchor now precedes Read's anchor in the turn.
+    const swappedMsgs: AgentMessage[] = [firstMsgs[0]!, firstMsgs[2]!, firstMsgs[1]!, firstMsgs[3]!]
+    act(() => {
+      rendered.rerender(<MessageList messages={swappedMsgs} provider="Claude Code" running={false} placement={placement} context={idleContext} />)
+    })
+    expect(screen.getByRole('button', { name: /Used Grep and Read/u })).toBeInTheDocument()
+  })
+
+  it('keeps the first matching lifecycle record startedAt in LiveActivity when two lifecycle records share one turnId', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2026-09-20T10:46:00.000Z'))
+    const thread: Pick<AgentThread, 'id' | 'status' | 'activities' | 'messages'> = {
+      id: 't-live',
+      status: 'running',
+      messages: [{ id: 'u1', role: 'user', text: 'Go', createdAt: '2026-09-20T10:44:00.000Z' }],
+      activities: [
+        { id: 'turn-early', turnId: 'turn-1', afterMessageId: 'u1', sequence: 1, kind: 'turn', status: 'running', title: 'Turn', startedAt: '2026-09-20T10:44:00.000Z' },
+        { id: 'turn-late', turnId: 'turn-1', afterMessageId: 'u1', sequence: 2, kind: 'turn', status: 'running', title: 'Turn', startedAt: '2026-09-20T10:45:55.000Z' },
+        { id: 'step-1', turnId: 'turn-1', afterMessageId: 'u1', sequence: 3, kind: 'command', status: 'running', title: 'Run command', command: 'npm test', startedAt: '2026-09-20T10:44:01.000Z' },
+      ],
+    }
+    render(<LiveActivity thread={thread} connected provider="Claude Code" />)
+    fireEvent.click(screen.getByRole('button', { name: /Working, 1 step so far/u }))
+    // First matching lifecycle started 2m 00s ago, not 5s ago.
+    expect(document.body.textContent).toContain('Working for 2m 00s')
   })
 })
