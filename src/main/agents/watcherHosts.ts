@@ -1,4 +1,5 @@
 import { isThreadProviderConnected, type AgentHostSnapshot, type AgentThread } from '../../shared/agents'
+import { threadsReplacedSince } from '../../shared/threadListPatches'
 import type { WatcherThreadTarget } from '../../shared/watcher'
 import type { WatcherRemoteHosts } from '../../shared/watcherHost'
 import type { HostThreadsChange, HostThreadsView } from './control'
@@ -20,15 +21,47 @@ import { targetKey } from './watcherEvidence'
  * (`touchedSince`), so a pass keeps what it looked up the pass before and looks up only the threads that changed (#1248).
  */
 
+/** One thread's first entry in a frozen list, with its position. */
+interface IndexedThread {
+  readonly thread: AgentThread
+  readonly at: number
+}
 /** A thread list's threads by ID, the first a search finds, with where each is and what Watcher looks up among them. */
 interface ListIndex {
-  readonly byId: ReadonlyMap<string, { readonly thread: AgentThread; readonly at: number }>
+  /** Base map of thread ID -> first entry, shared across patched pushes until `overrides` exceeds `MAX_LIST_OVERRIDES`. */
+  readonly base: ReadonlyMap<string, IndexedThread>
+  /** Patched entries overriding `base` for in-place replaced threads. */
+  readonly overrides: ReadonlyMap<string, IndexedThread>
+  /** Look up the first entry for `id` in O(1). */
+  get(id: string): IndexedThread | undefined
   /** Watcher's current conversations (kind `watcher`), in list order. */
   readonly watchers: readonly string[]
   /** The threads each thread delegated to (ADR-0081), by its ID, in list order. */
   readonly children: ReadonlyMap<string, readonly string[]>
   /** The host IDs the threads name, `undefined` for a thread that names none. */
   readonly hostIds: ReadonlySet<string | undefined>
+  /** Whether two records in the list shared an ID (disables O(K) in-place patching). */
+  readonly hasDuplicates: boolean
+}
+const EMPTY_INDEX_OVERRIDES: ReadonlyMap<string, IndexedThread> = new Map()
+const MAX_LIST_OVERRIDES = 32
+function makeListIndex(
+  base: ReadonlyMap<string, IndexedThread>,
+  overrides: ReadonlyMap<string, IndexedThread>,
+  watchers: readonly string[],
+  children: ReadonlyMap<string, readonly string[]>,
+  hostIds: ReadonlySet<string | undefined>,
+  hasDuplicates: boolean,
+): ListIndex {
+  return {
+    base,
+    overrides,
+    get: overrides.size === 0 ? id => base.get(id) : id => overrides.get(id) ?? base.get(id),
+    watchers,
+    children,
+    hostIds,
+    hasDuplicates,
+  }
 }
 /**
  * Indexes of frozen thread lists only: a frozen list can never change, so its index stays true. A paired host's list as
@@ -39,17 +72,79 @@ function listIndex(threads: readonly AgentThread[]): ListIndex | undefined {
   if (!Object.isFrozen(threads)) return undefined
   let index = listIndexes.get(threads)
   if (index) return index
-  const byId = new Map<string, { thread: AgentThread; at: number }>(), watchers: string[] = [], children = new Map<string, string[]>(), hostIds = new Set<string | undefined>()
+  const byId = new Map<string, IndexedThread>(), watchers: string[] = [], children = new Map<string, string[]>(), hostIds = new Set<string | undefined>()
+  let hasDuplicates = false
   threads.forEach((thread, at) => {
     hostIds.add(thread.hostId)
-    if (byId.has(thread.id)) return
+    if (byId.has(thread.id)) { hasDuplicates = true; return }
     byId.set(thread.id, { thread, at })
     if (thread.kind === 'watcher') watchers.push(thread.id)
     if (thread.delegatedBy !== undefined) { const siblings = children.get(thread.delegatedBy); if (siblings) siblings.push(thread.id); else children.set(thread.delegatedBy, [thread.id]) }
   })
-  index = { byId, watchers, children, hostIds }
+  index = makeListIndex(byId, EMPTY_INDEX_OVERRIDES, watchers, children, hostIds, hasDuplicates)
   listIndexes.set(threads, index)
   return index
+}
+/**
+ * Builds an O(K) patched `ListIndex` from `prevIndex` when `nextThreads` was made from `prevThreads` in place
+ * (`replaced`) and every replaced position preserves `id`, Watcher kind, delegator, and `hostId`. Returns undefined
+ * on any structural change so the caller falls back to a full index build.
+ */
+function patchListIndex(
+  prevThreads: readonly AgentThread[],
+  prevIndex: ListIndex,
+  nextThreads: readonly AgentThread[],
+  replaced: ReadonlySet<number>,
+): ListIndex | undefined {
+  if (prevIndex.hasDuplicates || nextThreads.length !== prevThreads.length) return undefined
+  if (replaced.size === 0) return prevIndex
+  for (const at of replaced) {
+    if (at < 0 || at >= nextThreads.length) return undefined
+    const before = prevThreads[at], after = nextThreads[at]
+    if (!before || !after) return undefined
+    if (before === after) continue
+    if (before.id !== after.id
+      || (before.kind === 'watcher') !== (after.kind === 'watcher')
+      || before.delegatedBy !== after.delegatedBy
+      || before.hostId !== after.hostId) return undefined
+  }
+  let overrides: Map<string, IndexedThread> | undefined
+  for (const at of replaced) {
+    const before = prevThreads[at]!, after = nextThreads[at]!
+    if (before === after) continue
+    if (!overrides) overrides = new Map(prevIndex.overrides)
+    overrides.set(after.id, { thread: after, at })
+  }
+  if (!overrides) return prevIndex
+  if (overrides.size > MAX_LIST_OVERRIDES) {
+    const folded = new Map(prevIndex.base)
+    for (const [id, entry] of overrides) folded.set(id, entry)
+    return makeListIndex(folded, EMPTY_INDEX_OVERRIDES, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, false)
+  }
+  return makeListIndex(prevIndex.base, overrides, prevIndex.watchers, prevIndex.children, prevIndex.hostIds, false)
+}
+/** Returns the `ListIndex` of `snapshot.threads`, deriving it in O(K) from `previous` when patched in place. */
+function listIndexFor(snapshot: AgentHostSnapshot, previous?: AgentHostSnapshot): ListIndex | undefined {
+  const threads = snapshot.threads
+  if (!Object.isFrozen(threads)) return undefined
+  const cached = listIndexes.get(threads)
+  if (cached) return cached
+  if (previous && Object.isFrozen(previous.threads)) {
+    const prevIndex = listIndexes.get(previous.threads)
+    const replaced = prevIndex ? threadsReplacedSince(snapshot, previous) : undefined
+    if (prevIndex && replaced !== undefined) {
+      const patched = patchListIndex(previous.threads, prevIndex, threads, replaced)
+      if (patched) {
+        listIndexes.set(threads, patched)
+        return patched
+      }
+    }
+  }
+  return listIndex(threads)
+}
+function hasForeignHost(hostIds: ReadonlySet<string | undefined>, expectedHostId: string, localId: string | undefined): boolean {
+  for (const id of hostIds) if ((id ?? localId) !== expectedHostId) return true
+  return false
 }
 
 /**
@@ -58,7 +153,7 @@ function listIndex(threads: readonly AgentThread[]): ListIndex | undefined {
  */
 export function threadsById(snapshot: AgentHostSnapshot): Pick<ReadonlyMap<string, AgentThread>, 'get'> {
   const list = listIndex(snapshot.threads)
-  if (list) return { get: id => list.byId.get(id)?.thread }
+  if (list) return { get: id => list.get(id)?.thread }
   const threads = new Map<string, AgentThread>()
   for (const thread of snapshot.threads) if (!threads.has(thread.id)) threads.set(thread.id, thread)
   return threads
@@ -203,8 +298,9 @@ export class WatcherHosts implements WatcherHostsReader {
     }
     const snapshot = this.source.remote()?.snapshot(hostId)
     if (!snapshot) return undefined
-    const list = listIndex(snapshot.threads)
-    return list ? list.byId.get(threadId)?.thread : snapshot.threads.find(thread => thread.id === threadId)
+    const previous = this.built?.parts.find((part, index) => index > 0 && part.hostId === hostId)?.snapshot ?? this.remotes.get(hostId)
+    const list = listIndexFor(snapshot, previous)
+    return list ? list.get(threadId)?.thread : snapshot.threads.find(thread => thread.id === threadId)
   }
 
   /**
@@ -269,7 +365,8 @@ export class WatcherHosts implements WatcherHostsReader {
     const local = built.parts[0]!.snapshot
     if (local !== this.local) { this.unfollowed ??= this.local; this.local = local; this.localView = built.parts[0]!.view }
     if (this.unfollowed) { this.compare(this.unfollowed, local); this.unfollowed = undefined }
-    for (const part of built.parts.slice(1)) {
+    for (let index = 1; index < built.parts.length; index++) {
+      const part = built.parts[index]!
       const before = this.remotes.get(part.hostId!)
       if (before === part.snapshot) continue
       this.compare(before, part.snapshot, local.hostId)
@@ -292,6 +389,7 @@ export class WatcherHosts implements WatcherHostsReader {
    * their own host ID.
    */
   private compare(before: AgentHostSnapshot | undefined, after: AgentHostSnapshot | undefined, localId?: string): void {
+    if (before && after && this.comparePatched(before, after, localId)) return
     // Read once each: the keys the list holds, and each ID's first thread and its position, as a look-up finds them.
     const read = (snapshot: AgentHostSnapshot | undefined) => {
       const held = new Set<string>(), firsts = new Map<string, { readonly thread: AgentThread; readonly at: number }>()
@@ -321,6 +419,52 @@ export class WatcherHosts implements WatcherHostsReader {
     for (const [id, now] of is.firsts) if (!was.firsts.has(id)) differ(id, undefined, now)
   }
 
+  /**
+   * O(K) fast path for `compare()` when `after` was built by replacing threads in place from `before`
+   * (`threadsReplacedSince`) and both snapshots have unique IDs and matching fallback host ID.
+   * Returns true if handled incrementally, or false to fall back to the full walk.
+   */
+  private comparePatched(before: AgentHostSnapshot, after: AgentHostSnapshot, localId?: string): boolean {
+    const beforeHostId = localId ?? before.hostId
+    const afterHostId = localId ?? after.hostId
+    if (beforeHostId !== afterHostId || before.threads.length !== after.threads.length) return false
+    const replaced = threadsReplacedSince(after, before)
+    if (replaced === undefined) return false
+    const beforeIndex = listIndex(before.threads)
+    const afterIndex = listIndexFor(after, before)
+    if (!beforeIndex || !afterIndex || beforeIndex.hasDuplicates || afterIndex.hasDuplicates) return false
+    for (const at of replaced) {
+      if (at < 0 || at >= after.threads.length) return false
+      const thenThread = before.threads[at], nowThread = after.threads[at]
+      if (!thenThread || !nowThread || thenThread.id !== nowThread.id) return false
+    }
+    const hostId = beforeHostId ?? ''
+    for (const at of replaced) {
+      const thenThread = before.threads[at]!, nowThread = after.threads[at]!
+      if (thenThread === nowThread) continue
+      const wasKey = targetKey({ hostId: thenThread.hostId ?? hostId, threadId: thenThread.id })
+      const isKey = targetKey({ hostId: nowThread.hostId ?? hostId, threadId: nowThread.id })
+      const wasListed = listed(thenThread), isListed = listed(nowThread)
+      if (wasKey === isKey) {
+        if (wasListed !== isListed) this.note(wasKey, wasListed)
+      } else {
+        if (wasListed) this.note(wasKey, true)
+        if (isListed) this.note(isKey, false)
+      }
+    }
+    if (before.hostId !== after.hostId || !sameMarks(before, after)) { this.touched.whole = true; return true }
+    for (const at of replaced) {
+      const thenThread = before.threads[at]!, nowThread = after.threads[at]!
+      if (thenThread === nowThread) continue
+      if (thenThread.delegatedBy !== nowThread.delegatedBy) this.touched.delegations = true
+      const wasKey = targetKey({ hostId: thenThread.hostId ?? hostId, threadId: thenThread.id })
+      const isKey = targetKey({ hostId: nowThread.hostId ?? hostId, threadId: nowThread.id })
+      this.touched.keys.add(wasKey)
+      if (isKey !== wasKey) this.touched.keys.add(isKey)
+    }
+    return true
+  }
+
   private build(): NonNullable<WatcherHosts['built']> {
     const local = this.source.local(), remote = this.source.remote(), localId = local.hostId
     const hosts = remote?.hosts() ?? []
@@ -331,11 +475,20 @@ export class WatcherHosts implements WatcherHostsReader {
     if (built && built.key.length === key.length && built.key.every((item, at) => item === key[at])) return built
     const parts: Part[] = [{ snapshot: local, hostId: localId, view: this.source.localThreads(local) }]
     let exact = parts[0]!.view !== undefined && !parts[0]!.view.foreign
+    let prevParts: Map<string, AgentHostSnapshot> | undefined
+    if (built && built.parts.length > 1) {
+      prevParts = new Map()
+      for (let index = 1; index < built.parts.length; index++) {
+        const part = built.parts[index]!
+        if (part.hostId !== undefined) prevParts.set(part.hostId, part.snapshot)
+      }
+    }
     for (const { host, snapshot } of others) {
       if (!snapshot) continue
-      const list = snapshot === local ? undefined : listIndex(snapshot.threads)
+      const previous = prevParts?.get(host.hostId) ?? this.remotes.get(host.hostId)
+      const list = snapshot === local ? undefined : listIndexFor(snapshot, previous)
       // A paired host listed under this computer's ID, or whose threads name another host, is searched, never looked up.
-      if (!list || [...list.hostIds].some(id => (id ?? localId) !== host.hostId)) exact = false
+      if (!list || hasForeignHost(list.hostIds, host.hostId, localId)) exact = false
       parts.push({ snapshot, hostId: host.hostId, list })
     }
     const snapshot = this.merged(parts, local, localId)
@@ -369,7 +522,7 @@ export class WatcherHosts implements WatcherHostsReader {
       const found = partOf(target.hostId)
       if (!found) return undefined
       const [, part] = found
-      const thread = part === local ? view.thread(target.threadId) : part.list!.byId.get(target.threadId)?.thread
+      const thread = part === local ? view.thread(target.threadId) : part.list!.get(target.threadId)?.thread
       return thread && (thread.hostId ?? localId) === target.hostId ? thread : undefined
     }
     return {
@@ -378,12 +531,12 @@ export class WatcherHosts implements WatcherHostsReader {
         const found = partOf(target.hostId)
         if (!found || !raw(target)) return undefined
         const [rank, part] = found
-        return [rank, part === local ? view.position(target.threadId)! : part.list!.byId.get(target.threadId)!.at]
+        return [rank, part === local ? view.position(target.threadId)! : part.list!.get(target.threadId)!.at]
       },
       holds: target => listed(raw(target)),
       watchers: () => [local, ...others].flatMap(part => {
         const ids = part === local ? [...view.watcherKinds].filter(id => view.thread(id)?.kind === 'watcher').sort((a, b) => view.position(a)! - view.position(b)!) : part.list!.watchers
-        return ids.map(id => markedThread(part.snapshot, part === local ? view.thread(id)! : part.list!.byId.get(id)!.thread))
+        return ids.map(id => markedThread(part.snapshot, part === local ? view.thread(id)! : part.list!.get(id)!.thread))
       }),
       delegatedFrom: target => {
         const found = partOf(target.hostId)
