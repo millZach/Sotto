@@ -10,6 +10,7 @@ import { isThreadTurnRunning } from '../../shared/threadActivity'
 import type { WatcherCommandOrigin } from './watcherCommands'
 import { watcherRefusal, type WatcherService } from './watcher'
 import type { AgentControl } from './control'
+import type { PhoneDetailResult } from './detailSends'
 import type { ClientIdentity } from './hostService'
 import { isWatchedRow, isWatcherSilentReply, takesPartInActiveRequest, watcherTakeovers, type WatcherRoomState, type WatcherSetPermissionRequest, type WatcherTakeover, type WatcherWatchThreadRequest } from '../../shared/watcherRoom'
 import type { WatcherOperation, WatcherRequest, WatcherThreadTarget } from '../../shared/watcher'
@@ -18,10 +19,12 @@ import { watcherQuestionRequest } from '../../shared/watcherQuestions'
 /** Pre-compiled per-field schemas from `watcherPhoneStateSchema` (module scope — never built inside hot paths). */
 const PHONE_SCHEMAS = watcherPhoneStateSchema.shape
 const EMPTY_REQUEST_MAP: ReadonlyMap<string, WatcherRequest> = new Map()
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 const EMPTY_NEEDS_YOU: WatcherPhoneState['needsYou'] = Object.freeze([]) as unknown as WatcherPhoneState['needsYou']
 const EMPTY_TAKEOVERS: NonNullable<WatcherPhoneState['takeovers']> = Object.freeze([]) as unknown as NonNullable<WatcherPhoneState['takeovers']>
 const EMPTY_DELIVERIES: NonNullable<WatcherPhoneState['draftDeliveries']> = Object.freeze([]) as unknown as NonNullable<WatcherPhoneState['draftDeliveries']>
 const EMPTY_FOLLOWUPS: NonNullable<WatcherPhoneState['followups']> = Object.freeze([]) as unknown as NonNullable<WatcherPhoneState['followups']>
+const EMPTY_STANDING_WATCHES: NonNullable<WatcherPhoneState['standingWatches']> = Object.freeze([]) as unknown as NonNullable<WatcherPhoneState['standingWatches']>
 const EMPTY_OWN_CHANGES: NonNullable<WatcherPhoneState['ownChanges']> = Object.freeze([]) as unknown as NonNullable<WatcherPhoneState['ownChanges']>
 
 type PhoneThreadLookup = (target: WatcherThreadTarget) => AgentThread | undefined
@@ -103,6 +106,27 @@ function sameStandingWatches(a: readonly NonNullable<WatcherPhoneState['standing
   }
   return true
 }
+/** Structural equality for small JSON-shaped values (`needsYou` cards), zero `JSON.stringify` and catches any in-place mutation. */
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) if (!sameJsonValue(a[i], b[i])) return false
+    return true
+  }
+  if (Array.isArray(b)) return false
+  const left = a as Record<string, unknown>, right = b as Record<string, unknown>
+  let leftCount = 0
+  for (const key in left) {
+    if (left[key] === undefined) continue
+    leftCount++
+    if (!sameJsonValue(left[key], right[key])) return false
+  }
+  let rightCount = 0
+  for (const key in right) if (right[key] !== undefined) rightCount++
+  return leftCount === rightCount
+}
 
 /** The phone page's receipt and takeover caps: the newest of each, as protocol version 1 carries them. */
 const PHONE_RECEIPTS_MAX = 500
@@ -123,17 +147,23 @@ function plainWords(text: string): boolean {
 /** A phone reads the room, never the persisted control record or the desktop's aggregate shell. */
 export class WatcherPhoneService {
   /** `machinesOn`: Work across machines is on, read once at start, so a phone may be shown the machines line (#1032). */
-  constructor(private readonly control: AgentControl, private readonly watcher: WatcherService, private readonly machinesOn = false) {}
+  constructor(private readonly control: AgentControl, private readonly watcher: WatcherService, private readonly machinesOn = false) {
+    this.control.onWatcherPhoneReleased?.(() => { this.conversationCache = undefined })
+  }
   private recalledFor: PhoneRecalled | undefined
   /** Cached request-ID index for frozen `room.requests`, avoiding O(R × Q) `.find()` scans. */
   private ownRequestsFor: { readonly requests: WatcherRoomState['requests']; readonly byId: ReadonlyMap<string, WatcherRequest> } | undefined
+  /** Cached active-request IDs for `!standing` phones when `room.requests` is frozen, avoiding closed-request rescans. */
+  private activeRequestsFor: {
+    readonly requests: WatcherRoomState['requests']
+    readonly hostId: string | undefined
+    readonly threadId: string | undefined
+    readonly ids: ReadonlySet<string>
+  } | undefined
   /** Cached validated conversation window + receipt-attachment metadata so steady-state and last-message streaming stay O(1). */
   private conversationCache: {
     readonly detail: AgentThreadDetail | null
-    readonly rawMessages: readonly AgentMessage[] | undefined
-    readonly rawLength: number
-    readonly lastRaw: AgentMessage | undefined
-    readonly lastRawVisible: boolean
+    readonly fromPhoneDetail: boolean
     readonly revision: number
     readonly earlierAvailable: boolean
     readonly conversation: WatcherPhoneState['conversation']
@@ -181,15 +211,9 @@ export class WatcherPhoneService {
   private validatedFollowups: NonNullable<WatcherPhoneState['followups']> = EMPTY_FOLLOWUPS
   private validatedRuntimeMode: WatcherPhoneState['runtimeMode']
   private validatedNewWatcher: WatcherPhoneState['newWatcher']
-  /** Cached `needsYou` cards keyed by `(mayAnswer, standing)` when all source requests/questions are unchanged. */
-  private readonly needsYouCache = new Map<string, {
-    readonly localHostId: string | undefined
-    readonly watcherThread: AgentThread | undefined
-    readonly questions: WatcherRoomState['questions']
-    readonly targetEntries: readonly { readonly target: WatcherThreadTarget; readonly owner: AgentThread | undefined; readonly connected: boolean; readonly requests: AgentThread['requests'] | undefined }[]
-    readonly cards: WatcherPhoneState['needsYou']
-  }>()
-  /** O(1) indexed thread look-up over `snapshot`, building a single lazy fallback Map only for unindexed test snapshots. */
+  /** Cached `needsYou` cards keyed by `(mayAnswer, standing)` when projected card payloads are structurally equal. */
+  private readonly needsYouCache = new Map<string, WatcherPhoneState['needsYou']>()
+  /** O(1) indexed thread look-up over `snapshot`, building a single lazy fallback Map (first row wins) only for unindexed test snapshots. */
   private threadLookup(snapshot: AgentHostSnapshot): PhoneThreadLookup {
     const index = this.watcher.phoneSnapshotIndex?.(snapshot)
     if (index) return target => index.thread(target)
@@ -197,10 +221,30 @@ export class WatcherPhoneService {
     return target => {
       if (!byTarget) {
         byTarget = new Map()
-        for (const row of snapshot.threads) byTarget.set(`${row.hostId ?? snapshot.hostId}\n${row.id}`, row)
+        for (const row of snapshot.threads) {
+          const key = `${row.hostId ?? snapshot.hostId}\n${row.id}`
+          if (!byTarget.has(key)) byTarget.set(key, row)
+        }
       }
       return byTarget.get(`${target.hostId}\n${target.threadId}`)
     }
+  }
+  /** O(1) cached active-request ID set for `!standing` phones when `room.requests` is frozen. */
+  private activeRequestIds(requests: WatcherRoomState['requests'], own: WatcherRoomState['current']): ReadonlySet<string> {
+    if (!own || requests.length === 0) return EMPTY_STRING_SET
+    const hostId = own.target.hostId, threadId = own.target.threadId
+    if (Object.isFrozen(requests) && this.activeRequestsFor?.requests === requests
+      && this.activeRequestsFor.hostId === hostId && this.activeRequestsFor.threadId === threadId) {
+      return this.activeRequestsFor.ids
+    }
+    const ids = new Set<string>()
+    for (const request of requests) {
+      if (request.state === 'active' && request.watcher.hostId === hostId && request.watcher.threadId === threadId) {
+        ids.add(request.id)
+      }
+    }
+    if (Object.isFrozen(requests)) this.activeRequestsFor = { requests, hostId, threadId, ids }
+    return ids
   }
   /** O(1) lookup map for `room.requests`, cached when `room.requests` is frozen (as `WatcherService.state()` produces it). */
   private ownRequests(requests: WatcherRoomState['requests']): ReadonlyMap<string, WatcherRequest> {
@@ -250,49 +294,52 @@ export class WatcherPhoneService {
     for (let index = list.length - 1; index >= 0 && older.length + live.length < PHONE_RECEIPTS_MAX; index--) if (!own.has(list[index]!.id)) older.push(list[index]!)
     return { receipts: [...older.reverse(), ...live], request: id => ownRequest(id) ?? recalled.requests.get(id) }
   }
-  /** Builds or incrementally updates Watcher's validated 200-message phone conversation window. */
-  private phoneConversation(detail: AgentThreadDetail | null): NonNullable<WatcherPhoneService['conversationCache']> {
+  /**
+   * Builds or incrementally updates Watcher's validated 200-message phone conversation window.
+   * When `phoneResult` comes from `DetailSends.phoneDetail()`:
+   * - `retained === false` (offscreen read, ADR-0073) verifies transiently and releases any cached text.
+   * - `detail === cached.detail` returns in O(1) with zero scans.
+   * - `lastMessageOnlyUpdated === true` updates only the final visible message in O(1) (zero prefix scan, zero `Date.parse()`,
+   *   and unchanged `structureVersion` so `receiptGroups` skips rebuilding).
+   * Legacy `threadDetail()` fallbacks never reuse mutable arrays without re-reading.
+   */
+  private phoneConversation(phoneResult: PhoneDetailResult | null, fallbackDetail: AgentThreadDetail | null): NonNullable<WatcherPhoneService['conversationCache']> {
+    const fromPhoneDetail = phoneResult !== null
+    const retained = phoneResult ? phoneResult.retained : false
+    const detail = phoneResult ? phoneResult.detail : fallbackDetail
     const rawMessages = detail?.messages
-    const rawLength = rawMessages?.length ?? 0
-    const lastRaw = rawLength > 0 ? rawMessages![rawLength - 1] : undefined
     const revision = detail?.revision ?? 0
     const earlierFlag = Boolean(detail?.earlierAvailable)
-    const cached = this.conversationCache
-    if (cached && cached.detail === detail && cached.rawMessages === rawMessages && cached.rawLength === rawLength
-      && cached.lastRaw === lastRaw && cached.revision === revision && cached.earlierAvailable === earlierFlag) {
+    const cached = retained ? this.conversationCache : undefined
+    if (!retained) this.conversationCache = undefined
+
+    if (fromPhoneDetail && cached && cached.fromPhoneDetail && cached.detail === detail
+      && cached.revision === revision && cached.earlierAvailable === earlierFlag) {
       return cached
     }
-    // Fast path when Watcher streams tokens into its last visible message: validate only that single message and preserve
-    // `structureVersion` so `receiptGroups` skips rebuilding entirely.
-    if (cached && rawMessages && cached.rawMessages && rawMessages !== cached.rawMessages
-      && rawLength === cached.rawLength && rawLength > 0
-      && cached.earlierAvailable === earlierFlag && cached.lastRawVisible && lastRaw && isVisiblePhoneMessage(lastRaw)
-      && cached.conversation.messages.length > 0) {
+    if (fromPhoneDetail && phoneResult.lastMessageOnlyUpdated && cached && cached.fromPhoneDetail
+      && cached.detail === phoneResult.previousDetail && cached.earlierAvailable === earlierFlag
+      && rawMessages && rawMessages.length > 0 && cached.conversation.messages.length === rawMessages.length
+      && Number.isInteger(revision) && revision >= 0) {
+      const lastRaw = rawMessages[rawMessages.length - 1]!
       const prevLast = cached.conversation.messages[cached.conversation.messages.length - 1]!
       if (prevLast.id === lastRaw.id && prevLast.role === lastRaw.role && prevLast.createdAt === lastRaw.createdAt) {
-        let prefixIdentical = true
-        for (let i = 0; i < rawLength - 1; i++) {
-          if (rawMessages[i] !== cached.rawMessages[i]) { prefixIdentical = false; break }
+        const parsedLast = agentMessageSchema.parse(projectPhoneMessage(lastRaw))
+        const nextMessages = cached.conversation.messages.slice()
+        nextMessages[nextMessages.length - 1] = parsedLast
+        const next = {
+          ...cached,
+          detail,
+          revision,
+          conversation: { messages: nextMessages, revision, earlierAvailable: cached.conversation.earlierAvailable },
         }
-        if (prefixIdentical && Number.isInteger(revision) && revision >= 0) {
-          const parsedLast = agentMessageSchema.parse(projectPhoneMessage(lastRaw))
-          const nextMessages = cached.conversation.messages.slice()
-          nextMessages[nextMessages.length - 1] = parsedLast
-          const next = {
-            ...cached,
-            detail,
-            rawMessages,
-            lastRaw,
-            revision,
-            conversation: { messages: nextMessages, revision, earlierAvailable: cached.conversation.earlierAvailable },
-          }
-          this.conversationCache = next
-          return next
-        }
+        this.conversationCache = next
+        return next
       }
     }
-    const visible = (rawMessages ?? []).filter(isVisiblePhoneMessage)
-    const messages = visible.slice(-200).map(projectPhoneMessage)
+
+    const visible = fromPhoneDetail ? (rawMessages ?? []) : (rawMessages ?? []).filter(isVisiblePhoneMessage)
+    const messages = (visible.length > 200 ? visible.slice(-200) : visible).map(projectPhoneMessage)
     const earlierAvailable = Boolean(earlierFlag || visible.length > messages.length)
     const conversation = PHONE_SCHEMAS.conversation.parse({ messages, revision, earlierAvailable })
     const messageIndex = new Map<string, number>()
@@ -315,10 +362,7 @@ export class WatcherPhoneService {
     const structureVersion = sameStructure && cached ? cached.structureVersion : ++this.conversationStructureSeq
     const built = {
       detail,
-      rawMessages,
-      rawLength,
-      lastRaw,
-      lastRawVisible: lastRaw !== undefined && isVisiblePhoneMessage(lastRaw),
+      fromPhoneDetail,
       revision,
       earlierAvailable: earlierFlag,
       conversation,
@@ -326,7 +370,7 @@ export class WatcherPhoneService {
       oldestMessageAt,
       structureVersion,
     }
-    this.conversationCache = built
+    if (retained) this.conversationCache = built
     return built
   }
   /** Builds or reuses validated `receiptGroups` in O(unique targets) when receipts, requests, and message structure match. */
@@ -463,25 +507,18 @@ export class WatcherPhoneService {
     const room = this.watcher.state(), snapshot = this.watcher.phoneSnapshot(), starts = this.watcher.startsInFlight()
     const thread = this.threadLookup(snapshot)
     const current = room.current ? thread(room.current.target) : undefined
-    const detail = current ? (this.control.watcherPhoneDetail ? this.control.watcherPhoneDetail(current.id) : this.control.threadDetail(current.id)) : null
+    const phoneResult = current && this.control.watcherPhoneDetail ? this.control.watcherPhoneDetail(current.id) : null
+    const fallbackDetail = current && !this.control.watcherPhoneDetail ? this.control.threadDetail(current.id) : null
     // The coordinator's detail already shows Watcher's messages as typed: an older one's routing footer is off it.
     // A message's photos go as the detail marks them, with no bytes: the phone asks for each through `preview` below.
-    const conv = this.phoneConversation(detail)
+    const conv = this.phoneConversation(phoneResult, fallbackDetail)
     const receiptGroups = this.phoneReceiptGroups(room, conv, thread)
     // Main's own mark, as the room and the Threads page read it: a standing watch, or taking part in an active request.
     // A phone from before standing watches says a send there takes the thread over, which holds only for a thread watched
     // for a request alone: it is shown those, watched as it always counted them, and nothing of standing watches. A thread
     // under a standing watch is left off its page rather than called watched or no longer watched.
     const own = room.current
-    let activeRequests: Set<string> | undefined
-    if (!standing) {
-      activeRequests = new Set()
-      for (const request of room.requests) {
-        if (request.state === 'active' && own !== null && request.watcher.hostId === own.target.hostId && request.watcher.threadId === own.target.threadId) {
-          activeRequests.add(request.id)
-        }
-      }
-    }
+    const activeRequests = standing ? undefined : this.activeRequestIds(room.requests, own)
     let standingSet: Set<string> | undefined
     if (!standing && room.standingWatches?.length) {
       standingSet = new Set()
@@ -528,16 +565,6 @@ export class WatcherPhoneService {
     if (!anyCardSource) {
       this.needsYouCache.delete(needsYouKey)
       needsYou = EMPTY_NEEDS_YOU
-    } else if (prevNeedsYou && prevNeedsYou.localHostId === snapshot.hostId
-      && prevNeedsYou.watcherThread === watcher
-      && prevNeedsYou.questions === questions
-      && prevNeedsYou.targetEntries.length === targetEntries.length
-      && prevNeedsYou.targetEntries.every((prev, at) => {
-        const next = targetEntries[at]!
-        return prev.target.hostId === next.target.hostId && prev.target.threadId === next.target.threadId
-          && prev.owner === next.owner && prev.connected === next.connected && prev.requests === next.requests
-      })) {
-      needsYou = prevNeedsYou.cards
     } else {
       const cards = targetEntries.flatMap(({ target, owner, connected, requests }) => (requests ?? []).map(request => ({
         target, title: owner!.title, provider: owner?.providerId ?? null,
@@ -551,8 +578,13 @@ export class WatcherPhoneService {
       // Watcher's own questions (#2228), as the ordinary card the phone already answers: its answer reaches Watcher's service.
       const asked = own && openQuestions?.length ? openQuestions.map(question => ({ target: own.target, title: watcher?.title ?? 'Watcher',
         provider: watcher?.providerId ?? null, request: watcherQuestionRequest(question), connected: true, mayAnswer: mayAnswer && own.target.hostId === snapshot.hostId })) : []
-      needsYou = PHONE_SCHEMAS.needsYou.parse([...cards, ...asked])
-      this.needsYouCache.set(needsYouKey, { localHostId: snapshot.hostId, watcherThread: watcher, questions, targetEntries, cards: needsYou })
+      const builtCards = [...cards, ...asked]
+      if (prevNeedsYou && sameJsonValue(builtCards, prevNeedsYou)) {
+        needsYou = prevNeedsYou
+      } else {
+        needsYou = PHONE_SCHEMAS.needsYou.parse(builtCards)
+        this.needsYouCache.set(needsYouKey, needsYou)
+      }
     }
 
     const rawHostId = this.control.hostId()!
@@ -593,9 +625,10 @@ export class WatcherPhoneService {
 
     let standingWatches: WatcherPhoneState['standingWatches']
     if (standing && room.standingWatches !== undefined) {
-      if (this.validatedStandingWatches?.value !== undefined
-        && ((this.validatedStandingWatches.source === room.standingWatches && (room.standingWatches.length === 0 || Object.isFrozen(room.standingWatches)))
-          || sameStandingWatches(room.standingWatches, this.validatedStandingWatches.value))) {
+      if (room.standingWatches.length === 0) {
+        standingWatches = EMPTY_STANDING_WATCHES
+      } else if (this.validatedStandingWatches?.value !== undefined
+        && sameStandingWatches(room.standingWatches, this.validatedStandingWatches.value)) {
         standingWatches = this.validatedStandingWatches.value
       } else {
         standingWatches = PHONE_SCHEMAS.standingWatches.parse(room.standingWatches)
@@ -644,9 +677,9 @@ export class WatcherPhoneService {
       current: validatedCurrent,
       conversation: conv.conversation,
       draftDeliveries,
-      ...(runtimeMode !== undefined ? { runtimeMode } : {}),
-      ...(standing && standingWatches !== undefined ? { standingWatches } : {}),
-      ...(ownChanges !== undefined ? { ownChanges } : {}),
+      runtimeMode,
+      ...(standing ? { standingWatches } : {}),
+      ownChanges,
       // Host protocol version 1 requires a count and a limit of one to eight. The limit is gone (#1183): an iPhone that
       // negotiated Watcher management shows neither, and an older one draws them as "3 of 8 watched" and how many more
       // can start. It is sent the highest limit it accepts and the true count up to one below it, so its meter stays right

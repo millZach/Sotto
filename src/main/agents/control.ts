@@ -60,7 +60,7 @@ import { maintainProviderRecovery, retireLegacyProvider, stripRetiredEndpoint } 
 import { ClientUpdates } from './clientUpdates'
 import { ThreadTitles } from './threadTitles'
 import { DetailRevisions } from './detailRevisions'
-import { DetailSends } from './detailSends'
+import { DetailSends, type PhoneDetailResult } from './detailSends'
 // Tests still import this from here; the follow-up that moves them removes this line.
 export { TITLE_WRITE_CLOSING_WAIT_MS } from './threadTitles'
 import { ProviderClients } from './providerClients'
@@ -1156,7 +1156,8 @@ export class AgentControl {
     this.sends = new DetailSends({
       state: () => this.state, threadById: threadId => this.threadById(threadId), paneActivities: thread => this.paneActivities(thread),
       presentedMessages: thread => this.presentedMessages(thread), revision: (thread, pane) => this.detailRevision(thread, pane),
-      certifiedActivitySignature: () => this.revisions.certifiedActivitySignature, previews: () => this.attachmentPreviews, dependencies,
+      certifiedActivitySignature: () => this.revisions.certifiedActivitySignature, previews: () => this.attachmentPreviews,
+      isRetained: threadId => this.watcherRecords.display?.isRetained(this.state.host.hostId, threadId) ?? true, dependencies,
     })
     this.state = {
       configuration: defaultAgentConfiguration(), connection: 'disconnected', host: structuredClone(EMPTY_AGENT_HOST),
@@ -2094,8 +2095,10 @@ export class AgentControl {
   }
   /** One thread's history for a window looking at it, which resets what the deltas after it are measured from (`DetailSends`). */
   threadDetail(threadId: string): AgentThreadDetail | null { return this.sends.threadDetail(threadId) }
-  /** Message-only detail for Watcher's phone page without cloning activities or resetting window detail deltas. */
-  watcherPhoneDetail(threadId: string): AgentThreadDetail | null { return this.sends.phoneDetail(threadId) }
+  /** Message-only bounded phone detail for Watcher's phone page without cloning activities or resetting window detail deltas. */
+  watcherPhoneDetail(threadId: string): PhoneDetailResult | null { return this.sends.phoneDetail(threadId) }
+  /** Releases WatcherPhoneService's cached conversation text when Watcher's thread stops being observed (ADR-0073). */
+  onWatcherPhoneReleased(listener: () => void): () => void { return this.sends.onPhoneReleased(listener) }
   /**
    * The activity a detail carries beside the thread's messages. The host keeps back the work of turns above
    * the loaded window, which waits there with their messages; everything else in main reads every record.
@@ -2760,6 +2763,7 @@ export class AgentControl {
     const targets = this.detailTargets()
     if (shownHidden || this.hiddenShown.size) this.retainHiddenShown(targets)
     if (this.watcherRecords.display?.retain(this.state.host.hostId, targets)) this.presentedCache = new WeakMap()
+    this.sends.keepPhoneOnly(targets)
     if (!this.sends.listening && this.dependencies.streamingPublishCost !== true) return
     this.sends.keepOnly(targets)
     this.revisions.keepOnly(targets)

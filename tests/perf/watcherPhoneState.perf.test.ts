@@ -260,6 +260,7 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
   }))
 
   let revision = 1
+  let retained = true
   const sends = new DetailSends({
     state: () => ({ host: localSnap }),
     threadById: id => localView.thread(id),
@@ -267,7 +268,8 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
     presentedMessages: thread => thread.messages,
     revision: () => revision,
     certifiedActivitySignature: () => a => `${a.id}:${a.status}`,
-    decorate: () => undefined,
+    previews: () => ({ decorate: () => undefined, threadStamp: () => '', messages: () => new Map() }),
+    isRetained: () => retained,
     dependencies: { streamingPublishCost: true },
   })
 
@@ -310,12 +312,15 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
   let roomWatched = makeWatchedRows()
   let roomCurrentStatus: 'idle' | 'running' = 'idle'
   let roomQuestions: WatcherRoomState['questions']
+  let roomRuntimeMode: WatcherRoomState['runtimeMode'] = 'auto'
+  let roomOwnChanges: WatcherRoomState['ownChanges'] = []
+  let includeStandingWatches = true
   const buildRoom = (fixedObservedAt?: string): WatcherRoomState => ({
     current: { target: watcherTarget, projectId: 'codex:project-0', provider: 'codex', creationOperationId: uuid('70000000', 1), createdAt: iso(0) },
     currentOptions: { modelId: 'codex:gpt-5.4', reasoningEffort: 'high', runtimeMode: 'auto', status: roomCurrentStatus, connected: true, speed: null },
-    runtimeMode: 'auto',
-    standingWatches,
-    ownChanges: [],
+    runtimeMode: roomRuntimeMode,
+    ...(includeStandingWatches ? { standingWatches } : {}),
+    ownChanges: roomOwnChanges,
     history: [],
     requests: frozenRequests,
     watchedThreads: roomWatched,
@@ -350,6 +355,7 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
     hostId: () => LOCAL_ID,
     threadDetail: (id: string) => { threadDetailCalls++; return sends.threadDetail(id) },
     watcherPhoneDetail: (id: string) => { phoneDetailCalls++; return sends.phoneDetail(id) },
+    onWatcherPhoneReleased: (listener: () => void) => sends.onPhoneReleased(listener),
     watcherSendRecords: () => ({ deliveries: [], followups: [] }),
     watcherPhoneTurn: () => ({ steers: true, running: roomCurrentStatus === 'running' }),
     watcherFollowups: () => [],
@@ -384,7 +390,18 @@ function createPhoneRig(options: { localCount?: number; remoteCount?: number } =
   return {
     phone,
     hosts,
+    sends,
     freshUncachedState,
+    setRetained: (value: boolean) => { retained = value },
+    setOptionalRoomFields: (opts: { runtimeMode?: WatcherRoomState['runtimeMode']; includeStandingWatches?: boolean; ownChanges?: WatcherRoomState['ownChanges'] }) => {
+      if ('runtimeMode' in opts) roomRuntimeMode = opts.runtimeMode
+      if (opts.includeStandingWatches !== undefined) includeStandingWatches = opts.includeStandingWatches
+      if ('ownChanges' in opts) roomOwnChanges = opts.ownChanges
+    },
+    standingWatchesRef: () => standingWatches,
+    getWatcherThread: () => localSnap.threads[0]!,
+    getRemoteWorker: (idx: number) => remoteSnap.threads[idx]!,
+    bumpRevision: () => { revision++ },
     threadDetailCalls: () => threadDetailCalls,
     phoneDetailCalls: () => phoneDetailCalls,
     mergedThreadsGetterReads: () => mergedThreadsGetterReads,
@@ -523,15 +540,20 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     }
   })
 
-  it('maintains exact parity across multi-phone flags, title/provider edits, silent-to-visible messages, needsYou cards, and preview expiry', async () => {
+  it('maintains exact parity across all 8 permission flag combinations, in-place mutations, ADR-0073 retention, loaded history, duplicate IDs, and preview expiry', async () => {
     const rig = createPhoneRig({ localCount: 40, remoteCount: 80 })
-    // 1. All (mayAnswer, standing, steer) combinations match fresh uncached builds identically.
-    for (const [mayAnswer, standing, steer] of [
+    const ALL_FLAGS = [
       [true, true, true],
-      [false, true, false],
+      [true, true, false],
+      [true, false, true],
       [true, false, false],
+      [false, true, true],
+      [false, true, false],
       [false, false, true],
-    ] as const) {
+      [false, false, false],
+    ] as const
+    // 1. All 8 (mayAnswer, standing, steer) combinations match fresh uncached builds before any cards exist.
+    for (const [mayAnswer, standing, steer] of ALL_FLAGS) {
       const actual = rig.phone.state(mayAnswer, standing, steer)
       expect(actual).toStrictEqual(rig.freshUncachedState(mayAnswer, standing, steer, actual.observedAt))
     }
@@ -545,11 +567,19 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     expect(afterRename.receiptGroups.some(g => g.rows.some(r => r.target.threadId === 'codex:remote-0' && r.title === 'Renamed Worker 0' && r.provider === 'claude'))).toBe(true)
     expect(afterRename).toStrictEqual(rig.freshUncachedState(true, true, true, afterRename.observedAt))
 
-    // 3. Appending a silent `NO_REPLY` message then streaming real text transitions cleanly.
-    rig.appendWatcherMessage({ id: 'wm-silent', role: 'assistant', text: 'NO_REPLY', createdAt: iso(2500) })
+    // 3. Appending a silent `NO_REPLY` message then mutating it IN PLACE to `RESPONSE` (same length 8, same revision!).
+    const mutableSilent: AgentMessage = { id: 'wm-silent', role: 'assistant', text: 'NO_REPLY', createdAt: iso(2500) }
+    rig.appendWatcherMessage(mutableSilent)
     const withSilent = rig.phone.state(true, true, true)
     expect(withSilent.conversation.messages.some(m => m.id === 'wm-silent')).toBe(false)
     expect(withSilent).toStrictEqual(rig.freshUncachedState(true, true, true, withSilent.observedAt))
+
+    // Mutate same object & same revision (length 8 -> 8): must immediately reveal `RESPONSE`.
+    ;(mutableSilent as { text: string }).text = 'RESPONSE'
+    const afterInPlaceVisible = rig.phone.state(true, true, true)
+    expect(afterInPlaceVisible.conversation.messages.at(-1)?.id).toBe('wm-silent')
+    expect(afterInPlaceVisible.conversation.messages.at(-1)?.text).toBe('RESPONSE')
+    expect(afterInPlaceVisible).toStrictEqual(rig.freshUncachedState(true, true, true, afterInPlaceVisible.observedAt))
 
     rig.replaceLastWatcherMessage(last => ({ ...last, text: 'Now visible reply' }))
     const withVisible = rig.phone.state(true, true, true)
@@ -557,15 +587,16 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     expect(withVisible.conversation.messages.at(-1)?.text).toBe('Now visible reply')
     expect(withVisible).toStrictEqual(rig.freshUncachedState(true, true, true, withVisible.observedAt))
 
-    // 4. `needsYou` cards appearing on a watched worker + Watcher's own open question, then clearing.
-    rig.stepWatchedRemoteWorker(2, {
-      requests: [{
-        id: 'req-1',
-        kind: 'permission',
-        text: 'Run build?',
-        options: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }],
-      }],
-    })
+    // 4. `needsYou` cards on a watched worker + Watcher's own open question:
+    // verify ALL 8 (mayAnswer, standing, steer) flag combinations (alternating mayAnswer on the same open cards)
+    // AND verify in-place edits to pending request text/options update immediately.
+    const mutableReq = {
+      id: 'req-1',
+      kind: 'permission' as const,
+      text: 'Run build?',
+      options: [{ id: 'allow', label: 'Allow' }, { id: 'deny', label: 'Deny' }],
+    }
+    rig.stepWatchedRemoteWorker(2, { requests: [mutableReq] })
     rig.setRoomQuestions([{
       id: uuid('90000000', 1),
       watcherThreadId: WATCHER_THREAD_ID,
@@ -574,9 +605,20 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
       state: 'open',
       at: iso(2600),
     }])
-    const withCards = rig.phone.state(true, true, true)
-    expect(withCards.needsYou).toHaveLength(2)
-    expect(withCards).toStrictEqual(rig.freshUncachedState(true, true, true, withCards.observedAt))
+    for (const [mayAnswer, standing, steer] of ALL_FLAGS) {
+      const withCards = rig.phone.state(mayAnswer, standing, steer)
+      expect(withCards.needsYou.length).toBeGreaterThanOrEqual(1)
+      expect(withCards.needsYou.every(card => card.mayAnswer === (mayAnswer && card.connected && card.target.hostId === LOCAL_ID))).toBe(true)
+      expect(withCards).toStrictEqual(rig.freshUncachedState(mayAnswer, standing, steer, withCards.observedAt))
+    }
+    // Mutate pending permission request prompt & option label IN PLACE on the same array/object.
+    mutableReq.text = 'Run deploy?'
+    mutableReq.options[0]!.label = 'Approve deploy'
+    const afterInPlaceReq = rig.phone.state(true, true, true)
+    const editedCard = afterInPlaceReq.needsYou.find(card => card.request.id === 'req-1')
+    expect(editedCard?.request.text).toBe('Run deploy?')
+    expect(editedCard?.request.options[0]?.label).toBe('Approve deploy')
+    expect(afterInPlaceReq).toStrictEqual(rig.freshUncachedState(true, true, true, afterInPlaceReq.observedAt))
 
     rig.stepWatchedRemoteWorker(3, { requests: [] })
     rig.setRoomQuestions([])
@@ -584,13 +626,153 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     expect(afterClear.needsYou).toEqual([])
     expect(afterClear).toStrictEqual(rig.freshUncachedState(true, true, true, afterClear.observedAt))
 
-    // 5. Updating unfrozen standingWatches updates output immediately.
-    rig.setStandingWatches([])
-    const noWatches = rig.phone.state(true, true, true)
-    expect(noWatches.standingWatches).toEqual([])
-    expect(noWatches).toStrictEqual(rig.freshUncachedState(true, true, true, noWatches.observedAt))
+    // 5. Emptying unfrozen standingWatches IN PLACE updates output immediately (never returns stale non-empty cache).
+    rig.standingWatchesRef().length = 0
+    const emptiedInPlace = rig.phone.state(true, true, true)
+    expect(emptiedInPlace.standingWatches).toEqual([])
+    expect(emptiedInPlace).toStrictEqual(rig.freshUncachedState(true, true, true, emptiedInPlace.observedAt))
 
-    // 6. `DetailSends.phoneDetail()` respects `AttachmentPreviews.threadStamp()` across remember, expiry, and privacy toggle.
+    // 6. Optional room fields absent preserve exact own-property shape (`runtimeMode`, `standingWatches`, `ownChanges`).
+    rig.setOptionalRoomFields({ runtimeMode: undefined, includeStandingWatches: false, ownChanges: undefined })
+    const withAbsentOptionals = rig.phone.state(true, true, true)
+    expect(Object.prototype.hasOwnProperty.call(withAbsentOptionals, 'runtimeMode')).toBe(true)
+    expect(withAbsentOptionals.runtimeMode).toBeUndefined()
+    expect(Object.prototype.hasOwnProperty.call(withAbsentOptionals, 'standingWatches')).toBe(true)
+    expect(withAbsentOptionals.standingWatches).toBeUndefined()
+    expect(Object.prototype.hasOwnProperty.call(withAbsentOptionals, 'ownChanges')).toBe(true)
+    expect(withAbsentOptionals.ownChanges).toBeUndefined()
+    const withoutStandingFlag = rig.phone.state(true, false, true)
+    expect(Object.prototype.hasOwnProperty.call(withoutStandingFlag, 'standingWatches')).toBe(false)
+    rig.setOptionalRoomFields({ runtimeMode: 'auto', includeStandingWatches: true, ownChanges: [] })
+
+    // 7. ADR-0073 retention & release: offscreen reads never cache projected Watcher text, and disconnecting releases both caches.
+    const cachedPhoneDetail = () => (rig.sends as unknown as { phoneCache: { cached: unknown } }).phoneCache.cached
+    rig.setRetained(false)
+    const offscreen = rig.phone.state(true, true, true)
+    expect(offscreen.conversation.messages.length).toBeGreaterThan(0)
+    expect(cachedPhoneDetail()).toBeUndefined()
+    expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeUndefined()
+    rig.setRetained(true)
+    void rig.phone.state(true, true, true)
+    expect(cachedPhoneDetail()).toBeDefined()
+    expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeDefined()
+    // Disconnecting the last reader drops Watcher from observed targets -> immediately releases both caches.
+    rig.sends.keepPhoneOnly([])
+    expect(cachedPhoneDetail()).toBeUndefined()
+    expect((rig.phone as unknown as { conversationCache: unknown }).conversationCache).toBeUndefined()
+
+    // 8. Earlier unchanged attachment preserves zero-Date.parse streaming, while in-place removal is detected immediately.
+    const earlierMsg = rig.getWatcherThread().messages[10]!
+    const mutableAtt = [{ id: 'att-early', name: 'spec.txt', mimeType: 'text/plain', sizeBytes: 12 }]
+    ;(earlierMsg as { attachments?: typeof mutableAtt }).attachments = mutableAtt
+    rig.bumpRevision()
+    const withEarlyAtt = rig.phone.state(true, true, true)
+    expect(withEarlyAtt.conversation.messages.some(m => m.id === earlierMsg.id && m.attachments?.[0]?.id === 'att-early')).toBe(true)
+    const dateParseAttSpy = vi.spyOn(Date, 'parse')
+    try {
+      for (let i = 1; i <= 5; i++) {
+        rig.stepWatcherSelfStream(100 + i)
+        void rig.phone.state(true, true, true)
+      }
+      expect(dateParseAttSpy).not.toHaveBeenCalled()
+    } finally {
+      dateParseAttSpy.mockRestore()
+    }
+    // Remove earlier attachment in place, replace message array, bump revision -> must disappear immediately.
+    delete (earlierMsg as { attachments?: typeof mutableAtt }).attachments
+    rig.replaceLastWatcherMessage(last => ({ ...last, text: `${last.text}!` }))
+    const afterRemoveAtt = rig.phone.state(true, true, true)
+    expect(afterRemoveAtt.conversation.messages.find(m => m.id === earlierMsg.id)?.attachments).toBeUndefined()
+    expect(afterRemoveAtt).toStrictEqual(rig.freshUncachedState(true, true, true, afterRemoveAtt.observedAt))
+
+    // 9. Loaded-history independence: streaming 1 token in a 2,000-message conversation does 0 reads of messages 0..1,798.
+    let oldHistoryReads = 0
+    const longMessages: AgentMessage[] = Array.from({ length: 2_000 }, (_, i) => {
+      const msg: AgentMessage = { id: `long-${i}`, role: i % 2 === 0 ? 'user' : 'assistant', text: `Msg ${i}`, createdAt: iso(i) }
+      if (i < 1_799) {
+        return new Proxy(msg, {
+          get(target, prop, receiver) {
+            oldHistoryReads++
+            return Reflect.get(target, prop, receiver)
+          },
+        })
+      }
+      return msg
+    })
+    let longRev = 1
+    let longThread: AgentThread = makeThread(LOCAL_ID, WATCHER_THREAD_ID, 0, { kind: 'watcher', messages: longMessages })
+    const longSnap: AgentHostSnapshot = { ...emptyDesktopState(LOCAL_ID).host, hostId: LOCAL_ID, threads: [longThread] }
+    const longSends = new DetailSends({
+      state: () => ({ host: longSnap }),
+      threadById: id => id === WATCHER_THREAD_ID ? longThread : undefined,
+      paneActivities: () => undefined,
+      presentedMessages: t => t.messages,
+      revision: () => longRev,
+      certifiedActivitySignature: () => a => a.id,
+      previews: () => ({ decorate: () => undefined, threadStamp: () => '', messages: () => new Map() }),
+      isRetained: () => true,
+      dependencies: { streamingPublishCost: true },
+    })
+    const initialLong = longSends.phoneDetail(WATCHER_THREAD_ID)
+    expect(initialLong?.detail.messages).toHaveLength(200)
+    expect(initialLong?.detail.earlierAvailable).toBe(true)
+    expect(oldHistoryReads).toBe(0)
+    for (let i = 1; i <= 10; i++) {
+      const nextMsgs = longThread.messages.slice()
+      nextMsgs[nextMsgs.length - 1] = { ...nextMsgs[nextMsgs.length - 1]!, text: `Streaming ${i}` }
+      longThread = { ...longThread, messages: nextMsgs }
+      longRev++
+      const streamed = longSends.phoneDetail(WATCHER_THREAD_ID)
+      expect(streamed?.lastMessageOnlyUpdated).toBe(true)
+      expect(streamed?.detail.messages.at(-1)?.text).toBe(`Streaming ${i}`)
+    }
+    expect(oldHistoryReads).toBe(0)
+
+    // 10. Duplicate thread IDs on one host: indexed lookup and unindexed fallback both select the first row.
+    const dupFirst = makeThread(LOCAL_ID, 'codex:dup-1', 0, { title: 'First Duplicate', providerId: 'codex' })
+    const dupSecond = makeThread(LOCAL_ID, 'codex:dup-1', 1, { title: 'Second Duplicate', providerId: 'claude' })
+    const dupSnap: AgentHostSnapshot = { ...emptyDesktopState(LOCAL_ID).host, hostId: LOCAL_ID, threads: [dupFirst, dupSecond] }
+    const dupRoom: WatcherRoomState = {
+      current: null,
+      currentOptions: null,
+      runtimeMode: 'auto',
+      standingWatches: [],
+      ownChanges: [],
+      history: [],
+      requests: [],
+      watchedThreads: [{
+        target: { hostId: LOCAL_ID, threadId: 'codex:dup-1' },
+        watched: true, paused: false, title: 'First Duplicate', status: 'idle',
+        connected: true, settled: false, backgroundWorkCount: 0, evidence: [], waitsOn: [], participation: [],
+      }],
+      receipts: [],
+      recoveryNotice: null,
+      observedAt: iso(4000),
+    }
+    const dupControl = {
+      hostId: () => LOCAL_ID,
+      threadDetail: () => null,
+      watcherSendRecords: () => ({ deliveries: [], followups: [] }),
+      watcherPhoneTurn: () => ({ steers: false, running: false }),
+      watcherFollowups: () => [],
+    } as unknown as AgentControl
+    const dupHosts = new WatcherHosts({ local: () => dupSnap, localThreads: () => undefined, remote: () => undefined })
+    const dupIndexed = new WatcherPhoneService(dupControl, {
+      state: () => dupRoom,
+      phoneSnapshot: () => dupHosts.snapshot(),
+      phoneSnapshotIndex: (snap: AgentHostSnapshot) => dupHosts.index(snap),
+      startsInFlight: () => 0,
+    } as unknown as WatcherService).state(true, true, true)
+    const dupFallback = new WatcherPhoneService(dupControl, {
+      state: () => dupRoom,
+      phoneSnapshot: () => dupSnap,
+      startsInFlight: () => 0,
+    } as unknown as WatcherService).state(true, true, true)
+    expect(dupIndexed.watchedThreads[0]?.provider).toBe('codex')
+    expect(dupFallback.watchedThreads[0]?.provider).toBe('codex')
+    expect(dupIndexed).toStrictEqual(dupFallback)
+
+    // 11. `DetailSends.phoneDetail()` + O(1) `AttachmentPreviews.threadStamp()` across remember, 0-stringify steady state, privacy toggle, and expiry.
     let nowMs = BASE_MS
     let historyEnabled = true
     const previewDir = mkdtempSync(join(tmpdir(), 'sotto-phone-perf-'))
@@ -612,27 +794,39 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
         revision: () => 1,
         certifiedActivitySignature: () => a => a.id,
         previews: () => previews,
+        isRetained: () => true,
         dependencies: { streamingPublishCost: true },
       })
 
-      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.messages[0]?.attachments).toBeUndefined()
-      // Remember an image preview: stamp changes immediately even without bumping revision.
+      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.detail.messages[0]?.attachments).toBeUndefined()
+      // Add an unrelated thread's preview plus Watcher's own preview: steady-state threadStamp() does 0 JSON.stringify calls.
+      await previews.remember('other-thread', 'o-1', 'cmd-o', [
+        { id: 'att-o', name: 'other.png', mimeType: 'image/png', sizeBytes: 4, digest: 'b'.repeat(64) },
+      ])
       await previews.remember(WATCHER_THREAD_ID, 'img-1', 'cmd-1', [
         { id: 'att-1', name: 'pic.png', mimeType: 'image/png', sizeBytes: 4, digest: 'a'.repeat(64) },
       ])
       const decorated = imgSends.phoneDetail(WATCHER_THREAD_ID)
-      expect(decorated?.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
+      expect(decorated?.detail.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
+
+      const stampStringifySpy = vi.spyOn(JSON, 'stringify')
+      try {
+        for (let i = 0; i < 10; i++) expect(previews.threadStamp(WATCHER_THREAD_ID)).toBeTruthy()
+        expect(stampStringifySpy).not.toHaveBeenCalled()
+      } finally {
+        stampStringifySpy.mockRestore()
+      }
 
       // Toggling history privacy off hides retained previews immediately.
       historyEnabled = false
       const hiddenByPrivacy = imgSends.phoneDetail(WATCHER_THREAD_ID)
-      expect(hiddenByPrivacy?.messages[0]?.attachments).toBeUndefined()
+      expect(hiddenByPrivacy?.detail.messages[0]?.attachments).toBeUndefined()
 
       // Re-enabling history shows it again, then advancing clock past retention expires it cleanly.
       historyEnabled = true
-      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
+      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.detail.messages[0]?.attachments?.[0]?.preview).toEqual({ available: true })
       nowMs += 40 * 24 * 60 * 60 * 1_000
-      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.messages[0]?.attachments).toBeUndefined()
+      expect(imgSends.phoneDetail(WATCHER_THREAD_ID)?.detail.messages[0]?.attachments).toBeUndefined()
     } finally {
       rmSync(previewDir, { recursive: true, force: true })
     }
