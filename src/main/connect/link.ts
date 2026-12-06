@@ -1,6 +1,7 @@
 import { PAIRING_CODE_ALPHABET, PAIRING_CODE_LENGTH } from '../agents/pairing'
 import { RELAY_ID_LENGTH } from './keys'
-import { KEY_LENGTH } from './noise'
+import { isUsableX25519PublicKey, KEY_LENGTH } from './noise'
+import { relayOrigin } from './relayAddress'
 
 /**
  * The Connect link (ADR-0224, decision 5): what pairs a phone over Sotto Connect, shown as a QR code and as
@@ -10,7 +11,7 @@ import { KEY_LENGTH } from './noise'
  * Everything sits after `#`, so no part of it reaches a server when the link is opened. `relay` is the relay's
  * https origin, percent-encoded; `id`, `key`, `link` and `secret` are base64url without padding; `code` is the
  * pairing code minted with the secret. A link with any part missing, repeated, malformed or unknown is refused, and
- * the refusal names the part.
+ * the refusal names the part. Each link has one spelling, and a reader refuses any other.
  */
 export interface ConnectLink {
   /** The relay's https origin, such as `https://connect.saysotto.com`. */
@@ -58,38 +59,24 @@ type BinaryField = (typeof BINARY_PARTS)[number]['field']
 const CODE = new RegExp(`^[${PAIRING_CODE_ALPHABET}]{${PAIRING_CODE_LENGTH}}$`)
 const NEW_LINK = 'Make a new link on the computer.'
 
-/** The relay address as an https origin, or null when it is not one. */
-export function relayOrigin(address: string): string | null {
-  let url: URL
-  try { url = new URL(address) } catch { return null }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') return null
-  return url.origin
-}
-
 /** The link's text, for the QR code and for Copy link. */
 export function writeConnectLink(link: ConnectLink): string {
   const relay = relayOrigin(link.relayAddress)
-  if (!relay) throw new ConnectLinkError('relay address', 'A Connect link\'s relay address must be an https address with nothing after the host.')
+  if (!relay) throw new ConnectLinkError('relay address', 'The relay address must be an https address with nothing after the host. Change it in Settings, then make a new link.')
   for (const { parameter, field, length } of BINARY_PARTS) {
     if (link[field].length !== length) throw new ConnectLinkError(PARTS[parameter], `A Connect link's ${PARTS[parameter]} must be ${length} bytes.`)
   }
-  if (!CODE.test(link.code)) throw new ConnectLinkError('pairing code', `A Connect link's pairing code must be ${PAIRING_CODE_LENGTH} characters of a pairing code.`)
-  const values: Record<Parameter, string> = {
-    v: VERSION,
-    relay: encodeURIComponent(relay),
-    id: link.relayId.toString('base64url'),
-    key: link.handshakeKey.toString('base64url'),
-    link: link.linkId.toString('base64url'),
-    secret: link.secret.toString('base64url'),
-    code: link.code,
-  }
+  if (!isUsableX25519PublicKey(link.handshakeKey)) throw new ConnectLinkError('computer key', 'A Connect link\'s computer key cannot take part in a handshake.')
+  if (!CODE.test(link.code)) throw new ConnectLinkError('pairing code', 'A Connect link\'s pairing code must be one this computer issued.')
+  const values = { v: VERSION, relay: encodeURIComponent(relay), code: link.code } as Record<Parameter, string>
+  for (const { parameter, field } of BINARY_PARTS) values[parameter] = link[field].toString('base64url')
   return CONNECT_LINK_PREFIX + Object.keys(PARTS).map(name => `${name}=${values[name as Parameter]}`).join('&')
 }
 
 /** Reads a Connect link, or refuses it naming the part that is wrong. */
 export function readConnectLink(text: string): ConnectLink {
   const trimmed = text.trim()
-  if (!trimmed.startsWith(CONNECT_LINK_PREFIX)) throw new ConnectLinkError('link', 'This is not a Sotto Connect link.')
+  if (!trimmed.startsWith(CONNECT_LINK_PREFIX)) throw new ConnectLinkError('link', 'This is not a Sotto Connect link. Copy the link again from the computer, or make a new one there.')
   const values = new Map<Parameter, string>()
   for (const pair of trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')) {
     const equals = pair.indexOf('=')
@@ -105,10 +92,11 @@ export function readConnectLink(text: string): ConnectLink {
   }
 
   if (value('v') !== VERSION) throw new ConnectLinkError('version', 'This Connect link is for another version of Sotto. Update Sotto on this phone and on the computer.')
+  const encodedRelay = value('relay')
   let decoded: string | null = null
-  try { decoded = decodeURIComponent(value('relay')) } catch { /* refused below */ }
+  try { decoded = decodeURIComponent(encodedRelay) } catch { /* refused below */ }
   const relay = decoded === null ? null : relayOrigin(decoded)
-  if (!relay || relay !== decoded) throw new ConnectLinkError('relay address', `This Connect link's relay address is not an https address. ${NEW_LINK}`)
+  if (!relay || encodeURIComponent(relay) !== encodedRelay) throw new ConnectLinkError('relay address', `This Connect link's relay address is not an https address. ${NEW_LINK}`)
 
   const binary = {} as Record<BinaryField, Buffer>
   for (const { parameter, field, length } of BINARY_PARTS) {
@@ -118,6 +106,7 @@ export function readConnectLink(text: string): ConnectLink {
     if (!bytes || bytes.length !== length || bytes.toString('base64url') !== encoded) throw new ConnectLinkError(PARTS[parameter], `This Connect link's ${PARTS[parameter]} is damaged. ${NEW_LINK}`)
     binary[field] = bytes
   }
+  if (!isUsableX25519PublicKey(binary.handshakeKey)) throw new ConnectLinkError('computer key', `This Connect link's computer key cannot be used. ${NEW_LINK}`)
   const code = value('code')
   if (!CODE.test(code)) throw new ConnectLinkError('pairing code', `This Connect link's pairing code is damaged. ${NEW_LINK}`)
   return { relayAddress: relay, ...binary, code }

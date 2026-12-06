@@ -1,6 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
 
 import { KEY_LENGTH, x25519KeyPair, x25519PublicKey } from './noise'
+import { relayOrigin } from './relayAddress'
 
 /**
  * A computer's Connect key (ADR-0224, decision 4). X25519 can agree keys but cannot sign, so it has two halves: an
@@ -22,7 +23,7 @@ export interface ConnectPublicKey {
 export const RELAY_ID_LENGTH = 16
 /** The relay's attach challenge: fresh random bytes the computer signs to take its relay ID. */
 export const ATTACH_CHALLENGE_LENGTH = 32
-/** Bound into every attach signature, so a signature made for anything else can never attach. */
+/** Bound into every attach signature, so a signature made for anything else can never attach anywhere. */
 const ATTACH_CONTEXT = Buffer.from('sotto-connect attach v1\n')
 
 const ED25519_PRIVATE_DER = Buffer.from('302e020100300506032b657004220420', 'hex')
@@ -49,13 +50,14 @@ export function makeConnectKey(): ConnectKey {
   }
 }
 
+function signingPublicKeyOf(signing: KeyObject): Buffer {
+  const pem = signing.export({ format: 'pem', type: 'pkcs8' })
+  return createPublicKey(pem).export({ format: 'der', type: 'spki' }).subarray(ED25519_PUBLIC_DER.length)
+}
+
 /** The public halves of a Connect key. */
 export function connectPublicKey(key: ConnectKey): ConnectPublicKey {
-  const pem = signingKeyObject(key.signingPrivateKey).export({ format: 'pem', type: 'pkcs8' })
-  return {
-    signingPublicKey: createPublicKey(pem).export({ format: 'der', type: 'spki' }).subarray(ED25519_PUBLIC_DER.length),
-    handshakePublicKey: x25519PublicKey(key.handshakePrivateKey),
-  }
+  return { signingPublicKey: signingPublicKeyOf(signingKeyObject(key.signingPrivateKey)), handshakePublicKey: x25519PublicKey(key.handshakePrivateKey) }
 }
 
 /** The relay ID a signing half's public key takes. */
@@ -64,15 +66,24 @@ export function relayIdOf(signingPublicKey: Uint8Array): Buffer {
   return createHash('sha256').update(signingPublicKey).digest().subarray(0, RELAY_ID_LENGTH)
 }
 
-/** What the computer signs to attach: the context, its relay ID and the relay's challenge. */
-export function attachMessage(relayId: Uint8Array, challenge: Uint8Array): Buffer {
+/**
+ * What the computer signs to attach: the context, the relay's https origin (its length as two big-endian bytes, then
+ * its UTF-8), the relay ID and the relay's challenge. Naming the relay means a signature one relay collected cannot
+ * attach the computer at another.
+ */
+export function attachMessage(relayAddress: string, relayId: Uint8Array, challenge: Uint8Array): Buffer {
+  const origin = relayOrigin(relayAddress)
+  if (origin === null || origin !== relayAddress) throw new ConnectKeyError('A relay address must be an https origin, such as https://connect.saysotto.com.')
   if (relayId.length !== RELAY_ID_LENGTH) throw new ConnectKeyError(`A relay ID is ${RELAY_ID_LENGTH} bytes.`)
   if (challenge.length !== ATTACH_CHALLENGE_LENGTH) throw new ConnectKeyError(`An attach challenge is ${ATTACH_CHALLENGE_LENGTH} bytes.`)
-  return Buffer.concat([ATTACH_CONTEXT, relayId, challenge])
+  const relay = Buffer.from(origin)
+  const length = Buffer.alloc(2)
+  length.writeUInt16BE(relay.length)
+  return Buffer.concat([ATTACH_CONTEXT, length, relay, relayId, challenge])
 }
 
-/** The computer's answer to the relay's challenge: an Ed25519 signature over `attachMessage`. */
-export function signAttach(key: ConnectKey, challenge: Uint8Array): Buffer {
-  const relayId = relayIdOf(connectPublicKey(key).signingPublicKey)
-  return sign(null, attachMessage(relayId, challenge), signingKeyObject(key.signingPrivateKey))
+/** The computer's answer to a relay's challenge: an Ed25519 signature over `attachMessage`. */
+export function signAttach(key: ConnectKey, relayAddress: string, challenge: Uint8Array): Buffer {
+  const signing = signingKeyObject(key.signingPrivateKey)
+  return sign(null, attachMessage(relayAddress, relayIdOf(signingPublicKeyOf(signing)), challenge), signing)
 }

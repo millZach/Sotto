@@ -69,6 +69,23 @@ function dh(privateKey: Uint8Array, publicKey: Uint8Array): Buffer {
   return diffieHellman({ privateKey: privateKeyObject(privateKey), publicKey: publicKeyObject(publicKey) })
 }
 
+/** Any private key will do to try a public one: a low-order key gives an all-zero secret with every one. */
+const PROBE_PRIVATE_KEY = Buffer.alloc(KEY_LENGTH, 1)
+
+/**
+ * Whether a public key can take part in a handshake. A low-order X25519 key, such as 32 zero bytes, makes every
+ * shared secret zero, which node:crypto refuses, so a handshake with it would fail.
+ */
+export function isUsableX25519PublicKey(publicKey: Uint8Array): boolean {
+  if (publicKey.length !== KEY_LENGTH) return false
+  try {
+    dh(PROBE_PRIVATE_KEY, publicKey)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** A handshake or transport failure. The connection it belongs to is finished and must be closed. */
 export class NoiseError extends Error {
   override name = 'NoiseError'
