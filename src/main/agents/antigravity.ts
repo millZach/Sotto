@@ -199,9 +199,9 @@ const ANTIGRAVITY_QUESTIONS = questionInstructions('ask_question', false)
  * Extends `AcpTurnPlaces` with cross-turn tool inheritance so late `tool_call_update` frames from a prior turn still
  * settle under their original turn key.
  */
-class TurnPlaces extends AcpTurnPlaces {
+export class AntigravityTurnPlaces extends AcpTurnPlaces {
   private readonly toolTurns = new Map<string, string>()
-  constructor(key: string, inherited?: TurnPlaces) {
+  constructor(key: string, inherited?: AntigravityTurnPlaces) {
     super('antigravity', key)
     if (inherited) {
       const entries = [...inherited.toolKeys].slice(-MAX_INHERITED_TOOL_KEYS)
@@ -214,7 +214,7 @@ class TurnPlaces extends AcpTurnPlaces {
   toolTurn(nativeId: string): string { return this.toolTurns.get(nativeId) ?? this.key }
 }
 /** The turn a thread is on. `taken` once `agy` showed it is working on a prompt Sotto sent; `prompts` the prompts it holds, steers included. */
-interface LiveTurn extends AcpLiveTurn<Origin, TurnPlaces> {
+interface LiveTurn extends AcpLiveTurn<Origin, AntigravityTurnPlaces> {
   /** Pending echo counts for prompts Sotto sent in this turn (initial and steers) so each echo is consumed once. */
   readonly originDigests: Map<string, number>
   prompts: number
@@ -881,8 +881,8 @@ export class AntigravityAcpHost implements ProviderHost {
     if (turn.reactiveTimer) { clearTimeout(turn.reactiveTimer); turn.reactiveTimer = undefined }
     if (turn.reactiveMaxTimer) { clearTimeout(turn.reactiveMaxTimer); turn.reactiveMaxTimer = undefined }
   }
-  private createTurn(placesKey: string, origin: Origin | undefined, outcome: AntigravityOutcomeWatcher, reactive: boolean, inheritedPlaces?: TurnPlaces): LiveTurn {
-    return { places: new TurnPlaces(placesKey, inheritedPlaces), origin, originDigests: new Map(origin ? [[origin.digest, 1]] : []), taken: origin === undefined, ended: false, prompts: 0, wake: undefined, outcome,
+  private createTurn(placesKey: string, origin: Origin | undefined, outcome: AntigravityOutcomeWatcher, reactive: boolean, inheritedPlaces?: AntigravityTurnPlaces): LiveTurn {
+    return { places: new AntigravityTurnPlaces(placesKey, inheritedPlaces), origin, originDigests: new Map(origin ? [[origin.digest, 1]] : []), taken: origin === undefined, ended: false, prompts: 0, wake: undefined, outcome,
       reactive, ranCommand: false, reactiveTools: new Set(), sawReactiveContent: false, reactiveRev: 0, reactiveTimer: undefined, reactiveMaxTimer: undefined }
   }
   private nextReactiveTurnId(id: string, turn: LiveTurn | undefined): string {

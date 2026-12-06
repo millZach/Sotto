@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
+import { AntigravityTurnPlaces } from '../../../src/main/agents/antigravity'
 import {
   ACP_ANSWERED_KEPT,
   AcpThreadIndex,
@@ -16,6 +17,7 @@ import {
   acpProjectListSchema,
   acpPromptAnswerSchema,
   acpSessionIdSchema,
+  activeAcpTurn,
   asRecord,
   forgetUnloadedAcpAlias,
   settledAcpTurn,
@@ -162,10 +164,10 @@ describe('acpAdapterState', () => {
     })
     const cursorIndex = new ReplayableAcpThreadIndex({ origins: cursorProxy, answeredRequestIds: [] })
     expect(cursorReads).toBe(origins.length)
-    expect(cursorIndex.replayed(199, 'dig-199', new Set())?.messageId).toBe('msg-199')
+    expect(cursorIndex.replayed(199, 'dig-199', new Set(), new Map())?.messageId).toBe('msg-199')
   })
 
-  it('keeps Cursor shifted-turn replay linear with a per-replay digest cursor', () => {
+  it('keeps Cursor shifted-turn replay linear and skips cursor retention for unique digests', () => {
     const count = 400
     const origins = Array.from({ length: count }, (_, i) => makeOrigin(i, { digest: 'same', turn: i }))
     const index = new ReplayableAcpThreadIndex({ origins, answeredRequestIds: [] })
@@ -187,6 +189,19 @@ describe('acpAdapterState', () => {
     }
     // Without cursor this would be O(n^2) (~80,000 has() checks); with cursor it is <= 2*n.
     expect(hasCalls).toBeLessThanOrEqual(count * 2)
+
+    // Shifted unique prompts (single-origin digests) must not retain digestCursor entries, while still checking placed.
+    const uniqueOrigins = Array.from({ length: 200 }, (_, i) => makeOrigin(i, { digest: `uniq-${i}`, turn: i }))
+    const uniqueIndex = new ReplayableAcpThreadIndex({ origins: uniqueOrigins, answeredRequestIds: [] })
+    const uniquePlaced = new Set<string>()
+    const uniqueCursor = new Map<string, number>()
+    for (let i = 0; i < uniqueOrigins.length; i++) {
+      const matched = uniqueIndex.replayed(i + 1, `uniq-${i}`, uniquePlaced, uniqueCursor)
+      expect(matched?.messageId).toBe(`msg-${i}`)
+      uniquePlaced.add(matched!.messageId)
+      expect(uniqueIndex.replayed(i + 1, `uniq-${i}`, uniquePlaced, uniqueCursor)).toBeUndefined()
+    }
+    expect(uniqueCursor.size).toBe(0)
 
     // Exact byTurn hit on a later entry must never cause the cursor to skip an unplaced earlier entry.
     const outOfOrder = new ReplayableAcpThreadIndex({
@@ -228,17 +243,18 @@ describe('acpAdapterState', () => {
     index.add(second)
 
     const placed = new Set<string>()
-    expect(index.replayed(2, 'same', placed)).toBe(second)
-    expect(index.replayed(99, 'same', placed)).toBe(first)
+    const cursor = new Map<string, number>()
+    expect(index.replayed(2, 'same', placed, cursor)).toBe(second)
+    expect(index.replayed(99, 'same', placed, cursor)).toBe(first)
     placed.add(first.messageId)
-    expect(index.replayed(99, 'same', placed)).toBe(second)
+    expect(index.replayed(99, 'same', placed, cursor)).toBe(second)
     placed.add(second.messageId)
-    expect(index.replayed(99, 'same', placed)).toBeUndefined()
+    expect(index.replayed(99, 'same', placed, cursor)).toBeUndefined()
 
     index.remove(second)
-    expect(index.replayed(2, 'same', new Set())).toBe(first)
+    expect(index.replayed(2, 'same', new Set(), new Map())).toBe(first)
     index.remove(first)
-    expect(index.replayed(0, 'same', new Set())).toBeUndefined()
+    expect(index.replayed(0, 'same', new Set(), new Map())).toBeUndefined()
   })
 
   it('assigns deterministic reply, thought, and tool keys in AcpTurnPlaces', () => {
@@ -261,17 +277,32 @@ describe('acpAdapterState', () => {
     places.user()
     expect(places.reply()).toEqual({ id: 'cursor-reply-u1-3', opened: true })
 
-    // Streaming work-count proof: 1 open + 100 updates does exactly 101 toolKeys lookups (no extra has()).
-    const streamed = new AcpTurnPlaces('antigravity', 'u2')
+    // Streaming work-count proof on Antigravity's actual subclass: 1 open + 100 updates does 101 toolKeys lookups (no extra has()).
+    const streamed = new AntigravityTurnPlaces('u2')
     const toolKeys = (streamed as unknown as { toolKeys: Map<string, string> }).toolKeys
     let lookups = 0
     const origGet = toolKeys.get.bind(toolKeys)
     const origHas = toolKeys.has.bind(toolKeys)
     toolKeys.get = (k: string) => { lookups++; return origGet(k) }
     toolKeys.has = (k: string) => { lookups++; return origHas(k) }
-    streamed.tool('call-1', true)
-    for (let i = 0; i < 100; i++) streamed.tool('call-1', false)
+    expect(streamed.tool('call-1', true)).toBe('u2-0')
+    for (let i = 0; i < 100; i++) expect(streamed.tool('call-1', false)).toBe('u2-0')
     expect(lookups).toBe(101)
+    expect(streamed.toolTurn('call-1')).toBe('u2')
+
+    // Multi-turn inheritance preserves original tool owner turn without an override on tool().
+    const inherited = new AntigravityTurnPlaces('u3', streamed)
+    expect(inherited.knownTool('call-1')).toBe('u2-0')
+    expect(inherited.toolTurn('call-1')).toBe('u2')
+    expect(inherited.tool('call-2', true)).toBe('u3-0')
+    expect(inherited.toolTurn('call-2')).toBe('u3')
+    const grandChild = new AntigravityTurnPlaces('u4', inherited)
+    expect(grandChild.toolTurn('call-1')).toBe('u2')
+    expect(grandChild.toolTurn('call-2')).toBe('u3')
+
+    const active = activeAcpTurn('deepseek', makeOrigin(3))
+    expect(active).toMatchObject({ origin: makeOrigin(3), taken: false, ended: false, wake: undefined })
+    expect(active.places.key).toBe('msg-3')
 
     const settled = settledAcpTurn('deepseek', 'u3')
     expect(settled).toMatchObject({ origin: undefined, taken: true, ended: true, wake: undefined })

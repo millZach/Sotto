@@ -7,7 +7,7 @@ import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type A
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
@@ -1130,7 +1130,7 @@ export class CursorAcpHost implements ProviderHost {
     const thread = this.thread(id)
     delete thread.requestNotice
     // A prompt Cursor did not take keeps the instructions owed.
-    const turn: LiveTurn = { places: new AcpTurnPlaces('cursor', origin.messageId), origin, ...(instructing ? { instructs: connection } : {}), taken: false, ended: false, wake: undefined }
+    const turn: LiveTurn = { ...activeAcpTurn('cursor', origin), ...(instructing ? { instructs: connection } : {}) }
     this.turns.set(id, turn)
     // Running goes out before the prompt's own message. The workspace publishes that message as soon as it hears of it,
     // and the coordinator takes the send it settles as answered and reads nothing after (#765), so a thread published

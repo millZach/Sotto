@@ -10,7 +10,7 @@ import type { MediaCapture } from './threadMedia'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpTurnPlaces, asRecord as record, DigestAcpThreadIndex, forgetUnloadedAcpAlias, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, activeAcpTurn, asRecord as record, DigestAcpThreadIndex, forgetUnloadedAcpAlias, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -1108,7 +1108,7 @@ export class HermesAcpHost implements ProviderHost {
     } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
     const thread = this.thread(id)
     delete thread.requestNotice
-    const turn: LiveTurn = { places: new AcpTurnPlaces('hermes', origin.messageId), origin, taken: false, ended: false, wake: undefined }
+    const turn: LiveTurn = activeAcpTurn('hermes', origin)
     this.turns.set(id, turn)
     thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
     const ownServer = this.ownServerTurn(alias)

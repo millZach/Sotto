@@ -204,17 +204,18 @@ export class ReplayableAcpThreadIndex<Origin extends AcpOriginLike, Alias extend
 
   /**
    * The origin of a replayed user message: the one sent at that turn with that digest, else the first with that digest
-   * not yet placed. An optional per-replay `cursor` advances past already-placed entries so repeated identical prompts
-   * at shifted turn indices stay linear in replay length.
+   * not yet placed. `cursor` tracks per-replay progress for repeated digests so shifted duplicate prompts stay linear;
+   * single-origin digests bypass the cursor map to avoid retaining entries for unique prompts.
    */
-  replayed(turn: number, hash: string, placed: { has(messageId: string): boolean }, cursor?: Map<string, number>): Origin | undefined {
+  replayed(turn: number, hash: string, placed: { has(messageId: string): boolean }, cursor: Map<string, number>): Origin | undefined {
     const exact = this.byTurn.get(`${turn}:${hash}`)
     if (exact) return exact
     const list = this.byDigest.get(hash)
     if (!list) return undefined
-    let index = cursor?.get(hash) ?? 0
+    if (list.length === 1) return placed.has(list[0]!.messageId) ? undefined : list[0]
+    let index = cursor.get(hash) ?? 0
     while (index < list.length && placed.has(list[index]!.messageId)) index++
-    cursor?.set(hash, index)
+    cursor.set(hash, index)
     return list[index]
   }
 
@@ -227,9 +228,11 @@ export class ReplayableAcpThreadIndex<Origin extends AcpOriginLike, Alias extend
     super.remove(origin)
     const turnKey = `${origin.turn}:${origin.digest}`
     if (this.byTurn.get(turnKey) === origin) this.byTurn.delete(turnKey)
-    const same = this.byDigest.get(origin.digest)?.filter(item => item !== origin)
-    if (same?.length) this.byDigest.set(origin.digest, same)
-    else this.byDigest.delete(origin.digest)
+    const same = this.byDigest.get(origin.digest)
+    if (!same) return
+    const at = same.lastIndexOf(origin)
+    if (at >= 0) same.splice(at, 1)
+    if (!same.length) this.byDigest.delete(origin.digest)
   }
 }
 
@@ -282,6 +285,11 @@ export interface AcpLiveTurn<Origin = AcpOrigin, Places extends AcpTurnPlaces = 
   taken: boolean
   ended: boolean
   wake: (() => void) | undefined
+}
+
+/** A new turn started for a prompt Sotto just sent, awaiting provider acknowledgement. */
+export function activeAcpTurn<Origin extends AcpOriginLike>(replyPrefix: string, origin: Origin): AcpLiveTurn<Origin> {
+  return { places: new AcpTurnPlaces(replyPrefix, origin.messageId), origin, taken: false, ended: false, wake: undefined }
 }
 
 /** A turn already settled when first observed (external user input or live work without an active Sotto prompt). */
