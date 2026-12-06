@@ -4,8 +4,8 @@
  *
  * Targets historical bug classes in UTF-8 byte counting, line-bounded text
  * cutting, surrogate-pair preservation (`4c531a8d0`), JSON tool-input
- * shortening, agent step stripping (`6b26552a0`), and cut-body delta
- * interaction (`0858624d0`, `d8f629ea1`).
+ * shortening, agent step stripping (`6b26552a0`), and cut-body signature /
+ * delta interaction (`d8f629ea1`).
  */
 import { describe, expect, it } from 'vitest'
 import {
@@ -124,7 +124,7 @@ describe('activityBodies property tests', () => {
     })
   })
 
-  it('bounds bodies, preserves decoded JSON surrogates, strips only agent steps, and never emits appends on cut bodies (0858624d0)', () => {
+  it('bounds bodies, keeps output suffix and cut.text metadata, preserves decoded JSON surrogates, and strips only agent steps', () => {
     interface CutRecordCase {
       readonly record: AgentActivity
       readonly limit: number
@@ -213,22 +213,44 @@ describe('activityBodies property tests', () => {
         }
 
         if (record.output !== undefined && utf8Bytes(record.output) > limit) {
+          expect(record.output.endsWith(cut.output!)).toBe(true)
           expect(cut.cut?.output).toBe(utf8Bytes(record.output))
           expect(activityBodySize(cut, 'output')).toBe(utf8Bytes(record.output))
         } else {
+          expect(cut.output).toBe(record.output)
           expect(cut.cut?.output).toBeUndefined()
         }
 
-        if (structuredJson && record.text !== undefined && utf8Bytes(record.text) > limit) {
-          // Verify valid JSON AND check every decoded string value for split surrogate pairs.
-          const parsed = JSON.parse(cut.text!) as unknown
-          expect(parsed !== null && typeof parsed === 'object').toBe(true)
-          expectNoBrokenSurrogatesInJson(parsed)
+        if (record.text !== undefined && utf8Bytes(record.text) > limit) {
+          const originalTextBytes = utf8Bytes(record.text)
+          if (structuredJson) {
+            // Verify valid JSON AND check every decoded string value for split surrogate pairs.
+            const parsed = JSON.parse(cut.text!) as unknown
+            expect(parsed !== null && typeof parsed === 'object').toBe(true)
+            expectNoBrokenSurrogatesInJson(parsed)
+            const compactBytes = utf8Bytes(JSON.stringify(JSON.parse(record.text)))
+            if (compactBytes > limit) {
+              expect(cut.cut?.text).toBe(originalTextBytes)
+              expect(activityBodySize(cut, 'text')).toBe(originalTextBytes)
+            } else {
+              expect(cut.cut?.text).toBeUndefined()
+            }
+          } else {
+            expect(record.text.startsWith(cut.text!)).toBe(true)
+            expect(cut.cut?.text).toBe(originalTextBytes)
+            expect(activityBodySize(cut, 'text')).toBe(originalTextBytes)
+          }
+        } else {
+          expect(cut.text).toBe(record.text)
+          expect(cut.cut?.text).toBeUndefined()
         }
 
         const expectedCutDiffs = (record.changes ?? [])
           .map((change, index) => (change.diff !== undefined && utf8Bytes(change.diff) > limit ? { index, bytes: utf8Bytes(change.diff) } : null))
           .filter((item): item is { index: number; bytes: number } => item !== null)
+        for (const { index } of expectedCutDiffs) {
+          expect(record.changes![index]!.diff!.startsWith(cut.changes![index]!.diff!)).toBe(true)
+        }
         if (expectedCutDiffs.length > 0) {
           expect(cut.cut?.diffs).toEqual(expectedCutDiffs)
         } else {
@@ -238,8 +260,7 @@ describe('activityBodies property tests', () => {
         // Idempotency: cutting an already-cut record returns the exact same reference.
         expect(cutActivityBodies(cut, limit)).toBe(cut)
 
-        // 0858624d0: once a record was sent cut, growing its output (at the start or end)
-        // must change its signature and diff as a full `{ record }`, never as an append onto incomplete cut output.
+        // Once a record is cut, growing its output must change its signature and diff whole.
         if (record.output !== undefined && utf8Bytes(record.output) > limit) {
           for (const grownOutput of [`prefix-growth\n${record.output}`, `${record.output}\n${tailGrowth}`]) {
             const cutGrown = cutActivityBodies({ ...record, output: grownOutput }, limit)

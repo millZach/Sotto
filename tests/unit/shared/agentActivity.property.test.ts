@@ -125,7 +125,7 @@ describe('agentActivity property tests', () => {
         return { priorAgent, incomingAgent }
       },
       check: ({ priorAgent, incomingAgent }) => {
-        const previous: AgentActivity[] = [{
+        const priorRecord: AgentActivity = {
           id: 'act-agents',
           turnId: 'turn-1',
           sequence: 0,
@@ -133,17 +133,8 @@ describe('agentActivity property tests', () => {
           status: 'running',
           title: 'Workers',
           agents: [priorAgent],
-        }]
-        const incoming: AgentActivity[] = [{
-          id: 'act-agents',
-          turnId: 'turn-1',
-          sequence: 0,
-          kind: 'subagent',
-          status: 'running',
-          title: 'Workers',
-          agents: [incomingAgent],
-        }]
-        const merged = mergeAgentActivities(previous, incoming)
+        }
+        const merged = mergeAgentActivities([priorRecord], [{ ...priorRecord, agents: [incomingAgent] }])
         const resultAgent = merged[0]!.agents![0]!
 
         if (priorAgent.assignmentId !== incomingAgent.assignmentId) {

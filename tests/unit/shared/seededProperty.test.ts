@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
+import { BROKEN_SURROGATE_RE } from './activityGenerators'
 import { assertProperty, createRng, shrinkArray, shrinkString } from './seededProperty'
 
 describe('seededProperty', () => {
@@ -47,9 +48,8 @@ describe('seededProperty', () => {
 
   it('never splits a UTF-16 surrogate pair when shrinking strings', () => {
     const emoji = '😀🚀🧪'
-    const broken = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/u
     for (const candidate of shrinkString(emoji)) {
-      expect(candidate).not.toMatch(broken)
+      expect(candidate).not.toMatch(BROKEN_SURROGATE_RE)
     }
   })
 })

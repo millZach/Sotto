@@ -1,0 +1,151 @@
+// @vitest-environment node
+/**
+ * Deterministic property tests for `src/main/agents/windowActivityBodies.ts`.
+ *
+ * Targets the `0858624d0` regression: when `WindowActivityBodies.update` sends
+ * a cut record via a delta (with no prior whole-thread `detail()` read, and
+ * even after other threads evict the `kept` body cache), a subsequent append
+ * delta for that record must deliver the freshly cut current record rather than
+ * appending onto incomplete cut text.
+ */
+import { describe, expect, it } from 'vitest'
+import { WindowActivityBodies } from '../../../src/main/agents/windowActivityBodies'
+import { ACTIVITY_BODY_LIMIT, cutActivityBodies, utf8Bytes } from '../../../src/shared/activityBodies'
+import type { AgentActivity } from '../../../src/shared/agentActivity'
+import type { AgentThreadDetailDelta } from '../../../src/shared/agents'
+import { UNICODE_TOKENS } from '../shared/activityGenerators'
+import { assertProperty } from '../shared/seededProperty'
+
+const CUTTABLE_KINDS = ['command', 'tool', 'plan', 'subagent', 'status', 'turn'] as const
+const NON_RUNNING_STATUSES = ['completed', 'failed', 'interrupted', 'unknown'] as const
+
+describe('WindowActivityBodies property tests', () => {
+  it('replaces appends to a cut record sent via update with the current cut record, even without prior detail reads or after cache eviction (0858624d0)', () => {
+    interface CutAppendCase {
+      readonly kind: typeof CUTTABLE_KINDS[number]
+      readonly status: typeof NON_RUNNING_STATUSES[number]
+      readonly field: 'output' | 'text'
+      readonly initialBody: string
+      readonly appendedChunk: string
+      readonly evictingThreads: number
+    }
+
+    assertProperty<CutAppendCase>({
+      name: 'WindowActivityBodies.update never passes appends onto a held cut record (0858624d0)',
+      seed: 0x0858_624d,
+      trials: 80,
+      generate: (rng) => {
+        const line = () => rng.stringFrom(UNICODE_TOKENS, 16, 40)
+        // Build a body guaranteed to exceed ACTIVITY_BODY_LIMIT (2,048 bytes).
+        const lines: string[] = []
+        let bytes = 0
+        while (bytes <= ACTIVITY_BODY_LIMIT + 128) {
+          const next = line()
+          lines.push(next)
+          bytes += utf8Bytes(next) + 1
+        }
+        return {
+          kind: rng.pick(CUTTABLE_KINDS),
+          status: rng.pick(NON_RUNNING_STATUSES),
+          field: rng.bool() ? 'output' : 'text',
+          initialBody: lines.join('\n'),
+          appendedChunk: `\n${rng.stringFrom(UNICODE_TOKENS, 6, 24)}`,
+          // Sometimes exceed KEPT_THREADS (16) to prove `held` survives `kept` cache eviction.
+          evictingThreads: rng.bool(0.5) ? rng.int(17, 20) : rng.int(0, 3),
+        }
+      },
+      check: ({ kind, status, field, initialBody, appendedChunk, evictingThreads }) => {
+        const threadId = 'thread-main'
+        const activityId = 'act-cut'
+        let currentWhole: AgentActivity | null = {
+          id: activityId,
+          turnId: 'turn-1',
+          sequence: 0,
+          kind,
+          status,
+          title: 'Run checks',
+          ...(field === 'output' ? { output: initialBody } : { text: initialBody }),
+        }
+        const bodies = new WindowActivityBodies((tid, aid) =>
+          tid === threadId && aid === activityId ? currentWhole : null,
+        )
+
+        // 1. Send the cut record via `update` with NO prior `detail()` read.
+        const firstDelta: AgentThreadDetailDelta = {
+          threadId,
+          baseRevision: 1,
+          revision: 2,
+          messageDeltas: [],
+          activityDeltas: [{ record: currentWhole }],
+        }
+        const firstSent = bodies.update(firstDelta) as AgentThreadDetailDelta | null
+        expect(firstSent).not.toBeNull()
+        expect(firstSent!.activityDeltas).toEqual([{ record: cutActivityBodies(currentWhole) }])
+        const firstItem = firstSent!.activityDeltas[0]!
+        expect('record' in firstItem && firstItem.record.cut !== undefined).toBe(true)
+
+        // 2. Optionally evict `threadId` from the bounded `kept` cache via other threads' `detail()` reads.
+        for (let other = 0; other < evictingThreads; other++) {
+          bodies.detail({
+            threadId: `other-${other}`,
+            revision: 1,
+            messages: [],
+            activities: [{
+              id: `other-act-${other}`,
+              turnId: 'turn-other',
+              sequence: 0,
+              kind: 'command',
+              status: 'completed',
+              title: 'Other',
+              output: initialBody,
+            }],
+          })
+        }
+
+        // 3. Grow the backing record and send an append delta; WindowActivityBodies must replace it with the current cut record.
+        currentWhole = {
+          ...currentWhole,
+          ...(field === 'output'
+            ? { output: `${currentWhole.output ?? ''}${appendedChunk}` }
+            : { text: `${currentWhole.text ?? ''}${appendedChunk}` }),
+        }
+        const appendDelta: AgentThreadDetailDelta = {
+          threadId,
+          baseRevision: 2,
+          revision: 3,
+          messageDeltas: [],
+          activityDeltas: [
+            field === 'output'
+              ? { id: activityId, appendOutput: appendedChunk }
+              : { id: activityId, appendText: appendedChunk },
+          ],
+        }
+        const secondSent = bodies.update(appendDelta) as AgentThreadDetailDelta | null
+        expect(secondSent).not.toBeNull()
+        expect(secondSent!.activityDeltas).toEqual([{ record: cutActivityBodies(currentWhole) }])
+
+        // 4. Missing backing record causes `update` to return null rather than passing through a broken append.
+        currentWhole = null
+        expect(bodies.update({ ...appendDelta, baseRevision: 3, revision: 4 })).toBeNull()
+
+        // 5. Removing the record clears `held`, so a new running record with the same ID passes appends through.
+        const removed = bodies.update({
+          threadId,
+          baseRevision: 4,
+          revision: 5,
+          messageDeltas: [],
+          activityDeltas: [{ id: activityId, removed: true }],
+        })
+        expect(removed).not.toBeNull()
+        const passthrough = bodies.update({
+          threadId,
+          baseRevision: 5,
+          revision: 6,
+          messageDeltas: [],
+          activityDeltas: [{ id: activityId, appendOutput: 'live' }],
+        }) as AgentThreadDetailDelta | null
+        expect(passthrough?.activityDeltas).toEqual([{ id: activityId, appendOutput: 'live' }])
+      },
+    })
+  })
+})

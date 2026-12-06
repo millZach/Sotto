@@ -3,9 +3,10 @@
  * Deterministic property tests for `src/shared/agentThreadDetail.ts`.
  *
  * Targets historical bug classes in the detail stream (#1089 delta folding,
- * #1248 fast-path/Map-path equivalence and O(1) shared-prefix diff cost,
- * #1990 `earlierAvailable` preservation, #2159 activity signature sensitivity,
- * and `39eec1c5a` frozen activity array handling).
+ * #1248 fast-path/Map-path equivalence, zero-read identical lists, and O(1)
+ * record-ID/signature work on shared prefixes, #1990 `earlierAvailable`
+ * preservation, #2159 activity signature sensitivity, and `39eec1c5a`
+ * frozen/mutable activity array aliasing).
  */
 import { describe, expect, it } from 'vitest'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
@@ -41,8 +42,8 @@ const ACTIVITY_MUTATIONS = [
   'updateOwnServer',
 ] as const
 
-function makeMessage(id: string, text: string, role: AgentMessage['role'] = 'assistant'): AgentMessage {
-  return { id, role, text, createdAt: '2026-11-01T00:00:00.000Z' }
+function makeMessage(id: string, text: string): AgentMessage {
+  return { id, role: 'assistant', text, createdAt: '2026-11-01T00:00:00.000Z' }
 }
 
 /** Mutates a cloned activity in a signature-visible way matching the detail stream's contract. */
@@ -83,13 +84,18 @@ function mutateActivity(rng: SeededRng, held: AgentActivity): AgentActivity {
       next.title = `${next.title}!`
       break
     case 'updateOwnServer':
-      next.ownServer = {
-        name: 'Sparks',
-        model: 'local-model',
-        host: 'spark:8888',
-        attempt: (next.ownServer?.attempt ?? 0) + 1,
-        attempts: 10,
-        ...(rng.bool(0.5) ? { failure: 'timeout' as const } : {}),
+      if (held.kind === 'turn') {
+        next.ownServer = {
+          name: 'Sparks',
+          model: 'local-model',
+          host: 'spark:8888',
+          attempt: (next.ownServer?.attempt ?? 0) + 1,
+          attempts: 10,
+          ...(next.status === 'failed' ? { failure: 'timeout' as const } : {}),
+        }
+      } else {
+        // `ownServer` is a turn-only field; mutate a non-turn record's title instead.
+        next.title = `${next.title} (retry)`
       }
       break
   }
@@ -171,44 +177,34 @@ function generateValidStep(
 
   const activityDeltas: AgentActivityDelta[] = []
   if (current.activities !== undefined) {
-    const live = new Map(current.activities.map(item => [item.id, item]))
+    const liveIds = new Set(current.activities.map(item => item.id))
     const touchedIds = new Set<string>()
     // Exercise both `<= FEW_RECORDS` (8) and `> FEW_RECORDS` code paths.
     const desiredOps = rng.bool(0.35) ? rng.int(9, 14) : rng.int(0, 8)
     const opCount = Math.min(desiredOps, idPool.length)
     for (let op = 0; op < opCount; op++) {
       const roll = rng.next()
-      const untouchedLive = [...live.keys()].filter(id => !touchedIds.has(id))
+      const untouchedLive = [...liveIds].filter(id => !touchedIds.has(id))
       const untouchedPool = idPool.filter(id => !touchedIds.has(id))
       if (untouchedPool.length === 0) break
       if (allowRemovals && untouchedLive.length > 0 && roll < 0.25) {
         const id = rng.pick(untouchedLive)
         touchedIds.add(id)
-        live.delete(id)
         activityDeltas.push({ id, removed: true })
       } else if (untouchedLive.length > 0 && roll < 0.55) {
         const id = rng.pick(untouchedLive)
         touchedIds.add(id)
-        const held = live.get(id)!
         const appendOutput = rng.bool(0.6) ? rng.stringFrom(UNICODE_TOKENS, 1, 6) : undefined
         const appendText = appendOutput === undefined || rng.bool(0.4) ? rng.stringFrom(UNICODE_TOKENS, 1, 6) : undefined
-        const item: AgentActivityDelta = {
+        activityDeltas.push({
           id,
           ...(appendOutput !== undefined ? { appendOutput } : {}),
           ...(appendText !== undefined ? { appendText } : {}),
-        }
-        live.set(id, {
-          ...held,
-          ...(appendOutput ? { output: (held.output ?? '') + appendOutput } : {}),
-          ...(appendText ? { text: (held.text ?? '') + appendText } : {}),
         })
-        activityDeltas.push(item)
       } else {
         const id = rng.pick(untouchedPool)
         touchedIds.add(id)
-        const record = makeActivity(rng, id, nextSeq.value++)
-        live.set(id, record)
-        activityDeltas.push({ record })
+        activityDeltas.push({ record: makeActivity(rng, id, nextSeq.value++) })
       }
     }
   }
@@ -303,6 +299,11 @@ describe('agentThreadDetail property tests', () => {
         expect(applied!.earlierAvailable).toBe(base.earlierAvailable)
         expect(applied!.messages).toEqual(next.messages)
         expect(applied!.activities).toEqual(next.activities)
+        // Mutable activity lists must never alias `base.activities` on an empty delta; frozen lists may share.
+        if (base.activities !== undefined && delta!.activityDeltas.length === 0) {
+          if (freezeActivities) expect(applied!.activities).toBe(base.activities)
+          else expect(applied!.activities).not.toBe(base.activities)
+        }
         expect(applied).toEqual(referenceApplyDelta(base, delta!))
         for (let index = 0; index < base.messages.length; index++) {
           if (base.messages[index] === next.messages[index]) {
@@ -328,14 +329,14 @@ describe('agentThreadDetail property tests', () => {
     })
   })
 
-  it('keeps diffAgentThreadDetail record-read and signature work bounded on unchanged lists and shared prefixes (#1248)', () => {
+  it('avoids list reads on identical activity arrays and keeps shared-prefix record-ID and signature work O(1) (#1248)', () => {
     interface CostCase {
       readonly length: number
       readonly sameReference: boolean
       readonly appendTail: string
     }
     assertProperty<CostCase>({
-      name: 'diffAgentThreadDetail O(1) same-list read and shared-prefix signature cost (#1248)',
+      name: 'diffAgentThreadDetail zero reads on identical list and O(1) shared-prefix ID/signature work (#1248)',
       seed: 0x1248_c057,
       trials: 40,
       generate: (rng) => ({
@@ -344,15 +345,25 @@ describe('agentThreadDetail property tests', () => {
         appendTail: rng.stringFrom(UNICODE_TOKENS, 1, 12),
       }),
       check: ({ length, sameReference, appendTail }) => {
-        const rawActivities = Array.from({ length }, (_, index): AgentActivity => ({
-          id: `r-${index}`,
-          turnId: 'turn-1',
-          sequence: index,
-          kind: 'command',
-          status: 'running',
-          title: 'build',
-          output: `line ${index}`,
-        }))
+        let idReads = 0
+        const rawActivities = Array.from({ length }, (_, index): AgentActivity => {
+          const record = {
+            turnId: 'turn-1',
+            sequence: index,
+            kind: 'command',
+            status: 'running',
+            title: 'build',
+            output: `line ${index}`,
+          } as AgentActivity
+          Object.defineProperty(record, 'id', {
+            enumerable: true,
+            get: () => {
+              idReads++
+              return `r-${index}`
+            },
+          })
+          return Object.freeze(record)
+        })
         Object.freeze(rawActivities)
         let elementReads = 0
         const countedActivities = new Proxy(rawActivities, {
@@ -367,9 +378,14 @@ describe('agentThreadDetail property tests', () => {
           messages: [makeMessage('m-0', 'Streaming')],
           activities: countedActivities,
         }
+        const lastRecord = rawActivities.at(-1)!
+        const grownTail = Object.freeze({ ...lastRecord, id: `r-${length - 1}`, output: `${lastRecord.output}${appendTail}` })
         const nextActivities = sameReference
           ? countedActivities
-          : [...rawActivities.slice(0, -1), { ...rawActivities.at(-1)!, output: `${rawActivities.at(-1)!.output}${appendTail}` }]
+          : Object.freeze([...rawActivities.slice(0, -1), grownTail])
+        // Reset counters after setup so only `diffAgentThreadDetail` and `applyAgentThreadDetailDelta` are measured.
+        idReads = 0
+        elementReads = 0
         let signatureCalls = 0
         const countedSignature = (record: AgentActivity): string => {
           signatureCalls++
@@ -383,11 +399,13 @@ describe('agentThreadDetail property tests', () => {
         )
         expect(delta).not.toBeNull()
         if (sameReference) {
-          // Same list reference skips traversing all `length` elements as well as hashing them.
+          // Identical list reference skips traversing every element as well as reading IDs or hashing.
           expect(elementReads).toBe(0)
+          expect(idReads).toBe(0)
           expect(signatureCalls).toBe(0)
         } else {
-          // Only the single changed tail record (held + next) is hashed, never the shared prefix.
+          // Shared prefix skips building maps over unchanged records: record-ID reads and hashes stay O(1).
+          expect(idReads).toBeLessThan(12)
           expect(signatureCalls).toBeLessThanOrEqual(2)
         }
       },
@@ -553,13 +571,15 @@ describe('agentThreadDetail property tests', () => {
           folded = combined as AgentThreadDetailDelta
         }
         expect(applyAgentThreadDetailDelta(base, folded)).toEqual(sequential)
-        // 3. Bounded growth invariant: each activity ID appears at most twice in a folded delta.
-        const counts = new Map<string, number>()
+        // 3. Bounded growth invariant: each activity ID appears at most twice and each message ID at most once.
+        const activityCounts = new Map<string, number>()
         for (const item of folded.activityDeltas) {
           const id = 'record' in item ? item.record.id : item.id
-          counts.set(id, (counts.get(id) ?? 0) + 1)
-          expect(counts.get(id)!).toBeLessThanOrEqual(2)
+          activityCounts.set(id, (activityCounts.get(id) ?? 0) + 1)
+          expect(activityCounts.get(id)!).toBeLessThanOrEqual(2)
         }
+        const foldedMessageIds = folded.messageDeltas.map(item => 'appendText' in item ? item.id : item.message.id)
+        expect(new Set(foldedMessageIds).size).toBe(foldedMessageIds.length)
         // 4. Folding a whole detail with deltas equals sequential application.
         let wholeFolded: AgentThreadDetail = base
         for (const delta of deltas) {
