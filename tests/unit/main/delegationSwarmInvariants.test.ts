@@ -1005,4 +1005,131 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     expect(await pendingSingle).toMatchObject({ status: 'refused', code: 'PROVIDER_UNAVAILABLE' })
     expect(fClose.admission.reserved(THIS_COMPUTER)).toBe(0)
   })
+
+  it('prevents duplicate synthesis sends if lead turn stops mid-send (L1), rescans after history loads (N1), and refuses changed remote follow-up retries (N3)', async () => {
+    // SBB-3018-L1: lead's planning turn ends in 'stopped' while synthesis wake-up delivery is still in flight -> must NOT send twice.
+    let releaseWakeUp!: () => void
+    let wakeUpCalls = 0
+    const fL1 = await swarmFixture({
+      deliverWakeUp: async (threadId, news) => {
+        if (news.swarmId) {
+          wakeUpCalls++
+          await new Promise<void>(resolve => { releaseWakeUp = resolve })
+          const target = fL1.snapshot.threads.find(item => item.id === threadId)!
+          const messageId = randomUUID()
+          target.messages.push({ id: messageId, role: 'user', text: 'Synthesis wake-up', wakeUp: true, hiddenWakeUp: true, createdAt: AT })
+          target.lastUserMessageId = messageId
+          target.lastTurn = { id: messageId, status: 'running' }
+          target.status = 'running'
+        }
+      },
+    })
+    const { receipt: rL1 } = await fL1.start(['Angle L1', 'Angle L2'])
+    await fL1.finish(rL1.receipts[0]!.thread!)
+    await fL1.finish(rL1.receipts[1]!.thread!)
+    await vi.waitFor(() => expect(wakeUpCalls).toBe(1))
+
+    // Lead's prior planning turn stops while synthesis wake-up is still awaiting delivery.
+    await fL1.finish(rL1.lead.thread, 'interrupted')
+    fL1.observe()
+    fL1.observe()
+    await fL1.flushSaves()
+    expect(wakeUpCalls).toBe(1)
+
+    releaseWakeUp()
+    await fL1.flushSaves()
+    expect(wakeUpCalls).toBe(1)
+    await fL1.finish(rL1.lead.thread)
+    expect(fL1.delegation.swarmForThread(rL1.lead.thread)).toMatchObject({ synthesisDone: true })
+
+    // SBB-3018-N1: scanning before history loads (empty messages or historyStatus: 'error') must not poison synthesisScanHead.
+    const fN1 = await swarmFixture()
+    const { receipt: rN1 } = await fN1.start(['Angle N1', 'Angle N2'])
+    await fN1.finish(rN1.lead.thread)
+    await fN1.finish(rN1.receipts[0]!.thread!)
+    await fN1.finish(rN1.receipts[1]!.thread!)
+    await vi.waitFor(() => expect(fN1.told.filter(item => item.threadId === rN1.lead.thread)).toHaveLength(1))
+
+    const diskN1 = await fN1.readDisk()
+    delete diskN1.swarms![0]!.synthesisMessageId
+    await writeFile(join(fN1.root, 'delegations.json'), JSON.stringify(diskN1))
+    const leadN1 = fN1.snapshot.threads.find(item => item.id === rN1.lead.thread)!
+    const synthMsg = leadN1.messages.at(-1)!
+    const laterUser = randomUUID()
+    // Before history loads: summary names laterUser as head, but messages are empty and historyStatus is 'error'.
+    leadN1.messages = []
+    leadN1.lastUserMessageId = undefined
+    leadN1.summary = { lastUser: { id: laterUser, text: 'Later user turn', createdAt: AT } } as never
+    leadN1.historyStatus = 'error'
+
+    const restoredN1 = await swarmFixture({ root: fN1.root, snapshot: fN1.snapshot })
+    expect(restoredN1.delegation.swarmOutcome(rN1.lead.thread, leadN1)).toEqual({ pending: true })
+
+    // History later loads with the SAME head: must rescan and recover synthMsg!
+    leadN1.messages = [
+      synthMsg,
+      { id: randomUUID(), role: 'assistant', text: 'Full synthesis', createdAt: AT },
+      { id: laterUser, role: 'user', text: 'Later user turn', createdAt: AT },
+    ]
+    leadN1.lastUserMessageId = laterUser
+    leadN1.historyStatus = 'ready'
+    expect(restoredN1.delegation.swarmOutcome(rN1.lead.thread, leadN1)).toMatchObject({ pending: false, messageId: synthMsg.id })
+
+    // SBB-3018-N3: changed remote follow-up send under the same retry_key and direct remote start/send conflicts return RETRY_KEY_CONFLICT.
+    const remoteRoot = await mkdtemp(join(tmpdir(), 'sotto-remote-n3-'))
+    cleanups.push(() => rm(remoteRoot, { recursive: true, force: true }))
+    const remote = new DesktopRemoteDelegations(remoteRoot, {
+      machineName: () => 'Remote Mac',
+      localHostId: () => LOCAL_HOST_ID,
+    })
+    remote.useHosts({
+      subscribeConnected: () => () => undefined,
+      remoteConnections: () => [{
+        hostId: REMOTE_HOST_ID,
+        kind: 'remote',
+        service: {
+          supportsDelegationRemote: true,
+          delegationRemoteAsk: async () => ({
+            status: 'ok',
+            delegation: { id: randomUUID(), thread: 'remote-thread-n3', outcome: 'working' },
+          }),
+        },
+      }],
+    })
+    remote.useDelivery(async () => undefined)
+    cleanups.push(() => remote.close())
+    await remote.load()
+
+    const placement = { hostId: REMOTE_HOST_ID, projectId: 'remote-project', receipt: { hostId: REMOTE_HOST_ID, name: 'Remote Mac', awayFromDefault: true } }
+    const startKey = randomUUID()
+    const startedRemote = await remote.start('parent', 'code-review', placement, {
+      levels: 0, rootUserMessageId: 'parent-ask', runtimeMode: 'auto', input: { work: 'code-review', brief: 'Start' },
+      retryKey: startKey, inputDigest: '1'.repeat(64), isSwarm: false, waitMs: 0,
+    })
+    expect(startedRemote).toMatchObject({ status: 'ok' })
+    // Direct start() conflict on saved byRetry record.
+    expect(await remote.start('parent', 'code-review', placement, {
+      levels: 0, rootUserMessageId: 'parent-ask', runtimeMode: 'auto', input: { work: 'code-review', brief: 'Changed start' },
+      retryKey: startKey, inputDigest: '2'.repeat(64), isSwarm: false, waitMs: 0,
+    })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+
+    const fN3 = await swarmFixture({
+      machines: {
+        setting: () => REMOTE_HOST_ID,
+        name: () => 'Remote Mac',
+        place: async () => placement,
+        list: async () => ({ status: 'ok', machines: [] }),
+      },
+      remote,
+    })
+    const remoteThreadKey = `host:${REMOTE_HOST_ID}:remote-thread-n3`
+    const sendKey = randomUUID()
+    expect(await fN3.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Follow-up one', thread: remoteThreadKey, retry_key: sendKey, wait_seconds: 0,
+    })).toMatchObject({ status: 'ok' })
+    // Changed follow-up send reusing the same retry_key must be refused with RETRY_KEY_CONFLICT.
+    expect(await fN3.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Changed follow-up two', thread: remoteThreadKey, retry_key: sendKey, wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+  })
 })

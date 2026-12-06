@@ -964,9 +964,9 @@ export class DelegationService {
         if (swarm.synthesisFailed) {
           candidate = head
         } else if (thread.historyStatus !== 'loading') {
-          const scanKey = `${head}\n${thread.hiddenWakeUpMessageIds?.length ?? 0}\n${thread.hiddenWakeUpMessageIds?.at(-1) ?? ''}`
+          const scanKey = `${head}\n${thread.hiddenWakeUpMessageIds?.length ?? 0}\n${thread.hiddenWakeUpMessageIds?.at(-1) ?? ''}\n${thread.historyStatus ?? ''}\n${thread.historyEpoch ?? ''}`
           if (this.synthesisScanHead.get(swarm.id) !== scanKey) {
-            this.synthesisScanHead.set(swarm.id, scanKey)
+            if (thread.messages.length > 0 && thread.historyStatus !== 'error') this.synthesisScanHead.set(swarm.id, scanKey)
             if (thread.hiddenWakeUpMessageIds?.includes(head)) {
               candidate = head
             } else {
@@ -1218,7 +1218,7 @@ export class DelegationService {
   }
 
   private sendSwarmCompletion(swarm: WorkerSwarm): void {
-    if (this.closed || !this.options.swarms || !swarmReady(swarm) || !swarm.leadThreadId || swarm.stopped) return
+    if (this.closed || !this.options.swarms || !swarmReady(swarm) || !swarm.leadThreadId || swarm.stopped || swarm.synthesisDone || swarm.synthesisFailed) return
     if (this.recoveringSwarmCompletions.has(swarm.id)) {
       const lead = this.snapshot().threads.find(thread => thread.id === swarm.leadThreadId)
       if (!lead) return
@@ -1240,14 +1240,18 @@ export class DelegationService {
     if (swarm.completionSent || this.sendingSwarmCompletions.has(swarm.id)) return
     this.sendingSwarmCompletions.add(swarm.id)
     const tell = () => { void (async () => {
-      if (this.closed || swarm.stopped) { this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return }
+      if (this.closed || swarm.stopped || swarm.synthesisDone || swarm.synthesisFailed || !this.activeSwarms.has(swarm.id)) {
+        this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return
+      }
       const lead = this.snapshot().threads.find(thread => thread.id === swarm.leadThreadId)
       swarm.synthesisAfterMessageId = lead ? nativeHead(lead) ?? undefined : undefined
       swarm.synthesisStarted = true
       this.synthesisScanHead.delete(swarm.id)
       // The pre-send head is durable before delivery. A restart can prove a later wake-up landed, or retry an unsent one.
       await this.save()
-      if (this.closed || swarm.stopped) { this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return }
+      if (this.closed || swarm.stopped || swarm.synthesisDone || swarm.synthesisFailed || !this.activeSwarms.has(swarm.id)) {
+        this.options.swarms?.admission.leave(`swarm-synthesis:${swarm.id}`); return
+      }
       const records = swarm.members.flatMap(member => { const record = member.delegationId ? this.byId.get(member.delegationId) : undefined; return record ? [record] : [] })
       const delivered = records.slice(0, DELEGATION_NEWS_MAX)
       const items = delivered.map(record => ({ delegationId: record.id, threadId: record.delegatedThreadId, outcome: this.outcomeOf(record) }))
@@ -3085,13 +3089,13 @@ export class DelegationService {
       const leadSwarm = this.swarmByLead.get(record.delegatedThreadId)
       if (leadSwarm?.leadDelegationId === record.id && !this.restarted(record) && !leadSwarm.synthesisDone && !leadSwarm.synthesisFailed && !leadSwarm.stopped) {
         const finalOutcome = this.outcomeOf(record)
-        if (leadSwarm.synthesisStarted || finalOutcome === 'unknown' || finalOutcome === 'paused') {
+        const sendingSynthesis = this.sendingSwarmCompletions.has(leadSwarm.id)
+        if (finalOutcome === 'unknown' || !sendingSynthesis && (leadSwarm.synthesisStarted || finalOutcome === 'paused')) {
           if (leadSwarm.synthesisStarted) {
             leadSwarm.synthesisFailed = finalOutcome === 'stopped' ? 'stopped' : 'failed'
             delete leadSwarm.synthesisMessageId
           }
           if (finalOutcome === 'unknown') this.activeSwarms.delete(leadSwarm.id)
-          this.sendingSwarmCompletions.delete(leadSwarm.id)
           this.recoveringSwarmCompletions.delete(leadSwarm.id)
           this.synthesisScanHead.delete(leadSwarm.id)
           this.options.swarms?.admission.leave(`swarm-synthesis:${leadSwarm.id}`)
