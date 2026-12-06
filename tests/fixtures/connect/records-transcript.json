@@ -1,0 +1,61 @@
+{
+  "about": "A fixed Sotto Connect handshake and a short exchange of records (ADR-0224, decision 4), for every implementation to replay. Noise IK with an empty prologue and empty handshake payloads; each message is text repeated `repeat` times (default 1), as UTF-8. Records whose plaintext is not deflated must match byte for byte. A deflated record depends on the deflate implementation, so it must open to the same message and stay deflated, and the records after it still match exactly. The session token here is made up.",
+  "protocol": "Noise_IK_25519_ChaChaPoly_SHA256",
+  "prologue": "",
+  "phone_static": "97b963401023b6a97b08598c15b578760a3c176a61f67b92f622156e5e059187",
+  "phone_ephemeral": "92f654ff84582e0d9f9a84c881c6594c3ba5b18a24ae8e307b277595a766a10e",
+  "computer_static": "e3c39626d161e8aed7d30f6f497f2d56c51aed9cfb08dd7f291736fd8dcf4de3",
+  "computer_ephemeral": "aae34ce8281853d03eecdbb71b1ad81667e8a72c5d3866d192082434e357ec76",
+  "handshake": [
+    "f7277d66fc43edb9aeb16e1eab8e18efe0e7e734a41bca2846213921603efe23871433029d8bf34eaa60f59a34784316be3467b156c935d2420a7083bcbcd506172265cf38a9ca33a99f33a478963b959e618da36078d2fdf3f961fd497b2f31",
+    "b261e236f3c75fdea5fc820dbaa12fefb30bf746c55113d2aac78bd9c3618b46e7a3ffd7bd6471caedc09ac64b5cb1cc"
+  ],
+  "handshake_hash": "301fd2bd3ff1840e91aa6d79b639a89ab41fcff3621064897fe51da82495da92",
+  "exchange": [
+    {
+      "from": "phone",
+      "stream": 0,
+      "call": "health",
+      "text": "{\"id\":1,\"call\":\"health\"}",
+      "records": [
+        "bb8e1b8593728aab7ace87cdf33952ce30d197d3527b430495100c2b179478159c28b4f2e98e0dbe7c9c6a4058"
+      ]
+    },
+    {
+      "from": "computer",
+      "stream": 0,
+      "call": "health",
+      "text": "{\"id\":1,\"status\":\"ready\",\"features\":[\"threads\",\"threads-delta\",\"threads-detail\",\"threads-history\",\"threads-visuals\",\"threads-answers\",\"threads-settled\"]}",
+      "records": [
+        "df46b6b775a3a4fddbac1fe0222719d6b1e7df98829c70582a411f58443f5680a7655905ce1dd60a87cde8538bee2649b60c8dd859827be33fd2aed51848f7284ddd7973c8c73678fbadc6dabf5811f0a64626f466792451479ef0983afae845211cb89be980e5b5914f84f84df56d"
+      ]
+    },
+    {
+      "from": "phone",
+      "stream": 0,
+      "call": "session",
+      "text": "{\"id\":2,\"call\":\"session\",\"token\":\"sotto-session.c2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxl\",\"again\":\"sotto-session.c2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxl\"}",
+      "records": [
+        "12936cc9a0c00321f04262489f3804852b2aaedd1d1cca8abfab1168308e56c5e98001fd838b723826ddc550468cb4253cd4f3de2a525d453264d003621bf05458b4c539dc8545a3a6a16778558a17ba03b3ebf439e50fbda7c6462800d6ee5789cb3d25bd00049629949fa90426c7f9ef6e73994fb118684952905e6a7695ecba746cfa4640d3d3a22d00d95b6af53538a7c8ebf8bd7314528f09ec45a614ea02ba64188e3f4237cddcd722b0d76b875e006e7d904d6712d4a812035497d287acbfabdfeece792d5e56eba63ccc427e0f82ae6db64a89c1df546360fa4ee28d24b335b1003fe3f33112b8ad50e6df789dd82c51746eaa0b3c5e464de1c4c528"
+      ]
+    },
+    {
+      "from": "phone",
+      "stream": 1,
+      "text": "{\"type\":\"hello\",\"v\":1,\"session\":\"sotto-session.c2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxlc2Vzc2lvbi1leGFtcGxl\",\"features\":[\"threads\",\"threads\",\"threads\",\"threads\"]}",
+      "records": [
+        "dbfebdfa02769ea9ccbadda0cdf902ba67295777018e84eefe9d060c6638f6dce681de3b82f3da5aacbdf34e45976e8cce232e0ef4038fa63bfdc7cff50c52ed79e7345ae0b94b5c6b5cd4dcd435a3c4c05a2ebf0755be5baaf7c951d02ec63541d145e598a80aeb239414e079bf10dd352164b07f65659cc60b1cc39a8a0f234026d23143b46aa088d722816cb09f0fbd66320f8d1974d01ed6bc554ad5a02e06195a8cc6f74c3123982929cab7ace0e420c75ed53b5f990476576804c510cec11c1b89256b99eab7f872"
+      ]
+    },
+    {
+      "from": "computer",
+      "stream": 1,
+      "text": "{\"type\":\"thread-delta\",\"thread\":\"0b5f\",\"text\":\"Working on the records slice. \"}\n",
+      "repeat": 1400,
+      "records": [
+        "a2c9666ebae50cde40890493806effc25d31fce98bba745dfe9f055927325f698a115dcda5ceb19218268c7646930f04ce20061335e9effb36291f3e4e3f46b7a2ce481dde396d381f0c43f9f296b79aaa5163d9220e236e2d6832a9e033de10fe166b318e725ff7c95da67bcbd97f0f0ed6b331b2df4bd5c93a72e803796413947a9a5fb6cd6387e2e3c599478bb7e8f1e1da7935a9f906fd37a3a09ea08e6b24575a992f8b020693d58565e1a9783a70ef6c1de51a1448b422ad1cd1107d637d666833ef8669ccf0545eab84026cad8db96949729ac97fbd020dd4868ae061a9ad7f517f457bd20f946df79e41d82bf1330db1481d070b77b33e11db0e78ec385dac0a4f2be72c0edfa0d95e561a54545da40fc454082908abcfd20c4f41b7ff9491282bea940b34b75163eedac205ebd688d3ca5760d760314dc478d21b4624a75612f99a8e70ad54b7574ed648",
+        "5a5c46c654efef90127e5dc9a4793cd41af7cf17e389255afc6f70bf2280b3e3782ecf710b80bbd4c4831673c3c2c3f6f5c876305a94829f37a41dcc0c7cbd4a911d4cace9dd7f11752e51ad6d2ab48095e83ffc5f8cffc23ea5a6400ce53095a0703c9b3cf776c3d49f0a1dd1cb9a7b43b23fd5755639ef80ac2422847571059160bb2e83a57e3bfdb9c7f471b1c9b6d861fc7d8eab9fba525a7e5dc57d24cb0ee8183b24d2c77e8768f51cd3572bb44ff1500a7862919c1a8106e0c3c4000525c70c7275b46defe66ba8cde82cd802d7024f95033629fde60b86d17015821ae52d33b18383de30592fd5e4b1c78417de3cc83ee38631067a617b31f1de722bcab5fbf52ca1cf2cbfa1d23f56"
+      ]
+    }
+  ]
+}

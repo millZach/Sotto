@@ -22,6 +22,8 @@ export const REKEY_EVERY = 2 ** 20
 export const KEY_LENGTH = 32
 const TAG_LENGTH = 16
 const HASH_LENGTH = 32
+/** The most one transport message can carry once its tag is added. */
+export const NOISE_MAX_PLAINTEXT = NOISE_MAX_MESSAGE - TAG_LENGTH
 
 const PROTOCOL_NAMES: Record<NoisePattern, string> = {
   IK: 'Noise_IK_25519_ChaChaPoly_SHA256',
@@ -144,7 +146,7 @@ export class CipherState {
   get count(): bigint { return this.n }
 
   encrypt(plaintext: Uint8Array): Buffer {
-    if (plaintext.length + TAG_LENGTH > NOISE_MAX_MESSAGE) throw new NoiseError(`A record holds at most ${NOISE_MAX_MESSAGE - TAG_LENGTH} bytes.`)
+    if (plaintext.length > NOISE_MAX_PLAINTEXT) throw new NoiseError(`A record holds at most ${NOISE_MAX_PLAINTEXT} bytes.`)
     this.checkNonce()
     const sealed = seal(this.key, this.n, EMPTY, plaintext)
     this.afterRecord()
