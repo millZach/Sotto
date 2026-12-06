@@ -585,28 +585,45 @@ await import('./fake.mjs')
       expect(await descriptor(configuration)).toMatchObject({ startedBy: 'boot', entry: expect.stringContaining('1.0.0') })
     }, 60_000)
 
-    it('rewrites a legacy Rust-pinned boot script back to Node-only and clears use-rust-host without stopping the active unit', async () => {
+    it('rewrites a legacy Rust-pinned boot script back to Node-only and clears use-rust-host without stopping the active unit, preserving pinned key file on both launch and admin connect', async () => {
       const configuration = await fixture({ linger: true })
-      const firstLaunch = await run(configuration, { op: 'launch' })
+      const keyFilePath = '/home/zach/.config/sotto/host.key'
+      const firstLaunch = await run(configuration, { op: 'launch' }, { SOTTO_HOST_KEY_FILE: keyFilePath })
       expect(firstLaunch.result, failureReason(firstLaunch.result)).toMatchObject({ type: 'ready', owned: true })
 
-      const install = await run(configuration, { op: 'boot-install', hostId: HOST_ID })
+      const install = await run(configuration, { op: 'boot-install', hostId: HOST_ID }, { SOTTO_HOST_KEY_FILE: keyFilePath })
       expect(install.result, failureReason(install.result)).toMatchObject({ type: 'boot-installed', installed: true, stopped: true })
 
       const bootScriptPath = join(configuration.installPath, 'boot-start.sh')
-      const originalScript = await readFile(bootScriptPath, 'utf8')
-      const legacyScript = originalScript.replace(/^port=.*$/mu, match => `${match}\nuse_rust_host='1'`)
-      await writeFile(bootScriptPath, legacyScript, 'utf8')
       const markerPath = join(configuration.installPath, 'use-rust-host')
-      await writeFile(markerPath, '1\n', 'utf8')
+      const pinLegacyRust = async () => {
+        const current = await readFile(bootScriptPath, 'utf8')
+        await writeFile(bootScriptPath, current.replace(/^port=.*$/mu, match => `${match}\nuse_rust_host='1'`), 'utf8')
+        await writeFile(markerPath, '1\n', 'utf8')
+      }
 
+      // 1. Ordinary SSH reconnect without SOTTO_HOST_KEY_FILE in env migrates boot-start.sh, preserves key file, and keeps active unit running.
+      await pinLegacyRust()
       const beforeLaunch = (await systemd!.calls()).length
       const beforeDescriptor = await descriptor(configuration)
-      const relaunch = await run(configuration, { op: 'launch' })
+      const relaunch = await run(configuration, { op: 'launch' }, { SOTTO_HOST_KEY_FILE: '' })
       expect(relaunch.result, failureReason(relaunch.result)).toMatchObject({ type: 'ready', pid: beforeDescriptor.pid, owned: true })
       expect(await changes(beforeLaunch)).toEqual([])
       expect((await descriptor(configuration)).instance).toBe(beforeDescriptor.instance)
-      expect(await readFile(bootScriptPath, 'utf8')).not.toContain("use_rust_host='1'")
+      const migratedAfterLaunch = await readFile(bootScriptPath, 'utf8')
+      expect(migratedAfterLaunch).not.toContain("use_rust_host='1'")
+      expect(migratedAfterLaunch).toContain(`SOTTO_HOST_KEY_FILE='${keyFilePath}'`)
+      await expect(readFile(markerPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+
+      // 2. Administrative SSH connection (start: false, as for Phones on a tailnet-connected host) migrates the script and marker too.
+      await pinLegacyRust()
+      const beforeAdmin = (await systemd!.calls()).length
+      const adminLaunch = await run(configuration, { op: 'launch', start: false }, { SOTTO_HOST_KEY_FILE: '' })
+      expect(adminLaunch.result, failureReason(adminLaunch.result)).toMatchObject({ type: 'ready', pid: beforeDescriptor.pid, owned: true })
+      expect(await changes(beforeAdmin)).toEqual([])
+      const migratedAfterAdmin = await readFile(bootScriptPath, 'utf8')
+      expect(migratedAfterAdmin).not.toContain("use_rust_host='1'")
+      expect(migratedAfterAdmin).toContain(`SOTTO_HOST_KEY_FILE='${keyFilePath}'`)
       await expect(readFile(markerPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
     })
   })

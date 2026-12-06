@@ -305,15 +305,15 @@ const unitText = () => ['# Written by Sotto. It starts the Sotto host when this 
 const keyFile = typeof process.env.SOTTO_HOST_KEY_FILE === 'string' && process.env.SOTTO_HOST_KEY_FILE ? process.env.SOTTO_HOST_KEY_FILE : null;
 // Resolves current the way this script does, then runs the host under the Node this script runs under, with the key file
 // this script's own environment names, and with none when it names none, as a launch does.
-const bootScriptText = () => ['#!/bin/sh',
+const bootScriptText = (pinnedKeyFile = keyFile) => ['#!/bin/sh',
   '# Written by Sotto. The sotto-host user unit runs it to start the host in this folder; Sotto rewrites it.',
   'node=' + shellQuote(process.execPath), 'install=' + shellQuote(install), 'data=' + shellQuote(data), 'port=' + shellQuote(String(cfg.remotePort)),
-  ...(keyFile ? ['SOTTO_HOST_KEY_FILE=' + shellQuote(keyFile), 'export SOTTO_HOST_KEY_FILE'] : []),
+  ...(pinnedKeyFile ? ['SOTTO_HOST_KEY_FILE=' + shellQuote(pinnedKeyFile), 'export SOTTO_HOST_KEY_FILE'] : []),
   'entry="$install/host/index.js"',
   'version=$("$node" -e ' + shellQuote("try { const v=require('fs').readFileSync(require('path').join(process.argv[1],'current'),'utf8').trim(); if (/^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-owl\\.[1-9]\\d{7}\\.[1-9]\\d*)?$/.test(v)) process.stdout.write(v); } catch {}") + ' "$install")',
   'if [ -n "$version" ] && [ -f "$install/versions/$version/host/index.js" ]; then entry="$install/versions/$version/host/index.js"; fi',
   'exec "$node" "$entry" --data "$data" --port "$port"', ''].join('\n');
-const writeBootScript = async () => { await writeAtomically(bootScriptPath, bootScriptText()); await fs.chmod(bootScriptPath, 0o700).catch(() => undefined); };
+const writeBootScript = async (pinnedKeyFile = keyFile) => { await writeAtomically(bootScriptPath, bootScriptText(pinnedKeyFile)); await fs.chmod(bootScriptPath, 0o700).catch(() => undefined); };
 const readBootScript = async () => { try { return await fs.readFile(bootScriptPath, 'utf8'); } catch { return null; } };
 // One value the unit's script pins, such as its Node or data folder, or null without one.
 const pinned = (script, name) => {
@@ -401,11 +401,19 @@ const unitRunning = properties => properties.ActiveState !== 'inactive' && prope
 // that is the host that did not come up; so does a start whose script runs another data folder or port, after Edit
 // connection changed them. The unit's script is rewritten before any start the unit makes when it differs from this
 // launch's: another Node, data folder, port or key file.
+// Clears retired Owl Rust-host markers and rewrites a legacy Rust-pinned boot script for the next start without
+// stopping the active unit, preserving any pinned key file and ignoring write failures so healthy connections proceed.
+const migrateLegacyRustBoot = async (scriptPromise) => {
+  await clearLegacyRustMarker();
+  const script = scriptPromise ? await scriptPromise : (await unitOurs()) ? await readBootScript() : null;
+  if (!script || pinned(script, 'use_rust_host') !== '1' || pinnedElsewhere(script)) return;
+  await writeBootScript(keyFile || pinned(script, 'SOTTO_HOST_KEY_FILE')).catch(() => undefined);
+};
 const startByUnit = async (properties, fresh) => {
   await clearLegacyRustMarker();
-  const script = await readBootScript(), elsewhere = pinnedElsewhere(script), hadRustBoot = pinned(script, 'use_rust_host') === '1';
+  const script = await readBootScript(), elsewhere = pinnedElsewhere(script);
   if (properties.ActiveState === 'active' && !fresh && !elsewhere) {
-    if (hadRustBoot) await writeBootScript();
+    await migrateLegacyRustBoot(Promise.resolve(script));
     return awaitUnit();
   }
   if ((fresh || elsewhere) && unitRunning(properties)) await systemctl(['stop', UNIT], cfg.stopDrainMs + 30000);
@@ -458,6 +466,7 @@ const launch = async () => {
     }
     return finish({ type: 'error', reason: 'host-not-running' });
   }
+  if (found) await migrateLegacyRustBoot();
   // A found host reports start at boot as a started one does, and counts as Sotto's when this installation's unit runs it.
   const ready = found ? { type: 'ready', ...found, owned: await sottoStarted(found), bootStart: await bootStatus(await unitProperties()) } : await start();
   const token = await adminToken(ready);
