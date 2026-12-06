@@ -2,6 +2,8 @@
 
 ## Status
 
+**Superseded December 5, 2026.** Zach decided to stop the Rust remote-host and local-engine conversion and stay on the Node/TypeScript runtime. The Rust Cargo workspace (`crates/`, `Cargo.toml`, `Cargo.lock`, `deny.toml`), Rust build and packaging steps, Rust CI/release jobs, and Rust integration/parity tests have been removed; removal of the opt-in TypeScript and Settings UI wiring follows in a separate pull request. What follows is the record of what was decided.
+
 Accepted November 20, 2026, behind the `rust-remote-host` Owl feature (`sentToStable: false`, [ADR-0072](0072-sotto-owl-is-a-windows-preview-release-track.md)). Follows Phase 3 of `docs/plans/2026-11-20-out-of-process-engine-and-rust-daemon.md` and builds on [ADR-0210](0210-the-desktop-engine-runs-in-its-own-process.md).
 
 Extends [ADR-0018](0018-native-pty-lifecycle-and-packaging.md)'s dependency discipline to the Rust workspace through `deny.toml`. Leaves host protocol version 1 ([ADR-0025](0025-headless-host-and-client-identity.md)) and all on-disk SQLite and JSON stores unchanged.
