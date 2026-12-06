@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #2229: a GO MERGE Watcher sent while the merge train held its turn says, under its receipt card, what it went past and
 // Watcher's reason, in one line (Zach's pick A, November 5, 2026). A send without one says nothing more.
 import React from 'react'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 
 import { isVisualPreviewEnabled, parseVisualPreview } from '../../../../src/renderer/src/widget/WidgetApp'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #1309 (Zach's picks of October 30, 2026): a move suggestion under the machines line, from the readings the line already
 // takes, naming one thread at a clean point, with Move, Choose threads… and Not now until the machine reads fine again.
 import React from 'react'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { terminalBridgeFixture, terminalSession } from '../../../fixtures/renderer/terminalBridge'
 import { describe, expect, it, vi } from 'vitest'
 import type { TerminalBridge, TerminalSession, TerminalSnapshot } from '../../../../src/shared/terminal'

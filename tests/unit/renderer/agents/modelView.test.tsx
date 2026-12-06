@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * The turnable view of a 3D model (the Meshy plan's ticket 4; Sol on the branch, findings 4 and 7), with three.js
  * standing in, since jsdom has no WebGL: a view nobody can see draws nothing until it can be seen, a closed one gives

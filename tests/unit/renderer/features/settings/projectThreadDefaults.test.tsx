@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { threadsStateFixture } from '../../../../fixtures/agentState'
 import { deferred, baseProps, selectCategory } from '../../../../fixtures/renderer/settingsViewHarness'
 import React from 'react'

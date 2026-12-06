@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { expect, it, vi } from 'vitest'
 import { Terminal } from '@xterm/xterm'
 import { TERMINAL_URL_PATTERN, terminalLinkCatalog, terminalLinkPicker } from '../../../../src/renderer/src/tools/terminalLinks'

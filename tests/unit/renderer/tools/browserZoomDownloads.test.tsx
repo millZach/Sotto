@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // ADR-0222's pane pieces: the page's zoom beside the address and in the More menu, a download asking at the page's foot
 // and listed in the empty pane, drawing on a frozen picture of the page with a comment, and an action that asks every
 // time offering only Allow once.

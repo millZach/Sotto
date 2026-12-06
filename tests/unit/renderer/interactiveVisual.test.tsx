@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { threadsStateFixture } from '../../fixtures/agentState'
 /**
  * An interactive visual in the transcript (ADR-0060): the card asks main for a one-time page address by thread and

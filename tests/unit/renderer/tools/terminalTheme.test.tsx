@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../fixtures/deferred'
 import { saying } from '../../../fixtures/renderer/laterWords'
 import { afterEach, describe, expect, it, vi } from 'vitest'

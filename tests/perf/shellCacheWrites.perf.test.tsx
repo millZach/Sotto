@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What keeping the startup shell cache costs the window over one minute of agent state arriving four times a second, as
  * it did with three threads working on November 20, 2026 (#2733): how many times the cache serializes the shell, and the

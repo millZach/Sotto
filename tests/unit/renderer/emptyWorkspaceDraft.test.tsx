@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { promptText } from './helpers/promptEditor'
 import { threadsStateFixture } from '../../fixtures/agentState'
 import React, { useSyncExternalStore } from 'react'

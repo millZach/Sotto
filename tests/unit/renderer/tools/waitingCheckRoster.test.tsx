@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #1312, fourth part: a delegated check waiting its turn has its own row in Tools › Agents, and the keyboard keeps its
 // place when that row goes, to the thread's row once the check's thread is made, or to a row nearby when it is cancelled.
 import React from 'react'

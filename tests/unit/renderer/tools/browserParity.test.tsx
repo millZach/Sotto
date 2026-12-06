@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // The full browser's pane pieces (ADR-0220): the page's dialog answered at its foot, the recording line with Stop, the
 // More menu's devices and colours, and the servers Sotto started, offered with no page open.
 import React from 'react'

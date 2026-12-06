@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { browserBridgeFixture, browserTask } from '../../../fixtures/renderer/browserBridge'
 import { cloudIphoneBridgeFixture } from '../../../fixtures/renderer/cloudIphoneBridge'
 import React from 'react'

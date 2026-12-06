@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React from 'react'
 import { randomUUID } from 'node:crypto'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'

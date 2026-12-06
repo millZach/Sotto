@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { createBridge, openPage, renderApp } from '../../fixtures/renderer/appHarness'
 import { act, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'

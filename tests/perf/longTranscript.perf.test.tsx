@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Measures what a long thread costs: the Threads page opened on a thread of 400 messages, built by repeating a
  * real thread's messages with fresh ids and timestamps. Reports the mount, one streaming update at the default

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What an agent's pictures cost a long thread (ADR-0170): the Threads page opened on a thread of 400 messages whose 200
  * turns each showed a screenshot through `sotto_media`, as tiles, against the same thread with no pictures, and against the

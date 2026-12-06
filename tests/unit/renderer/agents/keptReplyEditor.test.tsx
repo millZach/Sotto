@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { NOW, renderThreads, stateFixture } from '../../../fixtures/renderer/threadsViewHarness'
 import React from 'react'
 import { act, fireEvent } from '@testing-library/react'

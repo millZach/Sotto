@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../fixtures/deferred'
 import React, { useState } from 'react'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred, baseProps, selectCategory } from '../../../../fixtures/renderer/settingsViewHarness'
 import React from 'react'
 import { render, screen, waitFor, within } from '@testing-library/react'

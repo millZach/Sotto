@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * The pages that describe every published state, mounted: the Threads page, the sidebar beside other pages and Watcher's
  * room. After the first render, a state that changed one thread describes that thread alone, as the page's own describer

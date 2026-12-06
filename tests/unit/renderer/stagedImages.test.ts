@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SCREENSHOT_NOT_ITS_TYPE, SCREENSHOT_TOO_LARGE } from '../../../src/shared/agents'
 import { STAGING_FAILED, stagingError } from '../../../src/renderer/src/agents/stagedImages'

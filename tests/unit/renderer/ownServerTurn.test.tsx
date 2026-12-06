@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React from 'react'
 import { i18n } from '@lingui/core'
 import { generateMessageId } from '@lingui/message-utils/generateMessageId'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { promptText, setPromptText } from './helpers/promptEditor'
 import { deferred } from '../../fixtures/deferred'
 import { createAgentControl } from '../../fixtures/agentControlFixture'

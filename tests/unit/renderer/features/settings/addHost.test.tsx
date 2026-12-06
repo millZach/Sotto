@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../../fixtures/deferred'
 import { host, fixture, openAddHost, typeAHost, settings, addForge } from '../../../../fixtures/renderer/hostsSettingsHarness'
 import React from 'react'

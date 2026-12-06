@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../../fixtures/deferred'
 import { createMediaDevices, device, baseProps, selectCategory } from '../../../../fixtures/renderer/settingsViewHarness'
 import React from 'react'

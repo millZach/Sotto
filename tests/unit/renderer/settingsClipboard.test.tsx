@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { hostsBridgeFixture, hostStatus } from '../../fixtures/renderer/hostBridges'
 import React from 'react'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'

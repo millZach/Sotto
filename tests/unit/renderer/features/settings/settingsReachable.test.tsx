@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { ModsBridge } from '../../../../../src/shared/mods'
 import type { ScheduledTasksBridge } from '../../../../../src/shared/scheduledTasks'
 import { threadsStateFixture } from '../../../../fixtures/agentState'

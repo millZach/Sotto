@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // A secret answer (#2153, Zach's pick on November 4, 2026): a question its agent marks secret is answered in a masked
 // field, its words go to the agent and nowhere else in Sotto, and a saved form shows them only as Hidden answer.
 // Fake values only.

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { setPromptText, promptText } from './helpers/promptEditor'
 import { ResponseStreamingProvider } from '../../../src/renderer/src/agents/responseStreaming'
 import { deferred } from '../../fixtures/deferred'

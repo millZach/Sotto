@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS, parseSettings, settingsSchema } from '../../../../src/shared/settings'
 import { followTerminalFontSize, setTerminalPreferences, terminalFontSize, terminalShortcut, zoomTerminal } from '../../../../src/renderer/src/tools/terminalPreferences'

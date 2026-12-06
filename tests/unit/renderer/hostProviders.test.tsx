@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../fixtures/deferred'
 import { hostStatus, hostsBridgeFixture } from '../../fixtures/renderer/hostBridges'
 import React from 'react'

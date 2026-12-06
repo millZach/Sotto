@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React, { useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { i18n } from '@lingui/core'

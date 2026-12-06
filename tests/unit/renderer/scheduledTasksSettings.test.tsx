@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // ADR-0218: Settings › Scheduled tasks sets a task up through its editor, says why one can't be saved, closes the editor
 // on Escape, and answers a run that waits on the user with the user's own choice and note. Only Synthetic words are used.
 import React from 'react'

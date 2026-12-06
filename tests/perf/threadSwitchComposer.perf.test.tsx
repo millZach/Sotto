@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Measures 20 `flushSync` thread switches between two held threads with 1,500 sidebar rows (#2733):
  * reports median commit time, composer render time, and `ThreadComposer` mount count across the switches.

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React from 'react'
 import { createBridge, renderApp, shell } from '../../fixtures/renderer/appHarness'
 import { act, screen, waitFor } from '@testing-library/react'

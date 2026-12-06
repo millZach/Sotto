@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../../fixtures/deferred'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mixHex, readDiagramPalette } from '../../../../../src/renderer/src/agents/diagrams/diagramPalette'
