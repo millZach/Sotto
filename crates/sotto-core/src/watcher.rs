@@ -1863,6 +1863,10 @@ pub struct WatcherEvent {
     pub ready: Option<ReadyToMerge>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answered: Option<WatcherAnsweredPayload>,
+    /// A `watch-ended` event's pull requests still open when the user's settle ended the watch. Node saves that news in
+    /// `watcher-told.json` until Watcher is told it, so this file reads it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_pull_requests: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -5093,6 +5097,7 @@ impl WatcherMaster {
             }),
             ready: None,
             answered: None,
+            open_pull_requests: None,
         };
 
         // Persist told news BEFORE acknowledging to the thread.
@@ -5146,6 +5151,7 @@ impl WatcherMaster {
             told: None,
             ready: Some(ready.clone()),
             answered: None,
+            open_pull_requests: None,
         };
         let _ = self.told_saved.add(event.clone());
         let pr_key = pull_request_key(&ready.pull_request);
@@ -5952,9 +5958,11 @@ mod tests {
         let mut answered = event("e-3", "user-answered");
         answered["answered"] = json!({ "questionId": "f548a5b6-8b9d-4dae-9fb0-6e7f8091a2b3", "question": "Settle t-1?",
             "choice": SETTLE_IT, "settle": true, "opened": true });
-        crate::store_trip::round_trip(WATCHER_TOLD_FILE, || json!({ "version": 1, "events": [told, ready, answered, full] }), |dir| {
+        let mut ended = event("e-5", "watch-ended");
+        ended["openPullRequests"] = json!([7, 9]);
+        crate::store_trip::round_trip(WATCHER_TOLD_FILE, || json!({ "version": 1, "events": [told, ready, answered, full, ended] }), |dir| {
             let mut store = WatcherToldNewsStore::new(dir, true);
-            assert_eq!(store.load().len(), 4);
+            assert_eq!(store.load().len(), 5);
             store.save().unwrap();
         });
     }

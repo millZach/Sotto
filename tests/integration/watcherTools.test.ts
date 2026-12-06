@@ -3246,6 +3246,45 @@ it('takes a lost merge-train place again from the saved READY TO MERGE, and lets
   await vi.waitFor(() => expect(f.control.watcherRecords.copy().readyPullRequests ?? []).toEqual([]))
 })
 
+// SBB-2994-N3: a close took the READY TO MERGE out of the record but left its place in the train in memory, which is read
+// first, so the pull request reopened on the same head kept its place from before the close.
+it('lets a closed pull request go from the merge train in memory too, so a reopen waits for a new READY TO MERGE', async () => {
+  const f = await fixture()
+  const started = await f.call('start_thread', f.start())
+  if (started.status !== 'ok' || !('target' in started)) throw new Error('start refused')
+  await f.finish(started.target.threadId)
+  const prUrl = 'https://github.com/synthetic/project/pull/814', head = '9'.repeat(40)
+  const links = [{ url: prUrl, number: 814, title: 'Reopened PR', state: 'open' as const, draft: false, source: 'linked' as const, linkedAt: new Date().toISOString() }]
+  const host = f.workspace.host as unknown as { state: { snapshot: { threads: { id: string; pullRequests?: unknown[] }[] } }; touch(id: string): void }
+  host.state.snapshot.threads.find(thread => thread.id === started.target.threadId)!.pullRequests = structuredClone(links)
+  host.touch(started.target.threadId)
+  showLinks(f, started.target.threadId, links)
+  const observed = (state: 'open' | 'closed') => f.service.pullRequestObserved({ url: prUrl, head, observedAt: new Date().toISOString(), availability: 'available', checks: 'passed', checkCount: 1, state })
+  observed('open')
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  expect(f.service.wakes.evidence.trainOf(started.target, prUrl)?.ready?.head).toBe(head)
+  await new Promise(resolve => setTimeout(resolve, 5))
+  observed('closed')
+  await vi.waitFor(() => expect(f.control.watcherRecords.copy().readyPullRequests ?? []).toEqual([]))
+  expect(f.service.wakes.evidence.trainOf(started.target, prUrl)?.ready).toBeUndefined()
+  // Reopened on the same head: open again, but in the train only once its thread says READY TO MERGE again.
+  observed('open')
+  const read = watcherToolSchemas.read_state.output.parse((await f.tools.call(f.id, 'read_state', {})).structuredContent)
+  if (read.status !== 'ok') throw new Error('read refused')
+  expect(read.mergeQueue.map(item => item.pullRequest.number)).not.toContain(814)
+  // Out of order: a READY TO MERGE before a close, another after the reopen, and the close read late. The newer word
+  // stays, and its place starts with it, not before the close.
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const closedAt = new Date().toISOString()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  await f.service.threadReady(started.target, { pullRequest: prUrl, head })
+  const place = f.service.wakes.evidence.trainOf(started.target, prUrl)!
+  expect(Date.parse(place.since)).toBeLessThan(Date.parse(closedAt))
+  f.service.pullRequestObserved({ url: prUrl, head, observedAt: closedAt, availability: 'available', checks: 'passed', checkCount: 1, state: 'closed' })
+  expect(f.service.wakes.evidence.trainOf(started.target, prUrl)).toMatchObject({ since: place.ready!.at, ready: place.ready })
+})
+
 it('unparks on user re-watch, ignores Watcher’s own in-flight send when parking, and supports parking request-only watches', async () => {
   const f = await fixture()
   const started = await f.call('start_thread', f.start())

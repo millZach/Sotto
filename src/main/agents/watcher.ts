@@ -58,7 +58,8 @@ import type { Handover } from './handover'
 import { handoverCounts, handoverPrefix, watcherHandoverProvenance, watcherMessageAsShown } from './watcherHandover'
 import { watcherHandoverState, type WatcherCarried } from './watcherHandoverState'
 import type { WatcherEvent } from '../../shared/watcherNews'
-import { carriesWords, LATER_REQUEST_REACHES, watcherCardLine, watcherNewsText, watcherPermissionCardLine, watcherWaitingCardWords, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart } from './watcherNews'
+import { watcherWakeDiagnostics } from './watcherWakeDiagnostics'
+import { LATER_REQUEST_REACHES, carriesWords, savedUntilTold, watcherCardLine, watcherNewsText, watcherPermissionCardLine, watcherWaitingCardWords, watcherPullRequestWords, watcherReplyBefore, watcherReplyStart } from './watcherNews'
 import { WATCHER_MESSAGES_MAX, WATCHER_NOT_GIT_REASON, WATCHER_ROSTER_MAX, WATCHER_SHARED_REASON_MAX, watcherParkThreadInputSchema, watcherProjectTargetSchema, type WatcherParkThreadOutput, type WatcherProjectTarget } from '../../shared/watcher'
 import { readProjectRepoSlugReads } from './projectOrigins'
 import { WatcherToldNews } from './watcherToldNews'
@@ -84,6 +85,8 @@ const FIRST_REMOTE_RECONNECT_DELAY_MS = 3_000
 const key = (target: WatcherThreadTarget) => JSON.stringify([target.hostId, target.threadId])
 /** A saved READY TO MERGE's pull request, by the key its address spellings share. */
 const readyKey = (url: string): string => pullRequestKey(url) ?? url
+/** How far a paired host's clock may sit behind this computer's when a settle is matched to Watcher's own. */
+const WATCHER_SETTLE_CLOCK_SLACK_MS = 5 * 60_000
 /** A read leaves room for the unchanged mark (#1552), so a read at the bound can still be marked. */
 const WATCHER_READ_BOUND = WATCHER_READ_BYTES_MAX - 64
 /** Whether two targets name the same thread: what equal keys say, without building either key. */
@@ -886,7 +889,9 @@ export class WatcherService implements WatcherControlHooks {
       canDeliver: target => options.control.canDeliverWatcherNews(target) && !this.holding(),
       deliver: news => options.control.deliverWakeUp(news.watcher.threadId, news, { tool: false }),
       prune: () => options.control.pruneWatcherWakeUps(), remember: ids => options.control.watcherRecords.update(record => { record.wakeEventIds = [...new Set([...record.wakeEventIds ?? [], ...ids])].slice(-1_000) }),
-      changed: () => this.publish(), failed: () => { this.recoveryNotice = 'Watcher news could not be saved. Reconnect or refresh its threads to retry. Nothing was approved.' } })
+      changed: () => this.publish(), failed: () => { this.recoveryNotice = 'Watcher news could not be saved. Reconnect or refresh its threads to retry. Nothing was approved.' },
+      held: () => this.holding(), diagnostic: watcherWakeDiagnostics(options.directory),
+      forgetSaved: ids => { void this.toldSaved.forget(ids).catch(() => undefined) } })
     this.kept = new WatcherStateStore(options.directory, options.historyEnabled)
     this.toldSaved = new WatcherToldNews(options.directory, options.historyEnabled)
     this.questions = new WatcherQuestions(options.directory, options.historyEnabled)
@@ -1256,7 +1261,8 @@ export class WatcherService implements WatcherControlHooks {
    */
   private lookForSettled(): void {
     const view = this.view()
-    if (this.closed || this.options.workerHost || this.settledTimer !== undefined
+    // Not before Watcher's news runs (`recover`): a watch ended then could not be told, nor saved past the told news load.
+    if (this.closed || this.options.workerHost || this.settledTimer !== undefined || !this.wakes.ready()
       || !view.watches?.length && !view.requests.some(request => request.state === 'active' && request.participants.some(item => item.state === 'participating' && !item.automationStopped))) return
     this.settledTimer = setTimeout(() => { this.settledTimer = undefined; void this.endSettledWatches() }, this.options.settledLookAfterMs ?? 1_000)
     this.settledTimer.unref?.()
@@ -1275,7 +1281,7 @@ export class WatcherService implements WatcherControlHooks {
     this.endingSettled = true
     try {
       const record = this.view(), delegated: WatcherStandingWatch[] = [], missingWatchCandidates: WatcherStandingWatch[] = []
-      const settledAt = new Map<string, { thread: AgentThread; at: number }>()
+      const settledThreadByWatch = new Map<string, { thread: AgentThread; at: number }>()
       const localId = this.options.control.hostId()
       const localSnapshot = localId ? this.options.control.watcherSnapshot() : undefined
       const localThreads = localSnapshot ? this.options.control.hostThreadsOf(localSnapshot) : undefined
@@ -1295,7 +1301,7 @@ export class WatcherService implements WatcherControlHooks {
         const project = thread.workspaceSettledAt ? undefined : this.owningSnapshot(watch.target.hostId)?.projects.find(item => item.id === thread.projectId)
         const at = Date.parse(thread.workspaceSettledAt ?? project?.workspaceSettledAt ?? '')
         if (!(at > Date.parse(watch.createdAt))) return false
-        settledAt.set(watch.id, { thread, at })
+        settledThreadByWatch.set(watch.id, { thread, at })
         return true
       })
       const missingParticipantCandidates: WatcherThreadTarget[] = []
@@ -1340,15 +1346,31 @@ export class WatcherService implements WatcherControlHooks {
         // Watcher is told of a settle it did not make, and of the open pull requests that leave its merge train with the
         // watch (ADR-0073, amendment of December 5, 2026). Ended without a word, a thread the user settled with a pull
         // request still open lost its READY TO MERGE and refused Watcher's next action as unwatched (December 5, 2026).
-        const { thread, at } = settledAt.get(watch.id)!
+        const { thread, at } = settledThreadByWatch.get(watch.id)!
         if (!ownSettles) {
           ownSettles = new Map()
           for (const operation of record.operations) if (operation.action === 'settle' && operation.deliveryState === 'accepted') ownSettles.set(key(operation.target), [...ownSettles.get(key(operation.target)) ?? [], operation])
         }
-        const own = ownSettles.get(key(watch.target))?.some(operation => Date.parse(operation.createdAt) >= Date.parse(watch.createdAt) && Date.parse(operation.createdAt) <= at) === true
+        // A settle of Watcher's accepted since the watch began, and no later than the thread's settle, is its own. Its time
+        // is this computer's and the thread's settle time its host's, so the bound allows WATCHER_SETTLE_CLOCK_SLACK_MS: a
+        // paired host whose clock ran behind made Watcher's own settle read as the user's (SBB-2994-N2), while a user's
+        // settle well before Watcher's still reads as the user's (SBB-2996-N2).
+        const own = ownSettles.get(key(watch.target))?.some(operation => Date.parse(operation.createdAt) >= Date.parse(watch.createdAt)
+          && Date.parse(operation.createdAt) <= at + WATCHER_SETTLE_CLOCK_SLACK_MS) === true
         const open = own ? [] : watcherOpenPullRequests(watcherThreadPullRequests(thread), this.wakes.evidence.read(watch.target)).map(({ pr }) => pr.number)
+        // Saved before the watch goes: the record is saved without the watch, and nothing observes a gone watch again, so
+        // a quit before the news went lost it for good (SBB-2994-N1). Forgotten again if the watch stayed. A save that
+        // fails, as on a full disk, leaves the news in memory, as before; the watch still ends, since the user settled it.
+        const ended = own ? undefined : this.wakes.watchEndedEvent(watch.id, watch.target, open)
+        if (ended) {
+          await this.toldSaved.add(ended).catch(() => undefined)
+          // The save let others in: a watch the user ended or gave again meanwhile is not this one to end.
+          if (this.closed || !this.view().watches?.some(item => item.id === watch.id)) { void this.toldSaved.forget(new Set([ended.id])).catch(() => undefined); continue }
+        }
         await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
-        if (!own && !this.closed && !this.view().watches?.some(item => item.id === watch.id)) this.wakes.watchEnded(watch.id, watch.target, open)
+        if (!ended || this.closed) continue
+        if (this.view().watches?.some(item => item.id === watch.id)) void this.toldSaved.forget(new Set([ended.id])).catch(() => undefined)
+        else this.wakes.tellSaved([ended])
       }
       for (const watch of delegated) if (!this.closed) await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
       for (const watch of missingLocalWatches) if (!this.closed) await this.unwatchThread({ target: watch.target }, undefined, 'watcher')
@@ -1467,8 +1489,9 @@ export class WatcherService implements WatcherControlHooks {
     if (this.closed) return
     this.wakes.settled(events, outcome)
     // Told, or sent in a way that is never sent twice. Anything else goes again, and stays saved until it does.
+    // A watch's end is told again after an unknown send, so it stays saved until that one is told.
     if (outcome === 'told' || outcome === 'unknown') {
-      const told = new Set(events.flatMap(event => carriesWords(event) ? [event.id] : []))
+      const told = new Set(events.flatMap(event => (outcome === 'told' ? savedUntilTold(event) : carriesWords(event)) ? [event.id] : []))
       if (told.size) void this.toldSaved.forget(told).catch(() => undefined)
     }
   }
@@ -1484,7 +1507,10 @@ export class WatcherService implements WatcherControlHooks {
    */
   private dropEndedReady(ended: ReadonlyMap<string, number>): void {
     const gone = (item: WatcherReadyPullRequest) => (ended.get(readyKey(item.url)) ?? -Infinity) >= Date.parse(item.at)
-    if (this.closed || !ended.size || !this.view().readyPullRequests?.some(gone)) return
+    if (this.closed || !ended.size) return
+    // The train in memory first: it is read before the record, so a place left there outlived the pull request (SBB-2994-N3).
+    this.wakes.evidence.endReady(ended)
+    if (!this.view().readyPullRequests?.some(gone)) return
     void this.options.control.watcherRecords.update(record => {
       const kept = (record.readyPullRequests ?? []).filter(item => !gone(item))
       if (kept.length) record.readyPullRequests = kept
@@ -1495,9 +1521,9 @@ export class WatcherService implements WatcherControlHooks {
    * At start, the READY TO MERGE of a pull request this computer's threads link as merged (`dropEndedReady`). Merged is
    * final; a link's closed may be older than a reopen, so it waits for a read.
    */
-  private dropReadyEndedHere(): void {
+  private dropReadyEndedHere(): ReadonlyMap<string, number> {
     const hostId = this.options.control.hostId(), saved = this.view().readyPullRequests
-    if (!hostId || !saved?.length) return
+    if (!hostId || !saved?.length) return new Map()
     const ended = new Map<string, number>()
     for (const item of saved) {
       if (item.target.hostId !== hostId) continue
@@ -1505,6 +1531,7 @@ export class WatcherService implements WatcherControlHooks {
       if (thread && watcherThreadPullRequests(thread).some(pr => readyKey(pr.url) === link && pr.state === 'merged')) ended.set(link, Infinity)
     }
     this.dropEndedReady(ended)
+    return ended
   }
   restoreCheckpoint(read: CheckpointObservation): void { this.wakes.restoreCheckpoint(read) }
   checkpointObserved(read: CheckpointObservation): void { this.wakes.checkpoint(read) }
@@ -1613,8 +1640,9 @@ export class WatcherService implements WatcherControlHooks {
       if (this.closed || this.options.workerHost || !current || sameTarget(current.target, target)) return { status: 'refused', reason: 'no-watcher' }
       const event = this.wakes.readyEvent(target, randomUUID(), ready)
       if (!event) return { status: 'refused', reason: 'no-watcher' }
-      await this.toldSaved.add(event).catch(() => undefined)
       const prKey = pullRequestKey(ready.pullRequest) ?? ready.pullRequest
+      // The record first: after a restart an untold READY TO MERGE takes a place only while the record keeps it, so one
+      // saved without its record entry would come back with no place (SBB-2996-N1).
       await this.options.control.watcherRecords.update(record => {
         const list = [...record.readyPullRequests ?? []]
         const existing = list.findIndex(item => key(item.target) === key(target) && (pullRequestKey(item.url) ?? item.url) === prKey)
@@ -1627,7 +1655,11 @@ export class WatcherService implements WatcherControlHooks {
         }
         record.readyPullRequests = list.length > 200 ? list.slice(-200) : list
       })
-      this.wakes.evidence.noteReady(target, ready.pullRequest, ready.head, event.observedAt)
+      await this.toldSaved.add(event).catch(() => undefined)
+      // A close read while the news was saved took it off the record; the train in memory follows the record.
+      if (this.view().readyPullRequests?.some(item => key(item.target) === key(target) && readyKey(item.url) === prKey)) {
+        this.wakes.evidence.noteReady(target, ready.pullRequest, ready.head, event.observedAt)
+      }
       this.wakes.tellSaved([event])
       this.publish()
       return { status: 'told', requestOpened: false }
@@ -1846,13 +1878,20 @@ export class WatcherService implements WatcherControlHooks {
    */
   private async restoreToldNews(): Promise<void> {
     if (this.options.workerHost) return
-    const queued = this.options.control.restoredWatcherEvents().filter(carriesWords), saved = await this.toldSaved.load()
+    const queued = this.options.control.restoredWatcherEvents().filter(savedUntilTold), saved = await this.toldSaved.load()
     const told = new Set(this.view().wakeEventIds ?? []), queuedIds = new Set(queued.map(event => event.id))
     this.toldToRetell = saved.filter(event => !queuedIds.has(event.id) && !told.has(event.id))
-    this.dropReadyEndedHere()
+    // Told before a quit cut its saved copy's removal short: gone now, before its ID ages out of the told list.
+    const toldBefore = new Set(saved.flatMap(event => told.has(event.id) && !queuedIds.has(event.id) ? [event.id] : []))
+    if (toldBefore.size) void this.toldSaved.forget(toldBefore).catch(() => undefined)
+    // Its record write runs after this, so what it drops is left out here by hand.
+    const merged = this.dropReadyEndedHere()
+    const readyKept = (this.view().readyPullRequests ?? []).filter(item => !merged.has(readyKey(item.url)))
     // Persisted READY TO MERGE entries and queued/untold signals keep their PRs in the train across restarts (#2229, #2826).
-    for (const item of this.view().readyPullRequests ?? []) this.wakes.evidence.noteReady(item.target, item.url, item.head, item.at)
-    for (const event of [...queued, ...this.toldToRetell]) if (event.kind === 'thread-ready' && event.ready) this.wakes.evidence.noteReady(event.target, event.ready.pullRequest, event.ready.head, event.observedAt)
+    for (const item of readyKept) this.wakes.evidence.noteReady(item.target, item.url, item.head, item.at)
+    // A READY TO MERGE still owed holds a place only while the record keeps it: one a close or merge took out stays out.
+    const kept = new Set(readyKept.map(item => `${key(item.target)}\n${readyKey(item.url)}`))
+    for (const event of [...queued, ...this.toldToRetell]) if (event.kind === 'thread-ready' && event.ready && kept.has(`${key(event.target)}\n${readyKey(event.ready.pullRequest)}`)) this.wakes.evidence.noteReady(event.target, event.ready.pullRequest, event.ready.head, event.observedAt)
     // READY TO MERGE opens no request, so only a thread's own messages and the user's answers are owed a turn here (#2482).
     const owed = [...queued, ...this.toldToRetell].filter(event => event.kind === 'thread-told' || event.kind === 'user-answered' && event.answered?.opened)
     for (const event of owed) this.toldNews.set(event.id, event.kind === 'user-answered' ? { requestId: event.requestId, answer: true } : event.told?.opened ? { requestId: event.requestId } : {})

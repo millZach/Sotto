@@ -9,7 +9,7 @@ import { WATCHER_BATCH_MS, WATCHER_BATCH_MAX_MS, WATCHER_ORDINARY_BATCH_MAX_MS, 
   type WatcherEvent, type WatcherNews } from '../../shared/watcherNews'
 import { GIT_PULL_REQUEST_LINKS_MAX, pullRequestKey } from '../../shared/gitPullRequests'
 import { WAKING_ATTENTION, WatcherEvidenceStore, attentionFactParts, isMergeFact, observationDigest, targetKey, type CheckpointObservation, type PullRequestObservation, type WatcherAttentionKind } from './watcherEvidence'
-import { carriesWords, eventSlot, foldWatcherEvents, foldWatcherNews, requestRevision, toldEventsForLater } from './watcherNews'
+import { carriesWords, eventSlot, foldWatcherEvents, foldWatcherNews, requestRevision, savedUntilTold, toldEventsForLater } from './watcherNews'
 import type { HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { isImmutableActivities, isImmutableActivity, isImmutableRecord } from './activitySnapshots'
 import { ThreadChangesDrift, verifyingThreadChanges } from './threadChanges'
@@ -37,6 +37,40 @@ export const WATCHER_OBSERVE_MS = 250
 const TURN_ENDS: ReadonlySet<WatcherEvent['kind']> = new Set(['turn-finished', 'turn-failed', 'work-settled'])
 /** How many hidden wake-ups in a row may miss Watcher before only news that needs it makes another (hiddenWakeUp.ts). */
 export const WAKE_UP_TRIES = 3
+/**
+ * How long news that needs Watcher may wait untold, or one step of the wake-up lane run, before the watchdog notes what
+ * holds it (#2992): well past the ordinary batch's cap and the longest retry wait, and short of the idle clock's twenty minutes.
+ */
+export const WATCHER_WAKE_STALL_MS = 10 * 60_000
+/** How often the wake-up watchdog looks. */
+export const WATCHER_WAKE_WATCH_MS = 60_000
+/**
+ * What holds news that needs Watcher, as the watchdog finds it (#2992), checked in this order: a step of the wake-up lane
+ * that has not finished (`lane`), Watcher's hold while its provider is limited or failing (`held`), Watcher's thread
+ * taking no news (`cannot-deliver`), its hidden wake-up still in its queue, eight saves in a row that failed, wake-ups
+ * that missed with no retry owed, or none of those (`waiting`).
+ */
+export type WatcherWakeGate = 'lane' | 'held' | 'cannot-deliver' | 'wake-up-queued' | 'retry-limit' | 'missed' | 'waiting'
+/**
+ * One line of the wake-up watchdog (#2992), written to `watcher-wake-diagnostics.jsonl`: gate names, kinds of news,
+ * counts and times only, never a thread, a pull request or anything a person wrote.
+ */
+export interface WatcherWakeDiagnostic {
+  readonly event: 'watcher-wake-stalled' | 'watcher-wake-recovered'
+  readonly gate: WatcherWakeGate
+  /** The lane's step that has not finished, for the `lane` gate. */
+  readonly step?: 'deliver' | 'remember' | 'prune'
+  /** How long the oldest news that needs Watcher has waited, or the lane's step has run; for a recovery, how long the stall lasted. */
+  readonly waitedMs: number
+  /** How many events wait that need Watcher, and their kinds. */
+  readonly waiting: number
+  readonly kinds: readonly string[]
+  readonly misses: number
+  readonly retryFailures: number
+  /** How the last hidden wake-up left its queue, and how long ago. */
+  readonly lastOutcome?: HiddenWakeUpOutcome
+  readonly lastOutcomeAgoMs?: number
+}
 
 interface Progress { swarm?: string; fingerprint: string; connected: boolean; connectedAt: number; progressAt: number; quiet: boolean; links?: Set<string>; cancel?: () => void
   /** The idle clock's timer, while one waits for the thread's next twenty minutes at rest (`restCheck`). */
@@ -342,6 +376,12 @@ export interface WatcherWakeOptions {
   canDeliver: (target: WatcherThreadTarget) => boolean
   deliver: (news: WatcherNews) => Promise<void>; prune: () => Promise<void>
   remember: (ids: string[]) => Promise<void>; changed?: () => void; failed?: () => void
+  /** Whether Watcher's hold keeps its news (#2234), which `canDeliver` also answers: named apart by the watchdog. */
+  held?: () => boolean
+  /** News saved until told (`savedUntilTold`) that is done with other than by a hidden wake-up's outcome: forgotten from the file. */
+  forgetSaved?: (ids: ReadonlySet<string>) => void
+  /** The wake-up watchdog's lines (#2992), each written once when what holds news that needs Watcher changes. */
+  diagnostic?: (line: WatcherWakeDiagnostic) => void
   now?: () => number; schedule?: (callback: () => void, delay: number) => () => void
   /** How long ordinary news waits after the last of it, and at most after the first; WATCHER_ORDINARY_BATCH_MS and its cap. */
   ordinaryBatch?: { readonly quietMs: number; readonly maxMs: number }
@@ -424,7 +464,17 @@ export class WatcherWakeUp {
   private retryFailures = 0
   private retryAt = 0
   private started = false
+  private startedAt = 0
   private closed = false
+  /** The wake-up lane's step under way and since when, for the watchdog (#2992): one step runs at a time. */
+  private laneStep: { readonly step: NonNullable<WatcherWakeDiagnostic['step']>; readonly since: number } | undefined
+  /** The hidden wake-up made last and not yet out of its queue: when, and what it carries that needs Watcher (#2992). */
+  private queuedWakeUp: { readonly since: number; readonly events: readonly WatcherEvent[] } | undefined
+  /** How the last hidden wake-up left its queue, and when. */
+  private lastSettled: { readonly outcome: HiddenWakeUpOutcome; readonly at: number } | undefined
+  /** What the watchdog last found holding news, and since when; undefined while nothing has been held too long. */
+  private stalled: { readonly gate: WatcherWakeGate; readonly since: number } | undefined
+  private cancelWatchdog: (() => void) | undefined
   private readonly now: () => number
   private readonly ordinary: { readonly quietMs: number; readonly maxMs: number }
   private readonly schedule: NonNullable<WatcherWakeOptions['schedule']>
@@ -472,6 +522,8 @@ export class WatcherWakeUp {
   start(): void {
     if (this.closed || this.started) return
     this.started = true
+    this.startedAt = this.now()
+    if (this.options.diagnostic) this.cancelWatchdog = this.schedule(() => this.watchdog(), WATCHER_WAKE_WATCH_MS)
     const restored = this.options.restoredEvents?.() ?? []
     // A saved or queued finish that left background work running names the work-settled event it is owed, so a restart keeps it.
     for (const id of [...this.options.record().wakeEventIds ?? [], ...restored.map(event => event.id)]) {
@@ -765,6 +817,7 @@ export class WatcherWakeUp {
    */
   settled(events: readonly WatcherEvent[], outcome: HiddenWakeUpOutcome): void {
     if (!this.started || this.closed) return
+    this.lastSettled = { outcome, at: this.now() }; this.queuedWakeUp = undefined
     if (outcome !== 'told') for (const event of events) this.rememberPending.delete(event.id)
     this.noteToldAttention(events, outcome)
     // A held busy finish that earned its retry by ripening or by its thread moving on was not in this wake-up; one that
@@ -781,7 +834,8 @@ export class WatcherWakeUp {
       // Observed afresh, as after a restart, it goes again by itself, a bounded number of times. A sure failure waits for
       // news that needs Watcher, or for Watcher to come to rest.
       // A thread's own message cannot be observed afresh, and its thread was told it got through, so it goes again by itself too.
-      if ((outcome === 'unknown' || events.some(carriesWords)) && this.misses < WAKE_UP_TRIES) this.retries++
+      // A watch's end that only rode earns none: it goes with the next news that wakes Watcher, as it would have.
+      if ((outcome === 'unknown' || events.some(event => savedUntilTold(event) && this.attends(event))) && this.misses < WAKE_UP_TRIES) this.retries++
     }
     if (outcome === 'unknown') { this.forget(events); this.observe(); return }
     if (outcome !== 'told') this.withPassReads(() => this.returned(events))
@@ -821,7 +875,8 @@ export class WatcherWakeUp {
   takeRiding(watcher: WatcherThreadTarget): { readonly news: WatcherNews; told(): void; back(): void } | undefined {
     if (!this.started || this.closed) return undefined
     return this.withPassReads(() => {
-      const due = this.stillDue(this.pending), held = this.heldForGitRead()
+      // What is no longer due leaves the wait now, as on every other pass: a watch's end dropped here was forgotten on disk.
+      const due = this.pending = this.stillDue(this.pending), held = this.heldForGitRead()
       const waking = new Set(due.filter(event => this.attends(event)).map(event => targetKey(event.target)))
       const riding = due.filter(event => !this.attends(event) && !busyFinish(event) && !waking.has(targetKey(event.target)) && !this.waitsForGitRead(event, held))
       if (!riding.length) return undefined
@@ -837,6 +892,9 @@ export class WatcherWakeUp {
           settled = true
           this.noteToldAttention(events, 'told')
           void this.options.remember(events.map(event => event.id)).catch(() => undefined)
+          // Told riding with the user's message: what was saved until told is done with (SBB-2996-L1).
+          const saved = new Set(events.filter(savedUntilTold).map(event => event.id))
+          if (saved.size) this.options.forgetSaved?.(saved)
         },
         back: () => {
           if (settled || this.closed) return
@@ -932,13 +990,22 @@ export class WatcherWakeUp {
    * so it is forgotten as seen: if it is true again, as under another request after its own stopped, it is news again.
    */
   private stillDue(events: readonly WatcherEvent[]): WatcherEvent[] {
-    return events.filter(event => {
+    let rewatched: Set<string> | undefined
+    const kept = events.filter(event => {
       if (this.due(event)) return true
+      // A watch's end dropped because the thread is watched again is done with, on disk too (SBB-2996-L1).
+      if (event.kind === 'watch-ended' && this.record().current && this.watchedAgain(event.target)) (rewatched ??= new Set()).add(event.id)
       // Never told: once it is true again it is news again, under whichever request then tells the thread's news.
       if (TOLD_ONCE.has(event.kind)) this.seen.delete(event.id)
       if (event.kind === 'work-settled') this.oweWorkSettled(workSettledScope(event.target, event.turnId))
       return false
     })
+    if (rewatched) this.options.forgetSaved?.(rewatched)
+    return kept
+  }
+  /** Whether a standing watch or an open request works with the thread now, as the pass's workers say (CONTEXT.md, Watched thread). */
+  private watchedAgain(target: WatcherThreadTarget): boolean {
+    return (this.workerIndex(false).byTarget.get(targetKey(target)) ?? []).some(({ participant }) => participant.state === 'participating' && !participant.automationStopped)
   }
   /**
    * Sotto restarted these threads, Watcher's own among them or not, when the usage limit of `provider` that had stopped
@@ -976,11 +1043,12 @@ export class WatcherWakeUp {
    * The user settled a watched thread, or its project, and so ended Watcher's watch on it (ADR-0073, amendment of December
    * 5, 2026). Told once per watch, under no request, since none watches the thread now. It wakes Watcher by itself only when
    * `openPullRequests` names a pull request still open, which is out of the merge train now; otherwise it rides with the next news.
+   * Undefined when Watcher's news is not running. The caller saves it with the told news and sends it with `tellSaved`.
    */
-  watchEnded(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): void {
-    if (!this.started || this.closed) return
-    this.tell([{ kind: 'watch-ended', target, requestId: WATCHER_UNWATCHED_REQUEST_ID, generation: 0, observedAt: new Date(this.now()).toISOString(),
-      ...openPullRequests.length ? { openPullRequests: openPullRequests.slice(0, 20) } : {}, id: observationDigest(['watch-ended', watchId]) }])
+  watchEndedEvent(watchId: string, target: WatcherThreadTarget, openPullRequests: readonly number[]): WatcherEvent | undefined {
+    if (!this.started || this.closed) return undefined
+    return { kind: 'watch-ended', target, requestId: WATCHER_UNWATCHED_REQUEST_ID, generation: 0, observedAt: new Date(this.now()).toISOString(),
+      ...openPullRequests.length ? { openPullRequests: openPullRequests.slice(0, 20) } : {}, id: observationDigest(['watch-ended', watchId]) }
   }
   /**
    * A thread sent Watcher a message with `tell_watcher` (ADR-0073, amendment of November 2, 2026): news whether or not a
@@ -1225,9 +1293,10 @@ export class WatcherWakeUp {
         try {
           // Recheck after the serialized lane; recipient refusal is held, not retried by a timer. One hidden wake-up at a time.
           if (this.canDeliver() && this.options.wakeUpQueued?.() !== true) {
-            await this.options.deliver(valid)
+            await this.inLane('deliver', () => this.options.deliver(valid))
             if (this.closed) return
             this.consumedRetries = Math.max(this.consumedRetries, retries)
+            this.queuedWakeUp = { since: this.now(), events: valid.events.filter(event => this.attends(event)) }
             this.carrying(valid.events)
             for (const event of valid.events) this.rememberPending.add(event.id)
             while (this.rememberPending.size > 1_000) this.rememberPending.delete(this.rememberPending.values().next().value!)
@@ -1242,7 +1311,7 @@ export class WatcherWakeUp {
       const ids = [...this.rememberPending]
       if (ids.length) {
         try {
-          await this.options.remember(ids)
+          await this.inLane('remember', () => this.options.remember(ids))
           for (const id of ids) this.rememberPending.delete(id)
         } catch { if (!this.closed) failed = true }
       }
@@ -1455,7 +1524,7 @@ export class WatcherWakeUp {
     if (!this.pending.length && !this.rememberPending.size) { this.cancelBatch?.(); this.cancelBatch = undefined }
     this.batch()
     // Withdrawal is advisory; the queue also rechecks before claim and at the provider writer.
-    this.tail = this.tail.catch(() => undefined).then(() => this.closed ? undefined : this.options.prune()).catch(() => this.options.failed?.())
+    this.tail = this.tail.catch(() => undefined).then(() => this.closed ? undefined : this.inLane('prune', () => this.options.prune())).catch(() => this.options.failed?.())
   }
   /**
    * The threads of a pass that follows the last (#925 step 5): only the watched threads and the threads they delegated to,
@@ -1903,7 +1972,10 @@ export class WatcherWakeUp {
     if (!this.started || this.closed) return false
     // A move is news while Watcher is there, whether or not a request watched the thread; a settled one is news too (#1178).
     // So is a thread's own message: the thread was told it got through, watched or not, delegated or not.
-    if (event.kind === 'thread-moved' || event.kind === 'watch-ended' || carriesWords(event)) return !!this.record().current
+    if (event.kind === 'thread-moved' || carriesWords(event)) return !!this.record().current
+    // A watch's end is news until the thread is watched again: then Watcher would be told it is refused a thread it watches (SBB-2994-N4).
+    // Watched means a standing watch or an open request working with the thread, as the pass's workers are (CONTEXT.md, Watched thread).
+    if (event.kind === 'watch-ended') return !!this.record().current && !this.watchedAgain(event.target)
     // A restart is news while Watcher is there and its thread still is, whether or not a request watches it (ADR-0144).
     if (event.kind === 'threads-restarted') {
       if (!this.record().current) return false
@@ -1970,6 +2042,41 @@ export class WatcherWakeUp {
     if (busyFinish(event) && thread.lastTurn && thread.lastTurn.id !== event.turnId) return true
     return !!thread.lastTurn && thread.lastTurn.id === event.turnId && thread.status !== 'running' && thread.lastTurn.status === (event.kind === 'turn-failed' ? 'failed' : 'completed')
   }
-  close(): void { this.closed = true; this.cancelBatch?.(); this.cancelRipen?.(); this.cancelRipen = undefined; this.cancelObserve?.(); this.cancelObserve = undefined; for (const progress of this.progress.values()) stopTimers(progress); this.answeredRecently.clear(); this.pending = []; this.rememberPending.clear() }
+  /** One step of the wake-up lane, timed for the watchdog. */
+  private async inLane<T>(step: NonNullable<WatcherWakeDiagnostic['step']>, work: () => Promise<T>): Promise<T> {
+    this.laneStep = { step, since: this.now() }
+    try { return await work() } finally { this.laneStep = undefined }
+  }
+  /**
+   * The wake-up watchdog (#2992): once a minute, whether news that needs Watcher has waited untold for
+   * WATCHER_WAKE_STALL_MS, or a step of the wake-up lane has run that long, and if so what holds it. It changes nothing:
+   * it writes one line when what holds the news changes, and one when nothing is held any more. Every way out of the lane
+   * that holds news is silent otherwise, and main's console reaches no file in a packaged build.
+   */
+  private watchdog(): void {
+    this.cancelWatchdog = this.closed ? undefined : this.schedule(() => this.watchdog(), WATCHER_WAKE_WATCH_MS)
+    if (this.closed || !this.options.diagnostic) return
+    const now = this.now(), lane = this.laneStep && now - this.laneStep.since >= WATCHER_WAKE_STALL_MS ? this.laneStep : undefined
+    // News handed to Watcher's queue has left `pending`, but is not told until its wake-up leaves the queue.
+    const queued = this.options.wakeUpQueued?.() === true ? this.queuedWakeUp : undefined
+    const waking = [...this.withPassReads(() => this.pending.filter(event => this.attends(event) && this.due(event))), ...queued?.events ?? []]
+    // A busy finish waits WATCHER_QUIET_MS for its work on purpose; its wait counts from then.
+    const from = (event: WatcherEvent) => Math.max((Date.parse(event.observedAt) || now) + (busyFinish(event) ? WATCHER_QUIET_MS : 0), this.startedAt)
+    const oldest = waking.reduce((at, event) => Math.min(at, from(event)), now)
+    const line = (event: WatcherWakeDiagnostic['event'], gate: WatcherWakeGate, waitedMs: number): WatcherWakeDiagnostic => ({ event, gate,
+      ...gate === 'lane' && lane ? { step: lane.step } : {}, waitedMs: Math.round(waitedMs), waiting: waking.length,
+      kinds: [...new Set(waking.map(event => event.kind))].sort(), misses: this.misses, retryFailures: this.retryFailures,
+      ...this.lastSettled ? { lastOutcome: this.lastSettled.outcome, lastOutcomeAgoMs: Math.round(now - this.lastSettled.at) } : {} })
+    if (!lane && now - oldest < WATCHER_WAKE_STALL_MS) {
+      if (this.stalled) { this.options.diagnostic(line('watcher-wake-recovered', this.stalled.gate, now - this.stalled.since)); this.stalled = undefined }
+      return
+    }
+    const gate: WatcherWakeGate = lane ? 'lane' : this.options.held?.() === true ? 'held' : !this.canDeliver() ? 'cannot-deliver' : this.options.wakeUpQueued?.() === true ? 'wake-up-queued'
+      : this.retryFailures >= RETRY_LIMIT ? 'retry-limit' : this.misses > 0 && this.retries <= this.consumedRetries ? 'missed' : 'waiting'
+    if (this.stalled?.gate === gate) return
+    this.stalled = { gate, since: this.stalled?.since ?? (lane ? lane.since : oldest) }
+    this.options.diagnostic(line('watcher-wake-stalled', gate, lane ? now - lane.since : now - oldest))
+  }
+  close(): void { this.closed = true; this.cancelWatchdog?.(); this.cancelWatchdog = undefined; this.cancelBatch?.(); this.cancelRipen?.(); this.cancelRipen = undefined; this.cancelObserve?.(); this.cancelObserve = undefined; for (const progress of this.progress.values()) stopTimers(progress); this.answeredRecently.clear(); this.pending = []; this.rememberPending.clear() }
   async drained(): Promise<void> { await this.tail }
 }
