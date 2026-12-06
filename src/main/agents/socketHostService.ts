@@ -101,6 +101,7 @@ interface CertifiedPushedParts {
   readonly revision: number
   readonly rawTopKeys: ReadonlySet<string>
   readonly rawHostKeys: ReadonlySet<string>
+  readonly rawLegacyManagement: boolean
   readonly hadLegacyAssignments: boolean
   readonly top: Readonly<Record<string, unknown>>
   readonly host: Readonly<Record<string, unknown>>
@@ -110,6 +111,7 @@ interface CertifiedPushedParts {
 interface PreparedShellPush {
   readonly rawTopKeys: ReadonlySet<string>
   readonly rawHostKeys: ReadonlySet<string>
+  readonly rawLegacyManagement: boolean
   readonly hadLegacyAssignments: boolean
   readonly wireTop: Readonly<Record<string, unknown>>
   readonly wireHost: Readonly<Record<string, unknown>>
@@ -119,26 +121,38 @@ interface PreparedShellPush {
   readonly projectsKept: boolean
 }
 
+/** Sets an own data property without invoking `Object.prototype.__proto__` setter semantics. */
+function setOwnProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (key === '__proto__') Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+  else target[key] = value
+}
+
+/** Recursively freezes newly certified kept-part data once; skips already-frozen trees in O(1) on subsequent pushes. */
+function freezePlainData(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) freezePlainData(value[index])
+  } else {
+    const record = value as Record<string, unknown>
+    for (const key in record) if (Object.hasOwn(record, key)) freezePlainData(record[key])
+  }
+  Object.freeze(value)
+}
+
+/** Freezes all kept-eligible field values of a certified snapshot (excluding `host` on top and `threads`/`models` on host). */
+function freezeCertifiedSnapshot(top: Record<string, unknown>, host: Record<string, unknown>): void {
+  for (const key in top) if (key !== 'host' && Object.hasOwn(top, key)) freezePlainData(top[key])
+  for (const key in host) if (key !== 'threads' && key !== 'models' && Object.hasOwn(host, key)) freezePlainData(host[key])
+}
+
 function mergeWireKeys(wire: Readonly<Record<string, unknown>>, kept: readonly string[], previous: ReadonlySet<string>): ReadonlySet<string> {
-  // Fast path: when every wire key (other than `kept`) was already in `previous` and the union covers all of `previous`,
-  // reuse `previous` without allocating a new Set on every 20 Hz push.
-  let wireNonKept = 0
-  let overlapWithKept = 0
-  let allInPrevious = true
-  for (const key in wire) {
-    if (key === 'kept') continue
-    wireNonKept++
-    if (!previous.has(key)) { allInPrevious = false; break }
-  }
-  if (allInPrevious) {
-    for (let index = 0; index < kept.length; index++) {
-      const key = kept[index]!
-      if (Object.hasOwn(wire, key)) overlapWithKept++
-    }
-    if (wireNonKept + kept.length - overlapWithKept === previous.size) return previous
-  }
   const next = new Set<string>(kept)
-  for (const key in wire) if (key !== 'kept') next.add(key)
+  for (const key in wire) if (key !== 'kept' && Object.hasOwn(wire, key)) next.add(key)
+  if (next.size === previous.size) {
+    let same = true
+    for (const key of next) if (!previous.has(key)) { same = false; break }
+    if (same) return previous
+  }
   return next
 }
 
@@ -351,6 +365,8 @@ export class SocketHostService implements HostService {
   private readonly threadsById = new Map<string, AgentThread>()
   /** The exact `threads` array reference currently indexed in `threadsById`, so direct test pokes to `cached` stay in sync. */
   private indexedThreads: readonly AgentThread[] | undefined
+  /** Exact `AgentState` last published from a `shell` push; cleared by any non-push `publish` (command/readShell/hello). */
+  private cachedFromPush: AgentState | undefined
   /** Session hostId that `this.cached` threads and projects were already validated against. */
   private validatedSessionHostId: string | undefined
   /** The revision each raw shell `restoreCatalog` restored named, by its `host`, so its first reading can be kept. */
@@ -440,7 +456,8 @@ export class SocketHostService implements HostService {
       this.threadsById.clear()
       for (let index = 0; index < threads.length; index++) {
         const thread = threads[index]!
-        this.threadsById.set(thread.id, thread)
+        // Preserve `.find()` first-match precedence when a complete list contains duplicate thread IDs.
+        if (!this.threadsById.has(thread.id)) this.threadsById.set(thread.id, thread)
       }
       this.indexedThreads = threads
     }
@@ -531,7 +548,7 @@ export class SocketHostService implements HostService {
     if (session.v !== 1 || typeof session.session !== 'string') throw new HostConnectionError(CONNECT_FAILURES.answeredElse(), 'unauthenticated')
     if (this.options.expectedHostId && session.hostId !== this.options.expectedHostId) throw new WrongHostError()
     this.session = session
-    this.details.clear(); this.tooLarge.clear(); this.lateDetails.clear(); this.behind.clear(); this.catalog = undefined; this.validatedSessionHostId = undefined
+    this.details.clear(); this.tooLarge.clear(); this.lateDetails.clear(); this.behind.clear(); this.catalog = undefined; this.validatedSessionHostId = undefined; this.cachedFromPush = undefined
     const url = this.endpoint('/v1/socket'), key = randomBytes(16).toString('base64')
     const expected = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
     const upgrade = (offer: boolean) => new Promise<SocketFrames | 'refused'>((resolve, reject) => {
@@ -688,6 +705,7 @@ export class SocketHostService implements HostService {
           // The thread records that changed since the last shell push, put back on the records it carried (#996): those
           // that did not change are the very records this client already read.
           let replaced: readonly number[] | undefined
+          const matchesPushBase = this.cached !== undefined && this.cached === this.cachedFromPush
           if (message.threads !== undefined) {
             const threads = this.pushedThreads(message.threads)
             // Measured from records this connection does not hold: the shell is read whole, and the host's next push lists
@@ -695,18 +713,27 @@ export class SocketHostService implements HostService {
             if (threads === undefined) { void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'threads')); return }
             state.host.threads = threads
             replaced = this.pushedThreads.lastReplaced()
-            if (replaced !== undefined && this.cached) noteThreadsReplaced(state.host, this.cached.host, replaced)
+            if (replaced !== undefined && matchesPushBase) noteThreadsReplaced(state.host, this.cached!.host, replaced)
           }
           // Its certified parsed parts go with the thread records it applied: a later push's kept parts are restored from them.
-          this.certifiedParts = message.threads !== undefined && pushed ? {
-            revision: message.threads.revision,
-            rawTopKeys: pushed.rawTopKeys,
-            rawHostKeys: pushed.rawHostKeys,
-            hadLegacyAssignments: pushed.hadLegacyAssignments,
-            top: { ...state },
-            host: { ...state.host },
-          } : null
-          this.publish(state, true, replaced !== undefined ? { replaced, projectsKept: pushed?.projectsKept === true } : undefined)
+          // Freeze newly certified part values once so readers of `view()` cannot mutate retained kept parts in place.
+          if (message.threads !== undefined && pushed) {
+            const top = { ...state } as Record<string, unknown>
+            const host = { ...state.host } as Record<string, unknown>
+            freezeCertifiedSnapshot(top, host)
+            this.certifiedParts = {
+              revision: message.threads.revision,
+              rawTopKeys: pushed.rawTopKeys,
+              rawHostKeys: pushed.rawHostKeys,
+              rawLegacyManagement: pushed.rawLegacyManagement,
+              hadLegacyAssignments: pushed.hadLegacyAssignments,
+              top,
+              host,
+            }
+          } else {
+            this.certifiedParts = null
+          }
+          this.publish(state, true, { fromPush: true, ...(replaced !== undefined && matchesPushBase ? { replaced, projectsKept: pushed?.projectsKept === true } : {}) })
         }
         else if (message.event === 'answer-receipt') { if (this.cacheAcceptedAnswer(message.acceptedAnswer) && this.cached) this.notifyState() }
         else if (message.event === 'watcher-state') {
@@ -851,11 +878,12 @@ export class SocketHostService implements HostService {
     const hostKeptRaw = Array.isArray(wireHost.kept) ? wireHost.kept as unknown[] : []
     if (keptRaw.length === 0 && hostKeptRaw.length === 0) {
       const rawTopKeys = new Set<string>()
-      for (const key in wireTop) if (key !== 'kept') rawTopKeys.add(key)
+      for (const key in wireTop) if (key !== 'kept' && Object.hasOwn(wireTop, key)) rawTopKeys.add(key)
       const rawHostKeys = new Set<string>()
-      for (const key in wireHost) if (key !== 'kept') rawHostKeys.add(key)
+      for (const key in wireHost) if (key !== 'kept' && Object.hasOwn(wireHost, key)) rawHostKeys.add(key)
+      const rawLegacyManagement = wireTop.legacyManagement === true
       const hadLegacyAssignments = Array.isArray(wireTop.assignments) && wireTop.assignments.length > 0
-      return { rawTopKeys, rawHostKeys, hadLegacyAssignments, wireTop, wireHost, kept: null, hostKept: null, base: null, projectsKept: false }
+      return { rawTopKeys, rawHostKeys, rawLegacyManagement, hadLegacyAssignments, wireTop, wireHost, kept: null, hostKept: null, base: null, projectsKept: false }
     }
     const base = this.certifiedParts
     if (base === null || field(raw.threads, 'base') !== base.revision) return undefined
@@ -870,7 +898,7 @@ export class SocketHostService implements HostService {
     const kept = keptRaw as string[]
     const hostKept = hostKeptRaw as string[]
     const nextTop: Record<string, unknown> = {}
-    for (const key in wireTop) if (key !== 'kept' && key !== 'host') nextTop[key] = wireTop[key]
+    for (const key in wireTop) if (key !== 'kept' && key !== 'host' && Object.hasOwn(wireTop, key)) setOwnProperty(nextTop, key, wireTop[key])
     for (let index = 0; index < kept.length; index++) {
       const key = kept[index]!
       if (Object.hasOwn(nextTop, key)) continue
@@ -892,7 +920,7 @@ export class SocketHostService implements HostService {
       }
     }
     const nextHost: Record<string, unknown> = {}
-    for (const key in wireHost) if (key !== 'kept') nextHost[key] = wireHost[key]
+    for (const key in wireHost) if (key !== 'kept' && Object.hasOwn(wireHost, key)) setOwnProperty(nextHost, key, wireHost[key])
     let projectsKept = false
     for (let index = 0; index < hostKept.length; index++) {
       const key = hostKept[index]!
@@ -908,13 +936,16 @@ export class SocketHostService implements HostService {
     }
     nextTop.host = nextHost
     raw.state = nextTop
-    const assignmentsOnWire = Object.hasOwn(wireTop, 'assignments')
-    const hadLegacyAssignments = assignmentsOnWire
+    const rawLegacyManagement = Object.hasOwn(wireTop, 'legacyManagement')
+      ? wireTop.legacyManagement === true
+      : base.rawLegacyManagement && kept.includes('legacyManagement')
+    const hadLegacyAssignments = Object.hasOwn(wireTop, 'assignments')
       ? Array.isArray(wireTop.assignments) && wireTop.assignments.length > 0
       : base.hadLegacyAssignments && kept.includes('assignments')
     return {
       rawTopKeys: mergeWireKeys(wireTop, kept, base.rawTopKeys),
       rawHostKeys: mergeWireKeys(wireHost, hostKept, base.rawHostKeys),
+      rawLegacyManagement,
       hadLegacyAssignments,
       wireTop,
       wireHost,
@@ -932,19 +963,18 @@ export class SocketHostService implements HostService {
     if (kept) {
       for (let index = 0; index < kept.length; index++) {
         const key = kept[index]!
-        if (Object.hasOwn(wireTop, key)) continue
-        if (Object.hasOwn(base.top, key)) targetTop[key] = base.top[key]
+        // `legacyManagement` is derived below from the combined raw flag + `assignments` state (protocolAgentStateSchema).
+        if (key === 'legacyManagement' || Object.hasOwn(wireTop, key)) continue
+        if (Object.hasOwn(base.top, key)) setOwnProperty(targetTop, key, base.top[key])
       }
-      if (prepared.hadLegacyAssignments && !Object.hasOwn(wireTop, 'assignments') && kept.includes('assignments')) {
-        state.legacyManagement = true
-      }
+      state.legacyManagement = prepared.rawLegacyManagement || prepared.hadLegacyAssignments
     }
     if (hostKept) {
       const targetHost = state.host as unknown as Record<string, unknown>
       for (let index = 0; index < hostKept.length; index++) {
         const key = hostKept[index]!
         if (Object.hasOwn(wireHost, key)) continue
-        if (Object.hasOwn(base.host, key)) targetHost[key] = base.host[key]
+        if (Object.hasOwn(base.host, key)) setOwnProperty(targetHost, key, base.host[key])
       }
     }
   }
@@ -1052,7 +1082,7 @@ export class SocketHostService implements HostService {
     if (reading) { void reading.then(() => { this.applyDelta(threadId, delta) }, () => { this.behind.add(threadId); this.resync(threadId) }); return }
     if (applied === null) { this.behind.add(threadId); this.resync(threadId); return }
     this.details.set(threadId, applied)
-    for (const listener of [...this.detailListeners]) { try { listener(delta) } catch { this.listenerErrors += 1 } }
+    for (const listener of [...this.detailListeners]) { try { listener(structuredClone(delta)) } catch { this.listenerErrors += 1 } }
     if (this.pushErrorThread === threadId) this.clearPushError()
   }
   /**
@@ -1139,7 +1169,10 @@ export class SocketHostService implements HostService {
   private preserveConnectionFeedback(previous: string): void {
     for (const text of this.quietConnectionNotices.keys()) this.quietConnectionNotices.set(text, previous)
   }
-  private publish(state: AgentState, authoritative = false, delta?: { readonly replaced: readonly number[]; readonly projectsKept: boolean }): void {
+  private publish(state: AgentState, authoritative = false, options?: { readonly fromPush?: boolean; readonly replaced?: readonly number[]; readonly projectsKept?: boolean }): void {
+    const delta = options?.replaced !== undefined && this.cached !== undefined && this.cached === this.cachedFromPush
+      ? { replaced: options.replaced, projectsKept: options.projectsKept === true }
+      : undefined
     this.validateState(state, delta)
     const dormantBefore = this.dormantProviderThreads.size
     if (this.held.size > 0) {
@@ -1209,11 +1242,11 @@ export class SocketHostService implements HostService {
       }
       if (!aligned) {
         this.threadsById.clear()
-        for (const thread of state.host.threads) this.threadsById.set(thread.id, thread)
+        for (const thread of state.host.threads) if (!this.threadsById.has(thread.id)) this.threadsById.set(thread.id, thread)
       }
     } else {
       this.threadsById.clear()
-      for (const thread of state.host.threads) this.threadsById.set(thread.id, thread)
+      for (const thread of state.host.threads) if (!this.threadsById.has(thread.id)) this.threadsById.set(thread.id, thread)
     }
     this.indexedThreads = state.host.threads
     const incrementalPrune = delta !== undefined && previousCached !== undefined
@@ -1221,6 +1254,7 @@ export class SocketHostService implements HostService {
       && state.host.models === previousCached.host.models
       && state.configuration.provider === previousCached.configuration.provider
     this.cached = state
+    this.cachedFromPush = options?.fromPush === true ? state : undefined
     if (incrementalPrune) {
       let anyBecameUnavailable = false
       for (let index = 0; index < delta.replaced.length; index++) {

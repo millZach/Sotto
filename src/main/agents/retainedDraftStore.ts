@@ -20,6 +20,7 @@ function freezeWhole(value: unknown): void {
   Object.freeze(value)
 }
 const retainedDraftsSchema = z.array(retainedDraftSchema).max(1024)
+const EMPTY_RETAINED_DRAFTS: readonly Readonly<RetainedDraft>[] = Object.freeze([])
 const owner = (hostId: string, threadId: string): string => JSON.stringify([hostId, threadId])
 
 /** Latest full remote edits survive a connection replacement. No delivery command is stored or replayed. */
@@ -28,6 +29,10 @@ export class RetainedDraftStore {
   private readonly dormant = new Map<string, RetainedDraft>()
   /** Older disk copies stay private until a host names the provider that owns their thread. */
   private readonly unclassified = new Map<string, RetainedDraft>()
+  private hostIndexVersion = 0
+  private indexedHostVersion = -1
+  private readonly editHostIds = new Set<string>()
+  private readonly unclassifiedHostIds = new Set<string>()
   private readonly diskOrder = new Map<string, number>()
   private readonly disk?: AtomicJsonStore<RetainedDraft[]>
   private loading: Promise<void> | undefined
@@ -82,7 +87,7 @@ export class RetainedDraftStore {
             if (Array.isArray(saved)) for (const value of saved) {
               const parsed = retainedDraftSchema.safeParse(value)
               if (parsed.success && this.parksFeature(parsed.data)) this.dormant.set(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data)
-              else if (parsed.success && this.parksLegacy(parsed.data)) this.unclassified.set(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data)
+              else if (parsed.success && this.parksLegacy(parsed.data)) { this.unclassified.set(owner(parsed.data.hostId, parsed.data.draft.threadId), parsed.data); this.hostIndexVersion++ }
               else if (!parsed.success && this.needsPreservation(value)) throw new Error('A saved remote draft could not be read.')
             }
             else if (this.needsPreservation(saved)) throw new Error('Saved remote drafts could not be read.')
@@ -116,12 +121,12 @@ export class RetainedDraftStore {
         this.diskOrder.set(key, index)
         if (this.parksFeature(edit)) { this.dormant.set(key, edit); continue }
         if (this.parksLegacy(edit)) {
-          if (this.acceptsEdit(edit) && (this.savedHosts || !this.retiredDiskHosts.has(edit.hostId))) this.unclassified.set(key, edit)
+          if (this.acceptsEdit(edit) && (this.savedHosts || !this.retiredDiskHosts.has(edit.hostId))) { this.unclassified.set(key, edit); this.hostIndexVersion++ }
           else removed = true
           continue
         }
         if (!this.acceptsEdit(edit) || !this.savedHosts && this.retiredDiskHosts.has(edit.hostId)) { removed = true; continue }
-        if (!this.edits.has(key)) this.edits.set(key, { ...edit, recovery: !edit.saved || edit.recovery })
+        if (!this.edits.has(key)) { this.edits.set(key, { ...edit, recovery: !edit.saved || edit.recovery }); this.hostIndexVersion++ }
       }
       else {
         try { await this.clearHistory() }
@@ -153,11 +158,18 @@ export class RetainedDraftStore {
     if (removed) this.changed()
   }
   registrationForHost(hostId: string): string | undefined { return this.savedHosts?.get(hostId) }
-  /** Whether this host has any unclassified or live retained drafts that could be affected by `identifyThreads`. */
+  private syncHostIndex(): void {
+    if (this.indexedHostVersion === this.hostIndexVersion) return
+    this.editHostIds.clear()
+    for (const edit of this.edits.values()) this.editHostIds.add(edit.hostId)
+    this.unclassifiedHostIds.clear()
+    for (const edit of this.unclassified.values()) this.unclassifiedHostIds.add(edit.hostId)
+    this.indexedHostVersion = this.hostIndexVersion
+  }
+  /** Whether this host has any unclassified or live retained drafts that could be affected by `identifyThreads` (O(1) per push). */
   needsThreadIdentification(hostId: string): boolean {
-    for (const edit of this.unclassified.values()) if (edit.hostId === hostId) return true
-    for (const edit of this.edits.values()) if (edit.hostId === hostId) return true
-    return false
+    this.syncHostIndex()
+    return this.editHostIds.has(hostId) || this.unclassifiedHostIds.has(hostId)
   }
   /** A real host snapshot resolves old provider-less disk copies; a missing thread proves nothing. */
   identifyThreads(hostId: string, threads: readonly (Pick<AgentThread, 'id' | 'kind'> & { providerId: ProviderId })[]): void {
@@ -198,6 +210,8 @@ export class RetainedDraftStore {
    * all it holds, so a reader that writes into one fails rather than changes the user's unsent words.
    */
   read(hostId: string): readonly Readonly<RetainedDraft>[] {
+    this.syncHostIndex()
+    if (!this.editHostIds.has(hostId)) return EMPTY_RETAINED_DRAFTS
     const drafts = [...this.edits.values()].filter(edit => edit.hostId === hostId && this.acceptsEdit(edit))
     for (const { draft } of drafts) if (!Object.isFrozen(draft)) freezeWhole(draft)
     return drafts
@@ -236,6 +250,7 @@ export class RetainedDraftStore {
   /** Turning history off removes disk copies; current window edits remain in memory. */
   async privacyChanged(): Promise<void> { this.changed(); await this.close() }
   private changed(): void {
+    this.hostIndexVersion++
     this.dirty = true
     // Starting writes immediately makes quit's drain own every admitted edit, including an off-wire batch.
     void this.flush().catch(() => undefined)

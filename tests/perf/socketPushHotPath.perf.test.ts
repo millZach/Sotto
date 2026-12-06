@@ -31,6 +31,7 @@ import {
   type AgentThreadDetailDelta,
   type AgentThreadDetailUpdate,
 } from '../../src/shared/agents'
+import { hostPushSchema } from '../../src/shared/hostProtocol'
 import { noteThreadsReplaced } from '../../src/shared/threadListPatches'
 
 const HOST_ID = '5f92f641-6b8b-4d4a-8c3e-2d1a0b9c8e7f'
@@ -77,7 +78,7 @@ function buildForgeScaleShell(threadCount = 200): AgentState {
   }))
   // ~115 KB of unchanged skillCatalogs across threads (mirrors forge's host).
   const skillCatalogs = Array.from({ length: 40 }, (_, catalogIndex) => ({
-    threadId: threads[catalogIndex]!.id,
+    threadId: threads[catalogIndex % threads.length]!.id,
     providerId: 'codex' as const,
     cwd: `/srv/sotto/workspaces/project-${catalogIndex % projects.length}`,
     status: 'ready' as const,
@@ -329,15 +330,39 @@ describe('20 Hz socket push hot path', () => {
       return origStructuredClone(value, options)
     })
     const identifySpy = vi.spyOn(RetainedDraftStore.prototype, 'identifyThreads')
+    const origSafeParse = hostPushSchema.safeParse.bind(hostPushSchema)
+    const safeParseSpy = vi.spyOn(hostPushSchema, 'safeParse')
 
     try {
       const PUSHES = 10
+      let maxPushChars = 0
+      const parsedShellInputs: Array<{ state: Record<string, unknown> & { host: Record<string, unknown> } }> = []
+      safeParseSpy.mockImplementation(((input: unknown) => {
+        if (input && typeof input === 'object' && (input as { event?: unknown }).event === 'shell') {
+          const state = (input as { state?: unknown }).state
+          if (state && typeof state === 'object' && 'host' in state) {
+            const host = (state as { host?: unknown }).host
+            if (host && typeof host === 'object') {
+              parsedShellInputs.push({
+                state: {
+                  ...(state as Record<string, unknown>),
+                  host: { ...(host as Record<string, unknown>) },
+                },
+              })
+            }
+          }
+        }
+        return origSafeParse(input)
+      }) as typeof hostPushSchema.safeParse)
       for (let i = 0; i < PUSHES; i++) {
+        const charsBefore = stringifyChars
         const expectedStates = receivedStates.length + 1
         const expectedDeltas = receivedDeltas.length + 1
         h.emitShellChunk(10 + i)
         h.emitDetailDelta(2 + i, `token-${i} `)
         await expect.poll(() => receivedStates.length >= expectedStates && receivedDeltas.length >= expectedDeltas, { timeout: 5_000 }).toBe(true)
+        const pushChars = stringifyChars - charsBefore
+        if (pushChars > maxPushChars) maxPushChars = pushChars
         await new Promise(resolve => setTimeout(resolve, 55))
       }
 
@@ -362,17 +387,32 @@ describe('20 Hz socket push hot path', () => {
           stringifyCalls,
           stringifyChars,
           stringifyCharsPerPush: Math.round(stringifyChars / PUSHES),
+          maxPushChars,
           cloneCalls,
           identifyThreadsCalls: identifySpy.mock.calls.length,
+          parsedShellCount: parsedShellInputs.length,
           sameRefs,
         }))
       }
 
       // Deterministic work-count guards:
       expect(h.counters.shellCopies).toBe(0)
+      expect(maxPushChars).toBeLessThan(8_000)
       expect(stringifyChars / PUSHES).toBeLessThan(8_000)
-      expect(cloneCalls).toBe(0)
+      // 1 structuredClone per detail-delta listener for mutation isolation; 0 from shell copies or retainedDrafts.list().
+      expect(cloneCalls).toBe(PUSHES)
       expect(identifySpy).not.toHaveBeenCalled()
+      // Prove Zod never re-validated the ~205 KB of unchanged kept-parts on any kept push.
+      expect(parsedShellInputs).toHaveLength(PUSHES)
+      for (const parsedInput of parsedShellInputs) {
+        expect(parsedInput.state.skillCatalogs).toBeUndefined()
+        expect(parsedInput.state.deliveries).toBeUndefined()
+        expect(parsedInput.state.deliveredDrafts).toBeUndefined()
+        expect(parsedInput.state.obsoleteDrafts).toBeUndefined()
+        expect(parsedInput.state.followupReceipts).toBeUndefined()
+        expect(parsedInput.state.host.providers).toBeUndefined()
+        expect(parsedInput.state.host.projects).toEqual([])
+      }
       expect(sameRefs).toEqual({
         skillCatalogs: true,
         deliveries: true,
@@ -386,10 +426,15 @@ describe('20 Hz socket push hot path', () => {
         capabilities: true,
         models: true,
       })
+      // Certified kept parts on view() are frozen so readers cannot corrupt retained state; shell() stays mutable.
+      expect(Object.isFrozen(h.client.view().skillCatalogs)).toBe(true)
+      expect(Object.isFrozen(h.client.view().host.projects)).toBe(true)
+      expect(Object.isFrozen(h.client.shell().host.projects)).toBe(false)
     } finally {
       stringifySpy.mockRestore()
       cloneSpy.mockRestore()
       identifySpy.mockRestore()
+      safeParseSpy.mockRestore()
       offState()
       offDetail()
     }
@@ -534,6 +579,230 @@ describe('20 Hz socket push hot path', () => {
     expect(h.client.connected()).toBe(false)
   }, 15_000)
 
+  it('keeps legacyManagement, duplicate kept keys, __proto__ safety, intervening replies, duplicate thread IDs, and detail listener isolation exact', async () => {
+    const h = await createHarness()
+    harnesses.push(h)
+
+    const transport = h.client as unknown as {
+      receive(text: string): void
+      publish(state: AgentState, authoritative?: boolean): void
+    }
+    const realReceive = transport.receive.bind(h.client)
+    const heard: AgentState[] = []
+    const offState = h.client.subscribe(state => { heard.push(state) })
+    const fullState = h.client.shell()
+
+    // 1. Legacy management matrix: kept `legacyManagement: false` + newly nonempty `assignments` => true;
+    //    then kept `legacyManagement` + cleared `assignments: []` => false.
+    const rev0 = 500
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: { ...fullState, legacyManagement: false, assignments: [], host: { ...fullState.host, threads: [] } },
+      threads: { revision: rev0, base: null, changed: fullState.host.threads },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(heard.at(-1)!.legacyManagement).toBe(false)
+
+    const baseKeptTop = [
+      'hostId', 'configuration', 'skillCatalogs', 'connection', 'activeThreadId', 'activeProjectId',
+      'draft', 'draftThreadId', 'composing', 'deliveredDrafts', 'obsoleteDrafts', 'deliveries',
+      'followupReceipts', 'draftRequestId', 'globalLaneBusy', 'notice', 'error', 'credentials',
+      'reasoningAccounts', 'historyEnabled', 'legacyManagement',
+    ]
+    const baseKeptHost = ['hostId', 'providers', 'connected', 'name', 'version', 'capabilities', 'projects']
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: {
+        kept: baseKeptTop,
+        assignments: [{ id: 'a1' }],
+        host: { kept: baseKeptHost, threads: [], models: fullState.host.models },
+      },
+      threads: { revision: rev0 + 1, base: rev0, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(heard.at(-1)!.legacyManagement).toBe(true)
+
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: {
+        kept: baseKeptTop,
+        assignments: [],
+        host: { kept: baseKeptHost, threads: [], models: fullState.host.models },
+      },
+      threads: { revision: rev0 + 2, base: rev0 + 1, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(heard.at(-1)!.legacyManagement).toBe(false)
+
+    // 2. Duplicate kept names cannot mask a dropped key: omitting `historyEnabled` while repeating `notice`
+    //    must drop `historyEnabled` from `rawTopKeys` so a subsequent push keeping `historyEnabled` triggers `readShell`.
+    const readShellSpy = vi.spyOn(h.client, 'readShell').mockResolvedValue(fullState)
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: {
+        kept: [...baseKeptTop.filter(k => k !== 'historyEnabled'), 'notice'],
+        assignments: [],
+        host: { kept: baseKeptHost, threads: [], models: fullState.host.models },
+      },
+      threads: { revision: rev0 + 3, base: rev0 + 2, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(readShellSpy).not.toHaveBeenCalled()
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: {
+        kept: [...baseKeptTop],
+        assignments: [],
+        host: { kept: baseKeptHost, threads: [], models: fullState.host.models },
+      },
+      threads: { revision: rev0 + 4, base: rev0 + 3, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(readShellSpy).toHaveBeenCalledTimes(1)
+    readShellSpy.mockRestore()
+
+    // 3. Intervening command reply between two pushes: an empty delta on the next push restores the push's thread
+    //    list, so `threadKind()` must agree with the applied shell rather than retaining the reply's kind.
+    const revReplyBase = 600
+    const targetId = fullState.host.threads[0]!.id
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: { ...fullState, host: { ...fullState.host, threads: [] } },
+      threads: { revision: revReplyBase, base: null, changed: fullState.host.threads },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(h.client.threadKind(targetId)).toBeUndefined()
+    const replyState = h.client.shell()
+    replyState.host.threads[0] = { ...replyState.host.threads[0]!, kind: 'watcher' }
+    transport.publish(replyState, false)
+    expect(h.client.threadKind(targetId)).toBe('watcher')
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: {
+        kept: baseKeptTop.filter(k => k !== 'legacyManagement'),
+        host: { kept: baseKeptHost, threads: [], models: fullState.host.models },
+      },
+      threads: { revision: revReplyBase + 1, base: revReplyBase, changed: [] },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    expect(h.client.view().host.threads[0]!.kind).toBeUndefined()
+    expect(h.client.threadKind(targetId)).toBeUndefined()
+
+    // 4. Duplicate thread IDs in a complete list preserve first-match `.find()` precedence.
+    const dupState = h.client.shell()
+    dupState.host.threads = [
+      { ...dupState.host.threads[0]!, id: 'dup-thread', kind: 'watcher' },
+      { ...dupState.host.threads[0]!, id: 'dup-thread', kind: 'watcher-history' },
+    ]
+    transport.publish(dupState, false)
+    expect(h.client.threadKind('dup-thread')).toBe('watcher')
+
+    // 5. Detail listener mutation isolation: mutating a message in listener 1 does not affect listener 2 or threadDetail().
+    //    Re-publish `fullState` and read `targetId`'s detail so `targetId` is cached after step 3's Watcher-kind test.
+    transport.publish(fullState, false)
+    await h.client.readThreadDetail(targetId)
+    const seenByListener2: string[] = []
+    const off1 = h.client.subscribeThreadDetail(update => {
+      if ('messageDeltas' in update && update.messageDeltas[0] && 'message' in update.messageDeltas[0]) {
+        update.messageDeltas[0].message.text = 'MUTATED'
+      }
+    })
+    const off2 = h.client.subscribeThreadDetail(update => {
+      if ('messageDeltas' in update && update.messageDeltas[0] && 'message' in update.messageDeltas[0]) {
+        seenByListener2.push(update.messageDeltas[0].message.text)
+      }
+    })
+    const revBefore = h.client.threadDetail(targetId)!.revision
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'detail-delta',
+      threadId: targetId,
+      delta: {
+        threadId: targetId,
+        baseRevision: revBefore,
+        revision: revBefore + 1,
+        messageDeltas: [{ message: { id: 'msg-iso', role: 'assistant', text: 'Original', createdAt: BASE_TIME } }],
+        activityDeltas: [],
+      },
+    }))
+    expect(seenByListener2).toEqual(['Original'])
+    expect(h.client.threadDetail(targetId)!.messages.find(m => m.id === 'msg-iso')?.text).toBe('Original')
+    off1()
+    off2()
+
+    // 6. `__proto__` own property on `state.host` cannot satisfy missing required host fields via prototype inheritance.
+    const revProto = 700
+    realReceive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: { ...fullState, host: { ...fullState.host, threads: [] } },
+      threads: { revision: revProto, base: null, changed: fullState.host.threads },
+      eventPage: { events: [], latestSeq: 0, hasMore: false },
+    }))
+    const protoPayload = `{"v":1,"event":"shell","state":{"kept":${JSON.stringify(baseKeptTop.filter(k => k !== 'legacyManagement'))},"host":{"kept":["hostId","providers","name","version","capabilities","projects"],"__proto__":{"connected":true},"threads":[],"models":${JSON.stringify(fullState.host.models)}}},"threads":{"revision":${revProto + 1},"base":${revProto},"changed":[]},"eventPage":{"events":[],"latestSeq":0,"hasMore":false}}`
+    realReceive(protoPayload)
+    expect(h.client.connected()).toBe(false)
+    offState()
+  }, 15_000)
+
+  it('delivers the host service state current at send time on a trailing coalesced push', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-socket-coalesce-'))
+    const pairing = new PairedClients(root)
+    await pairing.load()
+    const paired = await pairing.redeem(pairing.issuePairingCode().code, 'Desktop')
+    let current = buildForgeScaleShell(10)
+    const stateListeners = new Set<(state: AgentState) => void>()
+    const service: HostService = {
+      shell: () => structuredClone(current),
+      replyView: () => current,
+      state: () => structuredClone(current),
+      threadDetail: () => null,
+      command: async () => current,
+      events: () => [],
+      subscribe: listener => { stateListeners.add(listener); return () => stateListeners.delete(listener) },
+    }
+    const server = await startSocketServer({
+      service,
+      pairing,
+      port: 0,
+      watcherDesktops: { refresh: async () => undefined, has: id => id === paired.clientId },
+    })
+    const client = new SocketHostService({
+      url: `http://127.0.0.1:${server.descriptor.port}`,
+      token: paired.token,
+      expectedHostId: HOST_ID,
+      catchUpEvents: false,
+    })
+    try {
+      await client.connect()
+      const heard: string[] = []
+      const off = client.subscribe(state => { heard.push(state.notice) })
+      // First publish fires synchronously and opens the 50 ms coalescing window.
+      current = { ...current, notice: 'first' }
+      for (const listener of stateListeners) listener(current)
+      // Second publish queues immediately inside the open 50 ms window; then state moves to 'latest' before the timer fires.
+      current = { ...current, notice: 'queued' }
+      for (const listener of stateListeners) listener(current)
+      current = { ...current, notice: 'latest' }
+      await expect.poll(() => heard.includes('latest')).toBe(true)
+      expect(heard).toContain('first')
+      expect(heard).not.toContain('queued')
+      expect(heard.at(-1)).toBe('latest')
+      off()
+    } finally {
+      await client.close()
+      await server.close()
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  }, 15_000)
+
   it.skipIf(process.env.SOTTO_PERF_BENCH !== '1')('benchmarks direct receive + end-to-end 20 Hz push throughput', async () => {
     const h = await createHarness()
     harnesses.push(h)
@@ -600,7 +869,8 @@ describe('20 Hz socket push hot path', () => {
       shellReceiveMs.push(performance.now() - start)
     }
 
-    // Benchmark 5 runs × 50 detail-delta receives directly on SocketHostService.receive.
+    // Benchmark 5 runs × 50 detail-delta receives directly on SocketHostService.receive with an active listener.
+    const offBenchDetail = h.client.subscribeThreadDetail(() => undefined)
     const deltaReceiveMs: number[] = []
     let dRev = parsedDelta.delta.revision
     for (let run = 0; run < RUNS; run++) {
@@ -622,6 +892,7 @@ describe('20 Hz socket push hot path', () => {
       for (let i = 0; i < frames.length; i++) realReceive(frames[i]!)
       deltaReceiveMs.push(performance.now() - start)
     }
+    offBenchDetail()
 
     // Benchmark 5 runs × 50 server-side sendShell pushes synchronously (measuring server push CPU).
     // Each emit after the 50 ms coalescing window runs sendShell synchronously on the server loop.

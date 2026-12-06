@@ -1228,11 +1228,11 @@ export async function startSocketServer(options: SocketServerOptions) {
    */
   const readShellForPush = (): AgentState => service.replyView ? service.replyView() : service.shell()
   /**
-   * One read of the service's shell for every peer sent together: when `initial` is already a zero-copy broadcast shell,
-   * reuse it directly; otherwise read lazily when the first peer sends, so peers that are all backed up read nothing.
+   * One read of the service's shell for every peer sent together: read lazily at send time when the first peer sends,
+   * so every push carries the service's current state (docs/host-protocol.md) and backed-up peers read nothing.
    */
-  const sharedRead = (initial?: AgentState): (() => AgentState) => {
-    let original: AgentState | undefined = initial
+  const sharedRead = (): (() => AgentState) => {
+    let original: AgentState | undefined
     return () => original ??= readShellForPush()
   }
   /**
@@ -1533,10 +1533,10 @@ export async function startSocketServer(options: SocketServerOptions) {
     }
     if (detailsFollowShell) for (const threadId of peer.observed) detail(peer, threadId)
   }
-  // One read of the service's shell per publish, for every peer (`sharedRead`). When the service provides `replyView`,
-  // `published` is already the coordinator's frozen zero-copy broadcast shell with `noteThreadsReplaced` attached.
-  const shellPublisher = coalesceAgentStatePublishes(published => {
-    const read = sharedRead(service.replyView ? published : undefined)
+  // One read of the service's shell per publish at send time, for every peer (`sharedRead`). When the service provides
+  // `replyView`, it returns the current zero-copy broadcast view without cloning the coordinator state.
+  const shellPublisher = coalesceAgentStatePublishes(() => {
+    const read = sharedRead()
     for (const peer of peers) {
       if (!authenticated(peer)) { peer.frames.close('unauthenticated'); continue }
       if (peer.ready) sendShell(peer, read)
