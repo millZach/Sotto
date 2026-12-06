@@ -8,6 +8,36 @@ import { attachComputer, attachPhone, Client, freshAddress, makeComputerKey, ope
 const hex = (text: string) => Uint8Array.from(text.match(/../g) ?? [], pair => parseInt(pair, 16))
 const json = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 
+/** Fills the relay ID's minute, as the computer's socket carries it. */
+async function fillMinute(relayId: string): Promise<void> {
+  await runInDurableObject(env.RELAY.getByName(relayId), (_instance, state) => {
+    for (const socket of state.getWebSockets('computer')) {
+      const attachment = socket.deserializeAttachment() as { challenge: string | null; counts: object } | null
+      if (attachment?.challenge !== null) continue
+      socket.serializeAttachment({ ...attachment, counts: { ...attachment.counts, minute: { minute: Math.floor(Date.now() / 60_000), bytes: LIMITS.relayBytesPerMinute } } })
+    }
+  })
+}
+
+/** The bytes an address has been told of this minute. */
+async function addressBytes(address: string): Promise<number> {
+  return runInDurableObject(env.ADDRESSES.getByName(address), instance => (instance as unknown as { window: { bytes: number } }).window.bytes)
+}
+
+/** The whole relay's bytes today. */
+async function budgetSpent(): Promise<number> {
+  return runInDurableObject(env.BUDGET.getByName('relay'), (_instance, state) => state.storage.kv.get<number>('spent') ?? 0)
+}
+
+/** Waits for a report the relay sends without waiting for it. */
+async function until(check: () => Promise<boolean>): Promise<void> {
+  for (let tries = 0; tries < 200; tries++) {
+    if (await check()) return
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  throw new Error('the report never came')
+}
+
 /** Moves every socket's clock back by `ms`, as if that much time had passed. */
 async function moveClock(relayId: string, ms: number): Promise<void> {
   await runInDurableObject(env.RELAY.getByName(relayId), (_instance, state) => {
@@ -227,11 +257,65 @@ describe('limits', () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)
     const { phone } = await attachPhone(computer, key.relayId)
-    await runInDurableObject(env.RELAY.getByName(key.relayId), instance => {
-      ;(instance as unknown as { window: { minute: number; bytes: number } }).window = { minute: Math.floor(Date.now() / 60_000), bytes: LIMITS.relayBytesPerMinute }
-    })
+    await fillMinute(key.relayId)
     phone.send(Uint8Array.of(1))
     expect(await phone.closeReason()).toBe('too-much-data')
+  })
+
+  it('keeps the minute when the computer attaches again', async () => {
+    const key = await makeComputerKey()
+    const first = await attachComputer(key)
+    await fillMinute(key.relayId)
+    const second = await attachComputer(key)
+    expect(await first.closeReason()).toBe('replaced')
+    const { phone } = await attachPhone(second, key.relayId)
+    phone.send(Uint8Array.of(1))
+    expect(await phone.closeReason()).toBe('too-much-data')
+  })
+
+  it('puts back the holds of an address object that forgot them', async () => {
+    const address = freshAddress()
+    const keys = [] as Awaited<ReturnType<typeof makeComputerKey>>[]
+    for (let index = 0; index < LIMITS.addressRelaysAtOnce; index++) {
+      keys.push(await makeComputerKey())
+      await attachComputer(keys[index], address)
+    }
+    // As after an eviction: the address object has lost every hold.
+    await runInDurableObject(env.ADDRESSES.getByName(address), instance => {
+      ;(instance as unknown as { relays: Map<string, unknown> }).relays.clear()
+    })
+    for (const key of keys) expect(await runDurableObjectAlarm(env.RELAY.getByName(key.relayId))).toBe(true)
+    expect(await (await open((await makeComputerKey()).relayId, 'computer', address)).closeReason()).toBe('too-many-relays')
+  })
+
+  it('reports to an address every MiB without asking the whole relay', async () => {
+    const address = freshAddress()
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key, address)
+    const { phone } = await attachPhone(computer, key.relayId, address)
+    const before = await budgetSpent()
+    for (let sent = 0; sent < 1024 * 1024; sent += MAX_RECORD) {
+      phone.send(new Uint8Array(MAX_RECORD))
+      await computer.message()
+    }
+    await until(async () => (await addressBytes(address)) >= 1024 * 1024)
+    expect(await budgetSpent()).toBe(before)
+  })
+
+  it('reports what a leaving computer owed', async () => {
+    const address = freshAddress()
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key, address)
+    const { phone } = await attachPhone(computer, key.relayId, address)
+    phone.send(new Uint8Array(1000))
+    await computer.message()
+    const before = await budgetSpent()
+    computer.socket.close(1000, 'done')
+    await computer.closeReason()
+    expect(await phone.closeReason()).toBe('computer-gone')
+    await until(async () => (await addressBytes(address)) === 1000)
+    // Other tests' relays report to the same budget, so only this one's share is certain.
+    await until(async () => (await budgetSpent()) >= before + 1000)
   })
 
   it('refuses every attach while the kill switch is on', async () => {

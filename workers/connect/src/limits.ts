@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
-import { LIMITS } from './wire'
+import { LIMITS, addToMinute, type MinuteCount } from './wire'
 import type { Env } from './env'
 
 /** A refusal an address limit gives, or null when the attach may go on. */
@@ -16,7 +16,7 @@ export class AddressLimits extends DurableObject<Env> {
   private attaches: number[] = []
   /** Each relay ID this address holds: its open connections and when the hold lapses without a word from the relay. */
   private relays = new Map<string, { connections: number; until: number }>()
-  private window = { minute: -1, bytes: 0 }
+  private window: MinuteCount = { minute: -1, bytes: 0 }
 
   /** Counts one attach and takes a hold on its relay ID, or names the limit it is over. */
   attach(relayId: string): AddressRefusal | null {
@@ -39,17 +39,18 @@ export class AddressLimits extends DurableObject<Env> {
     else held.connections--
   }
 
-  /** The relay still has this address's connections open, so their holds stay. */
-  hold(relayId: string): void {
-    const held = this.relays.get(relayId)
-    if (held) held.until = Date.now() + LIMITS.addressHoldMs
+  /**
+   * The relay still has this many of this address's connections open, so their hold stays. The relay's count is the
+   * truth: it puts back a hold this object forgot when it was evicted, so a waiting computer keeps counting.
+   */
+  hold(relayId: string, connections: number): void {
+    if (connections <= 0) return
+    this.relays.set(relayId, { connections, until: Date.now() + LIMITS.addressHoldMs })
   }
 
   /** Counts bytes this address moved; true when it is over its limit for this minute. */
   spend(bytes: number): boolean {
-    const minute = Math.floor(Date.now() / 60_000)
-    if (minute !== this.window.minute) this.window = { minute, bytes: 0 }
-    this.window.bytes += bytes
+    this.window = addToMinute(this.window, bytes)
     return this.window.bytes > LIMITS.addressBytesPerMinute
   }
 

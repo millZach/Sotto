@@ -29,6 +29,18 @@ export const LIMITS = {
   addressHoldMs: 10 * 60_000,
 } as const
 
+/** Bytes moved in one clock minute; a count from an earlier minute starts again from nothing. */
+export interface MinuteCount {
+  minute: number
+  bytes: number
+}
+
+/** The count with these bytes added, starting a new minute when the clock has moved on. */
+export function addToMinute(count: MinuteCount, bytes: number, now = Date.now()): MinuteCount {
+  const minute = Math.floor(now / 60_000)
+  return { minute, bytes: (minute === count.minute ? count.bytes : 0) + bytes }
+}
+
 /**
  * Frames on the computer's socket, each one binary message: a kind byte, then for every kind but the first two a
  * connection number (4 bytes, big-endian) naming one phone connection, then the body.

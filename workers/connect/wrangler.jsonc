@@ -19,6 +19,7 @@
     // The whole relay's bytes a UTC day, both ways: 50 GiB until Zach sets his own.
     "DAILY_BYTE_BUDGET": "53687091200"
   },
-  // Event names from the relay's own logs only: Cloudflare's request logs would name relay IDs and addresses.
-  "observability": { "enabled": true, "logs": { "invocation_logs": false } }
+  // Nothing is kept. Cloudflare stores each log line with its request's URL, which names the relay ID, so the event
+  // names `logEvent` writes are read live with `npx wrangler tail` and never stored.
+  "observability": { "enabled": false }
 }

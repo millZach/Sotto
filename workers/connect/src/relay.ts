@@ -1,9 +1,19 @@
 import { DurableObject } from 'cloudflare:workers'
 import { ADDRESS_HEADER, ROLE_HEADER, type Env } from './env'
 import {
-  CHALLENGE_LENGTH, FROM_COMPUTER, LIMITS, MAX_RECORD, TO_COMPUTER, base64url, closeWith, decodeBase64url, frame, logEvent,
-  provesRelayId, readComputerFrame, refuse, type CloseReason,
+  CHALLENGE_LENGTH, FROM_COMPUTER, LIMITS, MAX_RECORD, TO_COMPUTER, addToMinute, base64url, closeWith, decodeBase64url, frame,
+  logEvent, provesRelayId, readComputerFrame, refuse, type CloseReason, type MinuteCount,
 } from './wire'
+
+/**
+ * The bytes this relay has moved and not yet reported: this minute's, against the relay ID's own limit, and those owed
+ * to each address and to the whole relay. They ride on the computer's socket, whose attachment outlasts hibernation.
+ */
+interface Counts {
+  minute: MinuteCount
+  addresses: Record<string, number>
+  budget: number
+}
 
 /** What each socket carries across hibernation. A socket whose attachment is null has already been dealt with. */
 interface ComputerSocket {
@@ -14,6 +24,7 @@ interface ComputerSocket {
   opened: number
   /** The challenge still to be signed, or null once this socket has proven it holds the relay ID. */
   challenge: string | null
+  counts: Counts
 }
 
 interface PhoneSocket {
@@ -27,11 +38,12 @@ interface PhoneSocket {
 }
 
 type SocketState = ComputerSocket | PhoneSocket
+type Open<State> = { socket: WebSocket; state: State }
 
-/** Bytes an address or the whole relay may move before this relay reports them, so a busy relay reports in batches. */
+/** Bytes owed to an address or the whole relay before this relay reports them, so a busy relay reports in batches. */
 const ADDRESS_REPORT_BYTES = 1024 * 1024
 const BUDGET_REPORT_BYTES = 16 * 1024 * 1024
-/** While phones are connected the relay wakes this often to report its bytes and keep its addresses' holds. */
+/** While phones are connected the relay wakes this often to report its bytes and check the day's budget. */
 const REPORT_EVERY_MS = 60_000
 /** While a computer holds the relay ID the relay wakes this often to keep its address's hold, which would lapse. */
 const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
@@ -40,15 +52,8 @@ const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
  * One relay ID's relay (ADR-0224, decision 3): the computer that proved it holds the relay ID, and up to eight phone
  * connections. It forwards records both ways as they are and reads none of them. Its sockets use the hibernation API,
  * so a computer with no phones costs nothing while it waits.
- *
- * The byte counts below live in memory. The relay hibernates only once nothing has moved for a while, so what that
- * loses is at most a report's worth of bytes.
  */
 export class Relay extends DurableObject<Env> {
-  private window = { minute: -1, bytes: 0 }
-  private addressBytes = new Map<string, number>()
-  private budgetBytes = 0
-
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
     const relayId = url.pathname.split('/')[3]
@@ -60,7 +65,9 @@ export class Relay extends DurableObject<Env> {
     if (role === 'computer') {
       const challenge = crypto.getRandomValues(new Uint8Array(CHALLENGE_LENGTH))
       this.ctx.acceptWebSocket(server, ['computer'])
-      server.serializeAttachment({ role: 'computer', relayId, address, origin: url.origin, opened: now, challenge: base64url(challenge) } satisfies ComputerSocket)
+      server.serializeAttachment({
+        role: 'computer', relayId, address, origin: url.origin, opened: now, challenge: base64url(challenge), counts: noCounts(),
+      } satisfies ComputerSocket)
       server.send(frame(TO_COMPUTER.challenge, undefined, challenge))
     } else {
       const computer = this.computer()
@@ -83,8 +90,8 @@ export class Relay extends DurableObject<Env> {
     if (!state) return
     // Both ends speak only in binary; the relay never reads text from either.
     if (typeof message === 'string') return this.drop(socket, 'malformed')
-    if (state.role === 'phone') return this.fromPhone(socket, state, message)
-    return this.fromComputer(socket, state, message)
+    if (state.role === 'phone') return this.fromPhone({ socket, state }, message)
+    return this.fromComputer({ socket, state }, message)
   }
 
   async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
@@ -108,7 +115,7 @@ export class Relay extends DurableObject<Env> {
     await this.schedule()
   }
 
-  /** Closes what is past a deadline, reports bytes, and wakes again while anything is waiting. */
+  /** Closes what is past a deadline, reports, and wakes again while anything is waiting. */
   async alarm(): Promise<void> {
     const now = Date.now()
     for (const socket of this.ctx.getWebSockets()) {
@@ -122,31 +129,37 @@ export class Relay extends DurableObject<Env> {
         this.drop(socket, 'idle')
       }
     }
-    await this.report()
+    await this.report({ addresses: true, budget: true })
     await this.schedule()
   }
 
-  private async fromPhone(socket: WebSocket, phone: PhoneSocket, record: ArrayBuffer): Promise<void> {
-    if (record.byteLength === 0) return this.drop(socket, 'malformed')
-    if (record.byteLength > MAX_RECORD) return this.drop(socket, 'record-too-large')
+  private async fromPhone(phone: Open<PhoneSocket>, record: ArrayBuffer): Promise<void> {
+    if (record.byteLength === 0) return this.drop(phone.socket, 'malformed')
+    if (record.byteLength > MAX_RECORD) return this.drop(phone.socket, 'record-too-large')
     const computer = this.computer()
-    if (!computer) return this.drop(socket, 'computer-gone')
-    if (!this.count(socket, phone, computer.state, record.byteLength)) return
-    computer.socket.send(frame(TO_COMPUTER.phoneRecord, phone.connection, new Uint8Array(record)))
-    socket.serializeAttachment({ ...phone, lastActive: Date.now() } satisfies PhoneSocket)
+    if (!computer) return this.drop(phone.socket, 'computer-gone')
+    if (!this.count(phone, computer, record.byteLength)) return
+    computer.socket.send(frame(TO_COMPUTER.phoneRecord, phone.state.connection, new Uint8Array(record)))
+    phone.socket.serializeAttachment({ ...phone.state, lastActive: Date.now() } satisfies PhoneSocket)
   }
 
-  private async fromComputer(socket: WebSocket, computer: ComputerSocket, message: ArrayBuffer): Promise<void> {
+  private async fromComputer(computer: Open<ComputerSocket>, message: ArrayBuffer): Promise<void> {
+    const { socket, state } = computer
     const received = readComputerFrame(message)
     if (!received) return this.drop(socket, 'malformed')
-    if (computer.challenge !== null) {
+    if (state.challenge !== null) {
       if (received.kind !== FROM_COMPUTER.proof) return this.drop(socket, 'not-proven')
-      const proven = await provesRelayId(computer.origin, decodeBase64url(computer.relayId), decodeBase64url(computer.challenge), received.body)
+      const proven = await provesRelayId(state.origin, decodeBase64url(state.relayId), decodeBase64url(state.challenge), received.body)
       if (!proven || !stateOf(socket)) return this.drop(socket, 'not-proven')
       // The key's holder came back, so whatever held the relay ID before is over, and so are its phones' sessions.
+      // What it had counted passes to this socket, so attaching again neither resets the minute nor loses a debt.
       const previous = this.computer()
-      if (previous) this.drop(previous.socket, 'replaced')
-      socket.serializeAttachment({ ...computer, challenge: null } satisfies ComputerSocket)
+      const counts = previous?.state.counts ?? state.counts
+      if (previous) {
+        previous.socket.serializeAttachment({ ...previous.state, counts: noCounts() } satisfies ComputerSocket)
+        this.drop(previous.socket, 'replaced')
+      }
+      socket.serializeAttachment({ ...state, challenge: null, counts } satisfies ComputerSocket)
       socket.send(frame(TO_COMPUTER.attached))
       logEvent('computer-attached')
       return this.schedule()
@@ -157,7 +170,7 @@ export class Relay extends DurableObject<Env> {
     // A phone that has just gone: its phoneClosed is already on the way to the computer.
     if (!target) return
     if (received.kind === FROM_COMPUTER.record) {
-      if (!this.count(target.socket, target.state, computer, received.body.length)) return
+      if (!this.count(target, computer, received.body.length)) return
       target.socket.send(received.body)
       target.socket.serializeAttachment({ ...target.state, lastActive: Date.now() } satisfies PhoneSocket)
     } else if (received.kind === FROM_COMPUTER.admit) {
@@ -173,55 +186,96 @@ export class Relay extends DurableObject<Env> {
 
   /**
    * Counts one record against this relay ID's minute, both ends' addresses and the whole relay. A phone over this
-   * relay ID's limit is closed and the record is not sent.
+   * relay ID's limit is closed and the record is not sent. The counts are written back onto the computer's socket.
    */
-  private count(phoneSocket: WebSocket, phone: PhoneSocket, computer: ComputerSocket, bytes: number): boolean {
-    const minute = Math.floor(Date.now() / 60_000)
-    if (minute !== this.window.minute) this.window = { minute, bytes: 0 }
-    this.window.bytes += bytes
-    if (this.window.bytes > LIMITS.relayBytesPerMinute) {
-      this.drop(phoneSocket, 'too-much-data')
+  private count(phone: Open<PhoneSocket>, computer: Open<ComputerSocket>, bytes: number): boolean {
+    const counts = computer.state.counts
+    const minute = addToMinute(counts.minute, bytes)
+    if (minute.bytes > LIMITS.relayBytesPerMinute) {
+      this.drop(phone.socket, 'too-much-data')
       return false
     }
-    let due = false
-    for (const address of new Set([phone.address, computer.address])) {
-      const pending = (this.addressBytes.get(address) ?? 0) + bytes
-      this.addressBytes.set(address, pending)
-      due ||= pending >= ADDRESS_REPORT_BYTES
-    }
-    this.budgetBytes += bytes
-    if (due || this.budgetBytes >= BUDGET_REPORT_BYTES) void this.report().catch(() => logEvent('report-failed'))
+    const addresses = { ...counts.addresses }
+    for (const address of new Set([phone.state.address, computer.state.address])) addresses[address] = (addresses[address] ?? 0) + bytes
+    const budget = counts.budget + bytes
+    computer.socket.serializeAttachment({ ...computer.state, counts: { minute, addresses, budget } } satisfies ComputerSocket)
+    const addressesDue = Object.values(addresses).some(owed => owed >= ADDRESS_REPORT_BYTES)
+    const budgetDue = budget >= BUDGET_REPORT_BYTES
+    if (addressesDue || budgetDue) void this.report({ addresses: addressesDue, budget: budgetDue }).catch(() => logEvent('report-failed'))
     return true
   }
 
   /**
-   * Reports the bytes moved since the last report to each address and to the whole relay, keeps the addresses' holds
-   * on this relay ID, and closes what is over.
+   * Keeps every open socket's address's hold on this relay ID, reports what is owed to the addresses or the whole
+   * relay when asked, and closes what is over. Bytes a report could not deliver are owed again.
    */
-  private async report(): Promise<void> {
-    const addressBytes = this.addressBytes
-    const budgetBytes = this.budgetBytes
-    this.addressBytes = new Map()
-    this.budgetBytes = 0
-    const sockets = this.ctx.getWebSockets().flatMap(socket => {
-      const state = stateOf(socket)
-      return state ? [{ socket, state }] : []
-    })
-    const addresses = new Set([...addressBytes.keys(), ...sockets.map(open => open.state.address)])
-    for (const address of addresses) {
-      const limits = this.env.ADDRESSES.getByName(address)
-      const relayIds = new Set(sockets.filter(open => open.state.address === address).map(open => open.state.relayId))
-      for (const relayId of relayIds) await limits.hold(relayId)
-      const bytes = addressBytes.get(address) ?? 0
-      if (bytes > 0 && (await limits.spend(bytes))) {
-        for (const open of sockets) if (open.state.address === address) this.drop(open.socket, 'too-much-data')
+  private async report(what: { addresses: boolean; budget: boolean }): Promise<void> {
+    const sockets = this.open()
+    const owed = this.takeOwed(what)
+    for (const address of new Set(sockets.map(open => open.state.address))) {
+      const held = sockets.filter(open => open.state.address === address).length
+      await this.env.ADDRESSES.getByName(address).hold(sockets[0].state.relayId, held).catch(() => logEvent('hold-failed'))
+    }
+    const over = await this.spend(owed)
+    const phones = sockets.filter(open => open.state.role === 'phone')
+    // A relay with nothing to add still asks, so a quiet phone closes once other relays have spent the day's budget.
+    const overBudget = over.budget || (what.budget && owed.budget === 0 && phones.length > 0 && (await this.isOverBudget()))
+    for (const open of sockets) if (over.addresses.has(open.state.address)) this.drop(open.socket, 'too-much-data')
+    if (overBudget) for (const open of phones) this.drop(open.socket, 'over-budget')
+  }
+
+  /** Takes what is owed off the computer's socket, so a second report does not count it again. */
+  private takeOwed(what: { addresses: boolean; budget: boolean }): { addresses: Record<string, number>; budget: number } {
+    const computer = this.computer()
+    if (!computer) return { addresses: {}, budget: 0 }
+    const counts = computer.state.counts
+    const owed = { addresses: what.addresses ? counts.addresses : {}, budget: what.budget ? counts.budget : 0 }
+    computer.socket.serializeAttachment({
+      ...computer.state, counts: { ...counts, addresses: what.addresses ? {} : counts.addresses, budget: what.budget ? 0 : counts.budget },
+    } satisfies ComputerSocket)
+    return owed
+  }
+
+  /** Sends owed bytes to their addresses and the whole relay, and says which are over. What fails to send is owed again. */
+  private async spend(owed: { addresses: Record<string, number>; budget: number }): Promise<{ addresses: Set<string>; budget: boolean }> {
+    const over = { addresses: new Set<string>(), budget: false }
+    for (const [address, bytes] of Object.entries(owed.addresses)) {
+      if (bytes === 0) continue
+      try {
+        if (await this.env.ADDRESSES.getByName(address).spend(bytes)) over.addresses.add(address)
+      } catch {
+        logEvent('report-failed')
+        this.oweAgain({ addresses: { [address]: bytes }, budget: 0 })
       }
     }
-    // A relay with nothing to add still asks, so a quiet phone closes once other relays have spent the day's budget.
-    const phones = sockets.filter(open => open.state.role === 'phone')
-    const budget = this.env.BUDGET.getByName('relay')
-    const overBudget = budgetBytes > 0 ? await budget.spend(budgetBytes) : phones.length > 0 && (await budget.isOver())
-    if (overBudget) for (const open of phones) this.drop(open.socket, 'over-budget')
+    if (owed.budget > 0) {
+      try {
+        over.budget = await this.env.BUDGET.getByName('relay').spend(owed.budget)
+      } catch {
+        logEvent('report-failed')
+        this.oweAgain({ addresses: {}, budget: owed.budget })
+      }
+    }
+    return over
+  }
+
+  private oweAgain(owed: { addresses: Record<string, number>; budget: number }): void {
+    const computer = this.computer()
+    // With no computer left there is nothing to carry the debt, so the report below for its leaving is the last word.
+    if (!computer) return
+    const counts = computer.state.counts
+    const addresses = { ...counts.addresses }
+    for (const [address, bytes] of Object.entries(owed.addresses)) addresses[address] = (addresses[address] ?? 0) + bytes
+    computer.socket.serializeAttachment({ ...computer.state, counts: { ...counts, addresses, budget: counts.budget + owed.budget } } satisfies ComputerSocket)
+  }
+
+  private async isOverBudget(): Promise<boolean> {
+    try {
+      return await this.env.BUDGET.getByName('relay').isOver()
+    } catch {
+      logEvent('report-failed')
+      return false
+    }
   }
 
   /** Closes a socket by name and lets the rest of the relay know it has gone. */
@@ -235,28 +289,28 @@ export class Relay extends DurableObject<Env> {
   }
 
   /** Lets the rest of the relay know a socket has gone; settles once its address's hold is released. */
-  private ended(socket: WebSocket, state: SocketState): Promise<void> {
+  private async ended(socket: WebSocket, state: SocketState): Promise<void> {
     socket.serializeAttachment(null)
     const released = this.release(state.address, state.relayId)
     if (state.role === 'phone') {
       this.computer()?.socket.send(frame(TO_COMPUTER.phoneClosed, state.connection))
     } else if (state.challenge === null) {
-      // The computer that held the relay ID has gone, so its phones have no one to talk to.
+      // The computer that held the relay ID has gone, so its phones have no one to talk to, and what it carried is
+      // reported now, since nothing else will carry it.
       for (const phone of this.phones()) this.drop(phone.socket, 'computer-gone')
+      await this.spend({ addresses: state.counts.addresses, budget: state.counts.budget })
     }
-    return released
+    await released
   }
 
   private release(address: string, relayId: string): Promise<void> {
     return this.env.ADDRESSES.getByName(address).release(relayId).catch(() => logEvent('release-failed'))
   }
 
-  /** The earliest deadline still waiting, or a report while phones are connected; no alarm when there is neither. */
+  /** The earliest deadline still waiting, or the next report or hold; no alarm when there is none. */
   private async schedule(): Promise<void> {
     let next = Infinity
-    for (const socket of this.ctx.getWebSockets()) {
-      const state = stateOf(socket)
-      if (!state) continue
+    for (const { state } of this.open()) {
       if (state.role === 'computer') {
         next = Math.min(next, state.challenge !== null ? state.opened + LIMITS.proveWithinMs : Date.now() + HOLD_EVERY_MS)
         continue
@@ -267,7 +321,14 @@ export class Relay extends DurableObject<Env> {
     else await this.ctx.storage.setAlarm(next)
   }
 
-  private computer(): { socket: WebSocket; state: ComputerSocket } | null {
+  private open(): Open<SocketState>[] {
+    return this.ctx.getWebSockets().flatMap(socket => {
+      const state = stateOf(socket)
+      return state ? [{ socket, state }] : []
+    })
+  }
+
+  private computer(): Open<ComputerSocket> | null {
     for (const socket of this.ctx.getWebSockets('computer')) {
       const state = stateOf(socket)
       if (state?.role === 'computer' && state.challenge === null) return { socket, state }
@@ -275,14 +336,14 @@ export class Relay extends DurableObject<Env> {
     return null
   }
 
-  private phones(): { socket: WebSocket; state: PhoneSocket }[] {
+  private phones(): Open<PhoneSocket>[] {
     return this.ctx.getWebSockets('phone').flatMap(socket => {
       const state = stateOf(socket)
       return state?.role === 'phone' ? [{ socket, state }] : []
     })
   }
 
-  private phone(connection: number): { socket: WebSocket; state: PhoneSocket } | null {
+  private phone(connection: number): Open<PhoneSocket> | null {
     for (const socket of this.ctx.getWebSockets(`phone:${connection}`)) {
       const state = stateOf(socket)
       if (state?.role === 'phone') return { socket, state }
@@ -297,6 +358,10 @@ export class Relay extends DurableObject<Env> {
       if (!this.phone(connection)) return connection
     }
   }
+}
+
+function noCounts(): Counts {
+  return { minute: { minute: -1, bytes: 0 }, addresses: {}, budget: 0 }
 }
 
 function stateOf(socket: WebSocket): SocketState | null {

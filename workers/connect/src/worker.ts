@@ -1,5 +1,5 @@
 import { ADDRESS_HEADER, ROLE_HEADER, type Env } from './env'
-import { readRelayId, refuse } from './wire'
+import { logEvent, readRelayId, refuse } from './wire'
 
 export { Relay } from './relay'
 export { AddressLimits, RelayBudget } from './limits'
@@ -26,6 +26,13 @@ export default {
     const headers = new Headers(request.headers)
     headers.set(ROLE_HEADER, role)
     headers.set(ADDRESS_HEADER, address)
-    return env.RELAY.getByName(relayId).fetch(new Request(request, { headers }))
+    try {
+      return await env.RELAY.getByName(relayId).fetch(new Request(request, { headers }))
+    } catch {
+      // The relay object never took the connection, so the hold just taken for it goes back.
+      logEvent('handoff-failed')
+      await env.ADDRESSES.getByName(address).release(relayId).catch(() => logEvent('release-failed'))
+      return new Response(null, { status: 503 })
+    }
   },
 } satisfies ExportedHandler<Env>
