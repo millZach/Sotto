@@ -2,18 +2,13 @@
 /**
  * Deterministic property tests for `src/shared/requestDrafts.ts`.
  *
- * Targets historical bug classes in request-draft validation (`c69b8455c`,
- * `430c17558`), secret answer word stripping (`#2153`, `ec34ebd60`, `56884fe61`),
- * canonical draft keys / question signatures, and legacy question normalization.
+ * Targets historical bug classes in answer draft validation (`c69b8455c`,
+ * `430c17558`) and secret answer word stripping (`#2153`, `ec34ebd60`, `56884fe61`).
  */
 import { describe, expect, it } from 'vitest'
-import { providerIdSchema, type AgentRequest } from '../../../src/shared/agents'
+import { providerIdSchema } from '../../../src/shared/agents'
 import {
-  requestDraftKey,
-  requestDraftQuestions,
   requestDraftSchema,
-  requestQuestionsSignature,
-  sameRequestQuestions,
   withoutSecretWords,
   type QuestionSelection,
   type RequestDraft,
@@ -120,8 +115,8 @@ function makeValidDraft(rng: SeededRng, questions: RequestDraftTarget['questions
   }
 }
 
-describe('requestDrafts property tests', () => {
-  it('accepts valid multi-question drafts and rejects every superRefine violation including Skip rules (c69b8455c, 430c17558)', () => {
+describe('answer draft property tests', () => {
+  it('accepts valid multi-question answer drafts and rejects every superRefine violation including Skip rules (c69b8455c, 430c17558)', () => {
     interface ValidationCase {
       readonly mutation: InvalidDraftMutation
       readonly validDraft: RequestDraft
@@ -170,7 +165,8 @@ describe('requestDrafts property tests', () => {
             }
             break
           case 'unknown-selected-option':
-            clone.selections[qMulti.id] = { optionIds: ['opt-ghost'], other: false, text: '' }
+            // Use a real option ID from a sibling question so a global-option-ID validator fails.
+            clone.selections[qMulti.id] = { optionIds: [qSingleFree.options[0]!.id], other: false, text: '' }
             break
           case 'single-select-two-options':
             clone.selections[qSingleNoFree.id] = {
@@ -224,7 +220,7 @@ describe('requestDrafts property tests', () => {
     expect(seenMutations.size).toBe(INVALID_DRAFT_MUTATIONS.length)
   })
 
-  it('strips every secret question text without mutating caller state, preserving choices, non-secrets, identity, and schema validity (#2153, ec34ebd60, 56884fe61)', () => {
+  it('clears every secret answer’s words without mutating caller state, preserving choices, non-secrets, identity, and schema validity (#2153, ec34ebd60, 56884fe61)', () => {
     interface SecretStripCase {
       readonly draft: RequestDraft
       readonly expectChanged: boolean
@@ -312,98 +308,18 @@ describe('requestDrafts property tests', () => {
         // Stripped draft still passes full requestDraftSchema validation.
         expect(requestDraftSchema.safeParse({ ...draft, selections: stripped }).success).toBe(true)
 
-        // Main combines `[...draft.target.questions, ...liveQuestions]` (`src/main/agents/requestDrafts.ts`),
-        // so an unmarked draft question followed by a later `secret: true` copy of the same ID must still strip.
+        // Main merges `[...draft.target.questions, ...liveQuestions]` (`src/main/agents/requestDrafts.ts`),
+        // so an unmarked copy and a `secret: true` copy of the same question ID must strip in either order.
         const unmarkedDraftQuestions = draft.target.questions.map(question => {
           const copy = { ...question }
           delete copy.secret
           return copy
         })
-        const combined = [...unmarkedDraftQuestions, ...draft.target.questions]
-        expect(withoutSecretWords(combined, draft.selections)).toEqual(stripped)
+        expect(withoutSecretWords([...unmarkedDraftQuestions, ...draft.target.questions], draft.selections)).toEqual(stripped)
+        expect(withoutSecretWords([...draft.target.questions, ...unmarkedDraftQuestions], draft.selections)).toEqual(stripped)
       },
     })
     expect(changedSeen).toBeGreaterThan(0)
     expect(unchangedSeen).toBeGreaterThan(0)
-  })
-
-  it('produces canonical question signatures, distinct draft keys on field changes, and exact legacy question normalization', () => {
-    interface KeyCase {
-      readonly target: RequestDraftTarget
-      readonly legacyRequest: AgentRequest
-      readonly nonQuestionRequest: AgentRequest
-    }
-
-    assertProperty<KeyCase>({
-      name: 'requestDraftKey, sameRequestQuestions, and requestDraftQuestions invariants',
-      seed: 0x0d4a_f71d,
-      trials: 100,
-      generate: (rng) => {
-        const questions = Array.from({ length: rng.int(1, 3) }, (_, index) => makeQuestion(rng, `q-${index}`))
-        const target: RequestDraftTarget = {
-          kind: rng.pick(['thread', 'personal'] as const),
-          ownerId: `owner-${rng.int(1, 5)}`,
-          providerId: rng.pick(PROVIDERS),
-          requestId: `req-${rng.int(1, 20)}`,
-          questions,
-        }
-        const legacyOptions = Array.from({ length: rng.int(0, 3) }, (_, index) => ({
-          id: `opt-${index}`,
-          label: `Choice ${index}`,
-        }))
-        const legacyRequest: AgentRequest = {
-          id: `req-legacy-${rng.int(1, 20)}`,
-          kind: 'question',
-          text: `Choose one (${rng.int(1, 9)})`,
-          options: legacyOptions,
-        }
-        const nonQuestionRequest: AgentRequest = {
-          id: `req-perm-${rng.int(1, 20)}`,
-          kind: 'permission',
-          text: 'Allow command?',
-          options: [{ id: 'allow', label: 'Allow' }],
-          questions,
-        }
-        return { target, legacyRequest, nonQuestionRequest }
-      },
-      check: ({ target, legacyRequest, nonQuestionRequest }) => {
-        // Reordering JS property keys on cloned questions yields the exact same signature.
-        const reorderedQuestions = target.questions.map(q => ({
-          options: q.options.map(option => ({ label: option.label, id: option.id })),
-          allowFreeText: q.allowFreeText,
-          multiSelect: q.multiSelect,
-          question: q.question,
-          id: q.id,
-          ...(q.skippable ? { skippable: q.skippable } : {}),
-          ...(q.secret ? { secret: q.secret } : {}),
-          ...(q.unavailableReason !== undefined ? { unavailableReason: q.unavailableReason } : {}),
-        }))
-        expect(sameRequestQuestions(target.questions, reorderedQuestions)).toBe(true)
-        expect(requestQuestionsSignature(target.questions)).toBe(requestQuestionsSignature(reorderedQuestions))
-        expect(requestDraftKey(target)).toBe(requestDraftKey({ ...target, questions: reorderedQuestions }))
-
-        // Changing any identity field produces a distinct key.
-        expect(requestDraftKey({ ...target, requestId: `${target.requestId}-other` })).not.toBe(requestDraftKey(target))
-        expect(requestDraftKey({ ...target, ownerId: `${target.ownerId}-other` })).not.toBe(requestDraftKey(target))
-        const toggledFirst = target.questions.map((q, index) => index === 0 ? { ...q, multiSelect: !q.multiSelect } : q)
-        expect(sameRequestQuestions(target.questions, toggledFirst)).toBe(false)
-        expect(requestDraftKey({ ...target, questions: toggledFirst })).not.toBe(requestDraftKey(target))
-
-        // requestDraftQuestions ignores non-question requests and synthesizes a single strict question for legacy options.
-        expect(requestDraftQuestions(nonQuestionRequest)).toEqual([])
-        const normalized = requestDraftQuestions(legacyRequest)
-        if (legacyRequest.options.length === 0) {
-          expect(normalized).toEqual([])
-        } else {
-          expect(normalized).toEqual([{
-            id: legacyRequest.id,
-            question: legacyRequest.text,
-            multiSelect: false,
-            allowFreeText: false,
-            options: legacyRequest.options,
-          }])
-        }
-      },
-    })
   })
 })

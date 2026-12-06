@@ -38,6 +38,16 @@ import { assertProperty, seededUuid, type SeededRng } from '../../shared/seededP
 const wakeUpNewsArraySchema = z.array(wakeUpNewsSchema)
 const ISO = '2026-12-06T12:00:00.000Z'
 const HOST_ID = '00000000-0000-4000-8000-000000000001'
+const DELEGATION_IDS = [
+  '00000001-0000-4000-8000-000000000001',
+  '00000002-0000-4000-8000-000000000002',
+  '00000003-0000-4000-8000-000000000003',
+] as const
+const COORDINATION_IDS = [
+  '00000011-0000-4000-8000-000000000011',
+  '00000012-0000-4000-8000-000000000012',
+  '00000013-0000-4000-8000-000000000013',
+] as const
 
 function prUrlVariant(rng: SeededRng, owner: string, repo: string, number: number): string {
   const host = rng.bool(0.3) ? 'GITHUB.COM' : 'github.com'
@@ -124,7 +134,7 @@ function makeAnyWakeUpNews(rng: SeededRng): WakeUpNews {
       return {
         source: 'delegation',
         items: [{
-          delegationId: seededUuid(rng, rng.int(1, 6)),
+          delegationId: rng.pick(DELEGATION_IDS),
           threadId: `sub-${rng.int(1, 4)}`,
           outcome: rng.pick(['working', 'answered', 'failed', 'stopped'] as const),
         }],
@@ -133,7 +143,7 @@ function makeAnyWakeUpNews(rng: SeededRng): WakeUpNews {
       return {
         source: 'coordination',
         items: [{
-          exchangeId: seededUuid(rng, rng.int(1, 6)),
+          exchangeId: rng.pick(COORDINATION_IDS),
           threadId: `peer-${rng.int(1, 4)}`,
           outcome: rng.pick(['working', 'answered', 'failed', 'stopped'] as const),
         }],
@@ -165,11 +175,10 @@ describe('wakeUp property tests', () => {
       check: ({ sequence }) => {
         let folded: WakeUpNews[] = []
         let lastRestart: WakeUpNews | undefined
-        let seenWatcher = false
-        let seenDelegation = false
-        let seenCoordination = false
         const seenSources = new Set<'restart' | 'pull-request' | 'watcher' | 'delegation' | 'coordination'>()
         const expectedPrKeys: string[] = []
+        const expectedDelegations = new Map<string, string>()
+        const expectedCoordinations = new Map<string, string>()
 
         for (const incoming of sequence) {
           folded = foldWakeUpNews(folded, incoming)
@@ -177,14 +186,13 @@ describe('wakeUp property tests', () => {
             lastRestart = incoming
             seenSources.add('restart')
           } else if (isWatcherNews(incoming)) {
-            seenWatcher = true
             seenSources.add('watcher')
           } else if (isDelegationNews(incoming)) {
-            seenDelegation = true
             seenSources.add('delegation')
+            for (const item of incoming.items) expectedDelegations.set(item.delegationId, item.outcome)
           } else if (isCoordinationNews(incoming)) {
-            seenCoordination = true
             seenSources.add('coordination')
+            for (const item of incoming.items) expectedCoordinations.set(item.exchangeId, item.outcome)
           } else {
             seenSources.add('pull-request')
             const key = pullRequestKey(incoming.pullRequest.url) ?? incoming.pullRequest.url
@@ -199,7 +207,7 @@ describe('wakeUp property tests', () => {
             expect(sectionIndex(folded[index - 1]!)).toBeLessThanOrEqual(sectionIndex(folded[index]!))
           }
 
-          // 3. Exact cardinality for every source: single newest restart, exact 0/1 hidden buckets, exact unique PR order.
+          // 3. Exact cardinality and folded payloads for every source.
           const restarts = folded.filter(isAnyRestartNews)
           const prs = folded.filter(isBabysitNews)
           const watchers = folded.filter(isWatcherNews)
@@ -208,9 +216,15 @@ describe('wakeUp property tests', () => {
 
           expect(restarts).toHaveLength(lastRestart ? 1 : 0)
           if (lastRestart) expect(restarts[0]).toEqual(lastRestart)
-          expect(watchers).toHaveLength(seenWatcher ? 1 : 0)
-          expect(delegations).toHaveLength(seenDelegation ? 1 : 0)
-          expect(coordinations).toHaveLength(seenCoordination ? 1 : 0)
+          expect(watchers).toHaveLength(seenSources.has('watcher') ? 1 : 0)
+          expect(delegations).toHaveLength(seenSources.has('delegation') ? 1 : 0)
+          if (delegations[0]) {
+            expect(delegations[0].items.map(i => [i.delegationId, i.outcome])).toEqual([...expectedDelegations.entries()])
+          }
+          expect(coordinations).toHaveLength(seenSources.has('coordination') ? 1 : 0)
+          if (coordinations[0]) {
+            expect(coordinations[0].items.map(i => [i.exchangeId, i.outcome])).toEqual([...expectedCoordinations.entries()])
+          }
           const prKeys = prs.map(pr => pullRequestKey(pr.pullRequest.url) ?? pr.pullRequest.url)
           expect(prKeys).toEqual(expectedPrKeys.slice(-WAKE_UP_NEWS_MAX))
 
@@ -432,11 +446,23 @@ describe('wakeUp property tests', () => {
         // Untrusted titles, check names, logins, and paths may never emit raw control chars (C0 except \n, or DEL/C1).
         // eslint-disable-next-line no-control-regex -- Verifying `printable` strips every control character.
         expect(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(text)).toBe(false)
-        // With plenty of room, every PR bullet and title stays single-line (no injected newlines inside a bullet).
-        const full = wakeUpText(items.slice(0, 1), { tool }, AGENT_TEXT_MAX)
-        const titleLine = full.split('\n').find(line => line.startsWith('Pull request #1'))!
-        expect(titleLine).toBeDefined()
-        expect(titleLine).toContain('https://github.com/millZach/Sotto/pull/1')
+        // With plenty of room, every PR header, check bullet, and remark bullet stays single-line (no injected newlines).
+        const single = items.slice(0, 1)
+        const full = wakeUpText(single, { tool }, AGENT_TEXT_MAX)
+        const prSection = full.split('\n\n')[1]!
+        const prLines = prSection.split('\n')
+        const shownChecks = Math.min(checksPerPr, 25)
+        const totalChanges = checksPerPr + 1
+        const expectedLineCount = 1 + Math.min(totalChanges, 25) + (totalChanges > 25 ? 1 : 0)
+        expect(prLines).toHaveLength(expectedLineCount)
+        expect(prLines[0]).toContain('Pull request #1')
+        expect(prLines[0]).toContain('https://github.com/millZach/Sotto/pull/1')
+        for (let c = 0; c < shownChecks; c++) {
+          expect(prLines[1 + c]).toMatch(/^- Check .+ failed$/u)
+        }
+        if (checksPerPr < 25) {
+          expect(prLines[1 + checksPerPr]).toMatch(/^- .+ commented on src\/.+\.ts$/u)
+        }
 
         // queuedWakeUpText with restart / limit-restart / work-left-restart never exceeds AGENT_TEXT_MAX and uses the exact opening note.
         const withRestart: WakeUpNews[] = [{ source: 'restart', since: ISO, resumes: 1 }, ...items]
