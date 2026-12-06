@@ -3,43 +3,35 @@ import { mkdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel } from '../../shared/agents'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
-import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
-import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
-import { cloneHostSnapshot } from './cloneHostSnapshot'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
+import { AcpSessionHost } from './acpSessionHost'
+import { BROWSER_MCP_SERVER } from './browserAgentServer'
 import { cursorActivities, cursorImage, cursorToolId, cursorTask, cursorTaskEnded, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
 import { cursorCatalog, cursorModeArguments, cursorModelListSchema, cursorRuntimeMode, leastEffort, CURSOR_RUNTIME_MODES, type CursorModelFacts, type CursorRuntimeMode } from './cursorModels'
 import { cursorAnswer, cursorDecline, cursorPending, type CursorPending } from './cursorRequests'
 import { CursorSubagents } from './cursorSubagents'
 import { compareCursorVersions, cursorEnvironment, CursorRejected, CursorRpc, CursorUncertain, CURSOR_ACP_VERSION, CURSOR_CLI_VERSION, findCursorProgram,
   readCursorSignIn, readCursorVersion, writeCursorConfig, writeCursorSideConfig, type CursorFrame, type CursorProgram } from './cursorRpc'
-import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, ShortTextPrompt, ThreadHistorySource, ThreadHostEvent,
-  ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WatcherLaunchProfile } from './host'
+import type { AgentHostCommand, AgentHostResult, AgentSkillScope, ShortTextPrompt, WatcherLaunchProfile } from './host'
 import { watcherMayWrite } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
-import { OpenSessions } from './openSessions'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
-import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotPublisher'
-import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
-import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
-import { SessionReaper, busyHolds, type HeldSession } from './sessionReaper'
 import { markSendStage } from './sendStages'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
-import { ThreadMessageLog } from './threadMessageLog'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
-import { scopedThreadServers, type ScopedThreadTools, type ThreadMcpServer } from './threadToolServer'
+import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
-import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
@@ -168,173 +160,44 @@ export interface CursorAcpOptions {
   captureMediaFile?: MediaFileCapture
 }
 
-export class CursorAcpHost implements ProviderHost {
-  private readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
-  private readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
-  private aliases: Record<string, Alias> = {}
-  /** Whether `this.aliases` reflects the store: false until a `connect()` has loaded it once (ADR-0140). */
-  private aliasesLoaded = false
-  /** Threads `forgetThread` removed, kept so a `connect()` racing its disk write cannot bring one back. */
-  private readonly forgottenAliasIds = new Set<string>()
-  /** Each thread's origins and answered requests by key, built from its saved record once (`ThreadIndex`). */
-  private readonly indexes = new Map<string, ThreadIndex>()
-  private readonly threads = new Map<string, AgentThread>()
-  private readonly connections = new Map<string, Connection>()
+export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
-  private readonly loading = new Map<string, Promise<Connection>>()
-  private readonly stopping = new Map<string, Promise<void>>()
-  private readonly turns = new Map<string, LiveTurn>()
-  private readonly pending = new Map<string, Pending>()
-  private readonly dispatching = new Set<string>()
-  private readonly observed = new Set<string>()
-  private readonly outdated = new Set<string>()
-  private readonly processes = new Set<CursorRpc>()
-  private readonly listeners = new Set<(snapshot: AgentHostSnapshot) => void>()
-  private readonly activityListeners = new ActivitySubscribers()
-  /** Thread changes (ADR-0016, #925), published beside the activity snapshots from the same view. */
-  private readonly threadChanges = new AdapterThreadChanges({
-    view: historyFromEvents => this.activitySnapshot(historyFromEvents),
-    thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
-    rest: () => { certifyActivityView(this.state, []); return restOf(this.state) },
-  })
-  private readonly log = new ThreadMessageLog(id => this.threadChanges.mark(id))
-  private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
-  private readonly publisher = new ProviderSnapshotPublisher(() => {
-    for (const listener of this.listeners) listener(this.current())
-    this.activityListeners.publish(historyFromEvents => this.activitySnapshot(historyFromEvents))
-    this.threadChanges.publish()
-  }, () => adapterItemCount(this.log, this.threads.values()))
-  private readonly reaper: SessionReaper
-  private history: ThreadHistorySource | undefined
-  private launchProfiles: ThreadLaunchProfiles | undefined
   /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  private browserTools: BrowserAgentTools | undefined
-  private threadTools: readonly ScopedThreadTools[] = []
   private facts = new Map<string, CursorModelFacts>()
   /** The skills the newest session listed, for a thread whose own session has not said yet. */
   private commands: AgentSkillCatalog['skills'] | undefined
   private program: CursorProgram | undefined
-  private clientRevision = 0
-  private httpToolServers = false
-  private generation = 0
-  private writing = Promise.resolve()
-  private state: AgentHostSnapshot = { connected: false, name: 'Cursor', version: '', projects: [], models: [], threads: [],
-    capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
-      reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: false, compact: false } }
   private readonly configDirectory: string
 
   constructor(private readonly userDataDirectory: string, private readonly options: CursorAcpOptions = {}) {
-    this.configDirectory = options.configDirectory ?? join(userDataDirectory, 'cursor', 'config')
-    this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-threads.json'), parseCursorThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'cursor-projects.json'), acpProjectListSchema.parse, () => [])
-    this.reaper = new SessionReaper({
-      ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
-      ...(options.sessionIdleMs === undefined ? {} : { idleAfterMs: options.sessionIdleMs }),
-      isWatched: id => this.observed.has(id),
-      isBusy: id => this.busy(id),
-      whyBusy: id => busyHolds({ busy: this.working(id), request: this.asking(id) }),
-      stop: id => this.stopSession(id),
+    super({
+      state: { connected: false, name: 'Cursor', version: '', projects: [], models: [], threads: [],
+        capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
+          reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: false, compact: false } },
+      aliasStore: new AtomicJsonStore(join(userDataDirectory, 'cursor-threads.json'), parseCursorThreadStore, () => ({})),
+      projectStore: new AtomicJsonStore(join(userDataDirectory, 'cursor-projects.json'), acpProjectListSchema.parse, () => []),
+      requestTimeoutMs: () => options.requestTimeoutMs,
+      reaperSweepMs: options.reaperSweepMs,
+      sessionIdleMs: options.sessionIdleMs,
+      processLostMessage: PROCESS_LOST,
+      openFailedMessage: 'A Cursor thread could not be opened. Your thread is kept. Reconnect Cursor to try again.',
     })
+    this.configDirectory = options.configDirectory ?? join(userDataDirectory, 'cursor', 'config')
   }
-  /** The sessions the reaper tracks, why each is held, and each one's process (#2398). */
-  heldSessions(): HeldSession[] { return this.reaper.held(id => this.connections.get(id)?.rpc.pid) }
 
-  // ---- What the adapter publishes ------------------------------------------------------------------------------------
-
-  private current(historyFromEvents = false): AgentHostSnapshot {
-    if (historyFromEvents) return cloneActivitySnapshot(this.activitySnapshot(true))
-    return cloneHostSnapshot({ ...this.state, threads: [...this.threads.values()].map(thread => this.log.publishedThread(thread)) })
-  }
-  private activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
-    certifyActivityView(this.state, this.threads.values())
-    return { ...this.state, threads: [...this.threads.values()].map(thread => this.log.activityThread(thread, historyFromEvents)) }
-  }
-  /** One thread as `activitySnapshot` lists it, for the thread changes of the threads marked changed. */
-  private activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
-    const thread = this.threads.get(id)
-    if (!thread) return undefined
-    certifyActivityView(this.state, [thread])
-    return this.log.activityThread(thread, historyFromEvents)
-  }
-  /**
-   * This thread's state changed (ADR-0016, #925): its next thread changes carry it. `thread`, which most paths that
-   * write into a thread take it from, marks it, and a path that writes without it, or after a publication may have
-   * gone, marks it where it writes. One that writes into every thread marks them all. What goes through the message
-   * log and the open-session set is marked by them.
-   */
-  private changed(id: string): void { this.threadChanges.mark(id) }
-  private emit(streaming = false): void { this.publisher.publish(streaming); this.stopOutdated() }
   /** The program this adapter starts, and Sotto's Cursor folder it runs with, so the tile's sign-in uses the same client. */
   async clientProgram(): Promise<CursorProgram | undefined> { return this.program ?? this.options.program ?? findCursorProgram(this.options.environment) }
   get folder(): string { return this.configDirectory }
-  subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  subscribeActivitySnapshots(listener: (snapshot: AgentHostSnapshot) => void, options?: ActivitySubscriptionOptions): () => void {
-    return this.activityListeners.add(listener, options)
-  }
-  subscribeActivityChanges(listener: ActivityChangesListener, options?: ActivitySubscriptionOptions): ActivityChangesSubscription {
-    return this.threadChanges.subscribeActivityChanges(listener, options)
-  }
-  subscribeEvents(listener: (event: ThreadHostEvent) => void): () => void { return this.log.subscribeEvents(listener) }
-  useThreadHistory(source: ThreadHistorySource): void { this.history = source }
-  useLaunchProfiles(profiles: ThreadLaunchProfiles): void { this.launchProfiles = profiles }
-  useBrowserTools(tools: BrowserAgentTools): void { this.browserTools = tools }
-  useThreadTools(tools: readonly ScopedThreadTools[]): void { this.threadTools = tools }
-  /** The store serializes what it is given before it returns, so the aliases are written as they are, never copied. */
-  private persist(): Promise<void> { this.writing = this.aliasStore.write(this.aliases); return this.writing }
-  /**
-   * ADR-0140: stop the thread's own Cursor process if it has one, remove its alias and every per-thread record this
-   * adapter keeps, and persist. Guarded with `forgottenAliasIds` against a `connect()` that reads the alias store
-   * before this removal reaches disk (see there).
-   */
-  async forgetThread(id: string): Promise<void> {
-    this.forgottenAliasIds.add(id)
-    if (!this.aliasesLoaded) {
-      await forgetUnloadedAcpAlias(this.aliasStore, id)
-      return
-    }
-    if (!this.aliases[id]) return
-    // A session still opening would set its process after the stop; it settles first, so the stop catches it.
-    await this.loading.get(id)?.catch(() => undefined)
-    await this.stopSession(id)
-    this.reaper.forget(id)
-    this.observed.delete(id)
-    this.outdated.delete(id)
-    this.dispatching.delete(id)
-    this.loaded.delete(id)
-    this.endTurn(id, 'interrupted')
-    this.turns.delete(id)
-    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) this.pending.delete(requestId)
-    this.knownLaunchProfiles.delete(id)
-    this.indexes.delete(id)
-    this.log.forget(id)
-    this.threads.delete(id)
-    delete this.aliases[id]
-    await this.persist()
-    if (this.state.connected) this.emit()
-  }
-  /** The thread's origins and answered requests by key, indexed from its saved record the first time they are needed. */
-  private indexOf(id: string, alias: Alias): ThreadIndex {
-    let index = this.indexes.get(id)
-    if (!index || index.alias !== alias) { index = new ReplayableAcpThreadIndex(alias); this.indexes.set(id, index) }
-    return index
-  }
-  private thread(id: string): AgentThread {
-    const alias = this.aliases[id]
-    if (!alias) throw new Error('This Cursor thread does not exist.')
-    let thread = this.threads.get(id)
-    if (!thread) {
-      thread = { id, projectId: alias.projectId, title: alias.title, workingDirectory: alias.cwd, modelId: alias.modelId, runtimeMode: alias.runtimeMode,
-        ...(alias.reasoningEffort ? { reasoningEffort: alias.reasoningEffort } : {}),
-        status: alias.cursorSessionId ? 'idle' : 'error', messages: [], requests: [] }
-      this.threads.set(id, thread)
-      if (this.connections.has(id) && !this.loading.has(id)) this.loaded.add(id)
-    }
-    this.changed(id)
-    return thread
-  }
-  private assertGeneration(generation: number): void {
+  protected sessionIdOf(alias: Alias): string | undefined { return alias.cursorSessionId }
+  protected createIndex(alias: Alias): ThreadIndex { return new ReplayableAcpThreadIndex(alias) }
+  protected async guardSessionAccess(id: string): Promise<void> { await this.checkLaunchProfile(id) }
+  protected declinePending(pending: Pending): unknown { return cursorDecline(pending) }
+  protected override onStopSession(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }
+  protected override onProcessLost(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }
+  protected override onForgetThread(id: string): void { this.knownLaunchProfiles.delete(id) }
+  protected assertGeneration(generation: number): void {
     if (generation !== this.generation) throw new CursorUncertain('Cursor’s connection changed before this could finish.')
   }
 
@@ -456,7 +319,6 @@ export class CursorAcpHost implements ProviderHost {
     catch (error) { connection.closing = true; rpc.close(); throw error }
     return connection
   }
-  private close(connection: Connection): void { connection.closing = true; connection.rpc.close() }
 
   // ---- Connecting ----------------------------------------------------------------------------------------------------
 
@@ -515,14 +377,6 @@ export class CursorAcpHost implements ProviderHost {
       this.state.models = facts.map(entry => entry.model)
     } finally { probe.close() }
   }
-  private markOpenFailed(id: string, error: unknown): void {
-    if (!this.aliases[id]) return
-    this.thread(id).status = 'error'
-    // An earlier Watcher conversation in view is read only history: refusing to open it is not Cursor failing.
-    if (error instanceof WatcherHistoryRefusal) { this.emit(); return }
-    this.state.error = error instanceof Error && error.message ? error.message : 'A Cursor thread could not be opened. Your thread is kept. Reconnect Cursor to try again.'
-    this.emit()
-  }
 
   /**
    * Cursor's client on disk was updated while Sotto stayed connected (ADR-0042, ADR-0038). Find it again and hold it to
@@ -550,42 +404,10 @@ export class CursorAcpHost implements ProviderHost {
     for (const [id, connection] of this.connections) if (connection.clientRevision < this.clientRevision) this.outdated.add(id)
     this.emit()
   }
-  /** Stop each outdated process whose thread is not busy; a watched one opens again at once on the new client. */
-  private stopOutdated(): void {
-    if (!this.outdated.size) return
-    for (const id of [...this.outdated]) {
-      const connection = this.connections.get(id)
-      if (!connection || connection.clientRevision === this.clientRevision) { this.outdated.delete(id); continue }
-      if (this.busy(id)) continue
-      this.outdated.delete(id)
-      const generation = this.generation
-      void this.stopSession(id).then(() => {
-        if (generation === this.generation && this.observed.has(id) && this.aliases[id]?.cursorSessionId) return this.open(id).then(() => undefined)
-      }).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-    }
-  }
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------
 
-  /** A thread being created or sent to, a prompt in flight, a session opening or an unanswered request hold a session open. */
-  private busy(id: string): boolean { return this.working(id) || this.asking(id) }
-  /** Everything that holds a session in `busy` but an unanswered request. */
-  private working(id: string): boolean {
-    const turn = this.turns.get(id)
-    return this.dispatching.has(id) || this.loading.has(id) || this.stopping.has(id) || (turn !== undefined && !turn.ended)
-  }
-  private asking(id: string): boolean { return (this.threads.get(id)?.requests.length ?? 0) > 0 }
-  /** This thread's session, opened on its own process when it has none: a thread is read by opening it. */
-  private open(id: string): Promise<Connection> {
-    const stopping = this.stopping.get(id)
-    if (stopping) return stopping.then(() => this.open(id))
-    const loading = this.loading.get(id); if (loading) return loading
-    const existing = this.connections.get(id); if (existing) return Promise.resolve(existing)
-    const work = this.load(id).finally(() => { if (this.loading.get(id) === work) { this.loading.delete(id); if (this.connections.has(id)) { this.loaded.add(id); this.emit() } } })
-    this.loading.set(id, work)
-    return work
-  }
-  private async load(id: string): Promise<Connection> {
+  protected async load(id: string): Promise<Connection> {
     const generation = this.generation
     const profile = await this.launchProfile(id)
     this.assertGeneration(generation)
@@ -616,59 +438,6 @@ export class CursorAcpHost implements ProviderHost {
       if (error instanceof CursorRejected) throw new Error('Cursor could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.', { cause: error })
       throw error
     }
-  }
-  /** Stop this thread's session: its process ends, and the next action starts one and loads the session again. */
-  private stopSession(id: string): Promise<void> {
-    const previous = this.stopping.get(id); if (previous) return previous
-    const connection = this.connections.get(id)
-    if (!connection) return Promise.resolve()
-    const work = (async () => {
-      this.connections.delete(id); this.outdated.delete(id)
-      connection.subagents.clear(); this.publishSubagents(id, undefined)
-      if (this.loaded.delete(id)) this.emit()
-      this.log.release(id); this.reaper.forget(id)
-      this.close(connection); await connection.rpc.closed
-    })().finally(() => { if (this.stopping.get(id) === work) this.stopping.delete(id) })
-    this.stopping.set(id, work)
-    return work
-  }
-  /**
-   * A thread's process ended without Sotto asking. Only that thread is affected: its requests can no longer be
-   * answered, and a turn it was running failed. The next action starts a new process.
-   */
-  private processLost(id: string, connection: Connection): void {
-    if (connection.closing || this.connections.get(id) !== connection) return
-    this.connections.delete(id); this.outdated.delete(id); this.loaded.delete(id); this.log.release(id); this.reaper.forget(id)
-    this.clearRequests(id)
-    connection.subagents.clear(); this.publishSubagents(id, undefined)
-    this.endTurn(id, 'failed', PROCESS_LOST)
-    this.emit()
-  }
-  async startThreadSession(id: string, draft?: ThreadSessionDraft): Promise<void> {
-    void draft
-    const generation = this.generation
-    await this.checkLaunchProfile(id)
-    this.assertGeneration(generation)
-    // A thread whose first send has not happened has no session to open; making one is the send's to do.
-    if (!this.state.connected || !this.aliases[id]?.cursorSessionId) return
-    await this.open(id)
-    this.reaper.touch(id)
-  }
-  observeThreads(ids: readonly string[]): void {
-    this.observed.clear(); for (const id of ids) this.observed.add(id)
-    this.log.observe(ids)
-    if (!this.state.connected) return
-    const generation = this.generation
-    for (const id of ids) if (this.aliases[id]?.cursorSessionId) void this.open(id).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-  }
-  async snapshot(): Promise<AgentHostSnapshot> { return this.current() }
-  async refreshThread(id: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
-    if (!this.aliases[id]?.cursorSessionId) throw new Error('This Cursor thread has no confirmed session.')
-    const generation = this.generation
-    await this.checkLaunchProfile(id)
-    this.assertGeneration(generation)
-    await this.open(id)
-    return this.current(purpose?.historyFromEvents)
   }
 
   // ---- What Cursor says ----------------------------------------------------------------------------------------------
@@ -903,12 +672,12 @@ export class CursorAcpHost implements ProviderHost {
     if (rows.length) { const thread = this.thread(id); thread.activities = mergeAgentActivities(thread.activities ?? [], rows) }
   }
   /** Cursor has shown it is working on the prompt Sotto sent: the send waiting on it is woken. */
-  private taken(id: string): void {
+  protected override taken(id: string): void {
     const turn = this.turns.get(id)
     if (turn && !turn.taken) { turn.taken = true; if (turn.instructs) turn.instructs.instructed = true; turn.wake?.() }
   }
   /** A turn ended: how, its thoughts settled, and the thread ready for the next prompt. */
-  private endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
+  protected endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void {
     const turn = this.turns.get(id)
     if (!turn || turn.ended) return
     turn.ended = true; turn.taken = true; turn.wake?.()
@@ -934,9 +703,7 @@ export class CursorAcpHost implements ProviderHost {
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  async execute(command: AgentHostCommand): Promise<AgentHostResult> { return this.executeGuarded(command) }
-  executeFromWatcher(command: AgentHostCommand, guard: () => void): Promise<AgentHostResult> { return this.executeGuarded(command, guard) }
-  private async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
     const generation = this.generation
     let profile: WatcherLaunchProfile | undefined
     if ('threadId' in command) {
@@ -955,14 +722,7 @@ export class CursorAcpHost implements ProviderHost {
   }
   private async run(command: AgentHostCommand, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
     try {
-      if (command.type === 'create-project') {
-        if (!isAbsolute(command.path)) throw new Error('Cursor projects need an absolute folder.')
-        if (!this.state.projects.some(project => project.id === command.projectId)) {
-          this.state.projects.push({ id: command.projectId, title: command.title, path: command.path })
-          await this.projectStore.write(this.state.projects)
-        }
-        this.emit(); return { accepted: true }
-      }
+      if (command.type === 'create-project') return await this.createProject(command)
       if (command.type === 'create-thread') return await this.create(command, generation, profile, watcherGuard)
       if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
       const id = command.threadId, alias = this.aliases[id]
@@ -1158,26 +918,6 @@ export class CursorAcpHost implements ProviderHost {
     })
     return this.awaitTaken(command.commandId, turn, generation)
   }
-  /**
-   * Whether Cursor took the prompt. ACP sends no acknowledgement, so the evidence is the thread's own process working:
-   * any update or request it sends after the prompt went out, or the prompt's own answer. A prompt with no evidence by
-   * the deadline stays uncertain, and is never sent again.
-   */
-  private async awaitTaken(commandId: string, turn: LiveTurn, generation: number): Promise<AgentHostResult> {
-    const deadline = Date.now() + (this.options.requestTimeoutMs ?? 30_000)
-    while (!turn.taken) {
-      if (generation !== this.generation) return { accepted: false, uncertain: true }
-      const left = deadline - Date.now()
-      if (left <= 0) return { accepted: false, uncertain: true }
-      await new Promise<void>(resolve => {
-        const done = (): void => { clearTimeout(timer); if (turn.wake === done) turn.wake = undefined; resolve() }
-        const timer = setTimeout(done, left); timer.unref()
-        turn.wake = done
-      })
-    }
-    markSendStage(commandId, 'acknowledged')
-    return { accepted: true }
-  }
   private async answer(command: Extract<AgentHostCommand, { type: 'answer' }>, alias: Alias, connection: Connection, profile: WatcherLaunchProfile | undefined): Promise<AgentHostResult> {
     const pending = this.pending.get(command.requestId)
     if (!pending || pending.threadId !== command.threadId) throw new Error('That Cursor request is no longer waiting.')
@@ -1196,26 +936,6 @@ export class CursorAcpHost implements ProviderHost {
     const turn = this.turns.get(command.threadId)
     if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), turn && !turn.ended ? turn.places.key : undefined)) this.changed(command.threadId)
     this.emit(); return { accepted: true }
-  }
-  private async interrupt(id: string, alias: Alias, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const connection = this.connections.get(id)
-    // Every request still waiting is declined, which grants nothing, before Cursor is told to stop.
-    if (!watcherGuard) for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id && !pending.answering) {
-      this.removeRequest(requestId); await pending.connection.rpc.reply(pending.wireId, cursorDecline(pending)).catch(() => undefined)
-    }
-    watcherGuard?.()
-    if (connection) connection.rpc.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: alias.cursorSessionId } })
-    this.emit(); return { accepted: true }
-  }
-  private removeRequest(requestId: string): void {
-    const pending = this.pending.get(requestId); if (!pending) return
-    this.pending.delete(requestId)
-    const thread = this.threads.get(pending.threadId)
-    if (thread) { thread.requests = thread.requests.filter(request => request.id !== requestId); this.changed(pending.threadId) }
-  }
-  private clearRequests(id: string): void {
-    for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    const thread = this.threads.get(id); if (thread) { thread.requests = []; this.changed(id) }
   }
 
   // ---- Skills and short text -----------------------------------------------------------------------------------------
@@ -1290,26 +1010,6 @@ export class CursorAcpHost implements ProviderHost {
       throw new Error('Cursor could not write this text. Nothing else changed.', { cause: error })
     } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); writer.close() }
   }
-
-  // ---- Disconnecting -------------------------------------------------------------------------------------------------
-
-  disconnect(): void {
-    this.generation++; this.reaper.dispose()
-    // Nothing the user did not answer is approved: every waiting request is declined on its way out.
-    for (const pending of this.pending.values()) if (!pending.answering) {
-      try { pending.connection.rpc.write({ jsonrpc: '2.0', id: pending.wireId, result: cursorDecline(pending) }) } catch { /* A closed pipe grants nothing. */ }
-    }
-    this.pending.clear()
-    for (const id of this.turns.keys()) this.endTurn(id, 'interrupted')
-    this.turns.clear()
-    for (const thread of this.threads.values()) thread.requests = []
-    this.threadChanges.markAll()
-    for (const connection of this.connections.values()) this.close(connection)
-    for (const rpc of this.processes) rpc.close()
-    this.connections.clear(); this.loading.clear(); this.loaded.clear(); this.outdated.clear()
-    this.state.connected = false; this.emit()
-  }
-  async closed(): Promise<void> { await Promise.all([...this.processes].map(rpc => rpc.closed)); await Promise.all([...this.stopping.values()].map(work => work.catch(() => undefined))); await this.writing }
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
