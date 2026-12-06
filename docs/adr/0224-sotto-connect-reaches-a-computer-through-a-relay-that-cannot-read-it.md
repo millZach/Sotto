@@ -2,6 +2,8 @@
 
 ## Status
 
+**Amended December 5, 2026:** [ADR-0214](0214-rust-sotto-host-for-remote-machines.md) was superseded and the Rust host workspace was removed. Sotto Connect targets only the Node host; Part 2 (Rust host parity), its cutover gate requirement, `crates/sotto-core/src/pairing.rs`, and the Rust `snow` dependency are dropped.
+
 Accepted on December 2, 2026 by Zach. **Number provisional until merge** (`0224` is free after ADR-0223; recheck before merging per `docs/agents/domain.md`). Zach asked for this record after the research in [`docs/research/2026-12-02-sotto-connect.md`](../research/2026-12-02-sotto-connect.md), and made four picks on December 2, 2026:
 
 1. It is an Owl feature (`sotto-connect`, `sentToStable: false` in `src/shared/owlFeatures.ts`, per [ADR-0072](0072-sotto-owl-is-a-windows-preview-release-track.md)).

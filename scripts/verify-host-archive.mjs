@@ -1,9 +1,34 @@
+import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
-import { readdir, readFile } from 'node:fs/promises'
+import { open, readdir, readFile } from 'node:fs/promises'
 import { resolve, join, relative, sep } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { HOST_BUNDLED_PACKAGES, verifyHostExternalDependencies } from './release-external-dependencies.mjs'
+
+const MACHO_MAGICS = new Set([0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xbebafeca])
+
+async function hasNativeBinaryHeader(path) {
+  const handle = await open(path, 'r')
+  try {
+    const header = Buffer.alloc(64)
+    const { bytesRead } = await handle.read(header, 0, header.length, 0)
+    if (bytesRead < 4) return false
+    if (header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46) return true
+    if (MACHO_MAGICS.has(header.readUInt32BE(0))) return true
+    if (bytesRead >= 64 && header[0] === 0x4d && header[1] === 0x5a) {
+      const peOffset = header.readUInt32LE(60)
+      if (peOffset >= 64 && peOffset < 1024 * 1024) {
+        const sig = Buffer.alloc(4)
+        const peRead = await handle.read(sig, 0, 4, peOffset)
+        if (peRead.bytesRead === 4 && sig[0] === 0x50 && sig[1] === 0x45 && sig[2] === 0x00 && sig[3] === 0x00) return true
+      }
+    }
+    return false
+  } finally {
+    await handle.close()
+  }
+}
 
 export const sha256 = value => createHash('sha256').update(value).digest('hex')
 export async function inventoryFiles(root, directory = root) {
@@ -45,16 +70,13 @@ export async function verifyHostArchive(directory, { expectedVersion, expectedSo
       JSON.stringify(provenance.artifacts) !== JSON.stringify(artifacts) || provenance.buildSha256 !== sha256(JSON.stringify(artifacts))) {
     throw new Error('Host archive provenance or artifact hashes do not match')
   }
-  const expectedRust = manifest.platform === 'win32' ? 'host/sotto-host.exe' : 'host/sotto-host'
-  if (manifest.rustBinary !== undefined) {
-    if (manifest.rustBinary !== expectedRust || !artifacts.some(file => file.path === expectedRust)) {
-      throw new Error('Invalid Rust host binary declaration in host archive')
-    }
-  } else if (artifacts.some(file => file.path === 'host/sotto-host' || file.path === 'host/sotto-host.exe')) {
+  if (manifest.rustBinary !== undefined || artifacts.some(file => file.path === 'host/sotto-host' || /\.(?:node|dll|exe|so|dylib)$/iu.test(file.path))) {
     throw new Error('Unreviewed native binary in host archive')
   }
-  if (artifacts.some(file => file.path !== manifest.rustBinary && /\.(?:node|dll|exe|so|dylib)$/iu.test(file.path))) {
-    throw new Error('Unreviewed native binary in host archive')
+  for (const file of artifacts) {
+    if (await hasNativeBinaryHeader(join(root, file.path))) {
+      throw new Error('Unreviewed native binary in host archive')
+    }
   }
   for (const path of ['LICENSE.md', 'THIRD_PARTY_NOTICES.md', 'node_modules/zod/LICENSE']) {
     if (!(await readFile(join(root, path), 'utf8')).trim()) throw new Error('Host archive is missing license text')

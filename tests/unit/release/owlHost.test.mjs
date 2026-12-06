@@ -55,7 +55,7 @@ describe('explicit native Owl host package', () => {
     const root = await directory(), checkout = vi.fn(() => ({ sourceCommit, clean: true }))
     const packageArchive = vi.fn(async () => archive(root)), writeReceipt = vi.fn(async () => undefined)
     const result = await packageOwlHost({ version, sourceCommit, checkout, packageArchive, releaseDir: root, writeReceipt })
-    expect(packageArchive).toHaveBeenCalledExactlyOnceWith({ version, releaseDir: root, includeRust: true })
+    expect(packageArchive).toHaveBeenCalledExactlyOnceWith({ version, releaseDir: root })
     expect(checkout).toHaveBeenCalledTimes(3)
     expect(result.receipt).toMatchObject({ kind: 'sotto-owl-host', sottoVersion: version, sourceCommit, platform: process.platform, arch: process.arch })
     expect(writeReceipt).toHaveBeenCalledWith(result.archive + '.owl-receipt.json', result.receipt)
@@ -91,7 +91,7 @@ describe('host bytes accepted for the same Owl publication', () => {
     const path = await archive(await directory())
     expect(await verifyOwlHostArtifact(path, { version, sourceCommit })).toMatchObject({ version, sourceCommit, platform: process.platform, arch: process.arch })
   })
-  it('accepts a declared platform Rust host binary and rejects undeclared or mismatched native binaries', async () => {
+  it('rejects any native binary in a host archive, declared or undeclared', async () => {
     const rustPath = process.platform === 'win32' ? 'host/sotto-host.exe' : 'host/sotto-host'
     const buildArchiveWith = async mutate => {
       const root = await directory()
@@ -108,12 +108,12 @@ describe('host bytes accepted for the same Owl publication', () => {
       await writeFile(path, bytes); await writeFile(path + '.sha256', `${sha256(bytes)}  ${name}\n`)
       return path
     }
-    const valid = await buildArchiveWith(files => {
+    const declared = await buildArchiveWith(files => {
       const manifest = JSON.parse(files['runtime-manifest.json'])
       files['runtime-manifest.json'] = JSON.stringify({ ...manifest, rustBinary: rustPath })
       files[rustPath] = 'rust-binary-fixture'
     })
-    expect(await verifyOwlHostArtifact(valid, { version, sourceCommit })).toMatchObject({ version, sourceCommit })
+    await expect(verifyOwlHostArtifact(declared, { version, sourceCommit })).rejects.toThrow('Unreviewed native binary')
 
     const undeclared = await buildArchiveWith(files => {
       files[rustPath] = 'undeclared-rust-binary'
@@ -121,9 +121,6 @@ describe('host bytes accepted for the same Owl publication', () => {
     await expect(verifyOwlHostArtifact(undeclared, { version, sourceCommit })).rejects.toThrow('Unreviewed native binary')
 
     const rogue = await buildArchiveWith(files => {
-      const manifest = JSON.parse(files['runtime-manifest.json'])
-      files['runtime-manifest.json'] = JSON.stringify({ ...manifest, rustBinary: rustPath })
-      files[rustPath] = 'rust-binary-fixture'
       files['host/other.dll'] = 'rogue-native-binary'
     })
     await expect(verifyOwlHostArtifact(rogue, { version, sourceCommit })).rejects.toThrow('Unreviewed native binary')

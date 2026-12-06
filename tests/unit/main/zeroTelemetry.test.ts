@@ -16,7 +16,7 @@ const LEGACY_CLEANUP_PATH = 'src/main/storage/legacyTelemetryCleanup.ts'
  * or telemetry auth-file readers reappear in production source.
  */
 describe('zero-telemetry regression guard', () => {
-  const productionFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src/', 'crates/', 'apps/ios/'], { cwd: ROOT, encoding: 'utf8' })
+  const productionFiles = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src/', 'apps/ios/'], { cwd: ROOT, encoding: 'utf8' })
     .split(/\r?\n/u)
     .filter(path => path.length > 0 && !path.startsWith('src/locales/') && !path.startsWith('apps/ios/Tests/') && !path.startsWith('apps/ios/UITests/'))
 
@@ -30,7 +30,7 @@ describe('zero-telemetry regression guard', () => {
     { name: 'Electron crashReporter', pattern: /\bcrashReporter\b/ },
   ]
 
-  it('production source (src/, crates/, apps/ios/) contains no telemetry endpoints, SDKs, or auth-file readers', async () => {
+  it('production source (src/, apps/ios/) contains no telemetry endpoints, SDKs, or auth-file readers', async () => {
     expect(productionFiles.length).toBeGreaterThan(0)
     const hits: string[] = []
     for (const file of productionFiles) {

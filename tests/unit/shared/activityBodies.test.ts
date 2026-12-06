@@ -186,11 +186,10 @@ describe('cut bodies', () => {
 })
 
 /**
- * The cases the Rust host's cut is held to (`crates/sotto-core/src/activity_bodies.rs`): each record and what Node sends
- * a desktop that accepts `activity-bodies`. This keeps the fixture true to Node's own cut, so a change to it here fails
- * until the fixture, and with it the Rust host, follows (ADR-0214).
+ * Recorded cut-body fixture cases (`tests/fixtures/activityBodies.json`): each record and what Node sends
+ * a desktop that accepts `activity-bodies`.
  */
-describe('the cut bodies fixture the Rust host is held to', () => {
+describe('the cut bodies fixture', () => {
   const cases = JSON.parse(readFileSync('tests/fixtures/activityBodies.json', 'utf8')) as { name: string; record: AgentActivity; sent: AgentActivity }[]
   it.each(cases.map(item => [item.name, item] as const))('%s', (_name, item) => {
     expect(cutActivityBodies(item.record)).toEqual(item.sent)

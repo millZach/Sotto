@@ -67,6 +67,21 @@ describe('headless host release boundary', () => {
     const root = await fixture(); await writeFile(join(root, 'node_modules/zod/foreign.node'), 'native binary')
     await seal(root); await expect(verifyHostArchive(root)).rejects.toThrow('native binary')
   })
+  it('refuses extensionless native executables by header anywhere in the archive', async () => {
+    const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0])
+    const rootElf = await fixture(); await writeFile(join(rootElf, 'host/helper'), elf)
+    await seal(rootElf); await expect(verifyHostArchive(rootElf)).rejects.toThrow('native binary')
+
+    const macho = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0])
+    const rootMacho = await fixture(); await writeFile(join(rootMacho, 'host/helper'), macho)
+    await seal(rootMacho); await expect(verifyHostArchive(rootMacho)).rejects.toThrow('native binary')
+
+    const pe = Buffer.alloc(128)
+    pe[0] = 0x4d; pe[1] = 0x5a; pe.writeUInt32LE(64, 60)
+    pe[64] = 0x50; pe[65] = 0x45; pe[66] = 0x00; pe[67] = 0x00
+    const rootPe = await fixture(); await writeFile(join(rootPe, 'host/helper'), pe)
+    await seal(rootPe); await expect(verifyHostArchive(rootPe)).rejects.toThrow('native binary')
+  })
   it('refuses a changed Node version requirement', async () => {
     const root = await fixture(); const path = join(root, 'runtime-manifest.json')
     const manifest = JSON.parse(await readFile(path, 'utf8')); manifest.node = '>=18'
