@@ -150,6 +150,8 @@ export interface OwnServerAcpHostConfig<Alias extends OwnServerAcpAlias> extends
   readonly acceptHttpToolsWithoutCapability?: boolean | undefined
   readonly mergePermissionToolCall?: boolean | undefined
   readonly sandboxPermissionBoundary?: boolean | undefined
+  readonly rollbackOriginOnSendConnectionChange?: boolean | undefined
+  readonly servers?: (() => Promise<readonly OwnServer[]>) | undefined
   readonly heldProviders?: HeldProviders | undefined
   readonly startTimeoutMs?: number | undefined
   readonly captureMedia?: MediaCapture | undefined
@@ -195,9 +197,8 @@ export abstract class OwnServerAcpHost<
 
   protected abstract setSessionId(alias: Alias, sessionId: string): void
   protected abstract buildCatalog(servers: readonly OwnServer[], images: boolean): AgentModel[]
-  protected abstract readOwnServers(): Promise<readonly OwnServer[] | undefined>
   protected abstract overlayFingerprint(servers: readonly OwnServer[]): string | undefined
-  protected abstract findExecutable(): Promise<string | undefined>
+  protected abstract findExecutable(): string | Promise<string | undefined>
   protected abstract readVersion(executable: string): Promise<string>
   protected abstract compareVersions(a: string, b: string): number
   protected abstract startProcess(id: string, alias: Alias, cwd: string): Promise<Connection>
@@ -205,6 +206,12 @@ export abstract class OwnServerAcpHost<
   protected abstract applySettings(alias: Alias, connection: Connection, id: string): Promise<void>
   protected abstract buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[]
   protected abstract modelRoute(modelId: string): { readonly serverId: string; readonly model: string } | undefined
+
+  protected readOwnServerKeys(): Promise<Readonly<Record<string, string>>> | undefined { return undefined }
+  protected mapOwnServers(saved: readonly OwnServer[], keys: Readonly<Record<string, string>> | undefined): readonly OwnServer[] {
+    void keys
+    return saved
+  }
 
   protected declinePending(pending: Pending): unknown { return ownServerDecline(pending) }
   protected guardSessionAccess(id: string): Promise<void> { return this.refuseWatcher(id) }
@@ -304,7 +311,9 @@ export abstract class OwnServerAcpHost<
     if (!this.state.connected) return
     const generation = this.generation
     void (async () => {
-      const servers = await this.readOwnServers()
+      const saved = await this.own.servers?.()
+      const keysPromise = saved ? this.readOwnServerKeys() : undefined
+      const servers = saved ? this.mapOwnServers(saved, keysPromise ? await keysPromise : undefined) : undefined
       if (!servers || generation !== this.generation) return
       this.servers = servers
       this.state.models = this.buildCatalog(servers, this.harnessImages)
@@ -324,7 +333,8 @@ export abstract class OwnServerAcpHost<
   async clientUpdated(): Promise<void> {
     if (!this.state.connected) return
     const generation = this.generation
-    const executable = await this.findExecutable().catch(() => undefined)
+    const found = this.findExecutable()
+    const executable = typeof found === 'string' ? found : await found.catch(() => undefined)
     if (generation !== this.generation || !this.state.connected) return
     if (!executable) throw new Error(`${this.state.name} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check ${this.state.name}, then connect it again.`)
     let version: string
@@ -534,8 +544,8 @@ export abstract class OwnServerAcpHost<
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number): Promise<AgentHostResult> {
-    void command; void generation
+  protected handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+    void command; void generation; void watcherGuard
     throw new Error(`${this.state.name} takes no message while it works. Queue this follow-up instead.`)
   }
 
@@ -546,7 +556,7 @@ export abstract class OwnServerAcpHost<
       catch (error) { if (this.own.isUncertain(error)) return { accepted: false, uncertain: true }; throw error }
       this.assertGeneration(generation)
     }
-    if (command.type === 'steer') return this.handleSteer(command, generation)
+    if (command.type === 'steer') return this.handleSteer(command, generation, watcherGuard)
     if (command.type === 'compact-thread') throw new Error(`${this.state.name} cannot compact a thread.`)
     if (!this.state.connected) throw new Error(`Connect ${this.state.name} before managing threads.`)
     if (command.type !== 'send' && command.type !== 'create-thread') return this.run(command, generation, watcherGuard)
@@ -581,11 +591,9 @@ export abstract class OwnServerAcpHost<
     return mode
   }
   protected model(modelId: string): AgentModel | undefined { return this.state.models.find(model => model.id === modelId) }
-  protected async createSession(alias: Alias, connection: Connection, mcpServers: readonly ThreadMcpServer[], generation: number): Promise<void> {
-    await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
-      this.setSessionId(alias, acpSessionIdSchema.parse(value).sessionId); this.readSettings(connection, value); await this.persist()
-    })
-    this.assertGeneration(generation)
+  protected deferToolsUntilSessionLoad(alias: Alias, mcpServers: readonly ThreadMcpServer[]): boolean {
+    void alias; void mcpServers
+    return false
   }
   protected onThreadCreated(thread: AgentThread, alias: Alias): void { void thread; void alias }
   protected onThreadConfigured(thread: AgentThread, command: Extract<AgentHostCommand, { type: 'configure-thread' }>): void { void thread; void command }
@@ -612,7 +620,16 @@ export abstract class OwnServerAcpHost<
       const mcpServers = await this.toolServers(command.threadId)
       this.assertGeneration(generation)
       watcherGuard?.()
-      await this.createSession(alias, connection, mcpServers, generation)
+      const attachAfterCreate = this.deferToolsUntilSessionLoad(alias, mcpServers)
+      await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers: attachAfterCreate ? [] : mcpServers }, async value => {
+        this.setSessionId(alias, acpSessionIdSchema.parse(value).sessionId); this.readSettings(connection, value); await this.persist()
+      })
+      this.assertGeneration(generation)
+      if (attachAfterCreate) {
+        await connection.rpc.request('session/load', { sessionId: this.sessionIdOf(alias), cwd: alias.cwd, mcpServers },
+          value => this.readSettings(connection, value))
+        this.assertGeneration(generation)
+      }
       await this.applySettings(alias, connection, command.threadId)
     } catch (error) {
       if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
@@ -671,9 +688,9 @@ export abstract class OwnServerAcpHost<
     void id; void alias; void sessionId; void checkCurrent
     return withAttachedFilesNote(command.text, note)
   }
-  protected guardAfterOriginPersist(alias: Alias, checkCurrent: () => void, watcherGuard: (() => void) | undefined, rollback: () => Promise<void>): Promise<void> | void {
-    void alias; checkCurrent()
-    try { watcherGuard?.() } catch (error) { return rollback().then(() => { throw error }) }
+  protected beforeSendCommit(alias: Alias): Promise<void> | undefined {
+    void alias
+    return undefined
   }
   protected settlePromptAnswer(id: string, turn: AcpLiveTurn<AcpOrigin>, stop: string | undefined, superseded: () => boolean): void {
     void turn; void superseded; this.finishPromptAnswer(id, stop)
@@ -715,8 +732,22 @@ export abstract class OwnServerAcpHost<
     index.add(origin); alias.turns++
     // A record that cannot be written takes the origin back out, so the same command can be sent again.
     try { await this.persist() } catch (error) { index.remove(origin); alias.turns--; throw error }
-    const guarded = this.guardAfterOriginPersist(alias, current, watcherGuard, async () => { index.remove(origin); alias.turns--; await this.persist() })
-    if (guarded) await guarded
+    const preCommit = this.beforeSendCommit(alias)
+    if (preCommit) {
+      try {
+        await preCommit
+        current()
+        watcherGuard?.()
+      } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
+    } else if (this.own.rollbackOriginOnSendConnectionChange) {
+      try {
+        current()
+        watcherGuard?.()
+      } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
+    } else {
+      current()
+      try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
+    }
     const thread = this.thread(id)
     delete thread.requestNotice
     const turn = activeAcpTurn(this.own.providerId, origin)

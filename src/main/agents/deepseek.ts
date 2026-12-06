@@ -100,6 +100,7 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
       defaultRuntimeMode: 'auto-accept-edits',
       supportedRuntimeModes: DEEPSEEK_RUNTIME_MODES,
       sandboxPermissionBoundary: true,
+      servers: options.servers,
       heldProviders: options.heldProviders,
       startTimeoutMs: options.startTimeoutMs,
       captureMedia: options.captureMedia,
@@ -116,9 +117,8 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
   protected setSessionId(alias: Alias, sessionId: string): void { alias.deepseekSessionId = sessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new AcpThreadIndex(alias) }
   protected buildCatalog(servers: readonly OwnServer[], images: boolean): AgentModel[] { return deepseekCatalog(servers, images) }
-  protected readOwnServers(): Promise<readonly OwnServer[] | undefined> { return this.options.servers ? this.options.servers() : Promise.resolve(undefined) }
   protected overlayFingerprint(servers: readonly OwnServer[]): string | undefined { return deepseekPatch(servers) }
-  protected findExecutable(): Promise<string | undefined> { return this.options.executable ? Promise.resolve(this.options.executable) : findDeepSeekExecutable(this.options.environment) }
+  protected findExecutable(): string | Promise<string | undefined> { return this.options.executable ?? findDeepSeekExecutable(this.options.environment) }
   protected readVersion(executable: string): Promise<string> { return readDeepSeekVersion(executable, this.options.environment ?? process.env, this.options.executableArgs ?? []) }
   protected compareVersions(a: string, b: string): number { return compareDeepSeekVersions(a, b) }
   protected buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {

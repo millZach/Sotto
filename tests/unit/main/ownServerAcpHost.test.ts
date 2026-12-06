@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import type { AgentHostSnapshot, AgentModel } from '../../../src/shared/agents'
+import type { AgentHostSnapshot, AgentModel, AgentThread } from '../../../src/shared/agents'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { OwnServer } from '../../../src/shared/ownModelServers'
 import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
@@ -61,12 +61,20 @@ class FakeOwnRpc implements OwnServerAcpRpc {
 type FakeConnection = OwnServerAcpConnection<FakeOwnRpc>
 
 class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRpc, FakeConnection> {
-  availableServers: readonly OwnServer[] = []
+  private readonly serversBox: { current: readonly OwnServer[] }
+  get availableServers(): readonly OwnServer[] { return this.serversBox.current }
+  set availableServers(value: readonly OwnServer[]) { this.serversBox.current = value }
   nextExecutable: string | undefined = '/bin/fake-acp'
   nextVersion = '1.0.0'
   rpcFactory: () => FakeOwnRpc = () => new FakeOwnRpc()
+  currentCalls = 0
+  activitySnapshotCalls = 0
+  activityThreadCalls = 0
+  threadValuesScans = 0
+  threadValuesVisits = 0
 
-  constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean } = {}) {
+  constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean; rollbackOriginOnSendConnectionChange?: boolean } = {}) {
+    const serversBox: { current: readonly OwnServer[] } = { current: [] }
     super({
       state: {
         connected: false, name: 'TestOwn', version: '', projects: [], models: [], threads: [],
@@ -84,12 +92,41 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
       supportedRuntimeModes: ['approval-required', 'auto-accept-edits', 'full-access'],
       acceptHttpToolsWithoutCapability: options.acceptHttpToolsWithoutCapability,
       mergePermissionToolCall: options.mergePermissionToolCall,
+      rollbackOriginOnSendConnectionChange: options.rollbackOriginOnSendConnectionChange,
+      servers: async () => serversBox.current,
       homeDirectory: dir,
       tooOldUpdateMessage: version => `TestOwn ${version} is too old.`,
       isUncertain: error => error instanceof FakeUncertain,
       isRejected: error => error instanceof FakeRejected,
       createUncertain: message => new FakeUncertain(message),
     })
+    this.serversBox = serversBox
+    const countVisit = (): void => { this.threadValuesVisits++ }
+    const originalValues = this.threads.values.bind(this.threads)
+    this.threads.values = (): MapIterator<AgentThread> => {
+      this.threadValuesScans++
+      const inner = originalValues()
+      return (function* (): MapIterator<AgentThread> {
+        for (const item of inner) {
+          countVisit()
+          yield item
+        }
+        return undefined
+      })()
+    }
+  }
+
+  protected override current(historyFromEvents = false): AgentHostSnapshot {
+    this.currentCalls++
+    return super.current(historyFromEvents)
+  }
+  protected override activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
+    this.activitySnapshotCalls++
+    return super.activitySnapshot(historyFromEvents)
+  }
+  protected override activityThread(id: string, historyFromEvents: boolean): AgentThread | undefined {
+    this.activityThreadCalls++
+    return super.activityThread(id, historyFromEvents)
   }
 
   async connect(): Promise<AgentHostSnapshot> {
@@ -111,9 +148,8 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
       ...(images ? { supportsImages: true } : {}),
     })))
   }
-  protected readOwnServers(): Promise<readonly OwnServer[] | undefined> { return Promise.resolve(this.availableServers) }
   protected overlayFingerprint(servers: readonly OwnServer[]): string { return JSON.stringify(servers) }
-  protected findExecutable(): Promise<string | undefined> { return Promise.resolve(this.nextExecutable) }
+  protected findExecutable(): string | Promise<string | undefined> { return this.nextExecutable ?? Promise.resolve(undefined) }
   protected readVersion(): Promise<string> { return Promise.resolve(this.nextVersion) }
   protected compareVersions(a: string, b: string): number { return a.localeCompare(b) }
   protected async startProcess(_id: string, alias: FakeAlias): Promise<FakeConnection> {
@@ -152,11 +188,19 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
     this.connections.set(id, conn)
     this.thread(id)
   }
-  isOutdated(id: string): boolean { return this.outdated.has(id) }
+  hasConnection(id: string): boolean { return this.connections.has(id) }
+  emitBaseline(): void { this.emit(false) }
+  originCount(id: string): number { return this.aliases[id]?.origins.length ?? 0 }
+}
+
+function nextSnapshot(host: TestOwnServerHost): Promise<AgentHostSnapshot> {
+  return new Promise(resolve => {
+    const unsub = host.subscribe(snapshot => { unsub(); resolve(snapshot) })
+  })
 }
 
 describe('ownServerPending / ownServerAnswer / ownServerDecline', () => {
-  it('distinguishes DeepSeek (no toolCall merge) from Hermes (toolCall merge + stricter title schema)', () => {
+  it('distinguishes DeepSeek (no toolCall merge + sandbox boundary) from Hermes (toolCall merge + stricter title schema)', () => {
     const paramsWithInlineTitle = {
       sessionId: 's1',
       toolCall: { toolCallId: 'tc-1', title: 'bash', rawInput: { command: 'ls -la', justification: 'List project files' } },
@@ -205,20 +249,20 @@ describe('OwnServerAcpHost', () => {
     while (dirs.length) await rm(dirs.pop()!, { recursive: true, force: true })
   })
 
-  it('handles handshake capabilities, Watcher refusal, ownServersChanged overlay outdating, and clientUpdated', async () => {
+  it('handles handshake capabilities, Watcher refusal, ownServersChanged process liveness, and clientUpdated outdating', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sotto-own-acp-'))
     dirs.push(dir)
     const host = new TestOwnServerHost(dir, { acceptHttpToolsWithoutCapability: true })
     host.availableServers = [{ id: 's1', name: 'Local', address: 'http://127.0.0.1:8080/v1', keyed: false, models: [{ id: 'm1', name: 'M1', context: 8192, thinking: false, images: false }] }]
     await host.connect()
 
-    const rpc = new FakeOwnRpc()
-    rpc.nextHandler = () => ({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } })
-    expect(await host.runHandshake(rpc)).toBe(true)
+    const rpc1 = new FakeOwnRpc()
+    rpc1.nextHandler = () => ({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } })
+    expect(await host.runHandshake(rpc1)).toBe(true)
     expect(host.hasHttpTools()).toBe(true)
 
-    rpc.nextHandler = () => ({ protocolVersion: 99, agentCapabilities: {} })
-    await expect(host.runHandshake(rpc)).rejects.toThrow('Sotto speaks ACP 1, and this TestOwn client answered ACP 99.')
+    rpc1.nextHandler = () => ({ protocolVersion: 99, agentCapabilities: {} })
+    await expect(host.runHandshake(rpc1)).rejects.toThrow('Sotto speaks ACP 1, and this TestOwn client answered ACP 99.')
 
     // Watcher profile refusal revokes profile and blocks commands.
     let revokedReason: string | undefined
@@ -235,25 +279,62 @@ describe('OwnServerAcpHost', () => {
     expect(revokedReason).toContain('TestOwn cannot host Watcher.')
     host.useLaunchProfiles({ profileFor: async () => undefined })
 
-    // ownServersChanged outdates connections only when the overlay fingerprint changes.
-    const conn: FakeConnection = { rpc, nonce: 'n1', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
-    host.seedConnectedThread('t1', 'sess-1', conn)
+    // ownServersChanged keeps the original RPC alive when the overlay fingerprint is unchanged.
+    const conn1: FakeConnection = { rpc: rpc1, nonce: 'n1', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
+    host.seedConnectedThread('t1', 'sess-1', conn1)
+    const unchangedEmit = nextSnapshot(host)
     host.ownServersChanged()
-    await new Promise(resolve => setTimeout(resolve, 15))
-    expect(host.isOutdated('t1')).toBe(false)
+    await unchangedEmit
+    expect(rpc1.alive).toBe(true)
+    expect(host.hasConnection('t1')).toBe(true)
 
+    // When the overlay fingerprint changes, ownServersChanged rebuilds the catalog and stops the outdated idle RPC.
     host.availableServers = [{ id: 's1', name: 'Local', address: 'http://127.0.0.1:8080/v1', keyed: false, models: [{ id: 'm1', name: 'M1', context: 8192, thinking: false, images: false }, { id: 'm2', name: 'M2', context: 8192, thinking: false, images: false }] }]
+    const changedEmit = nextSnapshot(host)
     host.ownServersChanged()
-    await new Promise(resolve => setTimeout(resolve, 15))
-    expect((await host.snapshot()).models.map(m => m.id)).toEqual(['own:s1:m1', 'own:s1:m2'])
+    const changedSnap = await changedEmit
+    await rpc1.closed
+    expect(changedSnap.models.map(m => m.id)).toEqual(['own:s1:m1', 'own:s1:m2'])
+    expect(rpc1.alive).toBe(false)
+    expect(host.hasConnection('t1')).toBe(false)
 
-    // clientUpdated refuses too-old version and outdates older processes on upgrade.
+    // clientUpdated refuses too-old versions and stops a live older-revision RPC on upgrade.
+    const rpc2 = new FakeOwnRpc()
+    const conn2: FakeConnection = { rpc: rpc2, nonce: 'n2', clientRevision: 0, patchRevision: 1, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
+    host.seedConnectedThread('t1', 'sess-1', conn2)
     host.nextVersion = '0.9.0'
     await expect(host.clientUpdated()).rejects.toThrow('TestOwn 0.9.0 is too old.')
+    expect(rpc2.alive).toBe(true)
+
     host.nextVersion = '1.2.0'
     await host.clientUpdated()
+    await rpc2.closed
+    expect(rpc2.alive).toBe(false)
+    expect(host.hasConnection('t1')).toBe(false)
     expect((await host.snapshot()).version).toBe('1.2.0 / ACP 1')
     expect((await host.snapshot()).verifiedVersion).toBe('1.0.0')
+
+    host.disconnect()
+    await host.closed()
+  })
+
+  it('enforces watcherGuard synchronously before session/prompt and rolls back persisted origin on withdrawal', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-own-guard-'))
+    dirs.push(dir)
+    const host = new TestOwnServerHost(dir, { rollbackOriginOnSendConnectionChange: true })
+    host.availableServers = [{ id: 's1', name: 'Local', address: 'http://127.0.0.1:8080/v1', keyed: false, models: [{ id: 'm1', name: 'M1', context: 8192, thinking: false, images: false }] }]
+    await host.connect()
+    const rpc = new FakeOwnRpc()
+    const conn: FakeConnection = { rpc, nonce: 'n1', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
+    host.seedConnectedThread('t1', 'sess-1', conn)
+
+    await expect(host.executeFromWatcher(
+      { type: 'send', commandId: 'cmd-w1', threadId: 't1', messageId: 'msg-w1', text: 'do not send' },
+      () => { throw new Error('Watcher authority withdrawn') },
+    )).rejects.toThrow('Watcher authority withdrawn')
+    expect(rpc.requests).toEqual([])
+    expect(host.originCount('t1')).toBe(0)
+    expect((await host.snapshot()).threads.find(t => t.id === 't1')?.status).toBe('idle')
 
     host.disconnect()
     await host.closed()
@@ -316,5 +397,105 @@ describe('OwnServerAcpHost', () => {
 
     host.disconnect()
     await host.closed()
+  })
+
+  it('streams liveUpdate chunks with zero full-snapshot copies, one changed-thread view per batch, and one item-count scan per flush', async () => {
+    const measure = async (threadCount: number) => {
+      const dir = await mkdtemp(join(tmpdir(), 'sotto-own-stream-'))
+      dirs.push(dir)
+      const host = new TestOwnServerHost(dir)
+      await host.connect()
+      const rpc0 = new FakeOwnRpc()
+      const conn0: FakeConnection = { rpc: rpc0, nonce: 'n0', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
+      for (let i = 0; i < threadCount; i++) {
+        host.seedConnectedThread(`t-${i}`, `sess-${i}`, i === 0 ? conn0 : { rpc: new FakeOwnRpc(), nonce: `n-${i}`, clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() })
+      }
+      // Open the assistant reply once before measuring subsequent streamed appends.
+      host.deliverFrame('t-0', conn0, {
+        method: 'session/update',
+        params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'start' } } },
+      })
+      let deliveredBatches = 0
+      const unsub = host.subscribeActivityChanges(() => { deliveredBatches++ }, { historyFromEvents: true })
+      host.emitBaseline()
+      deliveredBatches = 0
+      host.currentCalls = 0
+      host.activitySnapshotCalls = 0
+      host.activityThreadCalls = 0
+      host.threadValuesScans = 0
+      host.threadValuesVisits = 0
+
+      // Single streamed chunk flush through OwnServerAcpHost.frame -> liveUpdate -> AcpSessionHost publisher.
+      host.deliverFrame('t-0', conn0, {
+        method: 'session/update',
+        params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' first' } } },
+      })
+      const single = {
+        deliveredBatches,
+        currentCalls: host.currentCalls,
+        activitySnapshotCalls: host.activitySnapshotCalls,
+        activityThreadCalls: host.activityThreadCalls,
+        threadValuesScans: host.threadValuesScans,
+        threadValuesVisits: host.threadValuesVisits,
+      }
+
+      // Sustained 40-chunk burst also performs 0 full snapshots and 1 activityThread view per delivered batch.
+      deliveredBatches = 0
+      host.currentCalls = 0
+      host.activitySnapshotCalls = 0
+      host.activityThreadCalls = 0
+      for (let i = 0; i < 40; i++) {
+        host.deliverFrame('t-0', conn0, {
+          method: 'session/update',
+          params: { sessionId: 'sess-0', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ` w${i}` } } },
+        })
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      await new Promise(resolve => setTimeout(resolve, 120))
+      const burst = {
+        deliveredBatches,
+        currentCalls: host.currentCalls,
+        activitySnapshotCalls: host.activitySnapshotCalls,
+        activityThreadCalls: host.activityThreadCalls,
+      }
+      const messages = (await host.snapshot()).threads.find(t => t.id === 't-0')!.messages
+      unsub()
+      host.disconnect()
+      await host.closed()
+      return { single, burst, messageCount: messages.length, text: messages[0]!.text }
+    }
+
+    const small = await measure(20)
+    const large = await measure(200)
+    expect(small.messageCount).toBe(1)
+    expect(large.messageCount).toBe(1)
+    expect(small.text).toContain('start first w0')
+    expect(small.text).toContain('w39')
+    expect(large.text).toBe(small.text)
+
+    expect(small.single).toEqual({
+      deliveredBatches: 1,
+      currentCalls: 0,
+      activitySnapshotCalls: 0,
+      activityThreadCalls: 1,
+      threadValuesScans: 1,
+      threadValuesVisits: 20,
+    })
+    expect(large.single).toEqual({
+      deliveredBatches: 1,
+      currentCalls: 0,
+      activitySnapshotCalls: 0,
+      activityThreadCalls: 1,
+      threadValuesScans: 1,
+      threadValuesVisits: 200,
+    })
+    expect(small.burst.deliveredBatches).toBeGreaterThan(0)
+    expect(large.burst.deliveredBatches).toBeGreaterThan(0)
+    expect(small.burst.currentCalls).toBe(0)
+    expect(large.burst.currentCalls).toBe(0)
+    expect(small.burst.activitySnapshotCalls).toBe(0)
+    expect(large.burst.activitySnapshotCalls).toBe(0)
+    expect(small.burst.activityThreadCalls).toBe(small.burst.deliveredBatches)
+    expect(large.burst.activityThreadCalls).toBe(large.burst.deliveredBatches)
   })
 })

@@ -13,7 +13,6 @@ import {
   acpAliasBaseShape,
   acpOriginSchema,
   acpProjectListSchema,
-  acpSessionIdSchema,
   asRecord as record,
   DigestAcpThreadIndex,
   sha256Digest as digest,
@@ -127,6 +126,8 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
       // Hermes accepts HTTP MCP despite omitting the capability in v0.23.0.
       acceptHttpToolsWithoutCapability: true,
       mergePermissionToolCall: true,
+      rollbackOriginOnSendConnectionChange: true,
+      servers: options.servers,
       heldProviders: options.heldProviders,
       startTimeoutMs: options.startTimeoutMs,
       captureMedia: options.captureMedia,
@@ -144,12 +145,12 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
   protected setSessionId(alias: Alias, sessionId: string): void { alias.hermesSessionId = sessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new DigestAcpThreadIndex(alias) }
   protected buildCatalog(servers: readonly OwnServer[], images: boolean): AgentModel[] { return hermesCatalog(servers, images, this.harnessEffort, this.chatGptModels) }
-  protected async readOwnServers(): Promise<readonly OwnServer[] | undefined> {
-    const saved = await this.options.servers?.()
-    return saved ? hermesServers(saved, await this.runtime.keys.read()) : undefined
+  protected override readOwnServerKeys(): Promise<Readonly<Record<string, string>>> { return this.runtime.keys.read() }
+  protected override mapOwnServers(saved: readonly OwnServer[], keys: Readonly<Record<string, string>> | undefined): readonly OwnServer[] {
+    return hermesServers(saved, keys ?? {})
   }
   protected overlayFingerprint(servers: readonly OwnServer[]): string { return JSON.stringify(servers) }
-  protected findExecutable(): Promise<string | undefined> { return this.options.executable ? Promise.resolve(this.options.executable) : findHermesExecutable(this.options.environment) }
+  protected findExecutable(): string | Promise<string | undefined> { return this.options.executable ?? findHermesExecutable(this.options.environment) }
   protected readVersion(executable: string): Promise<string> { return readHermesVersion(executable, this.runtime.env(), this.options.executableArgs ?? []) }
   protected compareVersions(a: string, b: string): number { return compareHermesVersions(a, b) }
   protected buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {
@@ -171,8 +172,8 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     return this.indexOf(id, alias).containsDigest(digest(words))
   }
   protected override afterEndTurn(id: string): void { this.watchBackground(id) }
-  protected override handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number): Promise<AgentHostResult> {
-    return this.steer(command, generation)
+  protected override handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+    return this.steer(command, generation, watcherGuard)
   }
 
   // ---- Processes -----------------------------------------------------------------------------------------------------
@@ -350,19 +351,10 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     if (settings.model !== undefined) connection.model = settings.model
     if (settings.effort !== undefined) connection.effort = settings.effort
   }
-  protected override async createSession(alias: Alias, connection: Connection, mcpServers: readonly ThreadMcpServer[], generation: number): Promise<void> {
+  protected override deferToolsUntilSessionLoad(alias: Alias, mcpServers: readonly ThreadMcpServer[]): boolean {
     // Windows Hermes can stall when a new ChatGPT session creates and attaches its HTTP tool servers together.
     // Persist the confirmed session first, then attach the same tools before the thread can send anything.
-    const attachAfterCreate = process.platform === 'win32' && isHermesChatGptModel(alias.modelId) && mcpServers.length > 0
-    await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers: attachAfterCreate ? [] : mcpServers }, async value => {
-      alias.hermesSessionId = acpSessionIdSchema.parse(value).sessionId; this.readSettings(connection, value); await this.persist()
-    })
-    this.assertGeneration(generation)
-    if (attachAfterCreate) {
-      await connection.rpc.request('session/load', { sessionId: alias.hermesSessionId, cwd: alias.cwd, mcpServers },
-        value => this.readSettings(connection, value))
-      this.assertGeneration(generation)
-    }
+    return process.platform === 'win32' && isHermesChatGptModel(alias.modelId) && mcpServers.length > 0
   }
   /** Put the session on the thread's model and effort before a prompt that needs them, read back from the answer. */
   protected async applySettings(alias: Alias, connection: Connection, id: string): Promise<void> {
@@ -420,7 +412,7 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
       { directory: join(hermesProjectHome(this.homeDirectory, project ?? cwd), 'skills'), scope: 'repo' },
       { directory: hermesSharedSkills(this.homeDirectory), scope: 'user' }])
   }
-  private async steer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number): Promise<AgentHostResult> {
+  private async steer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
     const id = command.threadId, alias = this.aliases[id], turn = this.turns.get(id)
     if (!this.state.connected || !alias?.hermesSessionId || !turn || turn.ended) throw new Error('Hermes is not working on this thread. Send a follow-up instead.')
     if (command.attachments?.length) throw new Error('Hermes steering takes text only. Queue attachments for the next turn.')
@@ -441,6 +433,7 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     index.add(origin)
     try { await this.persist() } catch (error) { index.remove(origin); throw error }
     this.assertGeneration(generation)
+    try { watcherGuard?.() } catch (error) { index.remove(origin); await this.persist(); throw error }
     try { await connection.rpc.request('session/prompt', { sessionId: alias.hermesSessionId, prompt: [{ type: 'text', text }] }) }
     catch (error) { if (error instanceof HermesUncertain) return { accepted: false, uncertain: true }; throw error }
     this.log.add(id, { id: origin.messageId, role: 'user', text: command.text, commandId: origin.commandId, createdAt: origin.createdAt })
@@ -463,20 +456,12 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     checkCurrent()
     return `Work in this project directory: ${alias.cwd}\nUse this directory for relative file paths and command working directories.\n\n${withAttachedFilesNote(words, note)}`
   }
-  protected override async guardAfterOriginPersist(
-    alias: Alias,
-    checkCurrent: () => void,
-    watcherGuard: (() => void) | undefined,
-    rollback: () => Promise<void>,
-  ): Promise<void> {
-    try {
-      if (isHermesChatGptModel(alias.modelId)) {
-        if (this.hasChatGptModels() && await this.runtime.chatGptAuthChanged()) await this.refreshChatGptModels()
-        if (!this.hasChatGptModels()) throw new Error(CHATGPT_SIGN_IN_REQUIRED)
-      }
-      checkCurrent()
-      watcherGuard?.()
-    } catch (error) { await rollback(); throw error }
+  protected override beforeSendCommit(alias: Alias): Promise<void> | undefined {
+    if (!isHermesChatGptModel(alias.modelId)) return undefined
+    return (async () => {
+      if (this.hasChatGptModels() && await this.runtime.chatGptAuthChanged()) await this.refreshChatGptModels()
+      if (!this.hasChatGptModels()) throw new Error(CHATGPT_SIGN_IN_REQUIRED)
+    })()
   }
   protected override settlePromptAnswer(id: string, turn: LiveTurn, stop: string | undefined, superseded: () => boolean): void {
     void this.lookBeforeEnd(id, turn.places.key).then(() => {
