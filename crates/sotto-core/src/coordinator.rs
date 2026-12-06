@@ -17874,7 +17874,7 @@ mod tests {
         let (_, release_fail1) = agy_calls.recv().await.unwrap();
         let _ = release_fail1.send(Go::Refused);
         assert!(fail_no_sess.await.unwrap().is_err());
-        assert!(load_thread_bindings(dir.path()).get(t3).is_none(), "NoSession failure releases pre-reserved binding");
+        assert!(!load_thread_bindings(dir.path()).contains_key(t3), "NoSession failure releases pre-reserved binding");
         assert_eq!(
             run(json!({ "type": "configure-thread", "threadId": t3, "modelId": "native:claude:model:fixture-model" }))
                 .await
@@ -17978,7 +17978,7 @@ mod tests {
             "switching a legacy draft must backfill an unstarted creation record for Node rollback"
         );
         assert!(
-            load_thread_bindings(dir.path()).get(legacy_tid).is_none(),
+            !load_thread_bindings(dir.path()).contains_key(legacy_tid),
             "switching a legacy draft must clear its stale threads.json binding"
         );
         coord2.shutdown().await;
