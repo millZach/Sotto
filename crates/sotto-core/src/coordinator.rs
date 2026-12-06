@@ -569,6 +569,7 @@ const SEND_FOLDER_UNCHECKED: &str = "Sotto could not check this thread’s worki
 /// What a prompt meets while its thread takes a new permission mode or another prompt is on its way there, and a settings
 /// change while one is, in Node's words (`dispatchPending`).
 const EARLIER_ACTION_UNKNOWN: &str = "An earlier action has an unknown result. Reconnect and inspect the provider before retrying; Sotto will not send it twice.";
+const PROVIDER_SWITCH_IN_FLIGHT: &str = "Wait for this thread\u{2019}s provider change to finish, then send again. Your draft is kept.";
 /// What a steer meets while a prompt is on its way to its thread, in Node's words (`steer`).
 const EARLIER_STEER_UNKNOWN: &str = "An earlier action is uncertain. Refresh to reconcile it; it will not be replayed.";
 /// A Git command for a thread with no folder to work in, in Node's words (`threadRepositoryFolder`).
@@ -1268,6 +1269,8 @@ enum AsyncCommandOutcome {
         held_folder: Option<String>,
         /// True when this send stamped `startedFrom.handover.sent` before dispatch (`control.ts:5448`).
         start_handover_sent: bool,
+        /// True when `spawn_cmd_manual_send` pre-reserved a `threads.json` binding before dispatch.
+        reserved_binding: bool,
         result: Result<SendMessageAck, String>,
     },
     /// A send turned down before its prompt went out, because its folder could not be put back or read (ADR-0014),
@@ -1280,6 +1283,7 @@ enum AsyncCommandOutcome {
         held_folder: Option<String>,
         start_handover_sent: bool,
         drop_start_handover: bool,
+        reserved_binding: bool,
     },
     Answer {
         thread_id: String,
@@ -2874,6 +2878,9 @@ struct CoordinatorActor {
     /// The threads whose provider is taking a new permission mode. A send names the mode its thread had when it left, so
     /// none leaves meanwhile (`permission_changing`), and no settings change starts while one is in `in_flight_sends`.
     permission_changes: Holds,
+    /// Unstarted threads with an in-flight cross-provider switch (`provider_switching`), held so a composer send on the
+    /// global lane never leaves on the old provider while the switch lands (`SBB-2991-L1`).
+    provider_switches: Holds,
     /// The threads a native fork is making, by their new ID, with the facts their record will carry: Node makes the
     /// record before it asks the provider for the copy, so the copy's launch is given the thread's tool servers. Each goes
     /// when its fork's outcome comes back.
@@ -3110,6 +3117,7 @@ impl CoordinatorActor {
             thread_queues: HashMap::new(),
             in_flight_sends: HashMap::new(),
             permission_changes: Holds::default(),
+            provider_switches: Holds::default(),
             fork_facts_pending: HashMap::new(),
             held_worktree_folders: Holds::default(),
             git_probes_running: HashMap::new(),
@@ -4936,8 +4944,11 @@ impl CoordinatorActor {
             self.providers.get(&thread.provider_id).cloned()
         };
         let self_tx = self.self_tx.clone();
-        if changes_permission(command) || switching_provider {
+        if changes_permission(command) {
             self.permission_changes.hold(&tid);
+        }
+        if switching_provider {
+            self.provider_switches.hold(&tid);
         }
 
         tokio::spawn(async move {
@@ -5143,6 +5154,25 @@ impl CoordinatorActor {
                 turn_already_completed: None,
             },
         );
+        // Match Node (`threads.ts:533`, ADR-0214): persist this thread's provider binding in `threads.json`
+        // before dispatching the first send so a crash or failed prompt after the adapter saves its session
+        // record never splits the thread under a fresh ID on rollback to Node.
+        let reserved_binding = if !self.thread_bindings.contains_key(&tid) {
+            self.thread_bindings.insert(
+                tid.clone(),
+                ThreadBindingRecord {
+                    thread_id: tid.clone(),
+                    provider: thread.provider_id.clone(),
+                    session_id: tid.clone(),
+                    project_id: thread.project_id.clone(),
+                    created_at: thread.created_at.clone(),
+                },
+            );
+            let _ = self.save_threads_registry_file();
+            true
+        } else {
+            false
+        };
 
         tokio::spawn(async move {
             let started = Instant::now();
@@ -5180,6 +5210,7 @@ impl CoordinatorActor {
                             held_folder: None,
                             start_handover_sent: false,
                             drop_start_handover: true,
+                            reserved_binding,
                         };
                         let _ = self_tx.send(ActorMessage::AsyncCommandDone {
                             lane,
@@ -5238,6 +5269,7 @@ impl CoordinatorActor {
                                 held_folder: None,
                                 start_handover_sent,
                                 drop_start_handover: false,
+                                reserved_binding,
                             }),
                             reply,
                         });
@@ -5265,7 +5297,7 @@ impl CoordinatorActor {
                     match checked.0 {
                         Ok(record) => allocated_worktree = record.map(Box::new),
                         Err(words) => {
-                            let outcome = AsyncCommandOutcome::SendRefused { thread_id: tid, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover: false };
+                            let outcome = AsyncCommandOutcome::SendRefused { thread_id: tid, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover: false, reserved_binding };
                             let _ = self_tx.send(ActorMessage::AsyncCommandDone { lane, client, outcome: Box::new(outcome), reply });
                             return;
                         }
@@ -5313,6 +5345,7 @@ impl CoordinatorActor {
                     allocated_folder,
                     held_folder,
                     start_handover_sent,
+                    reserved_binding,
                     result,
                 }),
                 reply,
@@ -5593,8 +5626,11 @@ impl CoordinatorActor {
                 result,
                 configure_saved,
             } => {
-                if runtime_mode.is_some() || provider_mode.is_some() || switching_provider {
+                if runtime_mode.is_some() || provider_mode.is_some() {
                     self.permission_changes.release(&thread_id);
+                }
+                if switching_provider {
+                    self.provider_switches.release(&thread_id);
                 }
                 // What the provider turns down is turned down in the host's state, as Node's dispatch turns it down.
                 if let Err(words) = result {
@@ -5636,7 +5672,7 @@ impl CoordinatorActor {
                 let antigravity_offers_auto = antigravity_allowed_mode(&self.models, model, Some("auto"))
                     == crate::providers::antigravity::Mode::Auto;
                 let runtime_mode = provider_mode.as_deref().and_then(|mode| runtime_of_provider_mode(model, mode)).or(runtime_mode);
-                let prev_binding_provider = self.thread_bindings.get(&thread_id).map(|b| b.provider.clone());
+                let prev_binding = self.thread_bindings.get(&thread_id).cloned();
                 let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) else {
                     if let Some(tx) = configure_saved {
                         let _ = tx.send(WatcherConfigureResult::Refused);
@@ -5744,12 +5780,27 @@ impl CoordinatorActor {
                     thread.provider_mode = None;
                 }
                 let new_provider_id = thread.provider_id.clone();
+                let thread_project_id = thread.project_id.clone();
                 thread.updated_at = now_iso();
-                // Keep `threads.json` aligned with the thread's new provider when an unstarted thread moves
-                // between providers so `delete-thread` and Node rollback never route it to the old provider.
+                // Keep `workspace.json` (`creations`) and `threads.json` aligned with Node when an unstarted
+                // thread moves between providers: remove any legacy pre-PR binding so Node's `ThreadRegistry.reserve`
+                // can reserve the new provider, and ensure an `unstarted` creation record exists so Node can start it
+                // on first send after a rollback (ADR-0214).
+                let mut added_creation = false;
                 if !started && !has_session && new_provider_id != prev_provider_id {
-                    if let Some(binding) = self.thread_bindings.get_mut(&thread_id) {
-                        binding.provider = new_provider_id;
+                    self.thread_bindings.remove(&thread_id);
+                    let has_creation = self
+                        .creations
+                        .iter()
+                        .any(|item| item.get("threadId").and_then(Value::as_str) == Some(thread_id.as_str()));
+                    if !has_creation {
+                        self.creations.push(json!({
+                            "threadId": thread_id,
+                            "projectId": thread_project_id,
+                            "commandId": Uuid::new_v4().to_string(),
+                            "phase": "unstarted",
+                        }));
+                        added_creation = true;
                     }
                 }
                 // For an unstarted thread, no provider holds these settings yet, so roll back memory,
@@ -5770,10 +5821,13 @@ impl CoordinatorActor {
                             thread.provider_mode = prev_provider_mode;
                             thread.updated_at = prev_updated_at;
                         }
-                        if let (Some(prev_bp), Some(binding)) =
-                            (prev_binding_provider, self.thread_bindings.get_mut(&thread_id))
-                        {
-                            binding.provider = prev_bp;
+                        if let Some(prev) = prev_binding {
+                            self.thread_bindings.insert(thread_id.clone(), prev);
+                        }
+                        if added_creation {
+                            self.creations.retain(|item| {
+                                item.get("threadId").and_then(Value::as_str) != Some(thread_id.as_str())
+                            });
                         }
                         if ws_written && self.save_workspace_file().is_err() {
                             disk_dirty = true;
@@ -5815,6 +5869,7 @@ impl CoordinatorActor {
                 allocated_folder,
                 held_folder,
                 start_handover_sent,
+                reserved_binding,
                 result,
             } => {
                 let in_flight = self.in_flight_sends.remove(&thread_id);
@@ -5836,6 +5891,22 @@ impl CoordinatorActor {
                     Err(err) => {
                         if start_handover_sent {
                             self.mark_start_handover_sent(&thread_id, None);
+                        }
+                        // If the first send failed before the adapter created a session record, release the
+                        // pre-reserved binding so the draft can still switch providers; if the adapter already
+                        // wrote a session record, keep the binding so Node rollback preserves its Sotto ID.
+                        if reserved_binding {
+                            let still_no_session = self.threads.iter().find(|t| t.id == thread_id).is_some_and(|t| {
+                                !session_started(t)
+                                    && self
+                                        .providers
+                                        .get(&t.provider_id)
+                                        .is_some_and(|a| a.session_mode(&thread_id, false, None) == SessionMode::NoSession)
+                            });
+                            if still_no_session {
+                                self.thread_bindings.remove(&thread_id);
+                                let _ = self.save_threads_registry_file();
+                            }
                         }
                         return Err(CoordinatorError::unavailable(err));
                     }
@@ -6381,11 +6452,15 @@ impl CoordinatorActor {
             }
             // As Node's send fails before its prompt goes out: the delivery failed, with the words for why, and the host's
             // error says so.
-            AsyncCommandOutcome::SendRefused { thread_id, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover } => {
+            AsyncCommandOutcome::SendRefused { thread_id, command_id, draft_id, words, held_folder, start_handover_sent, drop_start_handover, reserved_binding } => {
                 if let Some(folder) = held_folder {
                     self.held_worktree_folders.release(&folder);
                 }
                 self.in_flight_sends.remove(&thread_id);
+                if reserved_binding {
+                    self.thread_bindings.remove(&thread_id);
+                    let _ = self.save_threads_registry_file();
+                }
                 if drop_start_handover {
                     self.drop_start_handover(&thread_id);
                 } else if start_handover_sent {
@@ -7068,6 +7143,15 @@ impl CoordinatorActor {
             }
             return Err("That model or account is unavailable. Choose a ready model; Sotto will not switch your account.".into());
         };
+        if !has_session && model_id.is_some() && !model.provider_id.is_empty() && model.provider_id != thread.provider_id {
+            let connected = self
+                .providers
+                .get(&model.provider_id)
+                .is_some_and(|a| a.status().connection == "connected");
+            if !connected {
+                return Err("Choose a ready provider that can create threads.".into());
+            }
+        }
         if crate::owlets::is_owlet_thread(&thread.extra)
             && !crate::owlets::owlet_provider_allowed(Some(&model.provider_id))
         {
@@ -7655,15 +7739,22 @@ impl CoordinatorActor {
             .is_some_and(|m| !m.provider_id.is_empty() && m.provider_id != thread.provider_id)
     }
 
-    /// Whether the user's last choice of this thread's permission mode or provider has no result yet: its provider is
-    /// taking it, or it waits in the thread's lane. A prompt in the lane goes in its turn; the composer's, on the
-    /// global lane, asks this (`SBB-2991-L1`).
+    /// Whether the user's last choice of this thread's permission mode has no result yet: its provider is taking it, or it
+    /// waits in the thread's lane. A prompt in the lane goes in its turn; the composer's, on the global lane, asks this.
     fn permission_changing(&self, thread_id: &str) -> bool {
         let waits = |pending: &PendingCommand| {
-            pending.command.get("type").and_then(Value::as_str) == Some("configure-thread")
-                && (changes_permission(&pending.command) || self.command_switches_provider(thread_id, &pending.command))
+            pending.command.get("type").and_then(Value::as_str) == Some("configure-thread") && changes_permission(&pending.command)
         };
         self.permission_changes.contains(thread_id) || self.thread_queues.get(thread_id).is_some_and(|queue| queue.iter().any(waits))
+    }
+
+    /// Whether an unstarted thread has a cross-provider switch in flight or waiting in its thread lane (`SBB-2991-L1`).
+    fn provider_switching(&self, thread_id: &str) -> bool {
+        let waits = |pending: &PendingCommand| {
+            pending.command.get("type").and_then(Value::as_str) == Some("configure-thread")
+                && self.command_switches_provider(thread_id, &pending.command)
+        };
+        self.provider_switches.contains(thread_id) || self.thread_queues.get(thread_id).is_some_and(|queue| queue.iter().any(waits))
     }
 
     /// Ends a command's own hold on its lane; another command's on the same thread stays.
@@ -11936,7 +12027,11 @@ impl CoordinatorActor {
             );
         }
 
-        // The composer's send is on the global lane, not the thread's, so it would leave with the mode the user is changing.
+        // The composer's send is on the global lane, not the thread's, so wait for any pending provider switch or
+        // permission change before dispatching (`SBB-2991-L1`).
+        if self.provider_switching(&thread_id) {
+            return finish_refusal(self, lane, PROVIDER_SWITCH_IN_FLIGHT.into(), reply);
+        }
         if self.permission_changing(&thread_id) {
             return finish_refusal(self, lane, EARLIER_ACTION_UNKNOWN.into(), reply);
         }
@@ -17464,21 +17559,119 @@ mod tests {
             "an unreadable provider store reports its store-unreadable refusal instead of claiming a session exists"
         );
         bad_coord.shutdown().await;
+
+        // 7. A store that becomes unreadable AFTER startup also refuses switching with STORE_UNREADABLE,
+        //    and switching to a disconnected destination provider is refused at configure time.
+        let post_dir = tempdir().unwrap();
+        let post_agy_dir = post_dir.path().join("agy");
+        std::fs::create_dir_all(&post_agy_dir).unwrap();
+        let mut post_cfg = AcpAdapterConfig::fake(AcpFlavor::Antigravity, post_agy_dir.clone(), fake_agy.into());
+        post_cfg.request_timeout_ms = 30_000;
+        let post_agy = Arc::new(AcpAdapter::new(post_cfg));
+        let mut post_providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        post_providers.insert("antigravity".into(), post_agy as Arc<dyn ProviderAdapter>);
+        post_providers.insert("claude".into(), Arc::new(MockProviderAdapter::new("claude")));
+        let post_coord = CoordinatorHandle::spawn(
+            post_dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000003".into(),
+            true,
+            post_providers,
+        )
+        .unwrap();
+        let run_post = |command: Value| post_coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        assert_eq!(run_post(json!({ "type": "connect", "provider": "antigravity" })).await.unwrap()["error"], Value::Null);
+        assert_eq!(run_post(json!({ "type": "connect", "provider": "claude" })).await.unwrap()["error"], Value::Null);
+        let post_proj = run_post(json!({
+            "type": "create-project",
+            "provider": "claude",
+            "title": "PostStore",
+            "path": work_dir.to_string_lossy(),
+            "useExisting": true
+        }))
+        .await
+        .unwrap();
+        let post_pid = post_proj["host"]["projects"][0]["id"].as_str().unwrap().to_string();
+
+        // Disconnect Antigravity while keeping its cached models; switching a Claude draft to it must be refused.
+        assert_eq!(run_post(json!({ "type": "disconnect", "provider": "antigravity" })).await.unwrap()["error"], Value::Null);
+        let claude_draft = "00000000-0000-4000-8000-0000000000aa";
+        run_post(json!({
+            "type": "create-thread",
+            "threadId": claude_draft,
+            "projectId": post_pid,
+            "title": "To Disconnected Agy",
+            "modelId": "native:claude:model:fixture-model",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        let disc_refused = run_post(json!({
+            "type": "configure-thread",
+            "threadId": claude_draft,
+            "modelId": "native:antigravity:model:gemini-3.8-flash"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(disc_refused["error"], "Choose a ready provider that can create threads.");
+
+        // Reconnect Antigravity, create a draft, then make `antigravity-threads.json` unreadable AFTER startup.
+        assert_eq!(run_post(json!({ "type": "connect", "provider": "antigravity" })).await.unwrap()["error"], Value::Null);
+        let agy_post_tid = "00000000-0000-4000-8000-0000000000ab";
+        run_post(json!({
+            "type": "create-thread",
+            "threadId": agy_post_tid,
+            "projectId": post_pid,
+            "title": "Post-Start Unreadable",
+            "modelId": "native:antigravity:model:gemini-3.8-flash",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        std::fs::create_dir_all(post_agy_dir.join("antigravity-threads.json")).unwrap();
+        let post_refused = run_post(json!({
+            "type": "configure-thread",
+            "threadId": agy_post_tid,
+            "modelId": "native:claude:model:fixture-model"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(post_refused["error"], crate::providers::antigravity::STORE_UNREADABLE);
+        post_coord.shutdown().await;
     }
 
-    /// Regression for `SBB-2991-L1`: a model-only cross-provider switch on an unstarted thread holds the thread so a
-    /// concurrent composer `send` on the global lane can never start on the old provider while the thread flips and
-    /// binds `threads.json` to the new provider.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// Deterministic channel-controlled regression tests for `SBB-2991-L1` and ADR-0214 binding parity:
+    /// 1. A queued cross-provider switch holds composer `send` with an actionable error (`PROVIDER_SWITCH_IN_FLIGHT`)
+    ///    and sends nothing to the old provider, then routes the follow-up send to the new provider.
+    /// 2. An in-flight first send on `antigravity` persists its `threads.json` binding BEFORE ack and refuses a racing
+    ///    `configure-thread { modelId: claude }` so the thread never flips or misbinds.
+    /// 3. A failed first send keeps the pre-reserved binding when the adapter recorded a session, and clears it when
+    ///    the adapter still reports `NoSession`.
+    /// 4. Switching a legacy pre-PR draft (no `creations` entry + legacy binding) adds an `unstarted` creation entry
+    ///    and removes the stale binding for clean rollback to Node.
+    #[tokio::test]
     async fn provider_switch_does_not_race_composer_send_or_misbind_threads_json() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct SlowSendMock {
+        struct BarrierAdapter {
             inner: MockProviderAdapter,
+            calls: mpsc::UnboundedSender<(String, oneshot::Sender<Go>)>,
             sends: Arc<AtomicUsize>,
+            recorded_sessions: Arc<std::sync::Mutex<HashSet<String>>>,
+            record_session_before_hold: Arc<std::sync::atomic::AtomicBool>,
         }
 
-        impl ProviderAdapter for SlowSendMock {
+        impl BarrierAdapter {
+            async fn held(&self, what: String) -> Result<(), String> {
+                let (go, told) = oneshot::channel();
+                self.calls.send((what, go)).unwrap();
+                match told.await.unwrap_or(Go::Through) {
+                    Go::Through => Ok(()),
+                    Go::Refused => Err("The provider said no.".into()),
+                }
+            }
+        }
+
+        impl ProviderAdapter for BarrierAdapter {
             fn id(&self) -> &str { self.inner.id() }
             fn name(&self) -> &str { self.inner.name() }
             fn status(&self) -> AgentProviderStatus { self.inner.status() }
@@ -17490,43 +17683,61 @@ mod tests {
             fn create_thread(&self, t: String, c: String, m: Option<String>, r: Option<String>, e: Option<String>) -> BoxFuture<'_, Result<(), String>> {
                 self.inner.create_thread(t, c, m, r, e)
             }
-            fn configure_thread(&self, t: String, m: Option<String>, r: Option<String>, p: Option<String>, e: Option<String>) -> BoxFuture<'_, Result<(), String>> {
-                self.inner.configure_thread(t, m, r, p, e)
+            fn configure_thread(&self, _t: String, _m: Option<String>, r: Option<String>, _p: Option<String>, _e: Option<String>) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async move { self.held(format!("configure:{}", r.as_deref().unwrap_or("none"))).await })
             }
             fn send_message(&self, req: SendMessageRequest) -> BoxFuture<'_, Result<SendMessageAck, String>> {
                 let sends = self.sends.clone();
+                let sessions = self.recorded_sessions.clone();
+                let record_first = self.record_session_before_hold.load(Ordering::SeqCst);
                 Box::pin(async move {
                     sends.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if record_first {
+                        sessions.lock().unwrap().insert(req.thread_id.clone());
+                    }
+                    self.held(format!("send:{}", req.thread_id)).await?;
                     self.inner.send_message(req).await
                 })
             }
             fn answer_request(&self, req: AnswerRequestInput) -> BoxFuture<'_, Result<(), String>> { self.inner.answer_request(req) }
             fn interrupt(&self, id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.interrupt(id) }
             fn compact(&self, id: String) -> BoxFuture<'_, Result<(), String>> { self.inner.compact(id) }
-            fn session_mode(&self, thread_id: &str, started: bool, saved: Option<&str>) -> SessionMode {
-                self.inner.session_mode(thread_id, started, saved)
+            fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
+                if started || self.recorded_sessions.lock().unwrap().contains(thread_id) {
+                    SessionMode::Follows
+                } else {
+                    SessionMode::NoSession
+                }
             }
         }
 
         let dir = tempdir().unwrap();
         let project_dir = dir.path().join("project");
         std::fs::create_dir_all(&project_dir).unwrap();
+        let (agy_tx, mut agy_calls) = mpsc::unbounded_channel();
         let agy_sends = Arc::new(AtomicUsize::new(0));
         let claude_sends = Arc::new(AtomicUsize::new(0));
+        let agy_record_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (claude_tx, mut claude_calls) = mpsc::unbounded_channel();
         let mut providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
         providers.insert(
             "antigravity".into(),
-            Arc::new(SlowSendMock {
+            Arc::new(BarrierAdapter {
                 inner: MockProviderAdapter::new("antigravity"),
+                calls: agy_tx,
                 sends: agy_sends.clone(),
+                recorded_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+                record_session_before_hold: agy_record_first.clone(),
             }),
         );
         providers.insert(
             "claude".into(),
-            Arc::new(SlowSendMock {
+            Arc::new(BarrierAdapter {
                 inner: MockProviderAdapter::new("claude"),
+                calls: claude_tx,
                 sends: claude_sends.clone(),
+                recorded_sessions: Arc::new(std::sync::Mutex::new(HashSet::new())),
+                record_session_before_hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }),
         );
         let coord = CoordinatorHandle::spawn(
@@ -17538,10 +17749,15 @@ mod tests {
         .unwrap();
         let client = ClientContext { client_id: String::new(), user: "Test Desktop".into(), may_answer: true };
         let run = |command: Value| coord.run_command(client.clone(), command.as_object().unwrap().clone());
+        let start = |command: Value| {
+            let coord = coord.clone();
+            let client = client.clone();
+            tokio::spawn(async move { coord.run_command(client, command.as_object().unwrap().clone()).await })
+        };
         let proj = run(json!({
             "type": "create-project",
             "provider": "antigravity",
-            "title": "RaceProj",
+            "title": "BarrierProj",
             "path": project_dir.to_string_lossy(),
             "useExisting": true
         }))
@@ -17549,82 +17765,223 @@ mod tests {
         .unwrap();
         let project_id = proj["host"]["projects"][0]["id"].as_str().unwrap().to_string();
 
-        for i in 0..40u32 {
-            let before_agy = agy_sends.load(Ordering::SeqCst);
-            let before_claude = claude_sends.load(Ordering::SeqCst);
-            let tid = Uuid::new_v4().to_string();
-            run(json!({
-                "type": "create-thread",
-                "threadId": tid,
+        // Case 1: Hold thread lane with a same-provider configure, queue cross-provider switch behind it,
+        // then fire a composer `send` on the global lane -> deterministically refused by `provider_switching`.
+        let t1 = "00000000-0000-4000-8000-0000000000c1";
+        run(json!({
+            "type": "create-thread",
+            "threadId": t1,
+            "projectId": project_id,
+            "title": "Queued Switch",
+            "modelId": "native:antigravity:model:fixture-model",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        let hold_cfg = start(json!({
+            "type": "configure-thread",
+            "threadId": t1,
+            "reasoningEffort": "high"
+        }));
+        let (call_name, release_hold) = agy_calls.recv().await.unwrap();
+        assert_eq!(call_name, "configure:none");
+        let switch_task = start(json!({
+            "type": "configure-thread",
+            "threadId": t1,
+            "modelId": "native:claude:model:fixture-model"
+        }));
+        // Ensure the switch command has been enqueued in `thread_queues` before sending on the global lane.
+        let _ = coord.shell(true).await.unwrap();
+        let racing_send = run(json!({
+            "type": "send",
+            "draft": { "threadId": t1, "draftId": Uuid::new_v4().to_string(), "text": "Too early" }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(racing_send["error"], PROVIDER_SWITCH_IN_FLIGHT);
+        assert_eq!(agy_sends.load(Ordering::SeqCst), 0, "old provider must receive zero sends");
+        let _ = release_hold.send(Go::Through);
+        assert_eq!(hold_cfg.await.unwrap().unwrap()["notice"], "Thread settings saved.");
+        assert_eq!(switch_task.await.unwrap().unwrap()["error"], Value::Null);
+
+        // Follow-up send after switch now goes cleanly to Claude and binds Claude in `threads.json`.
+        let claude_send_task = start(json!({
+            "type": "send",
+            "draft": { "threadId": t1, "draftId": Uuid::new_v4().to_string(), "text": "Now on Claude" }
+        }));
+        let (claude_call, release_claude) = claude_calls.recv().await.unwrap();
+        assert_eq!(claude_call, format!("send:{t1}"));
+        // Binding is already persisted in `threads.json` BEFORE ack!
+        assert_eq!(load_thread_bindings(dir.path()).get(t1).map(|b| b.provider.as_str()), Some("claude"));
+        let _ = release_claude.send(Go::Through);
+        assert_eq!(claude_send_task.await.unwrap().unwrap()["error"], Value::Null);
+        assert_eq!(agy_sends.load(Ordering::SeqCst), 0);
+        assert_eq!(claude_sends.load(Ordering::SeqCst), 1);
+
+        // Case 2: Composer send is in flight on Antigravity -> racing switch to Claude is refused (`EARLIER_ACTION_UNKNOWN`),
+        // and both `thread.providerId` and `threads.json` stay bound to `antigravity`.
+        let t2 = "00000000-0000-4000-8000-0000000000c2";
+        run(json!({
+            "type": "create-thread",
+            "threadId": t2,
+            "projectId": project_id,
+            "title": "In-Flight Send",
+            "modelId": "native:antigravity:model:fixture-model",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        let agy_send_task = start(json!({
+            "type": "send",
+            "draft": { "threadId": t2, "draftId": Uuid::new_v4().to_string(), "text": "Running on agy" }
+        }));
+        let (agy_call, release_agy) = agy_calls.recv().await.unwrap();
+        assert_eq!(agy_call, format!("send:{t2}"));
+        assert_eq!(load_thread_bindings(dir.path()).get(t2).map(|b| b.provider.as_str()), Some("antigravity"));
+        let racing_switch = run(json!({
+            "type": "configure-thread",
+            "threadId": t2,
+            "modelId": "native:claude:model:fixture-model"
+        }))
+        .await
+        .unwrap();
+        assert_eq!(racing_switch["error"], EARLIER_ACTION_UNKNOWN);
+        let _ = release_agy.send(Go::Through);
+        assert_eq!(agy_send_task.await.unwrap().unwrap()["error"], Value::Null);
+        let shell = coord.shell(true).await.unwrap();
+        let t2_row = shell["host"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == t2).unwrap();
+        assert_eq!(t2_row["providerId"], "antigravity");
+        assert_eq!(load_thread_bindings(dir.path()).get(t2).map(|b| b.provider.as_str()), Some("antigravity"));
+
+        // Case 3a: First send fails BEFORE adapter saves a session (`NoSession`) -> pre-reserved binding is cleared
+        // so the draft can still switch providers.
+        let t3 = "00000000-0000-4000-8000-0000000000c3";
+        run(json!({
+            "type": "create-thread",
+            "threadId": t3,
+            "projectId": project_id,
+            "title": "Failed No Session",
+            "modelId": "native:antigravity:model:fixture-model",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        agy_record_first.store(false, Ordering::SeqCst);
+        let fail_no_sess = start(json!({
+            "type": "send",
+            "draft": { "threadId": t3, "draftId": Uuid::new_v4().to_string(), "text": "Fails early" }
+        }));
+        let (_, release_fail1) = agy_calls.recv().await.unwrap();
+        let _ = release_fail1.send(Go::Refused);
+        assert!(fail_no_sess.await.unwrap().is_err());
+        assert!(load_thread_bindings(dir.path()).get(t3).is_none(), "NoSession failure releases pre-reserved binding");
+        assert_eq!(
+            run(json!({ "type": "configure-thread", "threadId": t3, "modelId": "native:claude:model:fixture-model" }))
+                .await
+                .unwrap()["error"],
+            Value::Null
+        );
+
+        // Case 3b: First send fails AFTER adapter already recorded a session -> pre-reserved binding stays in
+        // `threads.json` so rollback to Node keeps the same Sotto thread ID.
+        let t4 = "00000000-0000-4000-8000-0000000000c4";
+        run(json!({
+            "type": "create-thread",
+            "threadId": t4,
+            "projectId": project_id,
+            "title": "Failed After Session",
+            "modelId": "native:antigravity:model:fixture-model",
+            "workingCopy": "shared"
+        }))
+        .await
+        .unwrap();
+        agy_record_first.store(true, Ordering::SeqCst);
+        let fail_with_sess = start(json!({
+            "type": "send",
+            "draft": { "threadId": t4, "draftId": Uuid::new_v4().to_string(), "text": "Fails after save" }
+        }));
+        let (_, release_fail2) = agy_calls.recv().await.unwrap();
+        let _ = release_fail2.send(Go::Refused);
+        assert!(fail_with_sess.await.unwrap().is_err());
+        assert_eq!(
+            load_thread_bindings(dir.path()).get(t4).map(|b| b.provider.as_str()),
+            Some("antigravity"),
+            "session-recorded failure must preserve threads.json binding for Node rollback"
+        );
+        coord.shutdown().await;
+
+        // Case 4: Legacy pre-PR draft (no `creations` entry + legacy binding in `threads.json`): switching adds
+        // `phase: "unstarted"` in `workspace.json` and removes the stale binding from `threads.json`.
+        let legacy_tid = "00000000-0000-4000-8000-0000000000c5";
+        {
+            let ws_path = dir.path().join("workspace.json");
+            let mut ws: Value = serde_json::from_str(&std::fs::read_to_string(&ws_path).unwrap()).unwrap();
+            ws["snapshot"]["threads"].as_array_mut().unwrap().push(json!({
+                "id": legacy_tid,
                 "projectId": project_id,
-                "title": format!("Race {i}"),
+                "providerId": "antigravity",
+                "title": "Legacy Rust Draft",
+                "titleSource": "user",
+                "status": "idle",
                 "modelId": "native:antigravity:model:fixture-model",
-                "workingCopy": "shared"
-            }))
+                "nativeSessionStarted": false,
+                "createdAt": "2026-12-01T10:00:00.000Z",
+                "updatedAt": "2026-12-01T10:00:00.000Z",
+                "messages": [],
+                "requests": [],
+                "activities": []
+            }));
+            std::fs::write(&ws_path, serde_json::to_string_pretty(&ws).unwrap()).unwrap();
+            let reg_path = dir.path().join("threads.json");
+            let mut reg: Value = serde_json::from_str(&std::fs::read_to_string(&reg_path).unwrap()).unwrap();
+            reg["bindings"].as_array_mut().unwrap().push(json!({
+                "threadId": legacy_tid,
+                "provider": "antigravity",
+                "sessionId": legacy_tid,
+                "projectId": project_id,
+                "createdAt": "2026-12-01T10:00:00.000Z"
+            }));
+            std::fs::write(&reg_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+        }
+        let mut restart_providers: BTreeMap<String, Arc<dyn ProviderAdapter>> = BTreeMap::new();
+        restart_providers.insert("antigravity".into(), Arc::new(MockProviderAdapter::new("antigravity")));
+        restart_providers.insert("claude".into(), Arc::new(MockProviderAdapter::new("claude")));
+        let coord2 = CoordinatorHandle::spawn(
+            dir.path().to_path_buf(),
+            "00000000-0000-4000-8000-000000000001".into(),
+            false,
+            restart_providers,
+        )
+        .unwrap();
+        let moved_legacy = coord2
+            .run_command(
+                client.clone(),
+                json!({
+                    "type": "configure-thread",
+                    "threadId": legacy_tid,
+                    "modelId": "native:claude:model:fixture-model"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            )
             .await
             .unwrap();
-            let draft_id = Uuid::new_v4().to_string();
-            let (cfg_res, send_res) = tokio::join!(
-                run(json!({
-                    "type": "configure-thread",
-                    "threadId": tid,
-                    "modelId": "native:claude:model:fixture-model"
-                })),
-                run(json!({
-                    "type": "send",
-                    "draft": {
-                        "threadId": tid,
-                        "draftId": draft_id,
-                        "text": "Hello race"
-                    }
-                }))
-            );
-            let cfg_shell = cfg_res.unwrap();
-            let send_shell = send_res.unwrap();
-            let cfg_err = cfg_shell["error"].as_str();
-            let send_err = send_shell["error"].as_str();
-            let shell = coord.shell(true).await.unwrap();
-            let thread = shell["host"]["threads"]
+        assert_eq!(moved_legacy["error"], Value::Null);
+        let ws_after: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("workspace.json")).unwrap()).unwrap();
+        assert!(
+            ws_after["creations"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|t| t["id"] == tid.as_str())
-                .unwrap();
-            let provider = thread["providerId"].as_str().unwrap();
-            let sent_agy = agy_sends.load(Ordering::SeqCst) - before_agy;
-            let sent_claude = claude_sends.load(Ordering::SeqCst) - before_claude;
-            let bindings = load_thread_bindings(dir.path());
-            let binding_provider = bindings.get(&tid).map(|b| b.provider.as_str());
-
-            assert!(
-                !(sent_agy > 0 && provider != "antigravity"),
-                "iteration {i}: agy received a send ({sent_agy}) while thread flipped to {provider:?} (binding={binding_provider:?})"
-            );
-            assert!(
-                !(sent_claude > 0 && provider != "claude"),
-                "iteration {i}: claude received a send ({sent_claude}) while thread stayed on {provider:?} (binding={binding_provider:?})"
-            );
-            if sent_agy > 0 {
-                assert_eq!(binding_provider, Some("antigravity"), "iteration {i}: agy send must bind antigravity");
-                assert!(
-                    cfg_err.is_some(),
-                    "iteration {i}: configure-thread must be refused when agy send won the race"
-                );
-            } else if sent_claude > 0 {
-                assert_eq!(binding_provider, Some("claude"), "iteration {i}: claude send must bind claude");
-                assert_eq!(cfg_err, None, "iteration {i}: switch to claude succeeded before send");
-                assert_eq!(send_err, None, "iteration {i}: send on claude succeeded");
-            } else {
-                assert_eq!(provider, "claude", "iteration {i}: when send is refused, switch must land on claude");
-                assert_eq!(binding_provider, None, "iteration {i}: unstarted switched thread has no binding yet");
-                assert_eq!(
-                    send_err,
-                    Some(EARLIER_ACTION_UNKNOWN),
-                    "iteration {i}: racing composer send must be refused by the provider-switch hold"
-                );
-            }
-        }
-        coord.shutdown().await;
+                .any(|c| c["threadId"] == legacy_tid && c["phase"] == "unstarted"),
+            "switching a legacy draft must backfill an unstarted creation record for Node rollback"
+        );
+        assert!(
+            load_thread_bindings(dir.path()).get(legacy_tid).is_none(),
+            "switching a legacy draft must clear its stale threads.json binding"
+        );
+        coord2.shutdown().await;
     }
 
     /// Thread drafts as Node keeps them: a socket client's save is kept in `agents.json` and shown to every client, a

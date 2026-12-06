@@ -5566,12 +5566,22 @@ impl ProviderAdapter for AcpAdapter {
     /// Every ACP provider on the Rust host now runs in the permission mode its thread shows (`send_grok`, `send_devin`,
     /// `send_cursor`, `send_antigravity`, `send_hermes`).
     fn session_mode(&self, thread_id: &str, started: bool, _saved: Option<&str>) -> SessionMode {
-        // An unreadable provider store may still hold a session for this thread, so report StoreUnreadable first
-        // instead of claiming NoSession or a misleading "Existing sessions cannot move between providers" error.
+        // An unreadable provider store (at startup or later on disk) may still hold a session for this thread,
+        // so report StoreUnreadable first instead of claiming NoSession or a misleading session-exists refusal.
         if !self.shared.store_readable() {
             return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
         }
         if !started && !self.shared.records.lock().unwrap().contains_key(thread_id) {
+            let store_path = self.shared.data_directory.join(self.config.flavor.threads_file());
+            match fs::read_to_string(&store_path) {
+                Ok(raw) if !raw.trim().is_empty() && serde_json::from_str::<Value>(&raw).is_err() => {
+                    return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    return SessionMode::StoreUnreadable(self.config.flavor.store_unreadable());
+                }
+                _ => {}
+            }
             return SessionMode::NoSession;
         }
         SessionMode::Follows
@@ -6114,18 +6124,10 @@ fn extract_cursor_models(res: &Value) -> (Vec<AgentModel>, HashMap<String, Strin
     (out, effort_options)
 }
 
-/// Extracts Antigravity's Gemini-only model choices in `agy`'s order (with the starting Gemini model leading per
-/// ADR-0212), deduplicated by raw ID and with duplicate display names disambiguated as `Name (id)`.
-fn antigravity_model_choices(created: &Value) -> Vec<(String, String)> {
-    let Some(opts) = created.get("configOptions").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let Some(model_opt) = opts
-        .iter()
-        .find(|o| o.get("id").and_then(Value::as_str) == Some("model"))
-    else {
-        return Vec::new();
-    };
+/// Extracts Antigravity's Gemini-only model choices from the resolved `model` config option in `agy`'s order
+/// (with the starting Gemini model leading per ADR-0212), deduplicated by raw ID and with duplicate display
+/// names disambiguated as `Name (id)`.
+fn antigravity_model_choices(model_opt: &Value) -> Vec<(String, String)> {
     let Some(entries) = model_opt.get("options").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -6200,7 +6202,7 @@ async fn extract_antigravity_models(
     let session_id = created.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty());
     let runtime_modes = antigravity::Mode::offered(antigravity::offers_auto(created));
 
-    for (raw_id, display_name) in antigravity_model_choices(created) {
+    for (raw_id, display_name) in antigravity_model_choices(model_opt) {
         let parsed_effort = if current_model == Some(raw_id.as_str()) {
             super::acp_side::parse_thought_level_option(opts)
         } else if let Some(sid) = session_id {
@@ -7075,7 +7077,7 @@ mod tests {
         });
         // Starting Gemini model (`currentValue`) leads per ADR-0212, and duplicate display names are disambiguated.
         assert_eq!(
-            antigravity_model_choices(&synthetic),
+            antigravity_model_choices(&synthetic["configOptions"][0]),
             vec![
                 ("gemini-4-flash".to_string(), "Gemini Flash (gemini-4-flash)".to_string()),
                 ("gemini-3.8-flash".to_string(), "Gemini Flash (gemini-3.8-flash)".to_string()),

@@ -126,7 +126,7 @@ export function classifyAntigravityTurnOutcome(stopReason: string, step?: Antigr
   const httpStatus = apiMatch?.[1] ?? statusMatch?.[2]
   const statusName = apiMatch?.[3] ?? statusMatch?.[1]
 
-  if (stopReason === 'refusal' || QUOTA_EXHAUSTED.test(text) || httpStatus === '429' || statusName === 'RESOURCE_EXHAUSTED') {
+  if (QUOTA_EXHAUSTED.test(text) || httpStatus === '429' || statusName === 'RESOURCE_EXHAUSTED') {
     return { status: 'failed', error: ANTIGRAVITY_USAGE_LIMIT_SENTENCE }
   }
   if (INVALID_THINKING_SIGNATURE.test(text)) {
@@ -140,6 +140,9 @@ export function classifyAntigravityTurnOutcome(stopReason: string, step?: Antigr
   }
   if ((httpStatus !== undefined && Number(httpStatus) >= 500) || (httpStatus === '404' && step.reachedModel)) {
     return { status: 'failed', error: 'Antigravity ran into a service error and stopped this turn. Your thread is kept. Send again to retry.' }
+  }
+  if (stopReason === 'refusal') {
+    return { status: 'failed', error: 'Antigravity refused this turn, or the account reached its limit. Nothing else was lost.' }
   }
   return { status: 'failed', error: 'Antigravity stopped this turn because of an error. Your thread is kept. Send again to retry.' }
 }

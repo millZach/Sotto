@@ -113,6 +113,15 @@ describe('Antigravity turn outcome checker', () => {
       status: 'failed',
       error: 'Antigravity refused this turn, or the account reached its limit. Nothing else was lost.',
     })
+    // A refusal accompanied by an auth error step reports the sign-in error rather than the quota-limit sentence.
+    expect(classifyAntigravityTurnOutcome('refusal', {
+      type: 17,
+      payload: new TextEncoder().encode('Error 401, Message: token expired, Status: UNAUTHENTICATED'),
+      reachedModel: false,
+    })).toEqual({
+      status: 'failed',
+      error: 'Antigravity could not use this account for this turn. Your thread is kept. Check your sign-in in Settings › Providers, then send again.',
+    })
   })
 
   it('never follows a linked conversations folder or reads traversal IDs, and ignores replaced files', async () => {
