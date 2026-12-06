@@ -733,8 +733,6 @@ export class WatcherService implements WatcherControlHooks {
    * still be unconfirmed. In memory only, as `placements` is; read by the working threads warning alone.
    */
   private readonly createdRemotely = new Set<string>()
-  /** Standing watches newly pushed for in-flight remote operations (`operationId -> watchId`), rolled back on refusal. */
-  private readonly createdWatches = new Map<string, string>()
   /**
    * Moved branches of starts sent to another machine whose answer never came (#1033), by operation: reconciling lets one go
    * once the host's receipt is a definite failure and its snapshot holds no such thread, as an answer would have. In
@@ -1308,8 +1306,7 @@ export class WatcherService implements WatcherControlHooks {
         // A delegated thread is not watched (#1217): a watch an older build gave it is let go quietly, at Watcher's first
         // look once it starts and its thread is listed, here or on a paired host, as Watcher's own unwatch_thread does.
         if (thread.delegatedBy !== undefined) { delegated.push(watch); return false }
-        const project = thread.workspaceSettledAt ? undefined : this.owningSnapshot(watch.target.hostId)?.projects.find(item => item.id === thread.projectId)
-        const at = Date.parse(thread.workspaceSettledAt ?? project?.workspaceSettledAt ?? '')
+        const at = this.workspaceSettledAtMs(thread, watch.target.hostId)
         if (!(at > Date.parse(watch.createdAt))) return false
         settledThreadByWatch.set(watch.id, { thread, at })
         return true
@@ -1698,6 +1695,23 @@ export class WatcherService implements WatcherControlHooks {
     this.publish()
     return { status: 'ok', questionId: question.id, note: WATCHER_ASK_NOTE }
   }
+  /** Latest workspace settlement timestamp (ms) across the thread and its project, or NaN if neither is settled. */
+  private workspaceSettledAtMs(thread: AgentThread, hostId: string): number {
+    const threadAt = thread.workspaceSettledAt ? Date.parse(thread.workspaceSettledAt) : NaN
+    const project = this.owningSnapshot(hostId)?.projects.find(item => item.id === thread.projectId)
+    const projectAt = project?.workspaceSettledAt ? Date.parse(project.workspaceSettledAt) : NaN
+    if (Number.isFinite(threadAt) && Number.isFinite(projectAt)) return Math.max(threadAt, projectAt)
+    return Number.isFinite(threadAt) ? threadAt : projectAt
+  }
+  /** Clears parked from active participations matching `targetKeys` in a single pass. */
+  private clearParticipantsParked(record: WatcherRecord, targetKeys: ReadonlySet<string>): void {
+    if (!targetKeys.size) return
+    for (const request of record.requests) if (request.state === 'active') {
+      for (const participant of request.participants) {
+        if (participant.parked && targetKeys.has(key(participant.target))) delete participant.parked
+      }
+    }
+  }
   /** Clears parked from active participations on `target`, returning whether any participating entry had been parked. */
   private clearParticipantParked(record: WatcherRecord, target: WatcherThreadTarget): boolean {
     let had = false
@@ -1715,15 +1729,12 @@ export class WatcherService implements WatcherControlHooks {
   private parkRefusal(target: WatcherThreadTarget, watch: WatcherStandingWatch | undefined): WatcherRefusal | undefined {
     const thread = this.owningThread(target.hostId, target.threadId)
     if (!thread) return undefined
-    const project = thread.workspaceSettledAt ? undefined : this.owningSnapshot(target.hostId)?.projects.find(item => item.id === thread.projectId)
-    if (isThreadArchived(thread) || !watch && (isThreadClosed(thread) || isWorkspaceThreadSettled(thread, project))) {
+    const settledAt = this.workspaceSettledAtMs(thread, target.hostId)
+    if (isThreadArchived(thread) || !watch && (isThreadClosed(thread) || Number.isFinite(settledAt))) {
       return watcherRefusal('REQUEST_NOT_ACTIVE', 'This thread is closed or settled and cannot be parked.')
     }
-    if (watch) {
-      const settledAt = Date.parse(thread.workspaceSettledAt ?? project?.workspaceSettledAt ?? '')
-      if (settledAt > Date.parse(watch.createdAt)) {
-        return watcherRefusal('REQUEST_NOT_ACTIVE', 'This thread was settled, so its watch ended. Watch it again before parking it.')
-      }
+    if (watch && settledAt > Date.parse(watch.createdAt)) {
+      return watcherRefusal('REQUEST_NOT_ACTIVE', 'This thread was settled, so its watch ended. Watch it again before parking it.')
     }
     return undefined
   }
@@ -3546,8 +3557,15 @@ export class WatcherService implements WatcherControlHooks {
           if (live && live.id !== created.id) refuse('TARGET_CHANGED', 'This watch changed while it was being saved. Refresh the thread.')
           if (by === 'watcher') this.checkHandedBack(record, target)
           const hadParticipantParked = this.clearParticipantParked(record, target)
-          if (live) { Object.assign(live, created); if (by === 'user') delete live.parked }
-          else {
+          if (live) {
+            Object.assign(live, created)
+            if (by === 'user') delete live.parked
+            // Explicitly confirming a provisional remote watch graduates it on disk so later operation refusal keeps it.
+            if (record.operations.some(op => op.standingWatchId === live.id && op.createdAt === live.createdAt)) {
+              live.createdAt = new Date(Math.max(Date.now(), Date.parse(live.createdAt) + 1)).toISOString()
+              created.createdAt = live.createdAt
+            }
+          } else {
             if (by === 'watcher' && hadParticipantParked) created.parked = true
             ;(record.watches ??= []).push(created)
             if (target.hostId === this.hostId() && (record.localTakeovers?.some(item => key(item.target) === key(target))
@@ -3563,13 +3581,12 @@ export class WatcherService implements WatcherControlHooks {
       if (target.hostId !== this.hostId()) this.scheduleRemote(target.hostId)
       if (replacing && replacing.hostId !== this.hostId() && replacing.hostId !== target.hostId) this.scheduleRemote(replacing.hostId)
     }
-    for (const [opId, watchId] of this.createdWatches) if (watchId === created.id) this.createdWatches.delete(opId)
     if (replaced.size) await this.options.control.cancelWatcherQueue(replaced)
     this.publish(); return created
   }
-  private newWatch(target: WatcherThreadTarget, thread?: AgentThread): WatcherStandingWatch {
+  private newWatch(target: WatcherThreadTarget, thread?: AgentThread, createdAt = now()): WatcherStandingWatch {
     const head = thread ? nativeHead(thread) : null
-    return { id: randomUUID(), target, createdAt: now(), generation: 0, lastUserMessageId: head,
+    return { id: randomUUID(), target, createdAt, generation: 0, lastUserMessageId: head,
       pausedByUserMessageId: thread && this.humanTurnRunning(thread) ? head ?? 'unobserved-user-turn' : null }
   }
   /**
@@ -3861,22 +3878,33 @@ export class WatcherService implements WatcherControlHooks {
         if (rebuildReservations(next) && !this.options.workerHost) this.pruneReservations(next, this.options.control.watcherSnapshot())
         const starts = new Set(next.operations.flatMap(operation => operation.action === 'start' ? [operation.id] : []))
         next.reservations = next.reservations.filter(item => starts.has(item.operationId))
-        if (!this.options.workerHost) for (const request of next.requests) if (request.state === 'active' && next.current && key(request.watcher) === key(next.current.target)) {
-          for (const participant of request.participants) if (participant.state === 'participating' && !participant.automationStopped
-            && (participant.target.hostId === this.hostId() || this.remote?.hosts().find(host => host.hostId === participant.target.hostId)?.standingWatch)
-            && !next.watches?.some(watch => key(watch.target) === key(participant.target))) {
-            const thread = this.owningSnapshot(participant.target.hostId)?.threads.find(item => item.id === participant.target.threadId)
-            // A delegated thread is its parent's to see through, and is never watched (#1217).
-            if (thread && (isThreadClosed(thread) || thread.delegatedBy !== undefined)) continue
-            const watch = this.newWatch(participant.target, thread)
-            if (participant.lastUserMessageId !== undefined) watch.lastUserMessageId = participant.lastUserMessageId
-            else if (!thread) watch.lastUserMessageId = null
-            if (this.clearParticipantParked(next, participant.target)) watch.parked = true
-            ;(next.watches ??= []).push(watch)
+        if (!this.options.workerHost) {
+          const watchedKeys = new Set((next.watches ?? []).map(watch => key(watch.target)))
+          const migratedWatches = new Map<string, WatcherStandingWatch>()
+          for (const request of next.requests) if (request.state === 'active' && next.current && key(request.watcher) === key(next.current.target)) {
+            for (const participant of request.participants) if (participant.state === 'participating' && !participant.automationStopped
+              && (participant.target.hostId === this.hostId() || this.remote?.hosts().find(host => host.hostId === participant.target.hostId)?.standingWatch)) {
+              const targetKey = key(participant.target)
+              if (watchedKeys.has(targetKey)) {
+                const migrated = migratedWatches.get(targetKey)
+                if (migrated && participant.parked) migrated.parked = true
+                continue
+              }
+              const thread = this.owningSnapshot(participant.target.hostId)?.threads.find(item => item.id === participant.target.threadId)
+              // A delegated thread is its parent's to see through, and is never watched (#1217).
+              if (thread && (isThreadClosed(thread) || thread.delegatedBy !== undefined)) continue
+              const watch = this.newWatch(participant.target, thread)
+              if (participant.lastUserMessageId !== undefined) watch.lastUserMessageId = participant.lastUserMessageId
+              else if (!thread) watch.lastUserMessageId = null
+              if (participant.parked) watch.parked = true
+              ;(next.watches ??= []).push(watch)
+              watchedKeys.add(targetKey)
+              migratedWatches.set(targetKey, watch)
+            }
           }
+          // Standing watches are the single source of truth for parked state; clear any legacy participant-level flag in one pass.
+          this.clearParticipantsParked(next, watchedKeys)
         }
-        // Standing watches are the single source of truth for parked state; clear any legacy participant-level flag on restart.
-        if (!this.options.workerHost) for (const watch of next.watches ?? []) this.clearParticipantParked(next, watch.target)
         // Before a standing watch outlasted the user's own message, that message took its thread's participation away for
         // good. A thread still watched here is Watcher's again; a thread watched for a request alone stays the user's.
         for (const watch of next.watches ?? []) if (watch.target.hostId === this.options.control.hostId()
@@ -4811,10 +4839,11 @@ export class WatcherService implements WatcherControlHooks {
         else if (!this.options.control.hasPendingThreadWork(thread.id, { setAsideIgnored: true })
           || machineHead() && !this.userWorkPending(thread.id, observed) && (paused === 'unobserved-user-turn' || paused === head)) paused = null
         const unpark = Boolean(live.parked && (paused && !live.pausedByUserMessageId || head && live.lastUserMessageId !== undefined && head !== live.lastUserMessageId && !machineHead()))
+        const clearStrayParked = unpark && (this.recordIndex(observed).participating.get(thread.id)?.some(item => item.parked === true) ?? false)
         if (live.lastUserMessageId !== head || live.pausedByUserMessageId !== paused || unpark) changes.push(next => {
           const changed = next.watches!.find(item => item.id === watch.id)!
           changed.lastUserMessageId = head; changed.pausedByUserMessageId = paused
-          if (unpark) { delete changed.parked; this.clearParticipantParked(next, changed.target) }
+          if (unpark) { delete changed.parked; if (clearStrayParked) this.clearParticipantParked(next, changed.target) }
         })
       }
       if (participationsBehind(thread, head)) changes.push(next => {
@@ -5747,10 +5776,14 @@ export class WatcherService implements WatcherControlHooks {
       if (start || send) {
         if (this.promptCount(record, target, turn?.id, request.id) >= WATCHER_PROMPTS_PER_THREAD) refuse('PROMPT_LIMIT', 'This thread has received four prompts in this Watcher turn. A retry or another request cannot renew the limit.')
       }
-      const assignment = stopsCheck ? undefined : record.watches?.find(watch => key(watch.target) === key(target))
+      const existingWatch = stopsCheck ? undefined : record.watches?.find(watch => key(watch.target) === key(target))
+      let time = now()
+      // Keep a pre-existing watch's timestamp distinct from a new operation so only provisional watches created here share it.
+      if (existingWatch && existingWatch.createdAt === time) time = new Date(Date.parse(time) + 1).toISOString()
+      const assignment = existingWatch
         // A request a thread's message opened grants no watch: a watch lasts, and only the user gives one.
-        ?? ((start || send) && !imported && !isToldRequest(request) && (!remote || this.remote?.hosts().find(host => host.hostId === owner)?.standingWatch) ? this.newWatch(target, thread) : undefined)
-      const time = now(), id = randomUUID()
+        ?? ((start || send) && !imported && !isToldRequest(request) && (!remote || this.remote?.hosts().find(host => host.hostId === owner)?.standingWatch) ? this.newWatch(target, thread, time) : undefined)
+      const id = randomUUID()
       const operation: WatcherOperation = imported ?? { id, requestId: request.id, retryKey: input.retryKey, digest: digest([name, input]),
         ...(start || offeredWatch || picked ? { inputDigest: offeredWatch ? originalInputDigest : inputDigest } : {}),
         action: start ? 'start' : send ? 'send' : name === 'stop_thread' ? 'stop' : 'settle', target,
@@ -5766,7 +5799,6 @@ export class WatcherService implements WatcherControlHooks {
           const name = field as 'receiptId' | 'cardId' | 'draftId' | 'messageId' | 'creationReceiptId' | 'firstPromptReceiptId'
           return imported[name] && imported[name] === item[name]
         })))) refuse('TARGET_CHANGED', 'This operation identity or ownership generation changed. Nothing was sent.')
-      let createdWatchId: string | undefined
       await this.options.control.watcherRecords.update(next => {
         if (imported && connectionGuard) { connectionGuard(); this.remoteGuards.set(imported.id, connectionGuard) }
         if (turn) next.promptTurns = record.promptTurns
@@ -5786,7 +5818,6 @@ export class WatcherService implements WatcherControlHooks {
         if (!participant) { participant = { requestId: request.id, target, startedBy: start || this.startedEarlier(next, target) ? 'watcher' : 'user', generation: operation.generation, state: 'participating', promptCount: 0, lastUserMessageId: thread ? nativeHead(thread) : null }; owned.participants.push(participant) }
         if (assignment && !next.watches?.some(watch => key(watch.target) === key(target)) && !imported) {
           ;(next.watches ??= []).push(assignment)
-          createdWatchId = assignment.id
         }
         if (send) {
           const activeWatch = next.watches?.find(watch => key(watch.target) === key(target))
@@ -5797,7 +5828,6 @@ export class WatcherService implements WatcherControlHooks {
         next.operations.push(operation)
         if (start && !next.reservations.some(item => key(item.target) === key(target))) next.reservations.push({ target, requestId: request.id, operationId: operation.id, generation: participant.generation, reason: 'creation' })
       })
-      if (remote && createdWatchId) this.rememberCreatedWatch(operation.id, createdWatchId)
       if (name === 'stop_thread') this.stopAsked.set(operation.id, stopAsked)
       if (roleResult) this.rememberRoleStart(operation.id, roleResult)
       if (placed && !imported) this.rememberPlacement(operation.id, placed.placement)
@@ -6254,29 +6284,33 @@ ${operation.draftId}`)
     this.createdRemotely.add(operationId)
     for (const kept of this.createdRemotely) { if (this.createdRemotely.size <= ROLE_STARTS_KEPT) break; this.createdRemotely.delete(kept) }
   }
-  private rememberCreatedWatch(operationId: string, watchId: string): void {
-    this.createdWatches.set(operationId, watchId)
-    for (const kept of this.createdWatches.keys()) { if (this.createdWatches.size <= ROLE_STARTS_KEPT) break; this.createdWatches.delete(kept) }
-  }
   private removeWatches(record: WatcherRecord, predicate: (watch: WatcherStandingWatch) => boolean): void {
     if (!record.watches?.some(predicate)) return
     record.watches = record.watches.filter(watch => !predicate(watch))
   }
+  /** Rolls back a provisional watch from a refused remote operation (persisted via matching createdAt), and stops delegated participations. */
   private cleanupRefusedRemoteWatch(record: WatcherRecord, operation: WatcherOperation): void {
-    const createdWatchId = this.createdWatches.get(operation.id)
-    this.createdWatches.delete(operation.id)
     const targetKey = key(operation.target)
     if (this.owningThread(operation.target.hostId, operation.target.threadId)?.delegatedBy !== undefined) {
       this.removeWatches(record, watch => key(watch.target) === targetKey)
+      for (const request of record.requests) if (request.state === 'active') {
+        for (const participant of request.participants) {
+          if (key(participant.target) === targetKey && participant.state === 'participating' && !participant.automationStopped) {
+            participant.automationStopped = true
+            delete participant.parked
+          }
+        }
+      }
       return
     }
-    if (createdWatchId) {
-      const stillUsed = record.operations.some(item => item.id !== operation.id && item.standingWatchId === createdWatchId && item.deliveryState !== 'failed')
-      if (!stillUsed) this.removeWatches(record, watch => watch.id === createdWatchId)
+    const watch = operation.standingWatchId ? record.watches?.find(item => item.id === operation.standingWatchId) : undefined
+    if (watch && record.operations.some(item => item.standingWatchId === watch.id && item.createdAt === watch.createdAt)) {
+      const stillUsed = record.operations.some(item => item.id !== operation.id && item.standingWatchId === watch.id && item.deliveryState !== 'failed')
+      if (!stillUsed) this.removeWatches(record, item => item.id === watch.id)
       return
     }
     if (operation.action === 'start' && !this.owningSnapshot(operation.target.hostId)?.threads.some(thread => thread.id === operation.target.threadId)) {
-      this.removeWatches(record, watch => key(watch.target) === targetKey)
+      this.removeWatches(record, item => key(item.target) === targetKey)
     }
   }
   private placementBlock(operationId: string): { placement: WorkerPlacementReceipt } | Record<string, never> {
@@ -6599,9 +6633,10 @@ ${operation.draftId}`)
     if (receipt.creationUncertain) setIfChanged(own, 'creationUncertain', true)
     else delete own.creationUncertain
     setIfChanged(own, 'updatedAt', receipt.updatedAt)
-    if (own.deliveryState === 'accepted') this.createdWatches.delete(own.id)
-    if (own.deliveryState === 'failed' && (!wasFailed || this.createdWatches.has(own.id))) this.cleanupRefusedRemoteWatch(record, own)
-    if (!wasFailed && own.deliveryState === 'failed') this.refundPrompt(record, own, own.refusalCode ?? 'PROVIDER_UNAVAILABLE')
+    if (!wasFailed && own.deliveryState === 'failed') {
+      this.cleanupRefusedRemoteWatch(record, own)
+      this.refundPrompt(record, own, own.refusalCode ?? 'PROVIDER_UNAVAILABLE')
+    }
   }
   private readonly remotePending = new Map<string, boolean>()
   private readonly remoteFailures = new Map<string, { count: number; until: number }>()
@@ -6691,17 +6726,19 @@ ${operation.draftId}`)
         }
         if (this.closed || JSON.stringify(this.view().current) !== JSON.stringify(master)) return
         const apply = (record: WatcherRecord) => {
+          let unparkedTargets: Set<string> | undefined
           for (const watch of projection.standingWatches ?? []) {
             const own = record.watches?.find(item => item.id === watch.id && key(item.target) === key(watch.target))
             if (!own || watch.target.hostId !== host.hostId || watch.generation < own.generation) continue
             if (own.parked && (Boolean(watch.pausedByUserMessageId && watch.pausedByUserMessageId !== own.pausedByUserMessageId)
               || watch.lastUserMessageId !== undefined && watch.lastUserMessageId !== own.lastUserMessageId && watch.generation > own.generation)) {
               delete own.parked
-              this.clearParticipantParked(record, own.target)
+              ;(unparkedTargets ??= new Set()).add(key(own.target))
             }
             setIfChanged(own, 'generation', watch.generation); setIfChanged(own, 'pausedByUserMessageId', watch.pausedByUserMessageId ?? null)
             setIfChanged(own, 'lastUserMessageId', watch.lastUserMessageId)
           }
+          if (unparkedTargets) this.clearParticipantsParked(record, unparkedTargets)
           for (const [id, receipt] of exact) {
             const own = record.operations.find(item => item.id === id)!
             if (this.active.has(id) || !['dispatching', 'uncertain'].includes(own.deliveryState)) continue
@@ -6730,6 +6767,7 @@ ${operation.draftId}`)
               // back from the owning host is a still-watched thread's participation that an older build had taken over.
               const revived = own.state === 'taken-over' && participant.state === 'participating' && participant.generation > own.generation
                 && !own.automationStopped && hasWatch(participant.target)
+              if (own.parked && own.state !== 'participating') delete own.parked
               if (participant.generation < own.generation || own.state !== 'participating' && !revived) continue
               const userMoved = participant.generation > own.generation && participant.lastUserMessageId !== undefined && participant.lastUserMessageId !== own.lastUserMessageId
               setIfChanged(own, 'generation', participant.generation); setIfChanged(own, 'state', participant.state)
@@ -7865,7 +7903,7 @@ ${operation.draftId}`)
     const waiting = [...this.heldChecks.values()].flatMap(check => check.waiting ? [check.waiting] : [])
     this.heldChecks.clear(); this.checkOf.clear(); clearTimeout(this.checkTimer)
     this.lettingGoChecks = Promise.all(waiting.map(check => this.releaseMove(check.landed))).then(() => undefined)
-    this.closed = true; for (const done of [...this.readyWaiters]) done(); this.readyWaiters.clear(); this.remoteReconnectingSince.clear(); clearTimeout(this.holdTimer); this.holdTimer = undefined; clearTimeout(this.settledTimer); this.settledTimer = undefined; this.handoverOffer = null; this.carried = null; this.preparedFor = null; this.lateQueue = []; this.overtakenHandovers.clear(); this.remoteOff?.(); clearTimeout(this.remoteTimer); this.remotePending.clear(); this.remoteFailures.clear(); this.remoteGuards.clear(); this.remoteProgress.clear(); this.pendingPromptTurns.clear(); this.ridingSends.clear(); this.composedToldEvents.clear(); this.pendingToldSent.clear(); this.stopAsked.clear(); this.createdWatches.clear(); this.wakes.close(); this.unsubscribe(); this.listeners.clear(); this.confirmations.clear(); this.pages.clear(); this.copyChoices.clear()
+    this.closed = true; for (const done of [...this.readyWaiters]) done(); this.readyWaiters.clear(); this.remoteReconnectingSince.clear(); clearTimeout(this.holdTimer); this.holdTimer = undefined; clearTimeout(this.settledTimer); this.settledTimer = undefined; this.handoverOffer = null; this.carried = null; this.preparedFor = null; this.lateQueue = []; this.overtakenHandovers.clear(); this.remoteOff?.(); clearTimeout(this.remoteTimer); this.remotePending.clear(); this.remoteFailures.clear(); this.remoteGuards.clear(); this.remoteProgress.clear(); this.pendingPromptTurns.clear(); this.ridingSends.clear(); this.composedToldEvents.clear(); this.pendingToldSent.clear(); this.stopAsked.clear(); this.wakes.close(); this.unsubscribe(); this.listeners.clear(); this.confirmations.clear(); this.pages.clear(); this.copyChoices.clear()
   }
   /** Settles once `close` has let go of the branches its waiting checks would have started from, those still taking their snapshot included. */
   drained(): Promise<void> { return Promise.all([this.lettingGoChecks, ...this.snapshotting]).then(() => undefined) }

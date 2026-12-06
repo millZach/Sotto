@@ -184,15 +184,29 @@ async function serviceFixture(opts: { workerHost?: boolean; standingWatch?: bool
     standingWatch: opts.standingWatch ?? true,
     permissionCeiling: 'approval-required',
   }]
+  let changed: ((hostId?: string, force?: boolean) => void) | undefined
   const remote: WatcherRemoteHosts = {
     hosts: () => hosts,
     snapshot: id => id === remoteHostId ? remoteSnapshot : undefined,
     read,
     control: remoteControl,
-    subscribe: () => () => undefined,
+    subscribe: listener => { changed = listener; return () => { changed = undefined } },
   }
   if (!opts.workerHost) watcher.useRemoteHosts(remote)
   const reconcile = () => (watcher as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
+  const restartWatcher = () => {
+    watcher.close()
+    const fresh = new WatcherService({
+      directory: f.root,
+      host: workspace.host,
+      control: f.control,
+      historyEnabled: () => false,
+      ...(opts.workerHost ? { workerHost: true } : {}),
+    })
+    cleanups.push(() => fresh.close())
+    if (!opts.workerHost) fresh.useRemoteHosts(remote)
+    return fresh
+  }
   return {
     ...f,
     workspace,
@@ -206,6 +220,8 @@ async function serviceFixture(opts: { workerHost?: boolean; standingWatch?: bool
     read,
     remoteControl,
     reconcile,
+    emitRemote: (hostId?: string, force?: boolean) => changed?.(hostId, force),
+    restartWatcher,
     projection: (value: WatcherHostProjection) => { projection = value },
   }
 }
@@ -242,6 +258,26 @@ describe('Family 1: WatcherWakeUp waking pull request news invariants', () => {
 
     // Once the 5 s Git-read settle window expires, the held turn-finished delivers cleanly.
     await f.advance(5_000)
+    expect(f.delivered.flatMap(news => news.events).map(event => event.kind)).toContain('turn-finished')
+  })
+
+  it('does not stretch waking all-checks-passed PR news to a settling thread 5 s Git-read window', async () => {
+    const f = wakeFixture({ ordinaryBatch: { quietMs: 2_000, maxMs: 5_000 } })
+    f.thread.worktree = gitWorktree('feat/passed')
+    f.thread.status = 'idle'
+    f.thread.lastTurn = { id: 'turn-1', status: 'completed' }
+    f.wakes.observe()
+
+    // Non-urgent waking PR news (all-checks-passed) arrives while turn-finished waits on 5 s Git read.
+    f.checks('passed')
+
+    // Must deliver at ordinaryBatch.quietMs (2 s), NOT stretched out to the 5 s Git-read window.
+    await f.advance(2_000)
+    expect(f.delivered).toHaveLength(1)
+    expect(f.delivered[0]!.events.map(event => event.kind)).toEqual(['evidence-changed'])
+
+    // Held turn-finished still delivers once its 5 s Git-read window expires.
+    await f.advance(3_000)
     expect(f.delivered.flatMap(news => news.events).map(event => event.kind)).toContain('turn-finished')
   })
 
@@ -439,13 +475,113 @@ describe('Family 2: Delegated threads never persisted as watched', () => {
     expect(refusedExisting).toMatchObject({ status: 'refused', code: 'THREAD_BUSY' })
     expect(f.control.watcherRecords.copy().watches?.map(watch => watch.id)).toEqual([existingWatch.id])
 
-    // Case D: pre-existing watch on a thread that became delegated before refusal -> recordRemoteRefusal removes it too.
+    // Case D: pre-existing watch on a thread that became delegated before refusal -> recordRemoteRefusal removes both the watch and active participation.
     f.remoteThread.delegatedBy = 'parent-thread'
     const refusedOpId = f.control.watcherRecords.copy().operations.at(-1)!.id
     await f.control.watcherRecords.update(next => {
       ;(f.watcher as unknown as { recordRemoteRefusal(r: WatcherRecord, id: string, code: string): void }).recordRemoteRefusal(next, refusedOpId, 'RESERVED_THREAD')
     })
+    const afterDelegatedRefusal = f.control.watcherRecords.copy()
+    expect(afterDelegatedRefusal.watches ?? []).toHaveLength(0)
+    expect(afterDelegatedRefusal.requests[0]!.participants[0]!.automationStopped).toBe(true)
+  })
+
+  it('rolls back a provisional remote watch after restart + reconnect and across overlapping refused sends, while keeping user-confirmed watches', async () => {
+    const f = await serviceFixture()
+    const target = { hostId: f.remoteHostId, threadId: f.remoteThread.id }
+    const requestId = f.control.watcherRecords.copy().requests[0]!.id
+    const watcherThreadId = f.control.watcherRecords.copy().current!.target.threadId
+    vi.spyOn(f.watcher as unknown as { promptTurn(): undefined }, 'promptTurn').mockReturnValue(undefined)
+
+    // 1. Overlapping sends: Op1 creates provisional W, Op2 reuses W; Op1 fails first (W stays while Op2 is in flight), Op2 fails second -> W rolled back.
+    let releaseOp1!: (value: unknown) => void
+    let releaseOp2!: (value: unknown) => void
+    const op1Gate = new Promise(resolve => { releaseOp1 = resolve })
+    const op2Gate = new Promise(resolve => { releaseOp2 = resolve })
+    f.remoteControl.mockImplementationOnce(() => op1Gate)
+    f.remoteControl.mockImplementationOnce(() => op2Gate)
+    const send1 = f.watcher.invoke(watcherThreadId, 'send_to_thread', {
+      requestId, retryKey: randomUUID(), target, delivery: 'now', text: 'First send',
+    })
+    await vi.waitFor(() => expect(f.control.watcherRecords.copy().watches).toHaveLength(1))
+    const send2 = f.watcher.invoke(watcherThreadId, 'send_to_thread', {
+      requestId, retryKey: randomUUID(), target, delivery: 'queue', text: 'Second send',
+    })
+    await vi.waitFor(() => expect(f.remoteControl).toHaveBeenCalledTimes(2))
+
+    releaseOp1({ status: 'refused', code: 'THREAD_BUSY', message: 'Busy.', retryable: true })
+    await send1
+    // Op2 is still in flight on the same provisional watch, so W must remain until Op2 resolves.
+    expect(f.control.watcherRecords.copy().watches).toHaveLength(1)
+
+    releaseOp2({ status: 'refused', code: 'THREAD_BUSY', message: 'Still busy.', retryable: true })
+    await send2
     expect(f.control.watcherRecords.copy().watches ?? []).toHaveLength(0)
+
+    // 2. Restart + reconnect: Op3 creates provisional W and goes uncertain (network drop), desktop restarts into a fresh WatcherService,
+    //    paired host reconnects and answers OPERATION_NOT_RECORDED -> provisional W is rolled back from disk without in-memory maps!
+    f.remoteControl.mockRejectedValueOnce(new Error('connection-lost'))
+    const uncertain = await f.watcher.invoke(watcherThreadId, 'send_to_thread', {
+      requestId, retryKey: randomUUID(), target, delivery: 'now', text: 'Lost send',
+    })
+    expect(uncertain).toMatchObject({ status: 'refused', code: 'DELIVERY_UNCERTAIN' })
+    expect(f.control.watcherRecords.copy().watches).toHaveLength(1)
+
+    // Restart into a brand-new WatcherService (zero shared in-memory state).
+    const restarted = f.restartWatcher()
+    const current = f.control.watcherRecords.copy().current!
+    const localThread = f.control.watcherSnapshot().threads[0]!
+    const realThread = (restarted as unknown as { thread(t: WatcherThreadTarget): AgentThread }).thread.bind(restarted)
+    vi.spyOn(restarted as unknown as { thread(t: WatcherThreadTarget): AgentThread }, 'thread').mockImplementation(t => (
+      t.threadId === current.target.threadId
+        ? { ...localThread, id: current.target.threadId, kind: 'watcher', providerId: current.provider }
+        : realThread(t)
+    ))
+    await (restarted as unknown as { recover(): Promise<void> }).recover()
+    const beforeReconnect = f.control.watcherRecords.copy()
+    f.read.mockImplementation(async (_hostId, req) => {
+      if ('call' in req && req.call?.name === 'read_operation') {
+        return { status: 'refused', code: 'OPERATION_NOT_RECORDED', message: 'Not recorded.', retryable: false }
+      }
+      return {
+        hostId: f.remoteHostId,
+        master: beforeReconnect.current!,
+        revision: 'reconnected',
+        observedAt: new Date().toISOString(),
+        requests: beforeReconnect.requests,
+        operations: [],
+        standingWatches: [],
+        evidence: [],
+      }
+    })
+    f.emitRemote(f.remoteHostId, true)
+    await (restarted as unknown as { reconcileRemote(hostId?: string, force?: boolean): Promise<void> }).reconcileRemote(f.remoteHostId, true)
+    expect(f.control.watcherRecords.copy().watches ?? []).toHaveLength(0)
+
+    // 3. User watchThread confirming an in-flight provisional watch graduates it on disk so refusal keeps it.
+    let releaseOp4!: (value: unknown) => void
+    f.remoteControl.mockImplementationOnce(() => new Promise(resolve => { releaseOp4 = resolve }))
+    vi.spyOn(restarted as unknown as { promptTurn(): undefined }, 'promptTurn').mockReturnValue(undefined)
+    const send4 = restarted.invoke(watcherThreadId, 'send_to_thread', {
+      requestId, retryKey: randomUUID(), target, delivery: 'now', text: 'Send while user confirms watch',
+    })
+    await vi.waitFor(() => expect(f.control.watcherRecords.copy().watches).toHaveLength(1))
+    const provisionalWatchId = f.control.watcherRecords.copy().watches![0]!.id
+    f.read.mockImplementationOnce(async (_hostId, req) => ({
+      hostId: f.remoteHostId,
+      master: req.master,
+      revision: 'confirmed',
+      observedAt: new Date().toISOString(),
+      requests: [],
+      operations: [],
+      standingWatches: req.standingWatches ?? [],
+      evidence: [],
+    }))
+    const confirmed = await restarted.watchThread({ target })
+    expect(confirmed).toMatchObject({ status: 'ok' })
+    releaseOp4({ status: 'refused', code: 'THREAD_BUSY', message: 'Busy.', retryable: true })
+    await send4
+    expect(f.control.watcherRecords.copy().watches?.map(watch => watch.id)).toEqual([provisionalWatchId])
   })
 
   it('refuses assignWatch if the thread becomes delegated while awaiting the remote host confirmation', async () => {
@@ -493,10 +629,19 @@ describe('Family 2: Delegated threads never persisted as watched', () => {
     await (f.watcher as unknown as { syncRemoteWatches(m: typeof master, w: typeof watch[], c: string): Promise<void> }).syncRemoteWatches(master, [watch], clientId)
     expect(f.control.watcherRecords.copy().watches?.map(item => item.id)).toEqual([watch.id])
 
-    // During the next syncRemoteWatches, the thread becomes delegated while awaiting migrateRemoteClient.
-    vi.spyOn(f.watcher as unknown as { migrateRemoteClient(): Promise<void> }, 'migrateRemoteClient').mockImplementationOnce(async () => {
-      vi.spyOn(f.watcher as unknown as { owningThread(hostId: string, threadId: string): AgentThread | undefined }, 'owningThread')
-        .mockReturnValue({ ...localThread, delegatedBy: 'parent-thread' })
+    // During the next syncRemoteWatches, the thread passes the prefilter as non-delegated, then becomes delegated right before watcherRecords.update runs!
+    const realUpdate = f.control.watcherRecords.update.bind(f.control.watcherRecords)
+    let delegatedNow = false
+    const realOwning = (f.watcher as unknown as { owningThread(hostId: string, threadId: string): AgentThread | undefined }).owningThread.bind(f.watcher)
+    vi.spyOn(f.watcher as unknown as { owningThread(hostId: string, threadId: string): AgentThread | undefined }, 'owningThread')
+      .mockImplementation((hostId, threadId) => {
+        const live = realOwning(hostId, threadId)
+        return delegatedNow && live && threadId === localThread.id ? { ...live, delegatedBy: 'parent-thread' } : live
+      })
+    vi.spyOn(f.control.watcherRecords, 'update').mockImplementationOnce(async mutate => {
+      // Flips AFTER the syncRemoteWatches prefilter, right at entry to the record write so only the in-update guard catches it.
+      delegatedNow = true
+      return realUpdate(mutate)
     })
     await (f.watcher as unknown as { syncRemoteWatches(m: typeof master, w: typeof watch[], c: string): Promise<void> }).syncRemoteWatches(master, [watch], clientId)
     const after = f.control.watcherRecords.copy()
@@ -563,15 +708,8 @@ describe('Family 3: Settled / parked single-source-of-truth invariants', () => {
     expect(after.requests[0]!.participants[0]!.automationStopped).toBe(true)
     expect(after.requests[0]!.participants[0]!.parked).toBeUndefined()
 
-    // 5. Restart recovery: request-only parked participation upgrades to parked standing watch with participant.parked cleared;
+    // 5. Real restart recovery (brand-new WatcherService): request-only parked participation upgrades to parked standing watch with participant.parked cleared;
     //    existing unparked watch with legacy participant.parked clears participant.parked WITHOUT re-parking the watch.
-    const current = f.control.watcherRecords.copy().current!
-    const realThread = (f.watcher as unknown as { thread(target: WatcherThreadTarget): AgentThread }).thread.bind(f.watcher)
-    vi.spyOn(f.watcher as unknown as { thread(target: WatcherThreadTarget): AgentThread }, 'thread').mockImplementation(target => (
-      target.threadId === current.target.threadId
-        ? { ...localThread, id: current.target.threadId, kind: 'watcher', providerId: current.provider }
-        : realThread(target)
-    ))
     await f.control.watcherRecords.update(next => {
       next.watches = [{
         id: randomUUID(),
@@ -586,8 +724,16 @@ describe('Family 3: Settled / parked single-source-of-truth invariants', () => {
         { requestId: next.requests[0]!.id, target: remoteTarget, startedBy: 'watcher', generation: 0, state: 'participating', promptCount: 1, parked: true },
       ]
     })
-    await (f.watcher as unknown as { recover(): Promise<void> }).recover()
-    const room = f.watcher.get()
+    const restarted = f.restartWatcher()
+    const current = f.control.watcherRecords.copy().current!
+    const realThread = (restarted as unknown as { thread(target: WatcherThreadTarget): AgentThread }).thread.bind(restarted)
+    vi.spyOn(restarted as unknown as { thread(target: WatcherThreadTarget): AgentThread }, 'thread').mockImplementation(target => (
+      target.threadId === current.target.threadId
+        ? { ...localThread, id: current.target.threadId, kind: 'watcher', providerId: current.provider }
+        : realThread(target)
+    ))
+    await (restarted as unknown as { recover(): Promise<void> }).recover()
+    const room = restarted.get()
     expect(room.status === 'ok' ? room.state.recoveryNotice : 'refused').toBeNull()
     after = f.control.watcherRecords.copy()
     expect(after.watches?.find(watch => watch.target.threadId === localTarget.threadId)?.parked).toBe(true)
@@ -595,7 +741,8 @@ describe('Family 3: Settled / parked single-source-of-truth invariants', () => {
     expectNoParkedSplitBrain(after, localTarget)
     expectNoParkedSplitBrain(after, remoteTarget)
 
-    // 6. Remote projection apply: unparking a remote standing watch clears stray participant.parked, and user-head advance clears non-watched remote participant.parked.
+    // 6. Remote projection apply on the restarted service: unparking a remote standing watch clears stray participant.parked.
+    const reconcileRestarted = () => (restarted as unknown as { reconcileRemote(): Promise<void> }).reconcileRemote()
     const remoteWatchId = after.watches!.find(watch => watch.target.threadId === remoteTarget.threadId)!.id
     await f.control.watcherRecords.update(next => {
       next.watches!.find(watch => watch.id === remoteWatchId)!.parked = true
@@ -624,34 +771,36 @@ describe('Family 3: Settled / parked single-source-of-truth invariants', () => {
       }],
       evidence: [],
     })
-    await f.reconcile()
+    await reconcileRestarted()
     after = f.control.watcherRecords.copy()
     expect(after.watches?.find(watch => watch.id === remoteWatchId)?.parked).toBeUndefined()
     expectNoParkedSplitBrain(after, remoteTarget)
 
-    // 7. Non-watched remote participant parked -> user-head advance in remote projection clears participant.parked.
+    // 7. Non-watched remote participant parked (including taken-over state) clears participant.parked on projection apply.
     await f.control.watcherRecords.update(next => {
       next.watches = []
       const remoteParticipant = next.requests[0]!.participants.find(item => item.target.threadId === remoteTarget.threadId)!
+      remoteParticipant.state = 'taken-over'
+      remoteParticipant.takeover = { reason: 'user-send', at: new Date().toISOString() }
       remoteParticipant.parked = true
     })
     const beforeNonWatched = f.control.watcherRecords.copy()
     f.projection({
       hostId: f.remoteHostId,
       master: beforeNonWatched.current!,
-      revision: 'non-watched-user-moved',
+      revision: 'non-watched-taken-over',
       observedAt: new Date().toISOString(),
       requests: beforeNonWatched.requests.map(req => ({
         ...req,
         participants: req.participants.map(p => p.target.threadId === remoteTarget.threadId
-          ? { ...p, generation: p.generation + 1, lastUserMessageId: 'user-msg-3' }
+          ? { ...p, state: 'participating', generation: p.generation + 1, lastUserMessageId: 'user-msg-3' }
           : p),
       })),
       operations: beforeNonWatched.operations,
       standingWatches: [],
       evidence: [],
     })
-    await f.reconcile()
+    await reconcileRestarted()
     after = f.control.watcherRecords.copy()
     expect(after.requests[0]!.participants.find(item => item.target.threadId === remoteTarget.threadId)?.parked).toBeUndefined()
   })
@@ -686,6 +835,14 @@ describe('Family 3: Settled / parked single-source-of-truth invariants', () => {
     const rewatchedParked = await f.watcher.parkThread(watcherThreadId, { target, parked: true })
     expect(rewatchedParked).toMatchObject({ status: 'ok', parked: true })
     expect(f.control.watcherRecords.copy().watches?.[0]?.parked).toBe(true)
+
+    // 2b. Later project settlement AFTER re-watch (even though thread.workspaceSettledAt is older!) -> parkThread(..., true) refused!
+    const tProjectSettledLater = '2026-10-11T10:15:00.000Z'
+    const remoteProject = f.remoteSnapshot.projects.find(project => project.id === f.remoteThread.projectId)!
+    remoteProject.workspaceSettledAt = tProjectSettledLater
+    const projectSettledRefused = await f.watcher.parkThread(watcherThreadId, { target, parked: true })
+    expect(projectSettledRefused).toMatchObject({ status: 'refused', code: 'REQUEST_NOT_ACTIVE' })
+    delete remoteProject.workspaceSettledAt
 
     // 3. Thread archived -> parkThread(..., true) refused even if watch exists.
     delete f.remoteThread.workspaceSettledAt

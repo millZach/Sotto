@@ -1209,15 +1209,17 @@ export class WatcherWakeUp {
     if (!this.cancelBatch) this.firstPending = this.now()
     this.cancelBatch?.()
     // A turn end waiting for its Git read holds only its own thread's turn end and riding evidence; waking PR news and other threads keep the batch's own limits.
-    const held = this.heldForGitRead(), unheld = this.pending.filter(event => !this.waitsForGitRead(event, held))
+    const held = this.heldForGitRead()
+    const unheld = held.size ? this.pending.filter(event => !this.waitsForGitRead(event, held)) : this.pending
     const free = this.worthTelling(unheld)
     const now = this.now(), gitRead = held.size ? Math.min(...held.values()) - now : 0
     // A question, a permission request or a failure goes within seconds, and takes what waits with it. Ordinary news waits
-    // for more to come close behind it (#1190), and still for its thread's Git read.
+    // for more to come close behind it (#1190), and still for its thread's Git read; waking PR news never stretches to a Git read.
     const urgent = unheld.some(event => WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event))
-    const heldUrgent = !urgent && this.pending.some(event => this.waitsForGitRead(event, held) && (WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event)))
-    const ordinary = Math.max(Math.min(Math.max(this.lastNewsAt, this.firstPending) + this.ordinary.quietMs, this.firstPending + this.ordinary.maxMs) - now,
-      free ? Math.min(gitRead, this.firstPending + this.ordinary.maxMs - now) : gitRead)
+    const heldUrgent = !urgent && held.size > 0 && this.pending.some(event => this.waitsForGitRead(event, held) && (WATCHER_URGENT_KINDS.has(event.kind) || this.failedChecks(event)))
+    const wakingPr = !urgent && held.size > 0 && unheld.some(event => event.kind === 'evidence-changed' && this.attends(event))
+    const ordinaryWindow = Math.min(Math.max(this.lastNewsAt, this.firstPending) + this.ordinary.quietMs, this.firstPending + this.ordinary.maxMs) - now
+    const ordinary = wakingPr ? ordinaryWindow : Math.max(ordinaryWindow, free ? Math.min(gitRead, this.firstPending + this.ordinary.maxMs - now) : gitRead)
     const delay = this.retryAt ? this.retryAt - now
       : urgent ? Math.min(WATCHER_BATCH_MS, this.firstPending + WATCHER_BATCH_MAX_MS - now)
         : heldUrgent ? Math.min(gitRead, ordinary)
