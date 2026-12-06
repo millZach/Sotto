@@ -2392,8 +2392,7 @@ export async function startSocketServer(options: SocketServerOptions) {
         }
         const phoneAccess = peer.desktop ? options.phoneAccess?.() : undefined
         return { hostId, clientId: peer.client.clientId, shell: shell(peer, undefined, false, canAnswer), capabilities: { mayAnswer: canAnswer }, sottoVersion, features: peerFeatures,
-          // The host program this host is (ADR-0214), for a desktop row's Node | Rust control.
-          hostProgram: 'node' as const, ...about(), ...(phoneAccess ? { phoneAccess } : {}), ...events(peer, peer.afterSeq) }
+          ...about(), ...(phoneAccess ? { phoneAccess } : {}), ...events(peer, peer.afterSeq) }
       }
       // A client reading the shell whole holds its threads afresh, so the next push lists every record (#996).
       // One that accepted `reply-thread-records` holds this answer's records instead, once it is written (`onMessage`).
@@ -2839,8 +2838,7 @@ export async function startSocketServer(options: SocketServerOptions) {
         if (!hostUpdate || !features.includes('host-update') || !peer.ready) throw new Refusal('invalid_request')
         if (!mayUpdate(peer)) throw new Refusal('forbidden')
         try {
-          return await hostUpdate.run({ action: request.action, version: request.version, file: request.file, sha256: request.sha256,
-            ...(request.useRustHost !== undefined ? { useRustHost: request.useRustHost } : {}) }, { owner: peer, gone: peer.gone.signal,
+          return await hostUpdate.run({ action: request.action, version: request.version, file: request.file, sha256: request.sha256 }, { owner: peer, gone: peer.gone.signal,
             onStep: next => { if (peer.hostUpdate && !peer.frames.isClosed && authenticated(peer)) push(peer, { v: 1, event: 'host-update-step', step: next }) } })
         } catch { throw new Refusal('unavailable') }
       }

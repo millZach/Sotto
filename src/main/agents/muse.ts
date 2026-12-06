@@ -107,7 +107,7 @@ const aliasSchema = z.object({
   forkedMessages: z.array(z.string()).optional(),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `muse-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `muse-threads.json`. */
 export const parseMuseThreadStore = preserveLegacyAliases(parseEntries(aliasSchema))
 /**
  * The turn under which an origin saved without one waits in `unsettledSteers`: a steer from before steers recorded their

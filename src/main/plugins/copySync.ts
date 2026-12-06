@@ -32,7 +32,7 @@ const choicesSchema = z.object({
   choices: z.record(z.uuid(), z.record(z.string().min(1).max(512), z.boolean())),
 }).strict()
 type Choices = z.infer<typeof choicesSchema>
-/** Reads `plugin-account-copy-choices.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `plugin-account-copy-choices.json`. */
 export const parsePluginCopyChoices = (value: unknown): Choices => choicesSchema.parse(value)
 
 const RETRY_AFTER_MS = 2_000

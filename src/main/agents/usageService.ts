@@ -92,7 +92,7 @@ export class UsageService implements UsagePromptRecorder {
   private closed = false
   private queryAccelerator: ((query: UsageLocalQuery) => Promise<UsageLocalRead | undefined>) | undefined
 
-  /** Registers an optional read-only SQLite query accelerator (such as the Rust local engine, ADR-0215) invoked only after pending flushes commit, with automatic TypeScript fallback. */
+  /** Registers an optional read-only SQLite query accelerator invoked only after pending flushes commit, with automatic TypeScript fallback. */
   useQueryAccelerator(accelerator: ((query: UsageLocalQuery) => Promise<UsageLocalRead | undefined>) | undefined): void {
     this.queryAccelerator = accelerator
   }

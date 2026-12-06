@@ -105,7 +105,7 @@ const aliasSchema = z.object({
   childWatches: z.array(childWatchSchema).max(64).default([]),
 })
 type Alias = z.infer<typeof aliasSchema>
-/** Reads `antigravity-threads.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `antigravity-threads.json`. */
 export const parseAntigravityThreadStore = parseEntries(aliasSchema)
 const projectsSchema = z.array(agentProjectSchema)
 /** How many origins and answered request IDs a thread keeps: enough for every retry and every open request, no more. */

@@ -366,7 +366,7 @@ const workspaceSchema = z.object({
   }).strict()).max(10_000).optional(),
 })
 type Workspace = z.infer<typeof workspaceSchema>
-/** Reads `workspace.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `workspace.json`. */
 export const parseWorkspaceFile = workspaceSchema.parse
 
 /** Construction policies, read once; omitted choices keep the existing workspace defaults. */
@@ -1317,7 +1317,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     const folder = this.threadRepositoryFolder(request.threadId, 'changed files')
     if (this.gitChangedFilesAccelerator) {
       // Track accelerated reads under `gitStatus.runInFolder` so `idle()` waits before worktree
-      // reclaim (#766) and a held folder skips starting Rust git.
+      // reclaim (#766) and a held folder skips starting accelerated git reads.
       const run = (): Promise<GitChangedFiles | undefined> =>
         this.gitChangedFilesAccelerator!(folder).catch(() => undefined)
       const tracked = this.gitStatus.runInFolder ? this.gitStatus.runInFolder(folder, run) : run()

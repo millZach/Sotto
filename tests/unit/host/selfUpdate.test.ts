@@ -376,7 +376,7 @@ describe('the restart and its status file', () => {
   })
 })
 
-describe('compatible Node discovery and Rust host handoff', () => {
+describe('compatible Node discovery', () => {
   async function readyWithManifest(version = '1.2.4', manifest: Record<string, unknown> = {}) {
     const place = await installed()
     const versionDir = join(place.install, 'versions', version)
@@ -385,7 +385,6 @@ describe('compatible Node discovery and Rust host handoff', () => {
     await writeFile(join(versionDir, 'runtime-manifest.json'), JSON.stringify({ sottoVersion: version, ...manifest }))
     return place
   }
-  const statusFile = (place: { data: string }): string => join(place.data, 'host-update-status.json')
   async function claimAs(call: Call, value: Record<string, unknown>): Promise<void> {
     const resultFile = String(call.configuration.resultFile), attempt = String(call.configuration.attempt)
     await writeFile(`${resultFile}.${attempt}.claim`, 'restart', { flag: 'wx' })
@@ -494,37 +493,5 @@ describe('compatible Node discovery and Rust host handoff', () => {
     expect(await unitHost.run({ action: 'restart', version: '1.2.4' }, context())).toEqual({ type: 'update-restarting', version: '1.2.4' })
     expect(unitCalls[0]!.file).toBe('systemd-run')
     expect(unitCalls[0]!.args.slice(-4, -1)).toEqual(['--', newerNode, join(unitPlace.data, 'host-update-restart.cjs')])
-  })
-
-  it('forwards useRustHost on install and syncs it on restart only when manifest.rustBinary is present, staying backwards compatible when omitted', async () => {
-    const placeWithRust = await readyWithManifest('1.2.4', { node: '>=24.22.1 <25', rustBinary: 'host/sotto-host' })
-    const { spawn: spawnInstall, calls: installCalls } = fakeSpawn((_call, child) => answer(child, { type: 'update-installed', version: '1.2.4' }))
-    const installHost = hostWith(placeWithRust, spawnInstall, { nodeVersion: '24.22.1' })
-    expect(await installHost.run({ action: 'install', version: '1.2.4', file: hostArchiveName('1.2.4'), sha256: 'a'.repeat(64), useRustHost: true }, context()))
-      .toEqual({ type: 'update-installed', version: '1.2.4' })
-    expect(installCalls[0]!.configuration.useRustHost).toBe(true)
-    expect(await installHost.run({ action: 'install', version: '1.2.4', file: hostArchiveName('1.2.4'), sha256: 'a'.repeat(64) }, context()))
-      .toEqual({ type: 'update-installed', version: '1.2.4' })
-    expect(installCalls[1]!.configuration.useRustHost).toBeUndefined()
-
-    const { spawn: spawnRustRestart, calls: rustRestartCalls } = fakeSpawn(async call => { await claimAs(call, { state: 'restarting', pid: 4242 }) })
-    const rustRestartHost = hostWith(placeWithRust, spawnRustRestart, { nodeVersion: '24.22.1' })
-    expect(await rustRestartHost.run({ action: 'restart', version: '1.2.4', useRustHost: true }, context()))
-      .toEqual({ type: 'update-restarting', version: '1.2.4' })
-    expect(rustRestartCalls[0]!.configuration.useRustHost).toBe(true)
-
-    // Backwards compatibility: omitting useRustHost leaves cfg.useRustHost undefined.
-    await rm(statusFile(placeWithRust), { force: true })
-    expect(await rustRestartHost.run({ action: 'restart', version: '1.2.4' }, context()))
-      .toEqual({ type: 'update-restarting', version: '1.2.4' })
-    expect(rustRestartCalls[1]!.configuration.useRustHost).toBeUndefined()
-
-    // Node-only archive (no manifest.rustBinary): useRustHost: true is not forwarded on restart.
-    const placeNodeOnly = await readyWithManifest('1.2.4', { node: '>=24.22.1 <25' })
-    const { spawn: spawnNodeOnly, calls: nodeOnlyCalls } = fakeSpawn(async call => { await claimAs(call, { state: 'restarting', pid: 4242 }) })
-    const nodeOnlyHost = hostWith(placeNodeOnly, spawnNodeOnly, { nodeVersion: '24.22.1' })
-    expect(await nodeOnlyHost.run({ action: 'restart', version: '1.2.4', useRustHost: true }, context()))
-      .toEqual({ type: 'update-restarting', version: '1.2.4' })
-    expect(nodeOnlyCalls[0]!.configuration.useRustHost).toBeUndefined()
   })
 })

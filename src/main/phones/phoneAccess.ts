@@ -129,10 +129,10 @@ const recordSchema = z.object({
   servePort: z.literal(10000).optional(),
 }).strict()
 type PhoneAccessRecord = z.infer<typeof recordSchema>
-/** Reads `phone-access.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `phone-access.json`. */
 export const parsePhoneAccessRecord = (input: unknown): PhoneAccessRecord => recordSchema.parse(input)
 const phoneClientsSchema = z.array(z.string().min(1).max(512)).max(1000)
-/** Reads `phone-clients.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `phone-clients.json`. */
 export const parsePhoneClients = (input: unknown): string[] => phoneClientsSchema.parse(input)
 
 /** The Serve port a record's setting is on, or was last on. */

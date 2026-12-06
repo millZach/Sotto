@@ -26,7 +26,7 @@ interface GitDependencies {
   checkpoints?: CheckpointService
   /** A Git action changed this thread's folder, so the thread's Git status is read again without waiting for the timer. */
   acted?(threadId: string): void
-  /** Optional read-only accelerator (e.g. Rust local engine, ADR-0215) invoked after workspace authorization. */
+  /** Optional read-only accelerator invoked after workspace authorization. */
   accelerator?: GitChangesAccelerator | undefined
 }
 interface GitRunOptions { readonly maxBuffer?: number; readonly env?: Readonly<Record<string, string>>; readonly input?: string }
@@ -54,7 +54,7 @@ export class GitChangesService extends ToolOperations {
     super()
     this.accelerator = dependencies.accelerator
   }
-  /** Registers or clears an optional read-only Git changes accelerator (ADR-0215) with automatic TS fallback. */
+  /** Registers or clears an optional read-only Git changes accelerator with automatic TS fallback. */
   useAccelerator(accelerator: GitChangesAccelerator | undefined): void {
     this.accelerator = accelerator
   }

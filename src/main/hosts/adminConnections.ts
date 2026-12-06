@@ -23,7 +23,7 @@ export interface AdminSignInReport {
 }
 
 export interface AdminConnectionsOptions {
-  /** The launcher for one host's admin connection, which names that host's host program in what it runs there (ADR-0214). */
+  /** The launcher for one host's admin connection. */
   readonly launcher?: (host: AdminHost) => SshHostLauncher
   readonly report: (id: string, report: AdminSignInReport) => void
   /** The Node the host's launch script ran under, for the command that revokes this computer there by hand. */

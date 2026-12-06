@@ -18,7 +18,7 @@ import {
  * for the same reason again.
  */
 const fileSchema = z.object({ version: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6)]), accounts: z.array(z.unknown()) })
-/** Reads `plugin-accounts.json`: every account this version can read, and a file it cannot read throws. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `plugin-accounts.json`: every account this version can read, and a file it cannot read throws. */
 export const parsePluginAccounts = (value: unknown): PluginAccount[] => fileSchema.parse(value).accounts.flatMap(entry => { const account = pluginAccountSchema.safeParse(entry); return account.success ? [account.data] : [] })
 
 /** The part of the credential store plugin accounts use: this computer's, or a headless host's own. */

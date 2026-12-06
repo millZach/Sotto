@@ -91,7 +91,7 @@ const leadsQueue = (item: QueuedFollowup, threadId: string): boolean => waitingW
 const WAKE_UP_NOT_EDITABLE = "A wake-up is Sotto's own message and cannot be edited. Remove it if the thread should not get it."
 
 type Stored = z.infer<typeof storedSchema>
-/** Reads `followups.json`. Exported for the cross-engine rollback test, which proves a Rust host's save of it reads here (ADR-0214). */
+/** Reads `followups.json`. */
 export const parseFollowupStore = (input: unknown): Stored => storedSchema.parse(withoutRetiredNews(input))
 /** A message moved from a replaced Watcher's queue (#1735): its draft, when it was queued and whether it may have arrived. */
 export interface MovedPrompt { readonly draftId: string; readonly createdAt: string; readonly unconfirmed: boolean }

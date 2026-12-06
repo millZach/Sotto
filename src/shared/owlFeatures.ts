@@ -79,8 +79,6 @@ export const OWL_FEATURES = [
   { id: 'plugins', name: 'Plugins', owlSince: '2026-11-11', owner: 'docs/adr/0205-plugins-connect-outside-services-once-and-threads-use-them-through-sottos-tools.md', sentToStable: true },
   { id: 'owlets', name: 'Owlets', owlSince: '2026-11-20', owner: 'docs/adr/0213-owlets-are-named-helpers-each-one-thread-in-a-folder-of-its-own.md', sentToStable: false },
   { id: 'out-of-process-engine', name: 'Out-of-process engine', owlSince: '2026-11-20', owner: 'docs/adr/0210-the-desktop-engine-runs-in-its-own-process.md', sentToStable: false },
-  { id: 'rust-remote-host', name: 'Rust host for remote machines', owlSince: '2026-11-20', owner: 'docs/adr/0214-rust-sotto-host-for-remote-machines.md', sentToStable: false },
-  { id: 'rust-local-engine', name: 'Rust local desktop engine', owlSince: '2026-11-21', owner: 'docs/adr/0215-rust-local-desktop-engine.md', sentToStable: false },
   { id: 'mods', name: 'Mods', owlSince: '2026-11-25', owner: 'docs/adr/0217-mods-change-how-sotto-looks-and-add-parts-of-their-own.md', sentToStable: false },
   { id: 'parent-thread-coordination', name: 'Parent-to-parent thread coordination', owlSince: '2026-11-22', owner: 'docs/adr/0216-parent-threads-can-coordinate-with-each-other.md', sentToStable: false },
   { id: 'scheduled-tasks', name: 'Scheduled tasks and playbooks', owlSince: '2026-11-26', owner: 'docs/adr/0218-scheduled-tasks-and-playbooks-run-on-the-computer-that-keeps-them.md', sentToStable: false },

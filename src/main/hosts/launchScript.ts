@@ -150,71 +150,9 @@ const bootIdentity = readBootId();
 const currentVersion = async () => { try { const value = (await fs.readFile(pointerPath, 'utf8')).trim(); return RELEASE.test(value) ? value : null; } catch { return null; } };
 const entryOf = version => version ? path.join(versionsPath, version, 'host', 'index.js') : path.join(install, 'host', 'index.js');
 const hostEntry = async () => { const version = await currentVersion(); return version && await exists(entryOf(version)) ? entryOf(version) : entryOf(null); };
-const rustBinName = process.platform === 'win32' ? 'sotto-host.exe' : 'sotto-host';
-const rustMarkerPath = path.join(install, 'use-rust-host');
-const rustEntryOf = version => version ? path.join(versionsPath, version, 'host', rustBinName) : path.join(install, 'host', rustBinName);
-const wantsRustHost = async () => {
-  if (typeof cfg.useRustHost === 'boolean') return cfg.useRustHost;
-  return (await exists(rustMarkerPath)) || pinned(await readBootScript(), 'use_rust_host') === '1';
-};
-const syncRustHostMarker = async useRust => {
-  if (typeof cfg.useRustHost === 'boolean') {
-    if (useRust && (await exists(install))) await writeAtomically(rustMarkerPath, '1\n');
-    else if (!useRust) await fs.rm(rustMarkerPath, { force: true }).catch(() => undefined);
-  }
-};
-const rustHostCandidate = async () => {
-  const version = await currentVersion();
-  return version ? rustEntryOf(version) : rustEntryOf(null);
-};
-// Checks that host/sotto-host is a regular executable file matching this machine's binary format and
-// architecture before choosing it over Node host/index.js (non-executable or wrong-arch binaries fall back).
-const rustHostRunnable = async candidate => {
-  let handle;
-  try {
-    const info = await fs.stat(candidate);
-    if (!info.isFile()) return false;
-    if (process.platform !== 'win32') await fs.access(candidate, fs.constants.X_OK);
-    handle = await fs.open(candidate, 'r');
-    const head = Buffer.alloc(24);
-    const { bytesRead } = await handle.read(head, 0, 24, 0);
-    if (bytesRead < 2) return false;
-    if (head[0] === 0x23 && head[1] === 0x21) return true;
-    if (process.platform === 'linux') {
-      if (bytesRead < 20 || head[0] !== 0x7f || head[1] !== 0x45 || head[2] !== 0x4c || head[3] !== 0x46) return false;
-      const machine = head[5] === 1 ? head.readUInt16LE(18) : head.readUInt16BE(18);
-      if (process.arch === 'x64') return machine === 0x3e;
-      if (process.arch === 'arm64') return machine === 0xb7;
-      return true;
-    }
-    if (process.platform === 'darwin') {
-      if (bytesRead < 4) return false;
-      const magic = head.readUInt32BE(0);
-      if (magic === 0xcffaedfe && bytesRead >= 8) {
-        const cpu = head.readUInt32LE(4);
-        if (process.arch === 'arm64') return cpu === 0x0100000c;
-        if (process.arch === 'x64') return cpu === 0x01000007;
-      }
-      return magic === 0xcffaedfe || magic === 0xfeedfacf || magic === 0xcafebabe || magic === 0xbebafeca;
-    }
-    if (process.platform === 'win32') return head[0] === 0x4d && head[1] === 0x5a;
-    return true;
-  } catch { return false; }
-  finally { if (handle) await handle.close().catch(() => undefined); }
-};
-const rustHostEntry = async () => {
-  if (!(await wantsRustHost())) return null;
-  const candidate = await rustHostCandidate();
-  return (await rustHostRunnable(candidate)) ? candidate : null;
-};
-const expectedRustBinary = 'host/' + rustBinName;
-const manifestHasVerifiedRustBinary = async (directory, manifest) => {
-  let parsed = manifest;
-  if (!parsed) {
-    try { parsed = JSON.parse(await fs.readFile(path.join(directory, 'runtime-manifest.json'), 'utf8')); } catch { return false; }
-  }
-  return !!parsed && parsed.rustBinary === expectedRustBinary && (await rustHostRunnable(path.join(directory, 'host', rustBinName)));
-};
+// Retired Owl opt-in marker (ADR-0214, superseded): cleared on launch or boot rewrite so hosts stay on Node.
+const legacyRustMarkerPath = path.join(install, 'use-rust-host');
+const clearLegacyRustMarker = () => fs.rm(legacyRustMarkerPath, { force: true }).catch(() => undefined);
 const readLegacyLauncher = async () => {
   try { const value = JSON.parse(await fs.readFile(legacyLauncherPath, 'utf8')); return value && value.v === 1 && Number.isInteger(value.pid) ? value : null; }
   catch { return null; }
@@ -320,57 +258,14 @@ const spawnDetachedHost = async (command, args, env, deadline) => {
   await stopTimedOutChild(child);
   return { timedOut: true };
 };
-// Which program a running host is (ADR-0214): its executable's name on Linux, or what ps names it elsewhere. Undefined
-// when neither says, as on Windows, and then nothing is restarted for it.
-const runtimeOf = async pid => {
-  let name;
-  if (process.platform === 'linux') { try { name = path.basename(await fs.readlink('/proc/' + pid + '/exe')); } catch {} }
-  if (name === undefined && process.platform !== 'win32') {
-    name = await new Promise(resolve => execFile('ps', ['-o', 'comm=', '-p', String(pid)], { timeout: 5000 }, (error, stdout) => resolve(error ? undefined : path.basename(String(stdout).trim()))));
-  }
-  if (!name) return undefined;
-  if (name.startsWith('sotto-host')) return 'rust';
-  if (name.startsWith('node')) return 'node';
-  return undefined;
-};
-// A launch that names the program, as an Owl desktop's per-host choice does (ADR-0214), stops a host Sotto started as a
-// detached process when it runs the other one, so the start below runs the one chosen; startByUnit does the same for the
-// unit. A launch that names none, as stable's, leaves the running host as it is. Rust is not forced over a Node host when
-// no runnable Rust binary is installed, since the start would run Node again.
-const stopsForRuntime = async (found, useRust) => {
-  if (typeof cfg.useRustHost !== 'boolean' || !found.owned) return false;
-  const now = await runtimeOf(found.pid);
-  if (now === undefined || now === (useRust ? 'rust' : 'node')) return false;
-  if (useRust && (await rustHostEntry()) === null) return false;
-  if (!(await stopRunning(found.pid))) throw new Error('host-busy');
-  const legacy = await readLegacyLauncher();
-  if (legacy && legacy.pid === found.pid) await fs.rm(legacyLauncherPath, { force: true }).catch(() => undefined);
-  return true;
-};
 // Finds the running host, or starts the one the installation folder names as a detached process, and answers once it listens.
 const startDetached = async () => {
-  const useRust = await wantsRustHost();
-  await syncRustHostMarker(useRust);
+  await clearLegacyRustMarker();
   const found = await running();
-  if (found && !(await stopsForRuntime(found, useRust))) return found;
-  const rustBin = await rustHostEntry();
+  if (found) return found;
   const nodeEntry = await hostEntry();
-  const hasNode = await exists(nodeEntry);
-  if (!rustBin && !hasNode) {
-    if (useRust && (await exists(await rustHostCandidate()))) throw new Error('host-start-failed');
-    throw new Error('archive-missing');
-  }
+  if (!(await exists(nodeEntry))) throw new Error('archive-missing');
   await say({ type: 'starting' });
-  if (rustBin) {
-    const rustOutcome = await spawnDetachedHost(
-      rustBin,
-      ['--data', data, '--port', String(cfg.remotePort)],
-      { ...process.env, SOTTO_HOST_STARTED_BY: 'launch-script', SOTTO_HOST_ENABLE_PROVIDERS: '1' },
-      Date.now() + cfg.readyTimeoutMs,
-    );
-    if (rustOutcome.ready) return rustOutcome.ready;
-    if (!hasNode) throw new Error(rustOutcome.timedOut ? 'host-timeout' : 'host-start-failed');
-  }
   const nodeOutcome = await spawnDetachedHost(
     process.execPath,
     [nodeEntry, '--data', data, '--port', String(cfg.remotePort)],
@@ -410,20 +305,15 @@ const unitText = () => ['# Written by Sotto. It starts the Sotto host when this 
 const keyFile = typeof process.env.SOTTO_HOST_KEY_FILE === 'string' && process.env.SOTTO_HOST_KEY_FILE ? process.env.SOTTO_HOST_KEY_FILE : null;
 // Resolves current the way this script does, then runs the host under the Node this script runs under, with the key file
 // this script's own environment names, and with none when it names none, as a launch does.
-const bootScriptText = (useRust = false) => ['#!/bin/sh',
+const bootScriptText = () => ['#!/bin/sh',
   '# Written by Sotto. The sotto-host user unit runs it to start the host in this folder; Sotto rewrites it.',
   'node=' + shellQuote(process.execPath), 'install=' + shellQuote(install), 'data=' + shellQuote(data), 'port=' + shellQuote(String(cfg.remotePort)),
-  ...(useRust ? ["use_rust_host='1'"] : []),
   ...(keyFile ? ['SOTTO_HOST_KEY_FILE=' + shellQuote(keyFile), 'export SOTTO_HOST_KEY_FILE'] : []),
   'entry="$install/host/index.js"',
   'version=$("$node" -e ' + shellQuote("try { const v=require('fs').readFileSync(require('path').join(process.argv[1],'current'),'utf8').trim(); if (/^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-owl\\.[1-9]\\d{7}\\.[1-9]\\d*)?$/.test(v)) process.stdout.write(v); } catch {}") + ' "$install")',
-  ...(useRust ? [
-    'if [ -n "$version" ]; then rust_entry="$install/versions/$version/host/' + rustBinName + '"; else rust_entry="$install/host/' + rustBinName + '"; fi',
-    'if [ -x "$rust_entry" ] && "$rust_entry" --version >/dev/null 2>&1; then SOTTO_HOST_ENABLE_PROVIDERS=1; export SOTTO_HOST_ENABLE_PROVIDERS; exec "$rust_entry" --data "$data" --port "$port"; fi',
-  ] : []),
   'if [ -n "$version" ] && [ -f "$install/versions/$version/host/index.js" ]; then entry="$install/versions/$version/host/index.js"; fi',
   'exec "$node" "$entry" --data "$data" --port "$port"', ''].join('\n');
-const writeBootScript = async useRust => { await writeAtomically(bootScriptPath, bootScriptText(useRust)); await fs.chmod(bootScriptPath, 0o700).catch(() => undefined); };
+const writeBootScript = async () => { await writeAtomically(bootScriptPath, bootScriptText()); await fs.chmod(bootScriptPath, 0o700).catch(() => undefined); };
 const readBootScript = async () => { try { return await fs.readFile(bootScriptPath, 'utf8'); } catch { return null; } };
 // One value the unit's script pins, such as its Node or data folder, or null without one.
 const pinned = (script, name) => {
@@ -511,21 +401,15 @@ const unitRunning = properties => properties.ActiveState !== 'inactive' && prope
 // that is the host that did not come up; so does a start whose script runs another data folder or port, after Edit
 // connection changed them. The unit's script is rewritten before any start the unit makes when it differs from this
 // launch's: another Node, data folder, port or key file.
-const resolveRustBootMode = async () => {
-  const useRust = await wantsRustHost();
-  await syncRustHostMarker(useRust);
-  return useRust && (await rustHostEntry()) !== null;
-};
 const startByUnit = async (properties, fresh) => {
-  const script = await readBootScript(), elsewhere = pinnedElsewhere(script);
-  const wantRustNow = await resolveRustBootMode();
-  const runtimeChanged = wantRustNow !== (pinned(script, 'use_rust_host') === '1');
-  if (properties.ActiveState === 'active' && !fresh && !elsewhere && !runtimeChanged) return awaitUnit();
-  if ((fresh || elsewhere || runtimeChanged) && unitRunning(properties)) await systemctl(['stop', UNIT], cfg.stopDrainMs + 30000);
-  if (script !== bootScriptText(wantRustNow)) await writeBootScript(wantRustNow);
+  await clearLegacyRustMarker();
+  const script = await readBootScript(), elsewhere = pinnedElsewhere(script), hadRustBoot = pinned(script, 'use_rust_host') === '1';
+  if (properties.ActiveState === 'active' && !fresh && !elsewhere && !hadRustBoot) return awaitUnit();
+  if ((fresh || elsewhere || hadRustBoot) && unitRunning(properties)) await systemctl(['stop', UNIT], cfg.stopDrainMs + 30000);
+  if (script !== bootScriptText()) await writeBootScript();
   const found = await running();
   if (found) return found;
-  if (!(await rustHostEntry()) && !(await exists(await hostEntry()))) throw new Error('archive-missing');
+  if (!(await exists(await hostEntry()))) throw new Error('archive-missing');
   await say({ type: 'starting' });
   await systemctl(['reset-failed', UNIT]);
   if ((await systemctl(['start', UNIT], 40000)).code !== 0) throw new Error('boot-start-refused');
@@ -574,11 +458,8 @@ const launch = async () => {
   // A found host reports start at boot as a started one does, and counts as Sotto's when this installation's unit runs it.
   const ready = found ? { type: 'ready', ...found, owned: await sottoStarted(found), bootStart: await bootStatus(await unitProperties()) } : await start();
   const token = await adminToken(ready);
-  // Only a launch that names a program, an Owl desktop's, asks which one runs.
-  const runtime = typeof cfg.useRustHost === 'boolean' ? await runtimeOf(ready.pid) : undefined;
   // The system names the host archive an update downloads, as archiveName does, so Sotto can ask for it before an update.
-  // The runtime is the program the host runs, Node or Rust, for the row's host program control (ADR-0214).
-  return finish({ ...ready, node: process.execPath, system: process.platform + '-' + process.arch, ...(token ? { adminToken: token } : {}), ...(runtime ? { runtime } : {}) });
+  return finish({ ...ready, node: process.execPath, system: process.platform + '-' + process.arch, ...(token ? { adminToken: token } : {}) });
 };
 const admin = async () => {
   const current = await discover().catch(() => null);
@@ -889,9 +770,7 @@ const installUpdate = async () => {
   try { manifest = JSON.parse(await fs.readFile(path.join(partial, 'runtime-manifest.json'), 'utf8')); } catch {}
   // The archive is the release it was asked for, and has a host in it.
   if (release.version !== version || manifest.sottoVersion !== version || !(await exists(path.join(partial, 'host', 'index.js')))) throw new Error(await discard('archive-invalid'));
-  // Skip manifest.node enforcement only when this install will run the verified Rust sotto-host binary.
-  const willRunRust = (await wantsRustHost()) && (await manifestHasVerifiedRustBinary(partial, manifest));
-  if (!willRunRust && typeof manifest.node === 'string' && !satisfies(process.versions.node, manifest.node)) {
+  if (typeof manifest.node === 'string' && !satisfies(process.versions.node, manifest.node)) {
     await discard('node-unsupported');
     return { type: 'error', reason: 'node-unsupported', range: manifest.node.slice(0, 64), node: process.versions.node };
   }
@@ -942,14 +821,10 @@ const startOrRollBack = async undo => {
 };
 const restartForUpdate = async () => {
   const version = updateVersion();
-  const versionDir = path.join(versionsPath, version);
-  const versionHasRust = await manifestHasVerifiedRustBinary(versionDir);
-  const hasRust = (await wantsRustHost()) && versionHasRust;
-  if (!hasRust && !(await exists(entryOf(version)))) throw new Error('update-missing');
+  if (!(await exists(entryOf(version)))) throw new Error('update-missing');
   const current = await discover().catch(() => null);
   if (!current || current.hostId !== cfg.hostId || !(await sottoStarted(current))) return { type: 'error', reason: 'update-not-owned' };
   const previous = await currentVersion();
-  const hadRustMarker = await exists(rustMarkerPath);
   // The checks have passed. A host that asked over its socket stops waiting here: from now on the restart goes ahead, unless
   // that host gave up first, when nothing has been touched (ADR-0088).
   if (!(await claim({ state: 'restarting', pid: process.pid }))) return { type: 'error', reason: 'restart-not-sent' };
@@ -958,19 +833,8 @@ const restartForUpdate = async () => {
   await writePointer(version);
   // A host the unit runs is stopped through it, and start() below has the unit start the new version (ADR-0054).
   if (!(await stopRunning(current.pid))) { await writePointer(previous); return { type: 'error', reason: 'update-stop-failed' }; }
-  // Sync use-rust-host on opt-in only when the target version carries a verified Rust binary; restore the prior marker on rollback.
-  const requestedRust = cfg.useRustHost;
-  if (requestedRust === true && !versionHasRust) delete cfg.useRustHost;
-  const restorePrevious = async () => {
-    await writePointer(previous);
-    if (requestedRust !== undefined) {
-      cfg.useRustHost = hadRustMarker;
-      if (hadRustMarker && (await exists(install))) await writeAtomically(rustMarkerPath, '1\n');
-      else if (!hadRustMarker) await fs.rm(rustMarkerPath, { force: true }).catch(() => undefined);
-    }
-  };
   // The new version did not start: point back at the old one and start it again, whatever the pointer's write says.
-  const outcome = await startOrRollBack(restorePrevious);
+  const outcome = await startOrRollBack(() => writePointer(previous));
   if (!outcome.ready) return { type: 'error', reason: 'update-start-failed', restarted: outcome.restarted, cause: outcome.cause };
   await prune([version, previous]);
   return outcome.ready;
@@ -988,8 +852,8 @@ const awaitUserManager = async () => {
 const writeUnit = async () => {
   const reinstall = await unitOurs();
   try {
-    const wantRustNow = await resolveRustBootMode();
-    await writeBootScript(wantRustNow);
+    await clearLegacyRustMarker();
+    await writeBootScript();
     await fs.mkdir(path.dirname(unitPath), { recursive: true });
     await writeAtomically(unitPath, unitText());
     if ((await systemctl(['daemon-reload'], 30000)).code !== 0 || (await systemctl(['enable', UNIT], 30000)).code !== 0) throw new Error('boot-install-failed');
@@ -1021,7 +885,7 @@ const bootInstall = async () => {
   if (!(await ensureLinger())) return unsupported(before);
   const properties = before || await awaitUserManager();
   if (!properties) return unsupported(null);
-  if (!(await rustHostEntry()) && !(await exists(await hostEntry()))) throw new Error('archive-missing');
+  if (!(await exists(await hostEntry()))) throw new Error('archive-missing');
   const current = await discover().catch(() => null);
   await writeUnit();
   return handOver(current);
@@ -1198,7 +1062,7 @@ export type LaunchOperation =
    * Find or start the host. `start: false` only finds one, for an admin connection, and starts nothing. `removeBoot`, for
    * Forget, also takes this installation's boot unit away when no host runs (ADR-0054).
    */
-  | { readonly op: 'launch'; readonly start?: false; readonly removeBoot?: true; readonly useRustHost?: boolean }
+  | { readonly op: 'launch'; readonly start?: false; readonly removeBoot?: true }
   | { readonly op: 'pairing-code'; readonly hostId: string }
   | { readonly op: 'desktop-answers'; readonly hostId: string; readonly clientId: string; readonly desktopHostId?: string }
   | { readonly op: 'revoke-client'; readonly hostId: string; readonly clientId: string }
@@ -1208,20 +1072,20 @@ export type LaunchOperation =
   /** Take `size` bytes of `file` on stdin, through the receive script. */
   | { readonly op: 'update-receive'; readonly file: string; readonly size: number }
   /** Check `file` against `sha256` and unpack it beside the version running. */
-  | { readonly op: 'update-install'; readonly version: string; readonly file: string; readonly sha256: string; readonly useRustHost?: boolean }
+  | { readonly op: 'update-install'; readonly version: string; readonly file: string; readonly sha256: string }
   /**
    * Start `version` in place of the running host, or start the running one again when it does not start. `resultFile`, a
    * file in the data folder, and `attempt` are only for a host that updates itself over its socket (ADR-0088): the restart
    * claims the attempt once its checks pass and writes how it stands in `resultFile`, since the host that asked is the one it
    * stops. It then waits up to `answerWaitMs` for the host to say it has answered its desktop, before it stops the host.
    */
-  | { readonly op: 'update-restart'; readonly hostId: string; readonly version: string; readonly resultFile?: string; readonly attempt?: string; readonly answerWaitMs?: number; readonly useRustHost?: boolean }
+  | { readonly op: 'update-restart'; readonly hostId: string; readonly version: string; readonly resultFile?: string; readonly attempt?: string; readonly answerWaitMs?: number }
   /** What start at boot looks like on the host (ADR-0054). */
   | { readonly op: 'boot-status' }
   /** Turn on linger, install and enable the boot unit, and hand the running host over to it when Sotto started it. */
-  | { readonly op: 'boot-install'; readonly hostId: string; readonly useRustHost?: boolean }
+  | { readonly op: 'boot-install'; readonly hostId: string }
   /** Disable and remove the boot unit; `restart` starts the host again as a launch does, for a host that is switched on. */
-  | { readonly op: 'boot-remove'; readonly restart: boolean; readonly useRustHost?: boolean }
+  | { readonly op: 'boot-remove'; readonly restart: boolean }
 
 /** The configuration the launch script reads from its argument. It carries paths, IDs and a release URL, never a secret. */
 export function launchConfiguration(configuration: ValidatedSshHostConfiguration, operation: LaunchOperation, readyTimeoutMs: number): string {

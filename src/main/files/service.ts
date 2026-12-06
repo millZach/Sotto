@@ -20,7 +20,7 @@ export interface FilesDependencies {
   reveal(path: string): void
   /** Opens a file in its own app, or a folder in the file manager. Absent on a host's own reads, which open nothing. */
   open?(path: string): Promise<void>
-  /** Optional read-only accelerator (e.g. Rust local engine, ADR-0215) invoked after workspace authorization. */
+  /** Optional read-only accelerator invoked after workspace authorization. */
   accelerator?: FilesAccelerator | undefined
 }
 class FilesFailure extends Error {
@@ -114,7 +114,7 @@ export class FilesService {
     this.accelerator = dependencies.accelerator
   }
 
-  /** Registers or clears an optional read-only filesystem accelerator (ADR-0215) with automatic TS fallback. */
+  /** Registers or clears an optional read-only filesystem accelerator with automatic TS fallback. */
   useAccelerator(accelerator: FilesAccelerator | undefined): void {
     this.accelerator = accelerator
   }

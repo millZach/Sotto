@@ -232,7 +232,7 @@ export class HostFactsSource {
     this.sleep = sources.sleep ?? (ms => new Promise(resolve => { setTimeout(resolve, ms).unref() }))
   }
 
-  /** Registers or clears an optional read-only host facts/load accelerator (ADR-0215) with automatic TS fallback. */
+  /** Registers or clears an optional read-only host facts/load accelerator with automatic TS fallback. */
   useAccelerator(accelerator: HostFactsAccelerator | undefined): void {
     this.accelerator = accelerator
   }
