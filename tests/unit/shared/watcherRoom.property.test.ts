@@ -91,6 +91,8 @@ function makeRoom(
     receipts: [],
     recoveryNotice: rng.bool(0.3) ? `Notice ${rng.int(1, 9)}` : null,
     observedAt: new Date(options.observedAtMs).toISOString(),
+    creationStopped: false,
+    newWatcher: 'available',
     ...(options.sequence !== undefined ? { sequence: options.sequence } : {}),
   }
 }
@@ -170,33 +172,28 @@ describe('watcherRoom property tests', () => {
         let revision = 1
         for (const step of steps) {
           const prevHeld = held
+          const prevSnapshot = structuredClone(prevHeld.room)
           const nextRev = revision + 1
+          const baseMeta = { revision: nextRev, base: revision } as const
+          const stepHeader = { observedAt: step.nextObservedAt, sequence: nextRev }
           let update: WatcherRoomUpdate
 
           if (step.op === 'whole') {
             const fresh: WatcherRoomState = {
               ...structuredClone(oracle),
-              observedAt: step.nextObservedAt,
-              sequence: nextRev,
+              ...stepHeader,
               recoveryNotice: step.notice,
+              creationStopped: false,
+              newWatcher: 'available',
             }
             update = { revision: nextRev, base: null, room: fresh }
             oracle = fresh
           } else if (step.op === 'scalar') {
-            update = {
-              revision: nextRev,
-              base: revision,
-              room: { recoveryNotice: step.notice, observedAt: step.nextObservedAt, sequence: nextRev },
-            }
-            oracle = { ...oracle, recoveryNotice: step.notice, observedAt: step.nextObservedAt, sequence: nextRev }
+            update = { ...baseMeta, room: { ...stepHeader, recoveryNotice: step.notice, creationStopped: true } }
+            oracle = { ...oracle, ...stepHeader, recoveryNotice: step.notice, creationStopped: true }
           } else if (step.op === 'remove-optional') {
-            update = {
-              revision: nextRev,
-              base: revision,
-              room: { observedAt: step.nextObservedAt, sequence: nextRev },
-              removed: ['creationStopped', 'newWatcher'],
-            }
-            const copy: Record<string, unknown> = { ...oracle, observedAt: step.nextObservedAt, sequence: nextRev }
+            update = { ...baseMeta, room: stepHeader, removed: ['creationStopped', 'newWatcher'] }
+            const copy: Record<string, unknown> = { ...oracle, ...stepHeader }
             delete copy.creationStopped
             delete copy.newWatcher
             oracle = copy as WatcherRoomState
@@ -208,16 +205,10 @@ describe('watcherRoom property tests', () => {
               at: [],
               patch: [[idx, patch]],
             }
-            update = {
-              revision: nextRev,
-              base: revision,
-              room: { observedAt: step.nextObservedAt, sequence: nextRev },
-              lists: { watchedThreads: listChange },
-            }
+            update = { ...baseMeta, room: stepHeader, lists: { watchedThreads: listChange } }
             oracle = {
               ...oracle,
-              observedAt: step.nextObservedAt,
-              sequence: nextRev,
+              ...stepHeader,
               watchedThreads: oracle.watchedThreads.map((row, i) => (i === idx ? { ...row, status: step.newStatus } : row)),
             }
           } else if (step.op === 'grow-rows') {
@@ -233,31 +224,15 @@ describe('watcherRoom property tests', () => {
             }
             const nextLen = oracle.watchedThreads.length + 1
             update = {
-              revision: nextRev,
-              base: revision,
-              room: { observedAt: step.nextObservedAt, sequence: nextRev },
+              ...baseMeta,
+              room: stepHeader,
               lists: { watchedThreads: { length: nextLen, at: [[nextLen - 1, appended]] } },
             }
-            oracle = {
-              ...oracle,
-              observedAt: step.nextObservedAt,
-              sequence: nextRev,
-              watchedThreads: [...oracle.watchedThreads, appended],
-            }
+            oracle = { ...oracle, ...stepHeader, watchedThreads: [...oracle.watchedThreads, appended] }
           } else {
             const nextLen = Math.max(0, oracle.watchedThreads.length - 1)
-            update = {
-              revision: nextRev,
-              base: revision,
-              room: { observedAt: step.nextObservedAt, sequence: nextRev },
-              lists: { watchedThreads: { length: nextLen, at: [] } },
-            }
-            oracle = {
-              ...oracle,
-              observedAt: step.nextObservedAt,
-              sequence: nextRev,
-              watchedThreads: oracle.watchedThreads.slice(0, nextLen),
-            }
+            update = { ...baseMeta, room: stepHeader, lists: { watchedThreads: { length: nextLen, at: [] } } }
+            oracle = { ...oracle, ...stepHeader, watchedThreads: oracle.watchedThreads.slice(0, nextLen) }
           }
 
           expect(isWatcherRoomChange(update)).toBe(true)
@@ -265,15 +240,23 @@ describe('watcherRoom property tests', () => {
           expect(applied).not.toBeNull()
           expect(applied!.revision).toBe(nextRev)
           expect(applied!.room).toEqual(oracle)
+          // Applying an update must never mutate the previous room in place.
+          expect(prevHeld.room).toEqual(prevSnapshot)
+          if (step.op === 'remove-optional') {
+            expect('creationStopped' in applied!.room).toBe(false)
+            expect('newWatcher' in applied!.room).toBe(false)
+          }
 
-          // Structural sharing: untouched lists keep exact === identity; untouched rows in patched lists keep === identity.
+          // Structural sharing: untouched lists keep exact === identity; untouched rows AND untouched children of a patched row keep === identity.
           if (update.base !== null) {
             expect(applied!.room.requests).toBe(prevHeld.room.requests)
             expect(applied!.room.receipts).toBe(prevHeld.room.receipts)
             if (!update.lists?.watchedThreads) {
               expect(applied!.room.watchedThreads).toBe(prevHeld.room.watchedThreads)
-            } else if (step.op === 'patch-row' && prevHeld.room.watchedThreads.length > 1) {
+            } else if (step.op === 'patch-row' && prevHeld.room.watchedThreads.length > 0) {
               const patchedIdx = step.rowIndex % prevHeld.room.watchedThreads.length
+              expect(applied!.room.watchedThreads[patchedIdx]!.target).toBe(prevHeld.room.watchedThreads[patchedIdx]!.target)
+              expect(applied!.room.watchedThreads[patchedIdx]!.participation).toBe(prevHeld.room.watchedThreads[patchedIdx]!.participation)
               for (let i = 0; i < prevHeld.room.watchedThreads.length; i++) {
                 if (i !== patchedIdx) expect(applied!.room.watchedThreads[i]).toBe(prevHeld.room.watchedThreads[i])
               }
@@ -288,12 +271,23 @@ describe('watcherRoom property tests', () => {
         // 1. Base mismatch or non-null base with null held state.
         expect(applyWatcherRoomUpdate(null, { revision: revision + 1, base: revision, room: {} })).toBeNull()
         expect(applyWatcherRoomUpdate(held, { revision: revision + 1, base: revision + 99, room: {} })).toBeNull()
-        // 2. Growing a list without filling every new slot (leaves a gap).
+        // 2. Growing a list without filling every new slot (single missing slot, OR duplicate writes to the same new index).
+        const curLen = held.room.watchedThreads.length
+        const sampleRow = held.room.watchedThreads[0] ?? {
+          target: { hostId: HOST_ID, threadId: 't-fill' }, title: 'Fill', status: 'idle',
+          connected: true, settled: false, backgroundWorkCount: 0, waitsOn: [], participation: [],
+        }
         expect(applyWatcherRoomUpdate(held, {
           revision: revision + 1,
           base: revision,
           room: {},
-          lists: { watchedThreads: { length: held.room.watchedThreads.length + 2, at: [[held.room.watchedThreads.length + 1, held.room.watchedThreads[0]]] } },
+          lists: { watchedThreads: { length: curLen + 2, at: [[curLen + 1, sampleRow]] } },
+        })).toBeNull()
+        expect(applyWatcherRoomUpdate(held, {
+          revision: revision + 1,
+          base: revision,
+          room: {},
+          lists: { watchedThreads: { length: curLen + 2, at: [[curLen, sampleRow], [curLen, sampleRow]] } },
         })).toBeNull()
         // 3. Out-of-bounds index, negative length, or patching a non-record element.
         expect(applyWatcherRoomUpdate(held, {

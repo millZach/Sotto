@@ -38,6 +38,7 @@ function makeOpenPr(
     readonly ready?: boolean
     readonly previouslyPassed?: boolean
     readonly sinceOffsetMin?: number
+    readonly readyOffsetMin?: number
   } = {},
 ): WatcherOpenPullRequest {
   const owner = options.owner ?? 'millZach'
@@ -55,7 +56,11 @@ function makeOpenPr(
   const ready = options.ready ?? rng.bool(0.6)
   const head = rng.pick([HEAD_A, HEAD_B, undefined] as const)
   const readyHead = rng.pick([HEAD_A, HEAD_B] as const)
-  const since = new Date(BASE_MS + (options.sinceOffsetMin ?? rng.int(0, 10)) * 60_000).toISOString()
+  const sinceMin = options.sinceOffsetMin ?? rng.int(0, 4)
+  // Distinct `ready.at` vs `train.since` so sorting by `ready.at` instead of `inTrainSince` fails.
+  const readyMin = options.readyOffsetMin ?? (sinceMin + rng.int(1, 20))
+  const since = new Date(BASE_MS + sinceMin * 60_000).toISOString()
+  const readyAt = new Date(BASE_MS + readyMin * 60_000).toISOString()
   return {
     summary: {
       number,
@@ -70,7 +75,7 @@ function makeOpenPr(
     ...(head ? { head } : {}),
     ...(pending ? { pending } : {}),
     ...(options.previouslyPassed !== undefined ? { previouslyPassed: options.previouslyPassed } : { previouslyPassed: rng.bool(0.4) }),
-    ...(ready ? { train: { since, ready: { head: readyHead, at: since } } } : {}),
+    ...(ready ? { train: { since, ready: { head: readyHead, at: readyAt } } } : {}),
   }
 }
 
@@ -89,14 +94,25 @@ describe('watcherComputedState property tests', () => {
       seed: 0x2229_2432,
       trials: 140,
       generate: (rng) => {
-        let prNum = 100
-        const threadCount = rng.int(1, 5)
-        const threads = Array.from({ length: threadCount }, (_, t) => ({
+        // Guarantee a same-timestamp tie supplied in descending PR-number order (higher PR # first) with inverted ready.at,
+        // so both dropping the PR-number tie-break and sorting by ready.at fail immediately.
+        const tieThread = {
+          target: { hostId: HOST_ID, threadId: 'thread-tie' },
+          title: 'Tie workers',
+          open: [
+            makeOpenPr(rng, 205, { state: 'open', stale: false, draft: false, ready: true, sinceOffsetMin: 2, readyOffsetMin: 3 }),
+            makeOpenPr(rng, 201, { state: 'open', stale: false, draft: false, ready: true, sinceOffsetMin: 2, readyOffsetMin: 15 }),
+          ],
+        }
+        const prNumbers = rng.shuffle([101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
+        let cursor = 0
+        const threadCount = rng.int(1, 4)
+        const extraThreads = Array.from({ length: threadCount }, (_, t) => ({
           target: { hostId: HOST_ID, threadId: `thread-${t}` },
           title: `Worker ${t}`,
-          open: Array.from({ length: rng.int(1, 3) }, () => makeOpenPr(rng, prNum++)),
+          open: Array.from({ length: rng.int(1, 2) }, () => makeOpenPr(rng, prNumbers[cursor++]!)),
         }))
-        return { threads }
+        return { threads: [tieThread, ...extraThreads] }
       },
       check: ({ threads }) => {
         const queue = watcherMergeQueue(threads)
@@ -154,6 +170,8 @@ describe('watcherComputedState property tests', () => {
   })
 
   it('enforces mergeTurnHolds and watcherMergeHoldRunning same-repo scoping, self-exclusion across URL variants, optional-check holds, deduplication, and base-branch failure holds (#2229, #2431, #2432)', () => {
+    const OPEN_NON_DRAFT = { state: 'open', stale: false, draft: false } as const
+
     interface HoldCase {
       readonly goingNumber: number
       readonly goingUrlVariant: string
@@ -163,6 +181,7 @@ describe('watcherComputedState property tests', () => {
       readonly sameRepoFailedWithOptionalStillRunning: WatcherOpenPullRequest
       readonly sameRepoPassedDone: WatcherOpenPullRequest
       readonly otherRepoRunning: WatcherOpenPullRequest
+      readonly otherOwnerSameRepoRunning: WatcherOpenPullRequest
       readonly extraReRunning: WatcherOpenPullRequest
       readonly extraNeverPassed: WatcherOpenPullRequest
     }
@@ -186,16 +205,18 @@ describe('watcherComputedState property tests', () => {
           goingNumber,
           goingUrlVariant,
           base,
-          sameRepoRunningRequired: makeOpenPr(rng, 11, { state: 'open', stale: false, draft: false, checks: 'pending', pending: { required: 1, optional: 0 }, ready: true }),
-          sameRepoRunningOptionalOnly: makeOpenPr(rng, 12, { state: 'open', stale: false, draft: false, checks: 'pending', pending: { required: 0, optional: 2 }, ready: true }),
+          sameRepoRunningRequired: makeOpenPr(rng, 11, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 1, optional: 0 }, ready: true }),
+          sameRepoRunningOptionalOnly: makeOpenPr(rng, 12, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 2 }, ready: true }),
           // Early failure while an optional check is still running must STILL hold GO MERGE (#2432).
-          sameRepoFailedWithOptionalStillRunning: makeOpenPr(rng, 13, { state: 'open', stale: false, draft: false, checks: 'failed', pending: { required: 0, optional: 1 }, ready: true }),
-          sameRepoPassedDone: makeOpenPr(rng, 14, { state: 'open', stale: false, draft: false, checks: 'passed', pending: { required: 0, optional: 0 }, ready: true }),
-          otherRepoRunning: makeOpenPr(rng, 15, { owner: 'millZach', repo: 'OtherRepo', state: 'open', stale: false, draft: false, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
+          sameRepoFailedWithOptionalStillRunning: makeOpenPr(rng, 13, { ...OPEN_NON_DRAFT, checks: 'failed', pending: { required: 0, optional: 1 }, ready: true }),
+          sameRepoPassedDone: makeOpenPr(rng, 14, { ...OPEN_NON_DRAFT, checks: 'passed', pending: { required: 0, optional: 0 }, ready: true }),
+          otherRepoRunning: makeOpenPr(rng, 15, { owner: 'millZach', repo: 'OtherRepo', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
+          // Fork with different owner and same repository name must NOT hold `millZach/Sotto`.
+          otherOwnerSameRepoRunning: makeOpenPr(rng, 18, { owner: 'forkOwner', repo: 'Sotto', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
           // Non-READY PR whose checks previously passed and are now re-running enters watcherMergeHoldRunning.
-          extraReRunning: makeOpenPr(rng, 16, { state: 'open', stale: false, draft: false, checks: 'pending', pending: { required: 0, optional: 1 }, ready: false, previouslyPassed: true }),
+          extraReRunning: makeOpenPr(rng, 16, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 1 }, ready: false, previouslyPassed: true }),
           // Non-READY PR that never previously passed stays out of watcherMergeHoldRunning.
-          extraNeverPassed: makeOpenPr(rng, 17, { state: 'open', stale: false, draft: false, checks: 'pending', pending: { required: 2, optional: 0 }, ready: false, previouslyPassed: false }),
+          extraNeverPassed: makeOpenPr(rng, 17, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: false, previouslyPassed: false }),
         }
       },
       check: ({
@@ -207,6 +228,7 @@ describe('watcherComputedState property tests', () => {
         sameRepoFailedWithOptionalStillRunning,
         sameRepoPassedDone,
         otherRepoRunning,
+        otherOwnerSameRepoRunning,
         extraReRunning,
         extraNeverPassed,
       }) => {
@@ -228,6 +250,7 @@ describe('watcherComputedState property tests', () => {
               sameRepoFailedWithOptionalStillRunning,
               sameRepoPassedDone,
               otherRepoRunning,
+              otherOwnerSameRepoRunning,
               extraReRunning,
               extraNeverPassed,
             ],
@@ -282,6 +305,8 @@ describe('watcherComputedState property tests', () => {
         const touchedAt = new Date(now - ageMs).toISOString()
         const threads: WatcherKnownThread[] = [
           { target: { hostId: HOST_ID, threadId: 't-settled-1' }, title: 'Fix CI', settled: true, watched: true },
+          // Unwatched (but NOT settled) thread must flag `unwatched-thread: ...` when no live twin shares its title.
+          { target: { hostId: HOST_ID, threadId: 't-unwatched-1' }, title: 'Release check', settled: false, watched: false },
           // Stand-in title "New thread" and short single-word title "Short" must never flag by title.
           { target: { hostId: HOST_ID, threadId: 't-stand' }, title: 'New thread', settled: true, watched: false },
           { target: { hostId: HOST_ID, threadId: 't-short' }, title: 'Short', settled: true, watched: false },
@@ -294,7 +319,7 @@ describe('watcherComputedState property tests', () => {
         ]
         const line = {
           id: 'note-1',
-          text: 'Remember Fix CI, New thread, Short, and #55',
+          text: 'Remember Fix CI, Release check, New thread, Short, and #55',
           touchedAt,
           ...(closed ? { closedAt: new Date(now).toISOString() } : {}),
         }
@@ -310,36 +335,40 @@ describe('watcherComputedState property tests', () => {
           return
         }
 
-        const expectThreadReason = !hasLiveTitleTwin
+        const expectSettledReason = !hasLiveTitleTwin
         // In the `issues` list, bare `#55` is treated as an issue number and never flags as a PR; elsewhere it flags unless an open twin exists.
         const expectPrReason = list !== 'issues' && !hasOpenNumberTwin
         const expectUntouched = ageMs >= WATCHER_KEPT_UNTOUCHED_MS
 
-        if (!expectThreadReason && !expectPrReason && !expectUntouched) {
-          expect(result).toEqual([])
-          return
-        }
         expect(result).toHaveLength(1)
         const reasons = result[0]!.reasons
         expect(reasons.length).toBeLessThanOrEqual(6)
-        expect(reasons.some(r => r === 'settled-thread: Fix CI')).toBe(expectThreadReason)
+        expect(reasons.some(r => r === 'settled-thread: Fix CI')).toBe(expectSettledReason)
+        expect(reasons.some(r => r === 'unwatched-thread: Release check')).toBe(true)
         expect(reasons.some(r => r.includes('New thread') || r.includes('Short'))).toBe(false)
         expect(reasons.some(r => r === 'pr-merged: #55')).toBe(expectPrReason)
         expect(reasons.some(r => r.startsWith('untouched: '))).toBe(expectUntouched)
       },
     })
 
-    // 6-reason cap + untouched preservation: even when 7 merged PRs match, `untouched` stays in the 6 returned reasons.
+    // 6-reason cap both WITH and WITHOUT untouched age:
+    // 1. Fresh 7-PR note (not untouched) caps strictly at 6 reasons via `.slice(0, 6)`.
+    // 2. Old 7-PR note splices to 5 before appending `untouched: <N>d` as the 6th reason.
     const now = BASE_MS + 30 * 24 * 60 * 60 * 1_000
+    const freshTime = new Date(now - 60_000).toISOString()
     const oldTime = new Date(now - WATCHER_KEPT_UNTOUCHED_MS - 2 * 24 * 60 * 60 * 1_000).toISOString()
     const sevenMerged: WatcherKnownPullRequest[] = Array.from({ length: 7 }, (_, i) => ({
       url: `https://github.com/millZach/Sotto/pull/${200 + i}`,
       number: 200 + i,
       state: 'merged',
     }))
+    const sevenPrText = sevenMerged.map(p => `#${p.number}`).join(' ')
     const capped = watcherStaleNotes(
       {
-        decisions: [{ id: 'many', text: sevenMerged.map(p => `#${p.number}`).join(' '), touchedAt: oldTime }],
+        decisions: [
+          { id: 'fresh-many', text: sevenPrText, touchedAt: freshTime },
+          { id: 'old-many', text: sevenPrText, touchedAt: oldTime },
+        ],
         rules: [],
         issues: [],
       },
@@ -347,8 +376,12 @@ describe('watcherComputedState property tests', () => {
       sevenMerged,
       now,
     )
-    expect(capped).toHaveLength(1)
+    expect(capped).toHaveLength(2)
+    expect(capped[0]!.id).toBe('fresh-many')
     expect(capped[0]!.reasons).toHaveLength(6)
-    expect(capped[0]!.reasons.at(-1)).toMatch(/^untouched: \d+d$/u)
+    expect(capped[0]!.reasons.some(r => r.startsWith('untouched: '))).toBe(false)
+    expect(capped[1]!.id).toBe('old-many')
+    expect(capped[1]!.reasons).toHaveLength(6)
+    expect(capped[1]!.reasons.at(-1)).toMatch(/^untouched: \d+d$/u)
   })
 })
