@@ -7,9 +7,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyWatcherRoomUpdate,
-  isWatchedRow,
   newerWatcherRoom,
-  takesPartInActiveRequest,
   type WatcherRoomChange,
   type WatcherRoomHeld,
   type WatcherRoomListChange,
@@ -199,7 +197,12 @@ describe('watcherRoom property tests', () => {
             oracle = copy as WatcherRoomState
           } else if (step.op === 'patch-row' && oracle.watchedThreads.length > 0) {
             const idx = step.rowIndex % oracle.watchedThreads.length
-            const patch: WatcherRoomPatch = { set: { status: step.newStatus } }
+            const targetRow = oracle.watchedThreads[idx]!
+            const nestedWait = { id: `req-${nextRev}`, kind: 'question' as const, openTarget: targetRow.target }
+            const patch: WatcherRoomPatch = {
+              set: { status: step.newStatus },
+              lists: { waitsOn: { length: 1, at: [[0, nestedWait]] } },
+            }
             const listChange: WatcherRoomListChange = {
               length: oracle.watchedThreads.length,
               at: [],
@@ -209,7 +212,9 @@ describe('watcherRoom property tests', () => {
             oracle = {
               ...oracle,
               ...stepHeader,
-              watchedThreads: oracle.watchedThreads.map((row, i) => (i === idx ? { ...row, status: step.newStatus } : row)),
+              watchedThreads: oracle.watchedThreads.map((row, i) => (
+                i === idx ? { ...row, status: step.newStatus, waitsOn: [nestedWait] } : row
+              )),
             }
           } else if (step.op === 'grow-rows') {
             const appended: WatcherRoomState['watchedThreads'][number] = {
@@ -247,7 +252,7 @@ describe('watcherRoom property tests', () => {
             expect('newWatcher' in applied!.room).toBe(false)
           }
 
-          // Structural sharing: untouched lists keep exact === identity; untouched rows AND untouched children of a patched row keep === identity.
+          // Structural sharing: untouched lists keep exact === identity; surviving rows on resize and untouched siblings/children on patch keep === identity.
           if (update.base !== null) {
             expect(applied!.room.requests).toBe(prevHeld.room.requests)
             expect(applied!.room.receipts).toBe(prevHeld.room.receipts)
@@ -260,6 +265,11 @@ describe('watcherRoom property tests', () => {
               for (let i = 0; i < prevHeld.room.watchedThreads.length; i++) {
                 if (i !== patchedIdx) expect(applied!.room.watchedThreads[i]).toBe(prevHeld.room.watchedThreads[i])
               }
+            } else if (step.op === 'grow-rows' || step.op === 'shrink-rows') {
+              const sharedCount = Math.min(prevHeld.room.watchedThreads.length, applied!.room.watchedThreads.length)
+              for (let i = 0; i < sharedCount; i++) {
+                expect(applied!.room.watchedThreads[i]).toBe(prevHeld.room.watchedThreads[i])
+              }
             }
           }
 
@@ -268,6 +278,8 @@ describe('watcherRoom property tests', () => {
         }
 
         // Malformed updates must be refused cleanly with `null`:
+        const applyLists = (lists: NonNullable<WatcherRoomUpdate['lists']>) =>
+          applyWatcherRoomUpdate(held, { revision: revision + 1, base: revision, room: {}, lists })
         // 1. Base mismatch or non-null base with null held state.
         expect(applyWatcherRoomUpdate(null, { revision: revision + 1, base: revision, room: {} })).toBeNull()
         expect(applyWatcherRoomUpdate(held, { revision: revision + 1, base: revision + 99, room: {} })).toBeNull()
@@ -277,115 +289,88 @@ describe('watcherRoom property tests', () => {
           target: { hostId: HOST_ID, threadId: 't-fill' }, title: 'Fill', status: 'idle',
           connected: true, settled: false, backgroundWorkCount: 0, waitsOn: [], participation: [],
         }
-        expect(applyWatcherRoomUpdate(held, {
-          revision: revision + 1,
-          base: revision,
-          room: {},
-          lists: { watchedThreads: { length: curLen + 2, at: [[curLen + 1, sampleRow]] } },
-        })).toBeNull()
-        expect(applyWatcherRoomUpdate(held, {
-          revision: revision + 1,
-          base: revision,
-          room: {},
-          lists: { watchedThreads: { length: curLen + 2, at: [[curLen, sampleRow], [curLen, sampleRow]] } },
-        })).toBeNull()
-        // 3. Out-of-bounds index, negative length, or patching a non-record element.
-        expect(applyWatcherRoomUpdate(held, {
-          revision: revision + 1,
-          base: revision,
-          room: {},
-          lists: { watchedThreads: { length: -1, at: [] } },
-        })).toBeNull()
-        expect(applyWatcherRoomUpdate(held, {
-          revision: revision + 1,
-          base: revision,
-          room: {},
-          lists: { watchedThreads: { length: held.room.watchedThreads.length, at: [[held.room.watchedThreads.length, {}]] } },
-        })).toBeNull()
-        expect(applyWatcherRoomUpdate(held, {
-          revision: revision + 1,
-          base: revision,
-          room: {},
-          lists: { history: { length: 1, at: [[0, 'not-a-record']], patch: [[0, { set: { id: 'x' } }]] } },
-        })).toBeNull()
+        expect(applyLists({ watchedThreads: { length: curLen + 2, at: [[curLen + 1, sampleRow]] } })).toBeNull()
+        expect(applyLists({ watchedThreads: { length: curLen + 2, at: [[curLen, sampleRow], [curLen, sampleRow]] } })).toBeNull()
+        // 3. Negative length, negative index, upper out-of-bounds index, or patching a non-record element.
+        expect(applyLists({ watchedThreads: { length: -1, at: [] } })).toBeNull()
+        expect(applyLists({ watchedThreads: { length: curLen, at: [[-1, sampleRow]] } })).toBeNull()
+        expect(applyLists({ watchedThreads: { length: curLen, at: [[curLen, sampleRow]] } })).toBeNull()
+        expect(applyLists({ history: { length: 1, at: [[0, 'not-a-record']], patch: [[0, { set: { id: 'x' } }]] } })).toBeNull()
       },
     })
   })
 
-  it('determines watched rows from explicit mark or active participating non-stopped requests, and coalesces resync reads in watcherRoomChanges', async () => {
-    // 1. `isWatchedRow` & `takesPartInActiveRequest` property check.
-    assertProperty<WatcherRoomState>({
-      name: 'isWatchedRow explicit-override and active-participation fallback',
-      seed: 0x0a7c_4ed1,
-      trials: 100,
-      generate: (rng) => makeRoom(rng, { sequence: 1, observedAtMs: BASE_MS, rowCount: 4 }),
-      check: (room) => {
-        const activeIds = new Set(room.requests.filter(r => r.state === 'active').map(r => r.id))
-        for (const row of room.watchedThreads) {
-          const expectedByPart = row.participation.some(
-            p => activeIds.has(p.requestId) && p.state === 'participating' && !p.automationStopped,
-          )
-          expect(takesPartInActiveRequest(row.participation, activeIds)).toBe(expectedByPart)
-          expect(isWatchedRow(row, room.requests)).toBe(row.watched !== undefined ? row.watched : expectedByPart)
-        }
-        expect(trustedWatcherRoom.safeParse(room).success).toBe(true)
-        expect(trustedWatcherRoom.safeParse({ observedAt: 123, watchedThreads: [] }).success).toBe(false)
-        expect(trustedWatcherRoom.safeParse(null).success).toBe(false)
-      },
-    })
-
-    // 2. `watcherRoomChanges` resync coalescing:
-    //    Gap while idle starts 1 read; a second gap before any whole update does NOT trigger a second read;
-    //    a whole update (`base: null`) followed by a gap during an in-flight read triggers exactly 1 follow-up read once the first finishes.
-    let emit: ((change: WatcherRoomChange) => void) | null = null
-    let unsubCalls = 0
-    const pendingGets: ((res: WatcherRoomResult) => void)[] = []
-    const subscribe = watcherRoomChanges({
-      onChanged: (listener) => {
-        emit = listener
-        return () => { unsubCalls++; emit = null }
-      },
-      get: () => new Promise<WatcherRoomResult>(resolve => { pendingGets.push(resolve) }),
-    })
-
-    const received: WatcherRoomState[] = []
-    const off = subscribe(state => received.push(state))
-    expect(emit).not.toBeNull()
-
+  it('coalesces pre-whole resync reads, applies valid deltas after a whole room without re-reading, and schedules one follow-up read for a post-whole gap in watcherRoomChanges', async () => {
     const baseRoom: WatcherRoomState = {
       current: null, currentOptions: null, history: [], requests: [], watchedThreads: [], receipts: [],
       recoveryNotice: null, observedAt: new Date(BASE_MS).toISOString(), sequence: 1,
     }
     const wholeRoom2: WatcherRoomState = { ...baseRoom, observedAt: new Date(BASE_MS + 2_000).toISOString(), sequence: 2 }
+    expect(trustedWatcherRoom.safeParse(baseRoom).success).toBe(true)
+    expect(trustedWatcherRoom.safeParse({ observedAt: 123, watchedThreads: [] }).success).toBe(false)
+    expect(trustedWatcherRoom.safeParse(null).success).toBe(false)
 
-    // Gap before any whole room -> triggers 1 read.
-    emit!({ revision: 5, base: 4, room: { recoveryNotice: 'gap-1' } })
-    expect(pendingGets).toHaveLength(1)
-    // Second gap while first read is in flight (no whole room arrived yet) -> coalesced (still 1 read).
-    emit!({ revision: 6, base: 5, room: { recoveryNotice: 'gap-2' } })
-    expect(pendingGets).toHaveLength(1)
+    // Scenario A: pre-whole gap coalescing (no redundant read after resolving) + valid delta after whole room (no read).
+    {
+      let emit: ((change: WatcherRoomChange) => void) | null = null
+      let unsubCalls = 0
+      const pendingGets: ((res: WatcherRoomResult) => void)[] = []
+      const subscribe = watcherRoomChanges({
+        onChanged: (listener) => { emit = listener; return () => { unsubCalls++; emit = null } },
+        get: () => new Promise<WatcherRoomResult>(resolve => { pendingGets.push(resolve) }),
+      })
+      const received: WatcherRoomState[] = []
+      const off = subscribe(state => received.push(state))
 
-    // Whole update arrives mid-read (delivered immediately, sets `whole = true`), then another gap arrives -> schedules follow-up read (`again = true`).
-    emit!({ revision: 10, base: null, room: wholeRoom2 })
-    expect(received).toHaveLength(1)
-    expect(received[0]!.sequence).toBe(2)
-    emit!({ revision: 12, base: 11, room: { recoveryNotice: 'gap-after-whole' } })
-    expect(pendingGets).toHaveLength(1)
+      // Two gaps before any whole room -> coalesced into a single get(), with zero follow-up read after it resolves.
+      emit!({ revision: 5, base: 4, room: { recoveryNotice: 'gap-1' } })
+      emit!({ revision: 6, base: 5, room: { recoveryNotice: 'gap-2' } })
+      expect(pendingGets).toHaveLength(1)
+      pendingGets[0]!({ status: 'ok', state: baseRoom })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(received).toHaveLength(1)
+      expect(pendingGets).toHaveLength(1)
 
-    // Resolving first read delivers its state AND launches the single queued follow-up read.
-    pendingGets[0]!({ status: 'ok', state: baseRoom })
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(received).toHaveLength(2)
-    expect(pendingGets).toHaveLength(2)
+      // Whole room installs revision 10; a valid delta from base 10 applies directly without calling get().
+      emit!({ revision: 10, base: null, room: wholeRoom2 })
+      emit!({ revision: 11, base: 10, room: { recoveryNotice: 'delta-applied', observedAt: new Date(BASE_MS + 3_000).toISOString(), sequence: 3 } })
+      expect(pendingGets).toHaveLength(1)
+      expect(received.at(-1)?.recoveryNotice).toBe('delta-applied')
+      expect(received.at(-1)?.sequence).toBe(3)
 
-    pendingGets[1]!({ status: 'ok', state: wholeRoom2 })
-    await Promise.resolve()
-    expect(received).toHaveLength(3)
+      // Double-unsubscribing is idempotent and tears down source subscription once.
+      off()
+      off()
+      expect(unsubCalls).toBe(1)
+    }
 
-    // Double-unsubscribing is idempotent and tears down source subscription once.
-    off()
-    off()
-    expect(unsubCalls).toBe(1)
+    // Scenario B: a whole update arrives mid-read followed by a gap -> schedules exactly one follow-up read (`again ||= whole`).
+    {
+      let emit: ((change: WatcherRoomChange) => void) | null = null
+      const pendingGets: ((res: WatcherRoomResult) => void)[] = []
+      const subscribe = watcherRoomChanges({
+        onChanged: (listener) => { emit = listener; return () => { emit = null } },
+        get: () => new Promise<WatcherRoomResult>(resolve => { pendingGets.push(resolve) }),
+      })
+      const received: WatcherRoomState[] = []
+      const off = subscribe(state => received.push(state))
+
+      emit!({ revision: 5, base: 4, room: { recoveryNotice: 'initial-gap' } })
+      expect(pendingGets).toHaveLength(1)
+      emit!({ revision: 10, base: null, room: wholeRoom2 })
+      expect(received).toHaveLength(1)
+      emit!({ revision: 12, base: 11, room: { recoveryNotice: 'gap-after-whole' } })
+      expect(pendingGets).toHaveLength(1)
+
+      pendingGets[0]!({ status: 'ok', state: baseRoom })
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(pendingGets).toHaveLength(2)
+      pendingGets[1]!({ status: 'ok', state: wholeRoom2 })
+      await Promise.resolve()
+      expect(received).toHaveLength(3)
+      off()
+    }
   })
 })

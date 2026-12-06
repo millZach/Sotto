@@ -100,8 +100,8 @@ describe('watcherNews property tests', () => {
     interface FoldCase {
       readonly earlier: readonly WatcherEvent[]
       readonly later: readonly WatcherEvent[]
-      readonly targetA: string
-      readonly targetB: string
+      readonly takenOverThreadId: string
+      readonly unaffectedThreadId: string
       readonly turnId: string
     }
 
@@ -110,54 +110,54 @@ describe('watcherNews property tests', () => {
       seed: 0x2996_2994,
       trials: 140,
       generate: (rng) => {
-        const targetA = 'thread-a'
-        const targetB = 'thread-b'
+        const takenOverThreadId = 'thread-taken-over'
+        const unaffectedThreadId = 'thread-unaffected'
         const reqId = seededUuid(rng, 7)
         const turnId = `turn-${rng.int(1, 4)}`
         const earlier: WatcherEvent[] = [
-          makeEvent(rng, 1, { kind: 'turn-finished', threadId: targetA, requestId: reqId, turnId }),
-          makeEvent(rng, 2, { kind: 'quiet', threadId: targetA, requestId: reqId }),
-          makeEvent(rng, 3, { kind: 'thread-told', threadId: targetA, requestId: reqId }),
-          makeEvent(rng, 4, { kind: 'thread-ready', threadId: targetA, requestId: reqId }),
-          makeEvent(rng, 5, { kind: 'user-answered', threadId: targetA, requestId: reqId }),
-          makeEvent(rng, 6, { kind: 'watch-ended', threadId: targetA }),
-          makeEvent(rng, 7, { kind: 'quiet', threadId: targetB, requestId: reqId }),
+          makeEvent(rng, 1, { kind: 'turn-finished', threadId: takenOverThreadId, requestId: reqId, turnId }),
+          makeEvent(rng, 2, { kind: 'quiet', threadId: takenOverThreadId, requestId: reqId }),
+          makeEvent(rng, 3, { kind: 'thread-told', threadId: takenOverThreadId, requestId: reqId }),
+          makeEvent(rng, 4, { kind: 'thread-ready', threadId: takenOverThreadId, requestId: reqId }),
+          makeEvent(rng, 5, { kind: 'user-answered', threadId: takenOverThreadId, requestId: reqId }),
+          makeEvent(rng, 6, { kind: 'watch-ended', threadId: takenOverThreadId }),
+          makeEvent(rng, 7, { kind: 'quiet', threadId: unaffectedThreadId, requestId: reqId }),
         ]
         const later: WatcherEvent[] = [
-          makeEvent(rng, 8, { kind: 'taken-over', threadId: targetA, requestId: reqId }),
-          // Ordinary event arriving AFTER taken-over on targetA must be dropped.
-          makeEvent(rng, 9, { kind: 'needs-user', threadId: targetA, requestId: reqId }),
-          // savedUntilTold arriving AFTER taken-over on targetA must still be kept.
-          makeEvent(rng, 10, { kind: 'thread-told', threadId: targetA, requestId: reqId }),
-          makeEvent(rng, 11, { kind: 'watch-ended', threadId: targetA }),
-          // On targetB, turn-failed beats later turn-finished in the same slot.
-          makeEvent(rng, 12, { kind: 'turn-failed', threadId: targetB, requestId: reqId, turnId }),
-          makeEvent(rng, 13, { kind: 'turn-finished', threadId: targetB, requestId: reqId, turnId }),
+          makeEvent(rng, 8, { kind: 'taken-over', threadId: takenOverThreadId, requestId: reqId }),
+          // Ordinary event arriving AFTER taken-over on takenOverThreadId must be dropped.
+          makeEvent(rng, 9, { kind: 'needs-user', threadId: takenOverThreadId, requestId: reqId }),
+          // savedUntilTold arriving AFTER taken-over on takenOverThreadId must still be kept.
+          makeEvent(rng, 10, { kind: 'thread-told', threadId: takenOverThreadId, requestId: reqId }),
+          makeEvent(rng, 11, { kind: 'watch-ended', threadId: takenOverThreadId }),
+          // On unaffectedThreadId, turn-failed beats later turn-finished in the same slot.
+          makeEvent(rng, 12, { kind: 'turn-failed', threadId: unaffectedThreadId, requestId: reqId, turnId }),
+          makeEvent(rng, 13, { kind: 'turn-finished', threadId: unaffectedThreadId, requestId: reqId, turnId }),
         ]
-        return { earlier, later, targetA, targetB, turnId }
+        return { earlier, later, takenOverThreadId, unaffectedThreadId, turnId }
       },
-      check: ({ earlier, later, targetA, targetB, turnId }) => {
+      check: ({ earlier, later, takenOverThreadId, unaffectedThreadId, turnId }) => {
         const folded = foldWatcherEvents(earlier, later)
         const expectedSavedKinds = new Set<WatcherEvent['kind']>(['thread-told', 'thread-ready', 'user-answered', 'watch-ended'])
 
-        // All earlier non-savedUntilTold events on targetA (turn-finished, quiet) and post-takeover needs-user are purged.
-        const onA = folded.filter(e => e.target.threadId === targetA)
-        expect(onA.some(e => e.kind === 'taken-over')).toBe(true)
-        expect(onA.filter(e => !expectedSavedKinds.has(e.kind) && e.kind !== 'taken-over')).toEqual([])
+        // All earlier non-savedUntilTold events on takenOverThreadId and post-takeover needs-user are purged.
+        const onTakenOver = folded.filter(e => e.target.threadId === takenOverThreadId)
+        expect(onTakenOver.some(e => e.kind === 'taken-over')).toBe(true)
+        expect(onTakenOver.filter(e => !expectedSavedKinds.has(e.kind) && e.kind !== 'taken-over')).toEqual([])
 
-        // Every savedUntilTold event on targetA (before AND after taken-over) survives verbatim, and savedUntilTold matches independently.
-        const expectedSaved = [...earlier, ...later].filter(e => e.target.threadId === targetA && expectedSavedKinds.has(e.kind))
+        // Every savedUntilTold event on takenOverThreadId (before AND after taken-over) survives with its full payload intact.
+        const expectedSaved = [...earlier, ...later].filter(e => e.target.threadId === takenOverThreadId && expectedSavedKinds.has(e.kind))
         for (const event of expectedSaved) {
           expect(savedUntilTold(event)).toBe(true)
-          expect(onA.some(e => e.id === event.id)).toBe(true)
+          expect(onTakenOver.find(e => e.id === event.id)).toEqual(event)
         }
 
-        // targetB is untouched by targetA's takeover, and turn-failed wins over later turn-finished on the same turn slot.
-        const onB = folded.filter(e => e.target.threadId === targetB)
-        expect(onB.some(e => e.kind === 'quiet')).toBe(true)
-        const bTurnEvents = onB.filter(e => e.turnId === turnId)
-        expect(bTurnEvents).toHaveLength(1)
-        expect(bTurnEvents[0]!.kind).toBe('turn-failed')
+        // unaffectedThreadId is untouched by takeover, and turn-failed wins over later turn-finished on the same turn slot.
+        const onUnaffected = folded.filter(e => e.target.threadId === unaffectedThreadId)
+        expect(onUnaffected.some(e => e.kind === 'quiet')).toBe(true)
+        const unaffectedTurnEvents = onUnaffected.filter(e => e.turnId === turnId)
+        expect(unaffectedTurnEvents).toHaveLength(1)
+        expect(unaffectedTurnEvents[0]!.kind).toBe('turn-failed')
       },
     })
 
@@ -251,10 +251,19 @@ describe('watcherNews property tests', () => {
         const news: WatcherNews = { source: 'watcher', watcher: WATCHER_TARGET, events: [...events], omitted: 0 }
         const bounded = watcherNewsText(news, event => (event.kind === 'evidence-changed' ? undefined : detailText))
         expect(Buffer.byteLength(bounded, 'utf8')).toBeLessThanOrEqual(WATCHER_NEWS_BYTES_MAX)
+        // Overflow fitting must still retain event lines (never collapse to opening-only while events fit).
+        const boundedLines = bounded.split('\n')
+        expect(boundedLines.some(l => l.includes('tell_watcher'))).toBe(true)
+        expect(boundedLines.at(-1)).toMatch(/more events omitted\./u)
 
-        // Small subset without flood events verifies exact semantic formatting rules.
+        // Small subset without flood events verifies exact semantic formatting rules, with distinct detail per turnId
+        // so suppressing the unpaired finish instead of the paired one fails immediately.
         const smallNews: WatcherNews = { source: 'watcher', watcher: WATCHER_TARGET, events: events.slice(0, 9), omitted: 0 }
-        const rendered = watcherNewsText(smallNews, () => undefined)
+        const rendered = watcherNewsText(smallNews, event => (
+          event.kind === 'turn-finished'
+            ? (event.turnId === 'turn-shared' ? 'SUPPRESSED-SHARED-DETAIL' : 'KEPT-OTHER-DETAIL')
+            : undefined
+        ))
         expect(Buffer.byteLength(rendered, 'utf8')).toBeLessThanOrEqual(WATCHER_NEWS_BYTES_MAX)
         const lines = rendered.split('\n')
 
@@ -270,10 +279,12 @@ describe('watcherNews property tests', () => {
         expect(lines[quietLine]).toContain(', 2 times:')
         // evidence-changed with undefined detail produced no line for t-3.
         expect(lines.some(l => l.includes('"t-3"'))).toBe(false)
-        // Paired turn-finished suppressed while work-settled AND unpaired turn-finished remain (exact 2 single-occurrence lines for t-1).
+        // Paired turn-finished suppressed (SUPPRESSED-SHARED-DETAIL absent) while work-settled AND unpaired turn-finished remain.
         const t1Lines = lines.filter(l => l.includes('"t-1"'))
         expect(t1Lines).toHaveLength(2)
         expect(t1Lines.some(l => l.includes('times:'))).toBe(false)
+        expect(rendered).not.toContain('SUPPRESSED-SHARED-DETAIL')
+        expect(rendered).toContain('KEPT-OTHER-DETAIL')
         expect(t1Lines.some(l => l.includes('background work and monitoring this turn left running have ended'))).toBe(true)
         expect(t1Lines.some(l => l.includes('The foreground turn finished.'))).toBe(true)
 
@@ -291,13 +302,15 @@ describe('watcherNews property tests', () => {
           expect(watchEndedLine).not.toContain('pull request')
         }
 
-        // toldEventsForLater: never defers the first carried event (forward progress), MUST defer overflow on this flood
-        // (past 3/4 of WATCHER_NEWS_BYTES_MAX), and defers thread-ready behind non-ready carried events.
+        // toldEventsForLater: never defers the first carried event, keeps fitting flood messages, defers overflowing
+        // flood `thread-told` events (not just `thread-ready`), and defers `thread-ready` behind non-ready carried events.
         const deferred = toldEventsForLater(events)
+        const floodTold = events.filter(e => e.kind === 'thread-told' && e.target.threadId.startsWith('flood-'))
         const firstNonReady = events.find(e => carriesWords(e) && e.kind !== 'thread-ready')!
         const readyEvt = events.find(e => e.kind === 'thread-ready')!
         expect(deferred.has(firstNonReady.id)).toBe(false)
-        expect(deferred.size).toBeGreaterThan(0)
+        expect(floodTold.some(e => !deferred.has(e.id))).toBe(true)
+        expect(floodTold.some(e => deferred.has(e.id))).toBe(true)
         expect(deferred.has(readyEvt.id)).toBe(true)
       },
     })

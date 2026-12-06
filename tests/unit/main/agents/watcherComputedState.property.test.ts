@@ -5,6 +5,7 @@
  * (#1274, #2102, #2229, #2431, #2432, `9325c0d4f`, `081d9b135`, `d8d7c4d11`).
  */
 import { describe, expect, it } from 'vitest'
+import { pullRequestKey } from '../../../../src/shared/gitPullRequests'
 import { WATCHER_KEPT_UNTOUCHED_MS, type WatcherPullRequestSummary } from '../../../../src/shared/watcher'
 import {
   mergeTrainChecksOf,
@@ -95,13 +96,14 @@ describe('watcherComputedState property tests', () => {
       trials: 140,
       generate: (rng) => {
         // Guarantee a same-timestamp tie supplied in descending PR-number order (higher PR # first) with inverted ready.at,
-        // so both dropping the PR-number tie-break and sorting by ready.at fail immediately.
+        // plus a same-number PR (#201) in a different repository so both PR-number tie-breaks and cross-repo identity are verified.
         const tieThread = {
           target: { hostId: HOST_ID, threadId: 'thread-tie' },
           title: 'Tie workers',
           open: [
             makeOpenPr(rng, 205, { state: 'open', stale: false, draft: false, ready: true, sinceOffsetMin: 2, readyOffsetMin: 3 }),
             makeOpenPr(rng, 201, { state: 'open', stale: false, draft: false, ready: true, sinceOffsetMin: 2, readyOffsetMin: 15 }),
+            makeOpenPr(rng, 201, { owner: 'millZach', repo: 'OtherRepo', state: 'open', stale: false, draft: false, ready: true, sinceOffsetMin: 1, readyOffsetMin: 20 }),
           ],
         }
         const prNumbers = rng.shuffle([101, 102, 103, 104, 105, 106, 107, 108, 109, 110])
@@ -117,11 +119,10 @@ describe('watcherComputedState property tests', () => {
       check: ({ threads }) => {
         const queue = watcherMergeQueue(threads)
 
-        // Build independent expected list of eligible PRs.
-        const eligible: { threadId: string; pr: WatcherOpenPullRequest }[] = []
+        // Build independent expected list of eligible PRs keyed by repository-qualified pullRequestKey.
+        const eligible: WatcherOpenPullRequest[] = []
         for (const thread of threads) {
           for (const pr of thread.open) {
-            // Check mergeTrainChecksOf rules directly on every PR.
             const expectedChecks = pr.summary.checks === 'passed' || pr.summary.checks === 'failed'
               ? pr.summary.checks
               : pr.summary.checks === 'pending'
@@ -130,17 +131,22 @@ describe('watcherComputedState property tests', () => {
             expect(mergeTrainChecksOf(pr)).toBe(expectedChecks)
 
             if (pr.summary.state === 'open' && pr.summary.stale !== true && pr.draft === false && pr.train?.ready !== undefined) {
-              eligible.push({ threadId: thread.target.threadId, pr })
+              eligible.push(pr)
             }
           }
         }
 
-        // Exact admission count: every eligible PR is in queue, and zero ineligible (draft/unknown-draft/stale/closed/non-READY) PRs enter.
-        expect(queue).toHaveLength(eligible.length)
-        const queueByNum = new Map(queue.map(item => [item.pullRequest.number, item]))
-        for (const { pr } of eligible) {
-          const item = queueByNum.get(pr.summary.number)
+        // Exact admission count and order compared directly against inputs sorted by (train.since, pullRequest.number).
+        const expectedSorted = [...eligible].sort(
+          (a, b) => Date.parse(a.train!.since) - Date.parse(b.train!.since) || (a.summary.number ?? 0) - (b.summary.number ?? 0),
+        )
+        expect(queue.map(item => pullRequestKey(item.url!))).toEqual(expectedSorted.map(pr => pullRequestKey(pr.url!)))
+
+        const queueByKey = new Map(queue.map(item => [pullRequestKey(item.url!)!, item]))
+        for (const pr of eligible) {
+          const item = queueByKey.get(pullRequestKey(pr.url!)!)
           expect(item).toBeDefined()
+          expect(item!.inTrainSince).toBe(pr.train!.since)
           expect(item!.requiredChecks).toBe(mergeTrainChecksOf(pr))
           if (pr.head !== undefined) {
             expect(item!.readyToMerge.onHead).toBe(pr.head === pr.train!.ready!.head)
@@ -153,18 +159,6 @@ describe('watcherComputedState property tests', () => {
             expect(item!.checksPassedAt).toBeUndefined()
           }
         }
-
-        // Strict non-decreasing order by (Date.parse(inTrainSince), pullRequest.number ?? 0).
-        for (let i = 1; i < queue.length; i++) {
-          const prev = queue[i - 1]!
-          const curr = queue[i]!
-          const prevTs = Date.parse(prev.inTrainSince)
-          const currTs = Date.parse(curr.inTrainSince)
-          expect(prevTs).toBeLessThanOrEqual(currTs)
-          if (prevTs === currTs) {
-            expect(prev.pullRequest.number ?? 0).toBeLessThanOrEqual(curr.pullRequest.number ?? 0)
-          }
-        }
       },
     })
   })
@@ -173,17 +167,9 @@ describe('watcherComputedState property tests', () => {
     const OPEN_NON_DRAFT = { state: 'open', stale: false, draft: false } as const
 
     interface HoldCase {
-      readonly goingNumber: number
       readonly goingUrlVariant: string
       readonly base: BaseBranchChecks | undefined
-      readonly sameRepoRunningRequired: WatcherOpenPullRequest
-      readonly sameRepoRunningOptionalOnly: WatcherOpenPullRequest
-      readonly sameRepoFailedWithOptionalStillRunning: WatcherOpenPullRequest
-      readonly sameRepoPassedDone: WatcherOpenPullRequest
-      readonly otherRepoRunning: WatcherOpenPullRequest
-      readonly otherOwnerSameRepoRunning: WatcherOpenPullRequest
-      readonly extraReRunning: WatcherOpenPullRequest
-      readonly extraNeverPassed: WatcherOpenPullRequest
+      readonly open: readonly WatcherOpenPullRequest[]
     }
 
     assertProperty<HoldCase>({
@@ -191,7 +177,6 @@ describe('watcherComputedState property tests', () => {
       seed: 0x2431_2432,
       trials: 120,
       generate: (rng) => {
-        const goingNumber = 10
         const goingUrlVariant = rng.pick([
           'https://github.com/millZach/Sotto/pull/10',
           'https://GITHUB.COM/MILLZACH/SOTTO/pull/10/files',
@@ -201,75 +186,46 @@ describe('watcherComputedState property tests', () => {
         const base: BaseBranchChecks | undefined = baseState
           ? { branch: 'main', head: HEAD_A, state: baseState }
           : undefined
-        return {
-          goingNumber,
-          goingUrlVariant,
-          base,
-          sameRepoRunningRequired: makeOpenPr(rng, 11, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 1, optional: 0 }, ready: true }),
-          sameRepoRunningOptionalOnly: makeOpenPr(rng, 12, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 2 }, ready: true }),
-          // Early failure while an optional check is still running must STILL hold GO MERGE (#2432).
-          sameRepoFailedWithOptionalStillRunning: makeOpenPr(rng, 13, { ...OPEN_NON_DRAFT, checks: 'failed', pending: { required: 0, optional: 1 }, ready: true }),
-          sameRepoPassedDone: makeOpenPr(rng, 14, { ...OPEN_NON_DRAFT, checks: 'passed', pending: { required: 0, optional: 0 }, ready: true }),
-          otherRepoRunning: makeOpenPr(rng, 15, { owner: 'millZach', repo: 'OtherRepo', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
-          // Fork with different owner and same repository name must NOT hold `millZach/Sotto`.
-          otherOwnerSameRepoRunning: makeOpenPr(rng, 18, { owner: 'forkOwner', repo: 'Sotto', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
-          // Non-READY PR whose checks previously passed and are now re-running enters watcherMergeHoldRunning.
-          extraReRunning: makeOpenPr(rng, 16, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 1 }, ready: false, previouslyPassed: true }),
-          // Non-READY PR that never previously passed stays out of watcherMergeHoldRunning.
-          extraNeverPassed: makeOpenPr(rng, 17, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: false, previouslyPassed: false }),
-        }
-      },
-      check: ({
-        goingNumber,
-        goingUrlVariant,
-        base,
-        sameRepoRunningRequired,
-        sameRepoRunningOptionalOnly,
-        sameRepoFailedWithOptionalStillRunning,
-        sameRepoPassedDone,
-        otherRepoRunning,
-        otherOwnerSameRepoRunning,
-        extraReRunning,
-        extraNeverPassed,
-      }) => {
-        const selfRunning: WatcherOpenPullRequest = {
-          summary: { number: goingNumber, url: `https://github.com/millZach/Sotto/pull/${goingNumber}`, state: 'open', checks: 'pending' },
-          draft: false,
-          url: `https://github.com/millZach/Sotto/pull/${goingNumber}`,
-          pending: { required: 1, optional: 1 },
-          train: { since: new Date(BASE_MS).toISOString(), ready: { head: HEAD_A, at: new Date(BASE_MS).toISOString() } },
-        }
-        const threads = [
-          {
-            target: { hostId: HOST_ID, threadId: 't-all' },
-            title: 'Train threads',
-            open: [
-              selfRunning,
-              sameRepoRunningRequired,
-              sameRepoRunningOptionalOnly,
-              sameRepoFailedWithOptionalStillRunning,
-              sameRepoPassedDone,
-              otherRepoRunning,
-              otherOwnerSameRepoRunning,
-              extraReRunning,
-              extraNeverPassed,
-            ],
-          },
+        const open: WatcherOpenPullRequest[] = [
+          // PR #10: self (running) — must never hold its own GO MERGE across URL variants.
+          makeOpenPr(rng, 10, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 1, optional: 1 }, ready: true }),
+          // PR #11: same repo, READY, required check running -> holds.
+          makeOpenPr(rng, 11, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 1, optional: 0 }, ready: true }),
+          // PR #12: same repo, READY, optional-only checks running -> holds (#2432).
+          makeOpenPr(rng, 12, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 2 }, ready: true }),
+          // PR #13: same repo, READY, early failure while optional check still running -> holds (#2432).
+          makeOpenPr(rng, 13, { ...OPEN_NON_DRAFT, checks: 'failed', pending: { required: 0, optional: 1 }, ready: true }),
+          // PR #14: same repo, READY, passed & nothing running -> does not hold.
+          makeOpenPr(rng, 14, { ...OPEN_NON_DRAFT, checks: 'passed', pending: { required: 0, optional: 0 }, ready: true }),
+          // PR #15: different repo name -> does not hold.
+          makeOpenPr(rng, 15, { owner: 'millZach', repo: 'OtherRepo', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
+          // PR #18: fork (different owner, same repo name) -> does not hold.
+          makeOpenPr(rng, 18, { owner: 'forkOwner', repo: 'Sotto', ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: true }),
+          // PR #16: non-READY, previously passed, optional check re-running -> holds via watcherMergeHoldRunning.
+          makeOpenPr(rng, 16, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 0, optional: 1 }, ready: false, previouslyPassed: true }),
+          // PR #19: non-READY, previously passed, early check failed while optional check still running -> holds via watcherMergeHoldRunning.
+          makeOpenPr(rng, 19, { ...OPEN_NON_DRAFT, checks: 'failed', pending: { required: 0, optional: 1 }, ready: false, previouslyPassed: true }),
+          // PR #17: non-READY, never previously passed -> stays out of watcherMergeHoldRunning.
+          makeOpenPr(rng, 17, { ...OPEN_NON_DRAFT, checks: 'pending', pending: { required: 2, optional: 0 }, ready: false, previouslyPassed: false }),
         ]
+        return { goingUrlVariant, base, open }
+      },
+      check: ({ goingUrlVariant, base, open }) => {
+        const threads = [{ target: { hostId: HOST_ID, threadId: 't-all' }, title: 'Train threads', open }]
         const queue = watcherMergeQueue(threads)
         const extra = watcherMergeHoldRunning(threads)
-        expect(extra.map(c => c.pullRequest.number)).toEqual([16])
+        expect(extra.map(c => c.pullRequest.number)).toEqual([16, 19])
 
-        // Pass `extra` plus a duplicate of PR #11 to verify deduplication by pullRequestKey.
-        const dupOf11 = queue.find(q => q.pullRequest.number === 11)!
-        const holds = mergeTurnHolds(queue, goingUrlVariant, base, [...extra, dupOf11])
+        // Pass `extra` plus a distinct cloned object for PR #11 with a different URL casing/suffix to verify key-based deduplication.
+        const item11 = queue.find(q => q.pullRequest.number === 11)!
+        const clonedDup11 = { ...structuredClone(item11), url: 'https://GITHUB.COM/MILLZACH/SOTTO/pull/11/files' }
+        const holds = mergeTurnHolds(queue, goingUrlVariant, base, [...extra, clonedDup11])
 
-        // Holds include ONLY same-repo non-self running PRs (11, 12, 13 in queue order, then extra 16),
-        // never self (10), passed (14), other repo (15), or never-passed non-READY (17).
+        // Holds include ONLY same-repo non-self running PRs (11, 12, 13 in queue order, then extra 16, 19).
         const expectedQueueOrder = queue
           .map(q => q.pullRequest.number!)
           .filter(num => num === 11 || num === 12 || num === 13)
-        expect(holds.running.map(r => r.pullRequest.number)).toEqual([...expectedQueueOrder, 16])
+        expect(holds.running.map(r => r.pullRequest.number)).toEqual([...expectedQueueOrder, 16, 19])
         if (base?.state === 'failed') {
           expect(holds.baseFailed).toEqual(base)
         } else {
@@ -323,13 +279,20 @@ describe('watcherComputedState property tests', () => {
           touchedAt,
           ...(closed ? { closedAt: new Date(now).toISOString() } : {}),
         }
+        // Fresh open note naming only live work must NEVER be flagged as stale.
+        const freshLiveNote = {
+          id: 'live-only',
+          text: 'Keep watching active thread work',
+          touchedAt: new Date(now - 60_000).toISOString(),
+        }
         const kept = {
-          decisions: list === 'decisions' ? [line] : [],
-          rules: list === 'rules' ? [line] : [],
-          issues: list === 'issues' ? [line] : [],
+          decisions: list === 'decisions' ? [line, freshLiveNote] : [],
+          rules: list === 'rules' ? [line, freshLiveNote] : [],
+          issues: list === 'issues' ? [line, freshLiveNote] : [],
         }
 
         const result = watcherStaleNotes(kept, threads, prs, now)
+        expect(result.some(entry => entry.id === 'live-only')).toBe(false)
         if (closed) {
           expect(result).toEqual([])
           return
