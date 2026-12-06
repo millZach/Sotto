@@ -839,9 +839,11 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     const remoteRoot = await mkdtemp(join(tmpdir(), 'sotto-remote-r2-'))
     cleanups.push(() => rm(remoteRoot, { recursive: true, force: true }))
     const remoteCalls: string[] = []
+    const forgottenBranches: string[] = []
     const remote = new DesktopRemoteDelegations(remoteRoot, {
       machineName: () => 'Remote Mac',
       localHostId: () => LOCAL_HOST_ID,
+      letGo: async landed => { forgottenBranches.push(landed.moveId) },
     })
     remote.useHosts({
       subscribeConnected: () => () => undefined,
@@ -876,9 +878,10 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
 
     // Create an ordinary remote thread first so elsewhereSend can target it.
     routeRemote = true
+    const remoteSeedKey = randomUUID()
     const remoteSingle = await f.delegation.delegate('parent', {
       work: 'code-review', brief: 'Remote seed', provider: 'codex', model: 'model', permission: 'approval-required',
-      machine: REMOTE_HOST_ID, retry_key: randomUUID(), wait_seconds: 0,
+      machine: REMOTE_HOST_ID, retry_key: remoteSeedKey, wait_seconds: 0,
     }) as { status: string; delegation: { thread: string } }
     expect(remoteSingle.status).toBe('ok')
     const callsBeforeConflict = remoteCalls.length
@@ -892,9 +895,19 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
       work: 'code-review', brief: 'Remote send stealing swarm key', thread: remoteSingle.delegation.thread,
       retry_key: localSwarmKey, wait_seconds: 0,
     })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+    // Reusing a saved remote delegation's key for a local follow-up send OR startSwarmForLead must also be refused.
+    routeRemote = false
+    const localChild = f.created[0]!
+    expect(await f.delegation.delegate('parent', {
+      work: 'code-review', brief: 'Local follow-up stealing remote key', thread: localChild,
+      retry_key: remoteSeedKey, wait_seconds: 0,
+    })).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+    await expect(f.delegation.startSwarmForLead(localChild, {
+      work: 'code-review', brief: 'Lead stealing remote key', count: 2, prompts: ['A', 'B'], retry_key: remoteSeedKey, wait_seconds: 0,
+    }, { id: randomUUID(), ownerThreadId: 'parent', retryKey: remoteSeedKey, rootUserMessageId: 'parent-ask' })).rejects.toThrow('This swarm retry belongs to another request.')
     expect(remoteCalls.length).toBe(callsBeforeConflict)
 
-    // 2. DesktopRemoteDelegations: blocked save deduplicates identical retry (no premature read) and failed save rolls back cleanly.
+    // 2. DesktopRemoteDelegations: blocked save deduplicates identical retry (no premature read) and failed save rolls back local state + remote branch & queue reservation.
     const originalRemoteSave = (remote as unknown as { save(): Promise<void> }).save.bind(remote)
     let rejectRemoteSave!: (err: Error) => void
     let remoteSaveEntered = false
@@ -902,8 +915,15 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
       () => new Promise<void>((_, reject) => { remoteSaveEntered = true; rejectRemoteSave = reject }),
     )
     const remoteFailKey = randomUUID()
+    const failedMoveId = randomUUID()
+    const failedReservation = randomUUID()
     const placement = { hostId: REMOTE_HOST_ID, projectId: 'remote-project', receipt: { hostId: REMOTE_HOST_ID, name: 'Remote Mac', awayFromDefault: true } }
-    const askOpts = { levels: 0, rootUserMessageId: 'parent-ask', runtimeMode: 'auto' as const, input: { work: 'code-review', brief: 'X' }, retryKey: remoteFailKey, inputDigest: 'a'.repeat(64), isSwarm: false, waitMs: 0 }
+    const askOpts = {
+      levels: 0, rootUserMessageId: 'parent-ask', runtimeMode: 'auto' as const, input: { work: 'code-review', brief: 'X' },
+      retryKey: remoteFailKey, inputDigest: 'a'.repeat(64), isSwarm: false, waitMs: 0,
+      branch: { moveId: failedMoveId, branch: 'feat/test', madeFrom: { thread: 'parent' } },
+      reservation: failedReservation,
+    }
     const rp1 = remote.start('parent', 'code-review', placement, askOpts)
     await vi.waitFor(() => expect(remoteSaveEntered).toBe(true))
     const rp2 = remote.start('parent', 'code-review', placement, askOpts)
@@ -913,6 +933,8 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     remoteSaveSpy.mockImplementation(originalRemoteSave)
     expect(remote.retried('parent', remoteFailKey)).toBeUndefined()
     expect(remote.pendingStarts(REMOTE_HOST_ID)).toEqual([])
+    expect(forgottenBranches).toContain(failedMoveId)
+    expect(remoteCalls.filter(call => call === 'release')).toHaveLength(2)
     expect(remoteCalls.filter(call => call === 'read')).toHaveLength(0)
 
     // 3. Live concurrent role-held requests differing only in effort ('high' vs 'low') are rejected (not merged via heldDigest).

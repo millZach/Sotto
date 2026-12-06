@@ -422,6 +422,8 @@ export class DesktopRemoteDelegations {
     try { await this.save() } catch (error) {
       this.forget(record)
       this.release(record)
+      if (ask.branch) await this.options.letGo?.({ hostId: base.hostId, projectId: base.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
+      if (ask.reservation) await this.releasePlace(base.callerId, base.hostId, ask.reservation, record.wireCaller).catch(() => undefined)
       throw error
     }
     let answer: unknown
@@ -466,6 +468,10 @@ export class DesktopRemoteDelegations {
   /** Reads one exactly from its host, or, while the host is away, as Sotto last read it, said as such. */
   async read(callerId: string, delegationId: string): Promise<Record<string, unknown>> {
     const record = this.find(callerId, delegationId)!
+    if (record.delegation === undefined && record.unread !== true && record.callerRetryKey) {
+      const inFlight = this.askingByRetry.get(retryIndex(callerId, record.callerRetryKey))
+      if (inFlight) return await inFlight.promise
+    }
     const connection = this.connection(record.hostId)
     try {
       if (!connection) throw new RelayUnanswered('away')
