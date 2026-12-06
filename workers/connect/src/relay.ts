@@ -15,6 +15,9 @@ interface Counts {
   budget: number
 }
 
+/** Bytes owed to addresses and the whole relay, taken off the counts to report. */
+type Owed = Pick<Counts, 'addresses' | 'budget'>
+
 /** What each socket carries across hibernation. A socket whose attachment is null has already been dealt with. */
 interface ComputerSocket {
   role: 'computer'
@@ -43,6 +46,8 @@ type Open<State> = { socket: WebSocket; state: State }
 /** Bytes owed to an address or the whole relay before this relay reports them, so a busy relay reports in batches. */
 const ADDRESS_REPORT_BYTES = 1024 * 1024
 const BUDGET_REPORT_BYTES = 16 * 1024 * 1024
+/** Addresses owed before the relay reports, so the computer's attachment stays far inside its 16 KiB. */
+const ADDRESSES_BEFORE_REPORT = 16
 /** While phones are connected the relay wakes this often to report its bytes and check the day's budget. */
 const REPORT_EVERY_MS = 60_000
 /** While a computer holds the relay ID the relay wakes this often to keep its address's hold, which would lapse. */
@@ -54,6 +59,9 @@ const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
  * so a computer with no phones costs nothing while it waits.
  */
 export class Relay extends DurableObject<Env> {
+  /** The minute of the computer that last left, so one that comes back while this object lives cannot reset it. */
+  private leftMinute: MinuteCount | null = null
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url)
     const relayId = url.pathname.split('/')[3]
@@ -130,7 +138,7 @@ export class Relay extends DurableObject<Env> {
       }
     }
     await this.report({ addresses: true, budget: true })
-    await this.schedule()
+    await this.schedule(true)
   }
 
   private async fromPhone(phone: Open<PhoneSocket>, record: ArrayBuffer): Promise<void> {
@@ -149,12 +157,15 @@ export class Relay extends DurableObject<Env> {
     if (!received) return this.drop(socket, 'malformed')
     if (state.challenge !== null) {
       if (received.kind !== FROM_COMPUTER.proof) return this.drop(socket, 'not-proven')
+      // A proof after the deadline comes too late, even when the alarm has not closed the socket yet.
+      if (Date.now() >= state.opened + LIMITS.proveWithinMs) return this.drop(socket, 'not-proven')
       const proven = await provesRelayId(state.origin, decodeBase64url(state.relayId), decodeBase64url(state.challenge), received.body)
       if (!proven || !stateOf(socket)) return this.drop(socket, 'not-proven')
       // The key's holder came back, so whatever held the relay ID before is over, and so are its phones' sessions.
-      // What it had counted passes to this socket, so attaching again neither resets the minute nor loses a debt.
+      // What it had counted passes to this socket, so attaching again neither resets the minute nor loses a debt; after
+      // a computer that left, the minute it left with.
       const previous = this.computer()
-      const counts = previous?.state.counts ?? state.counts
+      const counts = previous?.state.counts ?? { ...state.counts, minute: this.leftMinute ?? state.counts.minute }
       if (previous) {
         previous.socket.serializeAttachment({ ...previous.state, counts: noCounts() } satisfies ComputerSocket)
         this.drop(previous.socket, 'replaced')
@@ -199,7 +210,8 @@ export class Relay extends DurableObject<Env> {
     for (const address of new Set([phone.state.address, computer.state.address])) addresses[address] = (addresses[address] ?? 0) + bytes
     const budget = counts.budget + bytes
     computer.socket.serializeAttachment({ ...computer.state, counts: { minute, addresses, budget } } satisfies ComputerSocket)
-    const addressesDue = Object.values(addresses).some(owed => owed >= ADDRESS_REPORT_BYTES)
+    const owedTo = Object.values(addresses)
+    const addressesDue = owedTo.length > ADDRESSES_BEFORE_REPORT || owedTo.some(owed => owed >= ADDRESS_REPORT_BYTES)
     const budgetDue = budget >= BUDGET_REPORT_BYTES
     if (addressesDue || budgetDue) void this.report({ addresses: addressesDue, budget: budgetDue }).catch(() => logEvent('report-failed'))
     return true
@@ -225,7 +237,7 @@ export class Relay extends DurableObject<Env> {
   }
 
   /** Takes what is owed off the computer's socket, so a second report does not count it again. */
-  private takeOwed(what: { addresses: boolean; budget: boolean }): { addresses: Record<string, number>; budget: number } {
+  private takeOwed(what: { addresses: boolean; budget: boolean }): Owed {
     const computer = this.computer()
     if (!computer) return { addresses: {}, budget: 0 }
     const counts = computer.state.counts
@@ -237,7 +249,7 @@ export class Relay extends DurableObject<Env> {
   }
 
   /** Sends owed bytes to their addresses and the whole relay, and says which are over. What fails to send is owed again. */
-  private async spend(owed: { addresses: Record<string, number>; budget: number }): Promise<{ addresses: Set<string>; budget: boolean }> {
+  private async spend(owed: Owed): Promise<{ addresses: Set<string>; budget: boolean }> {
     const over = { addresses: new Set<string>(), budget: false }
     for (const [address, bytes] of Object.entries(owed.addresses)) {
       if (bytes === 0) continue
@@ -259,7 +271,7 @@ export class Relay extends DurableObject<Env> {
     return over
   }
 
-  private oweAgain(owed: { addresses: Record<string, number>; budget: number }): void {
+  private oweAgain(owed: Owed): void {
     const computer = this.computer()
     // With no computer left there is nothing to carry the debt, so the report below for its leaving is the last word.
     if (!computer) return
@@ -298,7 +310,8 @@ export class Relay extends DurableObject<Env> {
       // The computer that held the relay ID has gone, so its phones have no one to talk to, and what it carried is
       // reported now, since nothing else will carry it.
       for (const phone of this.phones()) this.drop(phone.socket, 'computer-gone')
-      await this.spend({ addresses: state.counts.addresses, budget: state.counts.budget })
+      this.leftMinute = state.counts.minute
+      await this.spend(state.counts)
     }
     await released
   }
@@ -307,8 +320,12 @@ export class Relay extends DurableObject<Env> {
     return this.env.ADDRESSES.getByName(address).release(relayId).catch(() => logEvent('release-failed'))
   }
 
-  /** The earliest deadline still waiting, or the next report or hold; no alarm when there is none. */
-  private async schedule(): Promise<void> {
+  /**
+   * The earliest deadline still waiting, or the next report or hold; no alarm when there is none. An alarm already set
+   * sooner stays, so opens and closes cannot keep putting off a report; one that wakes early only schedules again.
+   * The alarm itself passes `fromAlarm`, since its own wake-up is spent.
+   */
+  private async schedule(fromAlarm = false): Promise<void> {
     let next = Infinity
     for (const { state } of this.open()) {
       if (state.role === 'computer') {
@@ -317,8 +334,9 @@ export class Relay extends DurableObject<Env> {
       }
       next = Math.min(next, Date.now() + REPORT_EVERY_MS, state.admitted ? state.lastActive + LIMITS.phoneIdleMs : state.opened + LIMITS.admitWithinMs)
     }
-    if (next === Infinity) await this.ctx.storage.deleteAlarm()
-    else await this.ctx.storage.setAlarm(next)
+    if (next === Infinity) return this.ctx.storage.deleteAlarm()
+    const current = fromAlarm ? null : await this.ctx.storage.getAlarm()
+    if (current === null || next < current) await this.ctx.storage.setAlarm(next)
   }
 
   private open(): Open<SocketState>[] {

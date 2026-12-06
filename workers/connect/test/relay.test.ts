@@ -302,6 +302,59 @@ describe('limits', () => {
     expect(await budgetSpent()).toBe(before)
   })
 
+  it('keeps the minute when the computer leaves and comes back', async () => {
+    const key = await makeComputerKey()
+    const first = await attachComputer(key)
+    await fillMinute(key.relayId)
+    first.socket.close(1000, 'done')
+    await first.closeReason()
+    const second = await attachComputer(key)
+    const { phone } = await attachPhone(second, key.relayId)
+    phone.send(Uint8Array.of(1))
+    expect(await phone.closeReason()).toBe('too-much-data')
+  })
+
+  it('reports once it owes more than sixteen addresses, before any is owed a MiB', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const addresses: string[] = []
+    for (let index = 0; index < 17; index++) {
+      addresses.push(freshAddress())
+      const { phone } = await attachPhone(computer, key.relayId, addresses[index])
+      phone.send(Uint8Array.of(1))
+      expect((await computer.message())[0]).toBe(TO_COMPUTER.phoneRecord)
+      phone.socket.close(1000, 'done')
+      await phone.closeReason()
+      expect((await computer.message())[0]).toBe(TO_COMPUTER.phoneClosed)
+    }
+    await until(async () => (await addressBytes(addresses[0])) === 1)
+  })
+
+  it('does not put off a wake-up already set when a phone comes and goes', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const alarm = () => runInDurableObject(env.RELAY.getByName(key.relayId), (_instance, state) => state.storage.getAlarm())
+    const settle = () => new Promise(resolve => setTimeout(resolve, 50))
+    await settle()
+    const due = await alarm()
+    expect(due).not.toBeNull()
+    const { phone } = await attachPhone(computer, key.relayId)
+    phone.socket.close(1000, 'done')
+    await phone.closeReason()
+    expect((await computer.message())[0]).toBe(TO_COMPUTER.phoneClosed)
+    await settle()
+    expect(await alarm()).toBeLessThanOrEqual(due!)
+  })
+
+  it('refuses a proof that comes after the ten seconds, before the alarm has run', async () => {
+    const key = await makeComputerKey()
+    const computer = await open(key.relayId, 'computer')
+    const challenge = await computer.message()
+    await moveClock(key.relayId, LIMITS.proveWithinMs)
+    computer.send(await proofFor(key, challenge))
+    expect(await computer.closeReason()).toBe('not-proven')
+  })
+
   it('reports what a leaving computer owed', async () => {
     const address = freshAddress()
     const key = await makeComputerKey()
