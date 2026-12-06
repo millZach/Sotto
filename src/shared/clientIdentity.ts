@@ -78,6 +78,8 @@ export interface ClientAgentStateProjection {
   readonly hostFields: Readonly<Record<string, unknown>>
   /** The records the output's threads were made from, in order: a list of its own, so reading it visits no host's list. */
   readonly threads: readonly AgentThread[]
+  /** Original `input.host.threads` array reference when this projection was built, to detect in-place array replacement on the same state object. */
+  readonly inputThreads?: readonly AgentThread[] | undefined
   /** How its delegation links were keyed across machines, if they were (`DelegatingKeys`). */
   readonly across?: DelegatingKeys | undefined
 }
@@ -118,7 +120,8 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
   if (hostId === undefined) return { hostId, input: state, output: state, fields: {}, hostFields: {}, threads: [] }
   // A projection keyed across machines otherwise, or not at all, keyed its links otherwise: none of it is reused.
   const last = previous?.hostId === hostId && sameKeys(previous.across, across) ? previous : undefined
-  if (last?.input === state) return last
+  const sameThreadLength = last !== undefined && state.host.threads.length === last.output.host.threads.length
+  if (last?.input === state && sameThreadLength && state.host.threads === last.inputThreads) return last
   const key = (id: string): string => hostEntityKey(hostId, id)
   const field = (before: Fields | undefined, made: Fields | undefined, parent: Fields, name: string): unknown =>
     before && made && Object.hasOwn(before, name) && samePlainData(before[name], parent[name]) ? made[name] : mapEntry(parent, name, parent[name], key)
@@ -131,9 +134,9 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
   const projects = last && mappedHost.projects === last.hostFields.projects ? last.output.host.projects
     : mappedHost.projects.map(project => ({ ...project, id: hostEntityKey(project.hostId ?? hostId, project.id) }))
   // A host whose list is the one it had keeps every record of it: nothing in a published list is written into.
-  const kept = last && state.host.threads === last.input.host.threads
+  const kept = sameThreadLength && state.host.threads === last.inputThreads
   // One whose list was made from the last one's in place is projected again only where it was (#925).
-  const replaced = !kept && last ? threadsReplacedSince(state.host, last.input.host) : undefined
+  const replaced = !kept && sameThreadLength && state.host !== last.input.host ? threadsReplacedSince(state.host, last.input.host) : undefined
   let threads: AgentThread[], projected: AgentThread[], moved: number[] | undefined
   if (kept) { threads = last.threads as AgentThread[]; projected = last.output.host.threads }
   else if (replaced && last) ({ threads, projected, moved } = projectReplaced(state.host.threads, replaced, hostId, last, across))
@@ -141,7 +144,7 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
   const output = { ...mapped, hostId, host: { ...mappedHost, models: state.host.models, projects, threads: projected } }
   if (kept && last) noteThreadsReplaced(output.host, last.output.host, [])
   else if (moved && last) noteThreadsReplaced(output.host, last.output.host, moved)
-  return { hostId, input: state, fields, hostFields, threads, output, across }
+  return { hostId, input: state, fields, hostFields, threads, inputThreads: state.host.threads, output, across }
 }
 
 /**

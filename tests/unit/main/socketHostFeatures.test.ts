@@ -1,12 +1,15 @@
 // @vitest-environment node
+import { randomUUID } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
 import { SocketHostService } from '../../../src/main/agents/socketHostService'
-import type { AgentThreadDetail } from '../../../src/shared/agents'
+import type { AgentState, AgentThread, AgentThreadDetail } from '../../../src/shared/agents'
 import type { StoredThreadEvent } from '../../../src/shared/threadEvents'
 import type { HostOperation } from '../../../src/shared/hostProtocol'
 import { hostIsNewer, hostVersionMismatch } from '../../../src/shared/hostProtocol'
+import { threadsReplacedSince } from '../../../src/shared/threadListPatches'
+import type { WatcherHostProjection } from '../../../src/shared/watcherHost'
 import { hostReleaseVersion } from '../../../src/main/hosts/hostReleaseVersion'
 import { hostId } from '../../fixtures/socketHostService'
 
@@ -367,5 +370,129 @@ describe('a remote thread behind a backlog', () => {
     ;(client as unknown as Transport).receive(JSON.stringify({ v: 1, event: 'shell', state: { ...state, host: { ...host, modelsRevision: 5 } } }))
     expect(close).toHaveBeenCalledOnce()
     expect(listener).not.toHaveBeenCalled()
+  })
+
+  it('skips in-place thread patching and runs full validation when changed thread records change list length', () => {
+    const otherHost = '33333333-3333-4333-8333-333333333333'
+    const service = new SocketHostService({
+      url: 'http://127.0.0.1:4319',
+      token: 'paired-token',
+      expectedHostId: hostId,
+      catchUpEvents: false,
+    })
+    const makeRow = (id: string, patch: Partial<AgentThread> = {}): AgentThread => ({
+      ...thread,
+      id,
+      hostId,
+      title: `Thread ${id}`,
+      ...patch,
+    })
+    const makeShell = (): AgentState => {
+      const state = emptyDesktopState(hostId)
+      state.host.connected = true
+      state.connection = 'connected'
+      state.host.projects = [{ id: 'project', hostId, providerId: 'codex', title: 'Project', path: '/repo' }]
+      return state
+    }
+    const internal = service as unknown as {
+      receive(text: string): void
+      frames: { close: ReturnType<typeof vi.fn> }
+      session: { hostId: string }
+      cached: AgentState | undefined
+      pushedThreads: ((records: unknown) => AgentThread[] | undefined) & { lastReplaced(): readonly number[] | undefined }
+    }
+    internal.frames = { close: vi.fn() }
+    internal.session = { hostId }
+
+    const a1 = makeRow('t-a', { title: 'A v1' })
+    const b1 = makeRow('t-b', { title: 'B v1' })
+    internal.receive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: makeShell(),
+      threads: { revision: 1, base: null, changed: [a1, b1] },
+    }))
+    const firstCached = internal.cached!
+    expect(internal.frames.close).not.toHaveBeenCalled()
+
+    // 1. Valid length change (2 -> 3) while matchesPushBase is true and lastReplaced() reports [0]:
+    // must not record a mismatched noteThreadsReplaced edge between different-length snapshots.
+    const validExtraRow = makeRow('t-c', { title: 'C valid' })
+    internal.pushedThreads = Object.assign(
+      () => [makeRow('t-a', { title: 'A v2' }), b1, validExtraRow],
+      { lastReplaced: () => [0] as readonly number[] },
+    )
+    internal.receive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: makeShell(),
+      threads: { revision: 2, base: 1, changed: [makeRow('t-a', { title: 'A v2' })] },
+    }))
+    const secondCached = internal.cached!
+    expect(internal.frames.close).not.toHaveBeenCalled()
+    expect(secondCached).not.toBe(firstCached)
+    expect(secondCached.host.threads).toHaveLength(3)
+    expect(threadsReplacedSince(secondCached.host, firstCached.host)).toBeUndefined()
+
+    // 2. Foreign-host row added at an unlisted index (3 -> 4) while matchesPushBase is true and lastReplaced() reports [0]:
+    // must not bypass full validateState; the unlisted foreign row triggers receive-error instead of publishing.
+    const foreignRow = makeRow('t-foreign', { hostId: otherHost })
+    internal.pushedThreads = Object.assign(
+      () => [makeRow('t-a', { title: 'A v3' }), b1, validExtraRow, foreignRow],
+      { lastReplaced: () => [0] as readonly number[] },
+    )
+    internal.receive(JSON.stringify({
+      v: 1,
+      event: 'shell',
+      state: makeShell(),
+      threads: { revision: 3, base: 2, changed: [makeRow('t-a', { title: 'A v3' })] },
+    }))
+    expect(internal.frames.close).toHaveBeenCalledWith('receive-error', 'Error')
+    expect(internal.cached).toBe(secondCached)
+  })
+
+  it('preserves active cachedWatcher when a late disconnect fires for a prior SocketFrames instance', () => {
+    const localHost = '11111111-1111-4111-8111-111111111111'
+    const service = new SocketHostService({
+      url: 'http://127.0.0.1:4319',
+      token: 'paired-token',
+      catchUpEvents: false,
+      watcherEnabled: true,
+    })
+    const oldFrames = { lastClose: undefined }
+    const activeFrames = { lastClose: undefined }
+    const master = {
+      target: { hostId: localHost, threadId: 'watcher-master' },
+      projectId: 'project',
+      provider: 'codex' as const,
+      creationOperationId: randomUUID(),
+      createdAt: '2026-12-06T00:00:00.000Z',
+    }
+    const projection: WatcherHostProjection = {
+      hostId,
+      master,
+      revision: 7,
+      threads: [],
+      requests: [],
+      watches: [],
+    } as unknown as WatcherHostProjection
+
+    const internal = service as unknown as {
+      frames: unknown
+      cached: AgentState | undefined
+      cachedWatcher: WatcherHostProjection | undefined
+      disconnected(frames: unknown): void
+    }
+    internal.frames = activeFrames
+    internal.cached = emptyDesktopState(hostId)
+    internal.cachedWatcher = projection
+
+    // Late close callback from oldFrames must leave activeFrames' cachedWatcher intact.
+    internal.disconnected(oldFrames)
+    expect(service.cachedWatcherProjection(master)).toBe(projection)
+
+    // Closing activeFrames clears cachedWatcher cleanly.
+    internal.disconnected(activeFrames)
+    expect(service.cachedWatcherProjection(master)).toBeUndefined()
   })
 })

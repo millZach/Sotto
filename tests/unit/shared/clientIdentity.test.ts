@@ -2,6 +2,7 @@
 import { expect, it } from 'vitest'
 import { clientAgentState, delegatingKey, delegatingThreadOfLink, hostEntityKey, mapHostReferences, projectClientAgentState, type DelegatingKeys } from '../../../src/shared/clientIdentity'
 import type { AgentState } from '../../../src/shared/agents'
+import { noteThreadsReplaced } from '../../../src/shared/threadListPatches'
 import { threadsStateFixture } from '../../fixtures/agentState'
 import { syntheticModelCatalog } from '../../fixtures/modelCatalog'
 
@@ -143,4 +144,65 @@ it('keeps cross-machine sub-agents attached to their desktop parent across deskt
     clientId: 'new-client',
     ownsThread: (threadId, caller) => threadId === child.id && caller === 'parent',
   }, 'someone-elses-thread')).toBe(hostEntityKey(FORGE, 'relay:forgotten-old-client:parent'))
+})
+
+it('ignores a mismatched-length thread replacement edge instead of reusing a stale thread list', () => {
+  const prev = threadsStateFixture()
+  prev.hostId = HOST
+  const first = projectClientAgentState(prev)
+
+  const next = threadsStateFixture()
+  next.hostId = HOST
+  const kept = next.host.threads[0]!
+  next.host.threads = [{ ...kept, title: 'Updated first thread' }]
+  // Even if a caller erroneously records a replacement edge across different thread counts, projection rebuilds cleanly.
+  noteThreadsReplaced(next.host, prev.host, [0])
+
+  const second = projectClientAgentState(next, first)
+  expect(second.output.host.threads.map(thread => [thread.id, thread.title])).toEqual([
+    [hostEntityKey(HOST, kept.id), 'Updated first thread'],
+  ])
+
+  // Mutating the thread array in place on the same state object (and on a fresh host wrapper) must rebuild cleanly.
+  next.host.threads.length = 0
+  expect(projectClientAgentState(next, second).output.host.threads).toEqual([])
+  expect(projectClientAgentState({ ...next, host: { ...next.host } }, second).output.host.threads).toEqual([])
+
+  // Replacing `state.host.threads` with a different equal-length array on the same `state` object must also rebuild.
+  next.host.threads = [{ ...kept, title: 'Replaced equal-length array' }]
+  expect(projectClientAgentState(next, second).output.host.threads[0]?.title).toBe('Replaced equal-length array')
+})
+
+it('visits zero unchanged thread records when projecting a one-thread in-place replacement', () => {
+  const firstState = threadsStateFixture()
+  firstState.hostId = HOST
+  const template = firstState.host.threads[0]!
+  firstState.host.threads = Array.from({ length: 40 }, (_, index) => ({
+    ...template,
+    id: `thread-${index}`,
+    title: `Thread ${index} v1`,
+  }))
+  const first = projectClientAgentState(firstState)
+
+  let unchangedReads = 0
+  const nextThreads = firstState.host.threads.map((record, index) => (
+    index === 0
+      ? { ...record, title: 'Thread 0 v2' }
+      : new Proxy(record, {
+        get(target, prop, receiver) {
+          unchangedReads++
+          return Reflect.get(target, prop, receiver)
+        },
+      })
+  ))
+  const nextState: AgentState = {
+    ...firstState,
+    host: { ...firstState.host, threads: nextThreads },
+  }
+  noteThreadsReplaced(nextState.host, firstState.host, [0])
+
+  const second = projectClientAgentState(nextState, first)
+  expect(unchangedReads).toBe(0)
+  expect(second.output.host.threads[0]?.title).toBe('Thread 0 v2')
+  expect(second.output.host.threads[1]).toBe(first.output.host.threads[1])
 })

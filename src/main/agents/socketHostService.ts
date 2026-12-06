@@ -412,6 +412,15 @@ export class SocketHostService implements HostService {
   private readonly listeners = new Set<(state: AgentState) => void>()
   private readonly detailListeners = new Set<(detail: AgentThreadDetailUpdate) => void>()
   private readonly pending = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; command: boolean }>()
+  /** Monotonic epoch incremented only by authoritative shell pushes and disconnect staleness, never by readShell() or draft acks. */
+  private pushEpoch = 0
+  /** Push epoch recorded synchronously when a command reply frame arrives, to detect newer pushes or disconnect processed before its microtask resumes. */
+  private readonly commandReplyPushEpochs = new Map<string, number>()
+  private takeCommandReplyPushEpoch(id: string): number | undefined {
+    const epoch = this.commandReplyPushEpochs.get(id)
+    this.commandReplyPushEpochs.delete(id)
+    return epoch
+  }
   private connecting: Promise<HostHello> | undefined
   /** Told each `host-update-step` push while the host update step this client asked for runs (ADR-0088). */
   private readonly updateSteps = new Set<(step: HostUpdateStep) => void>()
@@ -582,7 +591,7 @@ export class SocketHostService implements HostService {
       // held on this run is hidden here as on this computer, by the held gate.
       // This connection holds no shell push's thread records yet, so the host's first push lists every one (#996).
       // Nor any push's parts, so its first push keeps none (ADR-0028, November 10 amendment).
-      this.pushedThreads = createThreadReassembly(); this.certifiedParts = null
+      this.pushedThreads = createThreadReassembly(); this.certifiedParts = null; this.commandReplyPushEpochs.clear()
       const accepted = (['detached-runs-elsewhere', 'client-liveness', 'detail-delta', 'detail-read-held', 'message-aliases', 'client-updates', 'client-update-not-listed', 'answer-receipts', 'usage-history', 'usage-muse-opencode', 'usage-antigravity', 'usage-antigravity-no-limits', 'model-catalog-revision', 'host-update', 'activity-bodies', 'changed-thread-records', 'kept-parts', 'plugin-meshy-spending', 'plugin-elevenlabs-spending', ...Object.values(PROVIDER_HOST_FEATURES), ...this.options.watcherEnabled === true ? ['watcher-reads', 'watcher-tell', 'watcher-ready', 'watcher-progress'] : [], ...this.options.crossMachineEnabled === true ? ['delegation-views', 'check-queue-views'] : [], ...this.options.parentCoordinationEnabled === true ? ['thread-coordination-views', 'thread-coordination-relay'] : [], ...this.options.antigravitySwarmBoardEnabled === true ? ['antigravity-swarm-board'] : [], ...this.options.pairedHostBrowser === true ? ['browser'] : [], ...this.options.meshyModels === true ? ['plugin-meshy-models'] : [], ...this.options.elevenLabsSounds === true ? ['plugin-elevenlabs-sounds'] : [], ...this.options.nextPromptsWanted ? ['next-prompts'] : [], ...this.relays ? ['delegation-relay', 'delegation-relay-send', 'delegation-remote', 'delegation-branch-starts'] : []] as const).filter(feature => health.features.includes(feature))
       const accepts = { accepts: [...accepted] }
       const hello = this.read(hostHelloSchema, await this.call({ op: 'hello', afterSeq: this.catchesUp ? this.latestSeq : NO_EVENTS_AFTER, ...accepts }))
@@ -599,10 +608,16 @@ export class SocketHostService implements HostService {
       await this.observe(this.observed, this.shown)
       const pickedThreadId = this.options.getSelectedThreadId ? this.options.getSelectedThreadId() : selectedThreadId
       if (this.threadAvailable(pickedThreadId) && pickedThreadId && hello.shell.host.threads.some(thread => thread.id === pickedThreadId)) {
-        const selected = this.read(protocolAgentStateSchema, await this.call({ op: 'command', command: { type: 'select-thread', threadId: pickedThreadId } }))
+        const selectId = randomUUID()
+        const rawSelected = await this.call({ op: 'command', command: { type: 'select-thread', threadId: pickedThreadId } }, selectId)
+        const selectPushEpoch = this.takeCommandReplyPushEpoch(selectId)
+        const selected = this.read(protocolAgentStateSchema, rawSelected)
         this.sameGeneration(generation)
-        this.publish(selected)
+        if (this.frames !== opened) throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected')
+        if (selectPushEpoch !== undefined && selectPushEpoch !== this.pushEpoch) this.validateState(selected)
+        else this.publish(selected)
       }
+      if (this.frames !== opened) throw new HostConnectionError(CONNECT_FAILURES.connectionClosed(), 'disconnected')
       this.options.onConnectionChange?.(true)
       this.recoverDrafts()
       return hello
@@ -613,8 +628,8 @@ export class SocketHostService implements HostService {
     const waiters = this.dropWaiters.get(frames)
     this.dropWaiters.delete(frames)
     for (const resolve of waiters ?? []) resolve()
-    this.cachedWatcher = undefined
     if (this.frames !== frames) return
+    this.cachedWatcher = undefined
     const info = frames.lastClose
     const pending = this.pending.size
     const listenerErrors = this.listenerErrors
@@ -627,7 +642,8 @@ export class SocketHostService implements HostService {
     this.heldAsks.length = 0
     this.heldTells.length = 0
     this.heldCoordinationAsks.length = 0
-    this.pending.clear(); this.lateDetails.clear(); this.behind.clear(); this.confirmedObserved = new Set()
+    this.pending.clear()
+    this.lateDetails.clear(); this.behind.clear(); this.confirmedObserved = new Set()
     if (info) {
       try {
         this.options.onDisconnect?.({
@@ -639,7 +655,10 @@ export class SocketHostService implements HostService {
         })
       } catch { /* A listener's failure is its own. */ }
     }
-    if (this.cached) this.publish({ ...this.cached, stale: true })
+    if (this.cached) {
+      this.pushEpoch++
+      this.publish({ ...this.cached, stale: true })
+    }
     this.options.onConnectionChange?.(false)
     if (this.options.crossMachineEnabled === true) this.delegationsChanged({ connected: false })
     if (this.options.parentCoordinationEnabled === true) this.coordinationViewsChanged({ connected: false })
@@ -706,6 +725,7 @@ export class SocketHostService implements HostService {
           // that did not change are the very records this client already read.
           let replaced: readonly number[] | undefined
           const matchesPushBase = this.cached !== undefined && this.cached === this.cachedFromPush
+          let canPatchInPlace = false
           if (message.threads !== undefined) {
             const threads = this.pushedThreads(message.threads)
             // Measured from records this connection does not hold: the shell is read whole, and the host's next push lists
@@ -713,7 +733,8 @@ export class SocketHostService implements HostService {
             if (threads === undefined) { void this.readShell().catch(() => this.frames?.close('shell-resync-failed', 'threads')); return }
             state.host.threads = threads
             replaced = this.pushedThreads.lastReplaced()
-            if (replaced !== undefined && matchesPushBase) noteThreadsReplaced(state.host, this.cached!.host, replaced)
+            canPatchInPlace = replaced !== undefined && matchesPushBase && state.host.threads.length === this.cached!.host.threads.length
+            if (canPatchInPlace) noteThreadsReplaced(state.host, this.cached!.host, replaced!)
           }
           // Its certified parsed parts go with the thread records it applied: a later push's kept parts are restored from them.
           // Freeze newly certified part values once so readers of `view()` cannot mutate retained kept parts in place.
@@ -733,7 +754,8 @@ export class SocketHostService implements HostService {
           } else {
             this.certifiedParts = null
           }
-          this.publish(state, true, { fromPush: message.threads !== undefined, ...(replaced !== undefined && matchesPushBase ? { replaced, projectsKept: pushed?.projectsKept === true } : {}) })
+          this.pushEpoch++
+          this.publish(state, true, { fromPush: message.threads !== undefined, ...(canPatchInPlace ? { replaced: replaced!, projectsKept: pushed?.projectsKept === true } : {}) })
         }
         else if (message.event === 'answer-receipt') { if (this.cacheAcceptedAnswer(message.acceptedAnswer) && this.cached) this.notifyState() }
         else if (message.event === 'watcher-state') {
@@ -834,7 +856,10 @@ export class SocketHostService implements HostService {
         const pending = this.pending.get(message.id)
         if (!pending) { this.lateDetail(message); return }
         this.pending.delete(message.id); clearTimeout(pending.timer)
-        if (message.ok) pending.resolve(this.projectionReads.delete(message.id) ? this.keepProjection(message.result) : message.result)
+        if (message.ok) {
+          if (pending.command) this.commandReplyPushEpochs.set(message.id, this.pushEpoch)
+          pending.resolve(this.projectionReads.delete(message.id) ? this.keepProjection(message.result) : message.result)
+        }
         // A host of another version refusing a request as unreadable is version skew, not a bad request.
         else if (message.error.code === 'invalid_request' && this.skewed()) pending.reject(new HostConnectionError(this.mismatchWords(), 'version_mismatch', pending.command ? message.id : undefined))
         else pending.reject(new HostConnectionError(message.error.message, message.error.code, pending.command ? message.id : undefined))
@@ -1584,7 +1609,7 @@ export class SocketHostService implements HostService {
           }
         }
       }
-      return { ...this.state(), error: result.error }
+      return { ...this.state(), error: result.error, ...(result.checkoutHold !== undefined ? { checkoutHold: result.checkoutHold } : {}) }
     } catch (error) {
       if (releaseAdmission && !packetPlaced && edit) {
         const latest = this.retainedDrafts.get(this.retainedHostId(), edit.draft.threadId)
@@ -1793,7 +1818,9 @@ export class SocketHostService implements HostService {
       } else this.explicitConnectionGeneration++
     }
     const operation = { op: 'command' as const, command: wireCommand.type === 'create-thread' ? { ...wireCommand, managed: false } : wireCommand }
-    const state = this.read(protocolAgentStateSchema, await (onPlacement ? this.call(operation, commandId, onPlacement) : this.call(operation, commandId))); this.sameGeneration(generation)
+    const rawReply = await (onPlacement ? this.call(operation, commandId, onPlacement) : this.call(operation, commandId))
+    const replyPushEpoch = this.takeCommandReplyPushEpoch(commandId)
+    const state = this.read(protocolAgentStateSchema, rawReply); this.sameGeneration(generation)
     if (command.type === 'connect' && !state.error) {
       const text = providerConnectionNotice(state, command.provider)
       if (quietConnectGeneration === this.explicitConnectionGeneration) {
@@ -1812,10 +1839,15 @@ export class SocketHostService implements HostService {
       return { ...this.state(), error: state.error }
     }
     if (retainedId && 'threadId' in command && command.threadId) this.acknowledgeDraft(command.threadId, retainedId, state, command.type === 'save-thread-draft')
+    const supersededByPush = replyPushEpoch !== undefined && replyPushEpoch !== this.pushEpoch
     if (retainedId && epoch !== this.snapshotEpoch) {
       this.snapshotEpoch++ // A read already in flight cannot retire this newly acknowledged revision.
       this.notifyState()
       this.refreshRetainedShell()
+    } else if (supersededByPush) {
+      // A newer authoritative shell push (or disconnect) arrived after this command reply on the same FIFO socket before its microtask resumed.
+      // Validate the reply without letting its older shell overwrite the newer cache.
+      this.validateState(state)
     // Continuing an agent or forking at a reply answers where it was asked (#1028): its refusal is this command's alone.
     } else this.publish(startsThread(command) ? { ...state, error: before.error } : state, Boolean(retainedId && !state.error))
     const acknowledged = this.state()
@@ -1827,7 +1859,7 @@ export class SocketHostService implements HostService {
     }
     // An early start changes nothing in the thread, and a session it opens shows in the host's next push. Reading the
     // thread here would cost a whole-thread read just before the send and could show an error the start never shows (#769).
-    if (command.type === 'start-thread-session') return acknowledged
+    if (command.type === 'start-thread-session') return supersededByPush ? { ...acknowledged, error: state.error } : acknowledged
     // Receipt evidence is optional after acknowledgement. A failed read preserves the command-local
     // outcome and leaves its saved answer held until an exact positive receipt is recovered later.
     if (answer) await this.refreshRequestAnswer(commandId, answer).catch(() => undefined)
@@ -1857,9 +1889,12 @@ export class SocketHostService implements HostService {
       }
     }
     const refreshed = generation === this.generation ? this.state() : acknowledged
-    // State refreshes cannot replace this command's own answer outcome.
+    const pushedAfterReply = supersededByPush || (replyPushEpoch !== undefined && replyPushEpoch !== this.pushEpoch)
+    // State refreshes cannot replace this command's own answer, error, or checkoutHold outcome.
     return accepted ? { ...refreshed, error: null }
-      : command.type === 'answer' || command.type === 'send' || startsThread(command) ? { ...refreshed, error: state.error } : refreshed
+      : command.type === 'answer' || command.type === 'send' || startsThread(command) || pushedAfterReply
+        ? { ...refreshed, error: state.error, ...(state.checkoutHold !== undefined ? { checkoutHold: state.checkoutHold } : {}) }
+        : refreshed
   }
   async receipt(commandId: string, answer?: HostAnswerTarget): Promise<HostReceipt> {
     return this.read(hostReceiptSchema, await this.call({ op: 'receipt', commandId, ...(answer ? { answer } : {}) }))
@@ -2628,5 +2663,5 @@ export class SocketHostService implements HostService {
     if (!response.ok) throw refusal(response.status, t`The host could not forget this device. Connect again and retry.`, 'unavailable')
     await this.close()
   }
-  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close('client-close') }
+  async close(): Promise<void> { this.cachedWatcher = undefined; this.watcherListeners.clear(); this.commandReplyPushEpochs.clear(); this.resetComposeQueue(); this.generation++; this.opening?.abort(); this.frames?.close('client-close') }
 }
