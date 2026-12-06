@@ -5,7 +5,7 @@ import type { AgentThread } from '../../shared/agents'
 import { clonePlainData, freezePlainData } from './cloneHostSnapshot'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { WatcherMessageDisplay } from './watcherMessageDisplay'
-import { NOTHING_ARCHIVED, removeArchivedWork, WATCHER_ARCHIVE_BATCH, WatcherArchive, watcherArchiveBatch, watcherWorkVersion, type WatcherArchived } from './watcherArchive'
+import { liveRequestIds, NOTHING_ARCHIVED, removeArchivedWork, WATCHER_ARCHIVE_BATCH, WatcherArchive, watcherArchiveBatch, watcherWorkVersion, withoutLive, type WatcherArchiveChoice, type WatcherArchived } from './watcherArchive'
 import { WATCHER_RECORD_FILE } from './watcherRecordFile'
 import { watcherRecordSchema, emptyWatcherRecord, type WatcherRecord, type WatcherRequest } from '../../shared/watcher'
 
@@ -118,7 +118,8 @@ export class WatcherRecords {
    * The archived work each Watcher conversation shows back to the oldest message main holds for it, read when that
    * conversation was shown that far back (#1759), by thread: the oldest held message it was read for, and the work.
    */
-  private readonly watcherRecalls = new Map<string, { readonly from: string; readonly revision: number; readonly work: WatcherArchived }>()
+  /** Each conversation's read back: from which message, of which archive revision, and the requests left out as the record held them then. */
+  private readonly watcherRecalls = new Map<string, { readonly from: string; readonly revision: number; readonly work: WatcherArchived; readonly hidden: ReadonlySet<string> }>()
   /** The threads a recall is under way for. */
   private readonly watcherRecalling = new Set<string>()
   /** Every recalled conversation's work together, made again only when a recall changes. */
@@ -168,7 +169,7 @@ export class WatcherRecords {
     if (recalled.requests.length === 0) return this.watcher.requests
     const shown = this.watcherShown
     if (shown?.from === this.watcher.requests && shown.recalled === recalled) return shown.requests
-    const live = new Set(this.watcher.requests.map(request => request.id))
+    const live = liveRequestIds(this.watcher.requests)
     const requests = [...recalled.requests.filter(request => !live.has(request.id)), ...this.watcher.requests]
     this.watcherShown = { from: this.watcher.requests, recalled, requests }
     return requests
@@ -177,9 +178,10 @@ export class WatcherRecords {
    * Archives the closed work `ids` names (#1759): writes it to Watcher's archive first, then lets the live record go of
    * what `stillArchivable` still allows, so a record saved without some work never names work the archive does not hold.
    * A request something came to name while the archive was written stays in the record, and in the archive too; a read
-   * back prefers the record's. Says how many requests left the record.
+   * back prefers the record's. A request `recheck` says still holds a thread stays without its work. Says how many requests'
+   * work left the record.
    */
-  async archiveWork(ids: readonly string[], stillArchivable: () => readonly string[]): Promise<number> {
+  async archiveWork(ids: readonly string[], recheck: () => WatcherArchiveChoice): Promise<number> {
     const archive = this.archive
     if (!archive || this.options.enabled !== true || ids.length === 0) return 0
     await archive.ready()
@@ -200,10 +202,20 @@ export class WatcherRecords {
     }
     // Only work the archive holds, as the record holds it now, leaves the record: Keep local history may have changed
     // between the batches, and a request may have changed while they were written.
-    const current = version(this.watcher), allowed = new Set(stillArchivable())
+    const current = version(this.watcher), { archivable, held } = recheck(), allowed = new Set(archivable)
     const leaving = new Set(ids.filter(id => allowed.has(id) && archive.holds(id, current(id))))
     if (leaving.size === 0 || this.options.disposed()) return 0
-    await this.update(record => removeArchivedWork(record, leaving))
+    // A request that holds a thread stays as a request alone; only its work leaves (`watcherArchiveChoice`).
+    // The record lets go at once and is saved after; a failed save leaves it changed in memory all the same.
+    const saved = this.update(record => removeArchivedWork(record, leaving, held))
+    // A read back left out the requests the record held then. One that has left the record since, without another batch
+    // written, is read again, so its conversation shows it from the archive rather than not at all.
+    let stale = false
+    for (const [threadId, recalled] of this.watcherRecalls) if ([...leaving].some(id => !held.has(id) && recalled.hidden.has(id))) {
+      this.watcherRecalls.set(threadId, { ...recalled, revision: -1 }); stale = true
+    }
+    if (stale) this.options.reshow()
+    await saved
     return leaving.size
   }
   /** Settles once whatever was asked of Watcher's archive has settled. */
@@ -231,15 +243,15 @@ export class WatcherRecords {
     const archive = this.archive, oldest = thread.messages[0]
     if (!archive) return
     const previous = this.watcherRecalls.get(thread.id)?.work ?? NOTHING_ARCHIVED, revision = archive.revision
-    let work: WatcherArchived = NOTHING_ARCHIVED
+    let work: WatcherArchived = NOTHING_ARCHIVED, hidden: ReadonlySet<string> = new Set()
     if (oldest && archive.reaches(oldest.createdAt)) {
       this.watcherRecalling.add(thread.id)
-      try { work = await archive.recall({ threadId: thread.id, ids: new Set(thread.messages.map(message => message.id)), from: oldest.createdAt }) }
+      try { ({ work, hidden } = withoutLive(await archive.recall({ threadId: thread.id, ids: new Set(thread.messages.map(message => message.id)), from: oldest.createdAt }), this.watcher)) }
       catch { work = NOTHING_ARCHIVED }
       finally { this.watcherRecalling.delete(thread.id) }
       if (this.options.disposed()) return
     }
-    if (oldest) this.watcherRecalls.set(thread.id, { from: oldest.id, revision, work })
+    if (oldest) this.watcherRecalls.set(thread.id, { from: oldest.id, revision, work, hidden })
     else this.watcherRecalls.delete(thread.id)
     if (previous === work) return
     const all = [...this.watcherRecalls.values()].map(item => item.work).filter(item => item !== NOTHING_ARCHIVED)

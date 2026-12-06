@@ -31,6 +31,10 @@ async function ownerPairedWatcher() {
   const workspace = await workspaceFixture(undefined, { history: false })
   const f = await agentControlFixture({ directory: workspace.root, host: workspace.host, credentialOptions: { mode: 'unavailable' }, control: { historyEnabled: () => false, watcherEnabled: true } })
   const watcher = new WatcherService({ directory: f.root, host: workspace.host, control: f.control, historyEnabled: () => false })
+  // Watcher's own archiving is held off, as in the archive's tests: the owner's record is due for it, and since #1759's
+  // compact holds it takes the held requests' operations too, leaving the host fewer to project than this pass is
+  // measured against. What a reconcile walks is the question here, with a record and a projection this large.
+  vi.spyOn(watcher as unknown as { archiveWhenDue(): void }, 'archiveWhenDue').mockImplementation(() => undefined)
   cleanups.push(async () => { watcher.close(); await f.dispose(); await workspace.stop(); await workspace.remove() })
   workspace.adapters.codex.state.threads[0]!.lastTurn = { id: 'watcher-turn', status: 'completed' }
   await f.control.start(); await f.control.commandShell({ type: 'connect', provider: 'codex' })

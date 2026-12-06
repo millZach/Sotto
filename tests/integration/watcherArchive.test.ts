@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
-import { watcherRecordSchema, watcherToolSchemas } from '../../src/shared/watcher'
+import { watcherRecordSchema, watcherToolSchemas, type WatcherRecord } from '../../src/shared/watcher'
+import type { AgentThread } from '../../src/shared/agents'
+import { watcherTakeovers } from '../../src/shared/watcherRoom'
 import { joinedReceipts, liveReceipts, recalledConversation } from '../../src/renderer/src/watcher/watcherConversationWork'
-import { WATCHER_ARCHIVE_FILE, WATCHER_LIVE_CLOSED_REQUESTS, WatcherArchive } from '../../src/main/agents/watcherArchive'
+import { WATCHER_ARCHIVE_FILE, WATCHER_LIVE_CLOSED_REQUESTS, WatcherArchive, watcherArchiveChoice } from '../../src/main/agents/watcherArchive'
 import { addWatcherHistory } from '../fixtures/ownerScale'
 import { WatcherLaunchProfiles } from '../../src/main/agents/watcherLaunchProfiles'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
@@ -96,7 +98,7 @@ it('answers reads, retries and new calls on archived work as it did before the w
   // The later send counts the two archived ones of its turn: three prompts to that thread in the turn.
   expect((before as { reads: { limits: { promptCount: number } }[] }).reads[2]!.limits.promptCount).toBe(3)
 
-  expect(await f.control.watcherRecords.archiveWork([requestId], () => [requestId])).toBe(1)
+  expect(await f.control.watcherRecords.archiveWork([requestId], () => ({ archivable: [requestId], held: new Set<string>() }))).toBe(1)
   expect(f.control.watcherRecords.view().requests.some(item => item.id === requestId)).toBe(false)
   {
     // As Sotto starts: the archive's index is still being read when Watcher reads the later operation, whose turn has two
@@ -151,7 +153,7 @@ it('answers reads, retries and new calls on archived work as it did before the w
   const laterCard = () => steady(cards().filter(item => item.operation.id === laterOperation))
   const laterShown = laterCard()
   expect(laterShown).toMatchObject({ length: 1 })
-  expect(await f.control.watcherRecords.archiveWork([laterId], () => [laterId])).toBe(1)
+  expect(await f.control.watcherRecords.archiveWork([laterId], () => ({ archivable: [laterId], held: new Set<string>() }))).toBe(1)
   f.control.threadDetail(watcherId)
   await expect.poll(async () => { await f.control.watcherRecords.settled(); f.control.threadDetail(watcherId); return laterCard() }).toEqual(laterShown)
   // A thread an archived start made is still one Watcher started: a new request's send to it records it so, and Stop all
@@ -203,6 +205,195 @@ it('archives a long record after an upgrade without holding Sotto up, keeping it
   expect(after).toBeLessThan(before / 4)
 })
 
+// #1759, Zach's pick of December 5, 2026: a thread's stop or takeover kept its whole request in the record for good, so
+// 861 of 918 older closed requests stayed with their work. The request stays where it was, and its work goes to the archive.
+const OLD = '2026-10-01T00:00:00.000Z'
+/**
+ * Watcher on a Codex workspace with one worker thread the user sent one message in, whose request `participant` (stopped
+ * or taken over), with one send, is the oldest of 400 closed ones, so archiving takes its work. `restart` quits Sotto and
+ * starts it again on the saved record and archive, with Codex connected again.
+ */
+async function heldRequest(participant: Partial<WatcherRecord['requests'][number]['participants'][number]>) {
+  const workspace = await workspaceFixture(undefined, { history: true })
+  cleanups.push(workspace.remove)
+  const f = await agentControlFixture({ directory: workspace.root, host: workspace.host,
+    credentialOptions: { mode: 'unavailable' }, control: { historyEnabled: () => true, watcherEnabled: true } })
+  let control = f.control
+  let service = new WatcherService({ directory: f.root, host: workspace.host, control, historyEnabled: () => true })
+  let tools = new WatcherToolServer(service)
+  workspace.host.useWatcherTools(tools)
+  cleanups.push(async () => { service.close(); await tools.close(); control.dispose(); await control.closed(); await workspace.stop() })
+  await control.start()
+  await control.commandShell({ type: 'connect', provider: 'codex' })
+  await service.recover()
+  const model = control.shell().host.models.find(item => item.providerId === 'codex')!
+  const project = control.shell().host.projects.find(item => item.providerId === 'codex')!
+  expect(await service.open({ provider: 'codex', modelId: model.id })).toMatchObject({ status: 'ok' })
+  const threadId = randomUUID(), hostId = control.hostId()!, target = { hostId, threadId }
+  expect((await control.commandShell({ type: 'create-thread', threadId, projectId: project.id, modelId: model.id,
+    title: 'Synthetic worker', runtimeMode: 'approval-required', workingCopy: 'shared' })).error).toBeNull()
+  expect((await control.commandShell({ type: 'manual-send', threadId, draftId: randomUUID(), text: 'Synthetic work' })).error).toBeNull()
+  const native = (): AgentThread => workspace.adapters.codex.state.threads.find(thread => thread.id === workspace.registry.byThread(threadId)!.sessionId)!
+  const emit = async () => { workspace.adapters.codex.emit(); await control.commandShell({ type: 'refresh', provider: 'codex' }) }
+  await vi.waitFor(() => expect(native()).toBeDefined())
+  const thread = native()
+  thread.messages.push({ id: randomUUID(), role: 'assistant', text: 'Synthetic reply', createdAt: new Date().toISOString() })
+  thread.lastTurn = { id: thread.messages.findLast(message => message.role === 'user')!.id, status: 'completed' }
+  thread.status = 'idle'
+  await emit()
+  const head = thread.messages.findLast(message => message.role === 'user')!.id
+  const held = randomUUID(), operation = randomUUID(), retryKey = randomUUID(), current = control.watcherRecords.view().current!
+  await control.watcherRecords.update(record => {
+    record.requests.push({ id: held, watcher: current.target, rootUserMessageId: 'synthetic-held-root', state: 'closed', createdAt: OLD, closedAt: OLD,
+      participants: [{ target, requestId: held, startedBy: 'watcher', generation: 0, state: 'participating', promptCount: 1, lastUserMessageId: head, ...participant }] })
+    record.operations.push({ id: operation, requestId: held, retryKey, digest: '0'.repeat(64), action: 'send', target, generation: 0,
+      deliveryState: 'accepted', createdAt: OLD, updatedAt: OLD, receiptId: 'synthetic-receipt', cardId: 'synthetic-card', outcome: 'answered', outcomeAt: OLD })
+    addWatcherHistory(record, ['synthetic-other', 'synthetic-more'].map(other => ({ hostId, threadId: other })), { requests: 400, operations: 300 })
+  })
+  const before = structuredClone(control.watcherRecords.view().requests.find(request => request.id === held)!)
+  await service.archiveSettled()
+  // The request stays as it was, where it was; its send is in the archive alone.
+  expect(control.watcherRecords.view().requests.find(request => request.id === held)).toEqual(before)
+  expect(control.watcherRecords.view().operations.some(item => item.requestId === held)).toBe(false)
+  expect(control.watcherRecords.archive!.hasOperation(operation)).toBe(true)
+  const restart = async () => {
+    service.close(); await tools.close(); control.dispose(); await control.closed()
+    control = f.create()
+    service = new WatcherService({ directory: f.root, host: workspace.host, control, historyEnabled: () => true })
+    tools = new WatcherToolServer(service)
+    workspace.host.useWatcherTools(tools)
+    await control.start()
+    await control.commandShell({ type: 'connect', provider: 'codex' })
+    await service.recover()
+  }
+  return { f, threadId, target, held, operation, retryKey, current, native, emit, restart,
+    control: () => control, service: () => service, tools: () => tools,
+    heldParticipant: () => control.watcherRecords.view().requests.find(request => request.id === held)?.participants[0] }
+}
+
+it('keeps a stopped thread\'s hold once its request\'s work is archived, and its takeover line once the user\'s send takes it over', async () => {
+  const h = await heldRequest({ automationStopped: true })
+  // Its queue still waits for the user's review after Sotto starts again from what it saved, with Codex connected again.
+  expect((await savedWatcherRecord<{ requests: { id: string }[] }>(h.f.root))!.requests.some(request => request.id === h.held)).toBe(true)
+  await h.restart()
+  expect(h.control().watcherRecords.view().operations.some(item => item.requestId === h.held)).toBe(false)
+  expect(h.service().preserveUserQueue(h.threadId)).toBe(true)
+  // Archiving again offers nothing more of it while it holds the thread.
+  await h.service().archiveSettled()
+  expect(h.heldParticipant()).toMatchObject({ state: 'participating', automationStopped: true })
+  // The user's own command in the thread is that review: the hold ends, and the request draws the takeover line.
+  await h.control().commandShell({ type: 'manual-send', threadId: h.threadId, draftId: randomUUID(), text: 'Synthetic review' })
+  expect(h.service().preserveUserQueue(h.threadId)).toBe(false)
+  await vi.waitFor(() => expect(h.heldParticipant()).toMatchObject({ state: 'taken-over', takeover: { reason: 'user-send' } }))
+  const record = h.control().watcherRecords.view()
+  expect(watcherTakeovers({ current: record.current, requests: record.requests }).map(line => line.target)).toEqual([h.target])
+  expect(() => watcherRecordSchema.parse(record)).not.toThrow()
+})
+
+it('takes a held stop over when the user sends in the provider\'s own client, so its queue no longer waits', async () => {
+  const h = await heldRequest({ automationStopped: true })
+  await h.restart()
+  expect(h.service().preserveUserQueue(h.threadId)).toBe(true)
+  // The user types in Codex itself: Sotto sees a new user message at the head of the thread.
+  h.native().messages.push({ id: randomUUID(), role: 'user', text: 'Synthetic native review', createdAt: new Date().toISOString() })
+  await h.emit()
+  await vi.waitFor(() => expect(h.service().preserveUserQueue(h.threadId)).toBe(false), { timeout: 15_000 })
+  await vi.waitFor(() => expect(h.heldParticipant()).toMatchObject({ state: 'taken-over', takeover: { reason: 'native-user-send' } }))
+})
+
+it('fences a thread the user took over once the work of the request that recorded it is archived', async () => {
+  const h = await heldRequest({ generation: 1, state: 'taken-over', takeover: { reason: 'user-send', at: OLD } })
+  await h.restart()
+  // A request the user opens now still cannot reach the thread: the takeover fences it as before.
+  const watcher = h.current.target.threadId, earlier = new Set(h.service().state().requests.map(request => request.id))
+  expect((await h.control().commandShell({ type: 'manual-send', threadId: watcher, draftId: randomUUID(), text: 'Synthetic Watcher user request' })).error).toBeNull()
+  await vi.waitFor(() => expect(h.service().state().requests.find(request => !earlier.has(request.id))).toMatchObject({ state: 'active' }))
+  const requestId = h.service().state().requests.find(request => !earlier.has(request.id))!.id
+  const refused = (await h.tools().call(watcher, 'send_to_thread', { requestId, retryKey: randomUUID(), target: h.target, delivery: 'now', text: 'Synthetic next step' })).structuredContent
+  expect(refused).toMatchObject({ status: 'refused', code: 'THREAD_TAKEN_OVER' })
+})
+
+it('knows a held request\'s archived retry keys after a restart, and after the request is archived again once it holds nothing', async () => {
+  const h = await heldRequest({ generation: 1, state: 'taken-over', takeover: { reason: 'user-send', at: OLD } })
+  await h.restart()
+  const watcher = h.current.target.threadId
+  const retry = async () => (await h.tools().call(watcher, 'send_to_thread', { requestId: h.held, retryKey: h.retryKey, target: h.target, delivery: 'now', text: 'Synthetic late retry' })).structuredContent
+  // A retry key the held request's archived send used is still that send's: another call with it is refused as one.
+  expect(await retry()).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+  // A newer request takes the thread over, so the held one holds nothing and goes, archived again without its send.
+  const records = h.control().watcherRecords
+  await records.update(record => {
+    const newer = record.requests.findLast(request => request.state !== 'active' && request.id !== h.held)!
+    newer.participants.push({ target: h.target, requestId: newer.id, startedBy: 'user', generation: 1, state: 'taken-over', promptCount: 0, takeover: { reason: 'user-send', at: new Date().toISOString() } })
+  })
+  expect(await records.archiveWork([h.held], () => watcherArchiveChoice(records.view()))).toBe(1)
+  expect(records.view().requests.some(request => request.id === h.held)).toBe(false)
+  await h.restart()
+  expect(await retry()).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+})
+
+it('answers a retry the record still holds from the record, without reading the archive', async () => {
+  const h = await heldRequest({ generation: 1, state: 'taken-over', takeover: { reason: 'user-send', at: OLD } })
+  // A send under the held request that the record still holds, as after a late outcome, while its archived work cannot be read.
+  const retryKey = randomUUID(), at = new Date().toISOString()
+  await h.control().watcherRecords.update(record => {
+    record.operations.push({ id: randomUUID(), requestId: h.held, retryKey, digest: '1'.repeat(64), action: 'send', target: h.target, generation: 1,
+      deliveryState: 'accepted', createdAt: at, updatedAt: at, receiptId: 'synthetic-live-receipt', cardId: 'synthetic-live-card', outcome: 'answered', outcomeAt: at })
+  })
+  const handle = await open(join(h.f.root, WATCHER_ARCHIVE_FILE), 'r+')
+  await handle.truncate(10); await handle.close()
+  const retried = (await h.tools().call(h.current.target.threadId, 'send_to_thread', { requestId: h.held, retryKey, target: h.target, delivery: 'now', text: 'Synthetic late retry' })).structuredContent
+  expect(retried).toMatchObject({ status: 'refused', code: 'RETRY_KEY_CONFLICT' })
+})
+
+it('shows a held request as the record has it, never as its archived copy, once its conversation is read back', async () => {
+  // A takeover the user made just now, so a read back of Watcher's conversation from its first message places the request.
+  const h = await heldRequest({ generation: 1, state: 'taken-over', takeover: { reason: 'user-send', at: new Date(Date.now() + 60_000).toISOString() } })
+  const control = h.control(), watcherId = h.current.target.threadId, recall = vi.spyOn(control.watcherRecords.archive!, 'recall')
+  expect((await control.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text: 'Synthetic Watcher user request' })).error).toBeNull()
+  await control.command({ type: 'observe-threads', threadIds: [watcherId] })
+  await control.commandShell({ type: 'refresh', provider: 'codex' })
+  await expect.poll(() => control.watcherSnapshot().threads.find(item => item.id === watcherId)?.messages.length ?? 0).toBeGreaterThan(0)
+  control.threadDetail(watcherId)
+  await expect.poll(async () => { await control.watcherRecords.settled(); return recall.mock.results.length }).toBeGreaterThan(0)
+  await control.watcherRecords.settled()
+  // The archive gives back its copy of the request, and the room carries the record's alone.
+  expect((await recall.mock.results[0]!.value as { requests: { id: string }[] }).requests.some(item => item.id === h.held)).toBe(true)
+  expect(control.watcherRecords.recalledWork().requests.some(item => item.id === h.held)).toBe(false)
+  expect(h.service().state().recalled?.requests.some(item => item.id === h.held) ?? false).toBe(false)
+  expect(h.service().state().requests.filter(item => item.id === h.held)).toHaveLength(1)
+  // A watch takes the thread back, which clears the takeover in the record: no line for it shows from the archive either.
+  await control.watcherRecords.update(record => {
+    for (const participant of record.requests.find(item => item.id === h.held)!.participants) { participant.state = 'participating'; delete participant.takeover }
+  })
+  const state = h.service().state()
+  expect(recalledConversation(state.recalled, state.current?.target)?.takeovers.filter(line => line.target.threadId === h.threadId) ?? []).toEqual([])
+  expect(watcherTakeovers({ current: state.current, requests: state.requests }).filter(line => line.target.threadId === h.threadId)).toEqual([])
+})
+
+it('reads a conversation back again when a request it left out for the record leaves the record without another batch', async () => {
+  const h = await heldRequest({ generation: 1, state: 'taken-over', takeover: { reason: 'user-send', at: new Date(Date.now() + 60_000).toISOString() } })
+  const control = h.control(), records = control.watcherRecords, watcherId = h.current.target.threadId
+  expect((await control.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text: 'Synthetic Watcher user request' })).error).toBeNull()
+  await control.command({ type: 'observe-threads', threadIds: [watcherId] })
+  await control.commandShell({ type: 'refresh', provider: 'codex' })
+  await expect.poll(() => control.watcherSnapshot().threads.find(item => item.id === watcherId)?.messages.length ?? 0).toBeGreaterThan(0)
+  // A newer request takes the thread over, so the held one holds nothing; its batch is written while the record keeps it.
+  await records.update(record => {
+    const newer = record.requests.findLast(request => request.state !== 'active' && request.id !== h.held)!
+    newer.participants.push({ target: h.target, requestId: newer.id, startedBy: 'user', generation: 1, state: 'taken-over', promptCount: 0, takeover: { reason: 'user-send', at: new Date().toISOString() } })
+  })
+  expect(await records.archiveWork([h.held], () => ({ archivable: [], held: new Set<string>() }))).toBe(0)
+  const recall = vi.spyOn(records.archive!, 'recall')
+  control.threadDetail(watcherId)
+  await expect.poll(async () => { await records.settled(); return recall.mock.results.length }).toBeGreaterThan(0)
+  await records.settled()
+  expect(records.recalledWork().requests.some(item => item.id === h.held)).toBe(false)
+  // The record lets it go, with nothing more written: the conversation is read again and shows it from the archive.
+  expect(await records.archiveWork([h.held], () => watcherArchiveChoice(records.view()))).toBe(1)
+  await expect.poll(async () => { control.threadDetail(watcherId); await records.settled(); return records.recalledWork().requests.some(item => item.id === h.held) }).toBe(true)
+})
+
 it('releases from the record only what the archive still holds when Keep local history goes off part-way through archiving', async () => {
   const workspace = await workspaceFixture(undefined, { history: true })
   cleanups.push(workspace.remove)
@@ -231,7 +422,7 @@ it('releases from the record only what the archive still holds when Keep local h
     await append(work)
     if (++batches === 1) { history = false; await archive.privacyChanged() }
   })
-  expect(await f.control.watcherRecords.archiveWork(ids, () => ids)).toBe(100)
+  expect(await f.control.watcherRecords.archiveWork(ids, () => ({ archivable: ids, held: new Set<string>() }))).toBe(100)
   expect(batches).toBe(2)
   const live = new Set(f.control.watcherRecords.view().requests.map(item => item.id))
   for (const id of ids.filter(item => !live.has(item))) expect.soft(archive.holds(id), id).toBe(true)
@@ -271,9 +462,9 @@ it('archives a request again as it now stands when it changed after an earlier a
       participant.state = 'taken-over'; participant.takeover = { reason: 'user-send', at: new Date().toISOString() }
     })
   })
-  expect(await f.control.watcherRecords.archiveWork([id], () => [])).toBe(0)
+  expect(await f.control.watcherRecords.archiveWork([id], () => ({ archivable: [], held: new Set<string>() }))).toBe(0)
   // Later it may go: it goes as it now stands, takeover and all.
-  expect(await f.control.watcherRecords.archiveWork([id], () => [id])).toBe(1)
+  expect(await f.control.watcherRecords.archiveWork([id], () => ({ archivable: [id], held: new Set<string>() }))).toBe(1)
   const archived = (await archive.read({ requests: [id] })).requests.find(item => item.id === id)!
   expect(archived.participants[0]).toMatchObject({ state: 'taken-over', takeover: { reason: 'user-send' } })
   expect(await archive.recall({ threadId: f.control.watcherRecords.view().current!.target.threadId, ids: new Set([archived.rootUserMessageId]), from: archived.createdAt }))
@@ -298,7 +489,7 @@ it("saves a paired desktop's archived work with Keep local history off, apart fr
   const requests = control.watcherRecords.view().requests, ids = requests.map(request => request.id)
   const desktop = requests.filter(request => request.remoteOrigin).map(request => request.id), own = ids.filter(id => !desktop.includes(id))
   const receipts = new Map(control.watcherRecords.view().operations.filter(operation => desktop.includes(operation.requestId)).map(operation => [operation.id, operation.receiptId] as const))
-  expect(await control.watcherRecords.archiveWork(ids, () => ids)).toBe(120)
+  expect(await control.watcherRecords.archiveWork(ids, () => ({ archivable: ids, held: new Set<string>() }))).toBe(120)
   expect(control.watcherRecords.view().requests).toEqual([])
   // On disk, only the desktop's work, in batches of its own; this computer's is held in memory for this run.
   const saved = (await readFile(join(f.root, WATCHER_ARCHIVE_FILE), 'utf8')).split('\n').filter(Boolean)
@@ -324,7 +515,7 @@ it('archives nothing and keeps the record whole where Watcher is off', async () 
   await f.control.start()
   const hostId = f.control.hostId() ?? randomUUID()
   f.control.watcherRecords.mutate(record => addWatcherHistory(record, [{ hostId, threadId: 'synthetic-worker' }, { hostId, threadId: 'synthetic-other' }], { requests: 400, operations: 400 }, { hostId, threadId: 'earlier-watcher' }))
-  expect(await f.control.watcherRecords.archiveWork(f.control.watcherRecords.view().requests.slice(0, 100).map(item => item.id), () => [])).toBe(0)
+  expect(await f.control.watcherRecords.archiveWork(f.control.watcherRecords.view().requests.slice(0, 100).map(item => item.id), () => ({ archivable: [], held: new Set<string>() }))).toBe(0)
   f.control.dispose(); await f.control.closed()
   expect((await savedWatcherRecord<{ requests: unknown[] }>(f.root))!.requests).toHaveLength(400)
   expect(await readdir(f.root)).not.toContain(WATCHER_ARCHIVE_FILE)

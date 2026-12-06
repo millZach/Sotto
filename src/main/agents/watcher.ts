@@ -17,7 +17,7 @@ import { PlacementRefusal, placeWorker, type PlacementAsk, type PlacementSources
 import { branchStartWords, systemClockTime, type BranchStartReceipt } from '../../shared/branchMoves'
 import type { DesktopBranchMoves } from './branchMoves'
 import { rebuildReservations, type WatcherDraft } from './watcherRecords'
-import { archivableWatcherRequests, archivedTargetKey, closedWatcherRequests, NOTHING_ARCHIVED, returnArchivedWork, stoppedParticipation, WATCHER_ARCHIVE_BATCH, WATCHER_LIVE_CLOSED_REQUESTS, type WatcherArchive, type WatcherArchived } from './watcherArchive'
+import { archivableWatcherRequests, archivedTargetKey, closedWatcherRequests, NOTHING_ARCHIVED, returnArchivedWork, stoppedParticipation, WATCHER_ARCHIVE_BATCH, WATCHER_LIVE_CLOSED_REQUESTS, watcherArchiveChoice, type WatcherArchive, type WatcherArchived } from './watcherArchive'
 import { WATCHER_QUIET_MS, watcherOverview, type WatcherObservation } from '../../shared/watcherOverview'
 import { CHECK_HOLDS_THROUGH_BACKGROUND, checkWaitingWords, WATCHER_CHECK_STOP, WATCHER_CHECK_STOP_AWAY, type CheckQueue } from './checkQueue'
 import { checkInstallFailedWords, checkInstallWords } from './checkWorktree'
@@ -2981,7 +2981,7 @@ export class WatcherService implements WatcherControlHooks {
     const ids = archivableWatcherRequests(record, retains)
     if (ids.length < WATCHER_ARCHIVE_BATCH) { this.archiveFloor = closed + WATCHER_ARCHIVE_BATCH - ids.length; return }
     this.archiveFloor = 0
-    this.archiving = this.options.control.watcherRecords.archiveWork(ids, () => archivableWatcherRequests(this.view(), retains))
+    this.archiving = this.options.control.watcherRecords.archiveWork(ids, () => watcherArchiveChoice(this.view(), retains))
       .catch(() => 0)
       .finally(() => { this.archiving = undefined; this.archiveWhenDue() })
   }
@@ -5414,12 +5414,20 @@ export class WatcherService implements WatcherControlHooks {
       const record = this.recordCopy(), originalInputDigest = digest([name, placed?.original ?? input])
       let request = record.requests.find(item => item.id === input.requestId), newStandingRequest: WatcherRecord['requests'][number] | undefined
       // A request Watcher's archive holds (#1759): read for this ID alone, so a late retry of its work answers as it did and a
-      // new call under it is refused as one under a closed request was.
+      // new call under it is refused as one under a closed request was. A closed request that holds a thread stays in the
+      // record without its work (`watcherArchiveChoice`), so its work is read the same way; the record's request is the one used.
+      // The operation its retry key names is read from its own batch: a request archived again holds none of it in the newest.
       let archivedWork: WatcherArchived | undefined
-      if (!request && !imported) {
+      // Read only when the record cannot answer: a closed request whose operations are all still here never waits on the archive.
+      if ((!request || request.state !== 'active' && !record.operations.some(item => item.requestId === input.requestId && item.retryKey === input.retryKey)) && !imported) {
         const archive = this.options.control.watcherRecords.archive
-        if (archive) { await archive.ready(); if (archive.hasRequest(input.requestId)) archivedWork = await this.readArchive({ requests: [input.requestId] }) }
-        request = archivedWork?.requests.find(item => item.id === input.requestId)
+        if (archive) {
+          await archive.ready()
+          const retried = archive.retryOperation(input.requestId, input.retryKey)
+          // A new call under a closed request the record holds needs nothing archived: it is refused as before.
+          if (archive.hasRequest(input.requestId) && (!request || retried !== undefined)) archivedWork = await this.readArchive({ requests: [input.requestId], operations: retried === undefined ? [] : [retried] })
+        }
+        request ??= archivedWork?.requests.find(item => item.id === input.requestId)
       }
       // The Watcher turn a new call counts against. A retry of a recorded operation returns its receipt without reading one.
       let turnRead: { readonly value: PromptTurn | undefined } | undefined

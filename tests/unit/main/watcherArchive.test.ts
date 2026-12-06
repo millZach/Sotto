@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { open } from 'node:fs/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { archivableWatcherRequests, NOTHING_ARCHIVED, removeArchivedWork, WATCHER_ARCHIVE_FILE, WATCHER_ARCHIVE_INDEX, WATCHER_LIVE_CLOSED_REQUESTS,
-  WatcherArchive, watcherArchiveBatch, WatcherArchiveUnreadable, type WatcherArchiveOpen } from '../../../src/main/agents/watcherArchive'
+  WatcherArchive, watcherArchiveBatch, watcherArchiveChoice, WatcherArchiveUnreadable, type WatcherArchiveOpen } from '../../../src/main/agents/watcherArchive'
 import { emptyWatcherRecord, watcherRecordSchema, type WatcherOperation, type WatcherRecord, type WatcherRequest } from '../../../src/shared/watcher'
 import { watcherTakeovers } from '../../../src/shared/watcherRoom'
 
@@ -50,6 +50,18 @@ function record(count: number, extra: (record: WatcherRecord) => void = () => {}
 }
 const requestAt = (value: WatcherRecord, index: number): WatcherRequest => value.requests[index]!
 const operationOf = (value: WatcherRecord, request: WatcherRequest): WatcherOperation => value.operations.find(item => item.requestId === request.id)!
+/** The requests archiving leaves in the record without their work, since they hold a thread. */
+const heldOf = (from: WatcherRecord, retains?: (operation: Readonly<WatcherOperation>) => boolean): ReadonlySet<string> => watcherArchiveChoice(from, retains).held
+/** `from` as archiving leaves it: what `archivableWatcherRequests` offers goes, and a request that holds a thread stays without its work. */
+const archived = (from: WatcherRecord): WatcherRecord => {
+  const next = structuredClone(from) as WatcherRecord
+  const { archivable, held } = watcherArchiveChoice(from)
+  removeArchivedWork(next, new Set(archivable), held)
+  return next
+}
+/** The threads whose queue a stopped participation holds, as `preserveUserQueue` asks it of each. */
+const heldQueues = (from: WatcherRecord): Set<string> => new Set(from.requests.flatMap(request => request.participants.flatMap(participant =>
+  participant.state === 'participating' && (participant.automationStopped === true || request.state === 'stopped' && participant.startedBy === 'watcher') ? [participant.target.threadId] : [])))
 
 describe('what leaves the live record', () => {
   it('keeps the newest closed requests and lets the older go, oldest first', () => {
@@ -78,12 +90,15 @@ describe('what leaves the live record', () => {
       next.requests[12]!.state = 'stopped'
       next.requests[13]!.participants[0]!.automationStopped = true
     })
-    const retained = new Set(archivableWatcherRequests(value, operation => operation.id === value.operations[10]!.id))
-    for (const index of [0, 1, 2, 3, 4, 6, 8, 9, 10, 12, 13]) expect.soft(retained.has(requestAt(value, index).id), `request ${index}`).toBe(false)
-    for (const index of [5, 7, 11, 19]) expect.soft(retained.has(requestAt(value, index).id), `request ${index}`).toBe(true)
+    const retains = (operation: Readonly<WatcherOperation>): boolean => operation.id === value.operations[10]!.id
+    const leaving = new Set(archivableWatcherRequests(value, retains)), held = heldOf(value, retains)
+    for (const index of [0, 1, 3, 4, 6, 9, 10]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(false)
+    for (const index of [2, 5, 7, 8, 11, 12, 13, 19]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(true)
+    // A takeover's boundary, the newest takeover of a thread and each thread's stop stay as requests, without their work (#1759).
+    expect(held).toEqual(new Set([2, 8, 12, 13].map(index => requestAt(value, index).id)))
   })
 
-  it('keeps the newest request that records each thread\'s stop, and lets the older ones of that thread go', () => {
+  it('keeps the newest request that records each thread\'s stop without its work, and lets the older ones of that thread go', () => {
     const origin = (next: WatcherRecord): NonNullable<WatcherRequest['remoteOrigin']> => ({ clientId: 'desktop', master: next.current!, creationOperationId: randomUUID(), ceiling: 'approval-required' })
     const value = record(WATCHER_LIVE_CLOSED_REQUESTS + 30, next => {
       // Stop watching and Watcher's Stop mark every request the thread took part in: worker-1 in requests 1 and 8.
@@ -99,8 +114,15 @@ describe('what leaves the live record', () => {
       Object.assign(next.requests[4]!.participants[0]!, { automationStopped: true, state: 'relinquished' })
     })
     const leaving = new Set(archivableWatcherRequests(value))
-    for (const index of [1, 3, 4]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(true)
-    for (const index of [2, 8, 9, 10]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(false)
+    for (const index of [1, 3, 4, 8, 9, 10]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(true)
+    expect(leaving.has(requestAt(value, 2).id)).toBe(false)
+    expect(heldOf(value)).toEqual(new Set([8, 9, 10].map(index => requestAt(value, index).id)))
+    // Each thread's newest stop stays where it was, without its work; a paired desktop's stays with it.
+    const next = archived(value)
+    for (const index of [2, 8, 9, 10]) expect.soft(next.requests.find(item => item.id === requestAt(value, index).id), `request ${index}`).toEqual(requestAt(value, index))
+    expect(next.operations.filter(operation => [8, 9, 10].some(index => operation.requestId === requestAt(value, index).id))).toEqual([])
+    expect(next.operations.some(operation => operation.requestId === requestAt(value, 2).id)).toBe(true)
+    expect(heldQueues(next)).toEqual(heldQueues(value))
   })
 
   it('counts a thread\'s stop on a closed request, so a settle under a newer one does not end the hold', () => {
@@ -116,14 +138,13 @@ describe('what leaves the live record', () => {
       next.requests[17]!.remoteOrigin = { clientId: 'desktop', master: next.current!, creationOperationId: randomUUID(), ceiling: 'approval-required' }
     })
     const leaving = new Set(archivableWatcherRequests(value))
-    for (const index of [1, 2, 3]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(true)
-    for (const index of [8, 9, 10, 15, 16, 17]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(false)
+    for (const index of [1, 2, 3, 8, 9, 10]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(true)
+    for (const index of [15, 16, 17]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(false)
+    expect(heldOf(value)).toEqual(new Set([8, 9, 10].map(index => requestAt(value, index).id)))
     // Each newer request lets go of its own participation alone, as an accepted settle under it does: the hold stays.
-    const next = structuredClone(value) as WatcherRecord
-    removeArchivedWork(next, leaving)
+    const next = archived(value)
     for (const index of [15, 16, 17]) next.requests.find(item => item.id === requestAt(value, index).id)!.participants[0]!.state = 'relinquished'
-    const held = new Set(next.requests.flatMap(request => request.participants.flatMap(participant => participant.state === 'participating' && participant.automationStopped ? [participant.target.threadId] : [])))
-    expect(held).toEqual(new Set(['worker-1', 'worker-2', 'worker-3']))
+    expect(heldQueues(next)).toEqual(new Set(['worker-1', 'worker-2', 'worker-3']))
   })
 
   it('keeps the request a stopped thread\'s takeover line is drawn from, so the user\'s next send there still shows it', () => {
@@ -137,11 +158,8 @@ describe('what leaves the live record', () => {
       next.requests[2]!.watcher = OLDER
       next.requests[16]!.standingWatchId = randomUUID()
     })
-    const ids = archivableWatcherRequests(value)
-    const leaving = new Set(ids)
     // The standing watch's request holds the queue; the newest ordinary one of each conversation holds the line.
-    expect.soft(leaving.has(requestAt(value, 1).id), 'request 1').toBe(true)
-    for (const index of [2, 8, 9, 15, 16]) expect.soft(leaving.has(requestAt(value, index).id), `request ${index}`).toBe(false)
+    expect(heldOf(value)).toEqual(new Set([2, 8, 9, 15, 16].map(index => requestAt(value, index).id)))
     // The user sends in each stopped thread: every stopped participation the record holds becomes a takeover (`takeoverChange`).
     const sent = (from: WatcherRecord): WatcherRecord => {
       const next = structuredClone(from) as WatcherRecord
@@ -150,16 +168,16 @@ describe('what leaves the live record', () => {
       }
       return next
     }
-    const archived = structuredClone(value) as WatcherRecord
-    removeArchivedWork(archived, leaving)
+    const left = archived(value)
+    expect(left.requests.some(item => item.id === requestAt(value, 1).id)).toBe(false)
     for (const current of [value.current!, { ...value.current!, target: OLDER }]) {
       const lines = watcherTakeovers({ current, requests: sent(value).requests })
       expect(lines.length).toBeGreaterThan(0)
-      expect(watcherTakeovers({ current, requests: sent(archived).requests })).toEqual(lines)
+      expect(watcherTakeovers({ current, requests: sent(left).requests })).toEqual(lines)
     }
   })
 
-  it('holds each stopped thread\'s queue as before, with a record no longer than its newest requests and one per stopped thread', () => {
+  it('holds each stopped thread\'s queue as before, with a record no longer than its newest requests and one per stopped thread, without its work', () => {
     // A record as weeks of Stop watching leave it: 3,000 closed requests over 300 threads, every participation stopped.
     const threads = 300, count = 3_000
     const value = record(count, next => {
@@ -169,17 +187,16 @@ describe('what leaves the live record', () => {
         next.operations[index]!.target = target
       })
     })
-    /** The threads whose queue a stopped participation holds, as `preserveUserQueue` asks it of each. */
-    const held = (from: WatcherRecord): Set<string> => new Set(from.requests.flatMap(request => request.participants.flatMap(participant =>
-      participant.state === 'participating' && (participant.automationStopped === true || request.state === 'stopped' && participant.startedBy === 'watcher') ? [participant.target.threadId] : [])))
     const ids = archivableWatcherRequests(value)
-    // The newest 200 name the last 200 of the 300 threads; the other 100 threads each keep their newest request.
-    expect(ids).toHaveLength(count - WATCHER_LIVE_CLOSED_REQUESTS - (threads - WATCHER_LIVE_CLOSED_REQUESTS))
-    const next = structuredClone(value) as WatcherRecord
-    removeArchivedWork(next, new Set(ids))
+    // Every older request's work goes. The newest 200 name the last 200 of the 300 threads; the other 100 threads each keep
+    // their newest request, without its work.
+    expect(ids).toHaveLength(count - WATCHER_LIVE_CLOSED_REQUESTS)
+    expect(heldOf(value).size).toBe(threads)
+    const next = archived(value)
     expect(next.requests).toHaveLength(threads)
-    expect(held(next)).toEqual(held(value))
-    expect(held(next).size).toBe(threads)
+    expect(next.operations).toHaveLength(WATCHER_LIVE_CLOSED_REQUESTS)
+    expect(heldQueues(next)).toEqual(heldQueues(value))
+    expect(heldQueues(next).size).toBe(threads)
     expect(() => watcherRecordSchema.parse(next)).not.toThrow()
     // Nothing more is due once it has gone: the record does not shrink and grow by turns.
     expect(archivableWatcherRequests(next)).toEqual([])
@@ -196,11 +213,40 @@ describe('what leaves the live record', () => {
     expect(batch.operations.every(operation => ids.includes(operation.requestId))).toBe(true)
     expect(new Set(batch.promptTurns.map(turn => turn.id))).toEqual(new Set(batch.operations.map(operation => operation.promptTurnId)))
     const next = structuredClone(value) as WatcherRecord
-    removeArchivedWork(next, new Set(ids))
+    removeArchivedWork(next, new Set(ids), heldOf(value))
     expect(() => watcherRecordSchema.parse(next)).not.toThrow()
     expect(next.requests.filter(item => item.state !== 'active')).toHaveLength(WATCHER_LIVE_CLOSED_REQUESTS + 2)
     expect(next.requests.some(item => item.id === value.requests[1]!.id) && next.requests.some(item => item.id === value.requests[2]!.id)).toBe(true)
     expect(next.operations).toHaveLength(value.operations.length - ids.length)
+  })
+
+  it('keeps, on each participation that stays and never saw its thread\'s head, Watcher\'s newest message there as the head it saw', () => {
+    const value = record(WATCHER_LIVE_CLOSED_REQUESTS + 30, next => {
+      next.requests[1]!.participants[0]!.automationStopped = true
+      next.operations[1]!.messageId = 'watcher-sent'
+    })
+    expect(requestAt(value, 1).participants[0]!.lastUserMessageId).toBeUndefined()
+    const next = archived(value)
+    expect(next.requests[0]!.participants[0]!.lastUserMessageId).toBe('watcher-sent')
+    expect(next.operations.some(operation => operation.messageId === 'watcher-sent')).toBe(false)
+    // So does every other participation in that thread the record keeps, and none in a thread whose newest message stays.
+    const newer = next.requests.filter(request => request.participants[0]!.target.threadId === 'worker-1').at(-1)!
+    expect(newer.participants[0]!.lastUserMessageId).toBe('watcher-sent')
+    expect(next.requests.filter(request => request.participants[0]!.target.threadId === 'worker-2').every(request => request.participants[0]!.lastUserMessageId === undefined)).toBe(true)
+  })
+
+  it('lets a request that held a thread go once a newer one holds it, and offers none that holds one again', () => {
+    const value = record(WATCHER_LIVE_CLOSED_REQUESTS + 30, next => { next.requests[1]!.participants[0]!.automationStopped = true })
+    const stop = requestAt(value, 1)
+    const next = archived(value)
+    expect(next.requests[0]!.id).toBe(stop.id)
+    expect(archivableWatcherRequests(next)).toEqual([])
+    // The user takes worker-1 over in a newer request: that takeover holds the thread now, and the old stop holds nothing.
+    const newer = next.requests.findLast(request => request.participants[0]!.target.threadId === 'worker-1')!
+    Object.assign(newer.participants[0]!, { state: 'taken-over', takeover: { reason: 'user-send', at: at(400) } })
+    Object.assign(next.requests[0]!.participants[0]!, { state: 'taken-over', takeover: { reason: 'user-send', at: at(400) } })
+    expect(archivableWatcherRequests(next)).toEqual([stop.id])
+    expect(heldOf(next).has(stop.id)).toBe(false)
   })
 })
 
@@ -237,6 +283,20 @@ describe('the archive on disk', () => {
     const work = await archive.recall({ threadId: WATCHER.threadId, ids: new Set(['m31']), from: at(31) })
     // Request 31 is rooted in the held message; request 30 comes for its takeover after it.
     expect(work.requests.map(item => item.id)).toEqual([value.requests[30]!.id, value.requests[31]!.id])
+  })
+
+  it('shows a request archived again as the newest batch holds it, so a takeover cleared since does not come back', async () => {
+    const root = await directory()
+    const value = record(260, next => Object.assign(next.requests[30]!.participants[0]!, { state: 'taken-over', takeover: { reason: 'user-send', at: at(31) } }))
+    const archive = new WatcherArchive(root, () => true)
+    await archive.append(watcherArchiveBatch(value, [value.requests[30]!.id]))
+    // A watch takes the thread back, and the request, holding nothing now, is archived again without the takeover.
+    const cleared = structuredClone(value) as WatcherRecord
+    Object.assign(cleared.requests[30]!.participants[0]!, { state: 'participating' })
+    delete cleared.requests[30]!.participants[0]!.takeover
+    await archive.append(watcherArchiveBatch(cleared, [cleared.requests[30]!.id]))
+    const work = await archive.recall({ threadId: WATCHER.threadId, ids: new Set(['m40']), from: at(31) })
+    expect(work.requests.map(item => item.id)).not.toContain(value.requests[30]!.id)
   })
 
   it('keeps nothing on disk while Keep local history is off, removes the file when it goes off, and writes this run\'s when it comes back', async () => {
