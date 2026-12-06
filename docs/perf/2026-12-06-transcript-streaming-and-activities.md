@@ -10,13 +10,13 @@ While a thread streamed tokens or live activity updates, the transcript re-ran a
 
 ## What changed
 
-- **Incremental activity placement and turn scoping (`ThreadTranscript.tsx`).** Added `useActivityPlacement` to skip `placeActivities` on text-only chunks and patch only the affected `ActivityGroup` in place when an existing activity record's payload (such as command output) updates without changing placement fields. Scoped `TurnPlacement`, `writing`, and `running` per turn in `MessageList`, added an O(1) last-reply fast path avoiding full `splitTurns` + `useShared` deep walks on text chunks, and mounted `<DelegatedWorkSummary>`, `<StillWorking>`, `<DelegatedWork>`, `<UnfoldedWork>`, and `<PeerCoordinationWork>` only when non-empty.
-- **Stable live activity boundaries (`ThreadActivity.tsx`, `browserLine.ts`).** Memoised `liveGroup` and `WorkingFor` in `LiveActivity`, memoised `runningTurnRecord(activities)` so text chunks do not scan every activity record, and omitted browser-free turns from `browserLinesByTurn` so non-browser activity chunks trigger zero spurious `BrowserLinesStore` notifications.
+- **Incremental activity placement and turn scoping (`ThreadTranscript.tsx`).** Added `useActivityPlacement` to skip `placeActivities` on text-only chunks and patch only the affected `ActivityGroup` (keyed by activity `id`) when an existing activity record's payload (such as command output) updates without changing placement fields. Scoped `TurnPlacement` (checking ordered message-group entries), `writing`, and `running` per turn in `MessageList`, added a last-reply fast path (including Watcher news turns) that skips `splitTurns`, `useShared` deep walks, and per-turn placement rebuilds using linear pointer checks over the rendered window, and mounted `<DelegatedWorkSummary>`, `<StillWorking>`, `<DelegatedWork>`, `<UnfoldedWork>`, and `<PeerCoordinationWork>` only when non-empty.
+- **Stable live activity boundaries (`ThreadActivity.tsx`, `browserLine.ts`).** Shared `useLiveTurnId` across `LiveActivity` and `ThreadTranscript` (memoising `runningTurnRecord(activities)` while keeping first-matching lifecycle semantics in `LiveActivity`), memoised `liveGroup` and `WorkingFor`, and omitted browser-free turns from `browserLinesByTurn` so non-browser activity chunks trigger zero spurious `BrowserLinesStore` notifications.
 - **Linear single-pass helpers (`threadActivityView.ts`).** Replaced quadratic array spreads in `placeActivities` and `nestActivities` with `push`, skipped copying/sorting when `activities` or `turnSteps` are already sorted by `sequence`, precomputed timestamps in `unshownPlaces` only when dated unplaced turns exist, replaced `.filter().sort().at(-1)` in `liveTurnId` / `currentAction` with single-pass loops, cached `activityInput` per record in a `WeakMap` keyed by `record.text`, and collapsed `groupSummary` / `workSummary` / `workDuration` to single passes.
 
 ## Before and after
 
-Measured on the Windows development laptop (Node `v24.14.1`, single-worker `--maxWorkers=1`) with `tests/perf/transcriptStreamingWork.perf.test.tsx` (38 finished turns with tool/command/file-change/reasoning/lifecycle records + 1 live turn with open steps):
+Measured on the Windows development laptop on Node `v24.14.1` (the Node 24 minor installed locally; CI pins `.node-version` `24.22.1`), single-worker `--maxWorkers=1`, with `tests/perf/transcriptStreamingWork.perf.test.tsx` (10 and 38 finished turns with tool/command/file-change/reasoning/lifecycle records + 1 live turn with open steps):
 
 ### Deterministic work counts
 
@@ -37,11 +37,11 @@ Measured on the Windows development laptop (Node `v24.14.1`, single-worker `--ma
 
 | Measurement | Before | After | Speedup |
 | --- | ---: | ---: | ---: |
-| Activity chunk median (min–max) | 22.48 ms (14.17–51.42 ms) | 3.02–4.14 ms (1.31–8.45 ms) | **5.4–7.4× faster** |
-| Activity chunk React Profiler | 16.48 ms/chunk | 2.56–2.77 ms/chunk | **5.9–6.4× faster** |
-| Text chunk median (min–max) | 3.85 ms (2.30–8.90 ms) | 1.66–2.62 ms (1.50–7.25 ms) | **1.5–2.3× faster** |
-| Text chunk React Profiler | 2.58 ms/chunk | 1.13–2.88 ms/chunk | **up to 2.3× faster** |
-| Total 70-chunk benchmark duration | 1,716 ms | 429 ms | **4.0× faster** |
+| Activity chunk median (min–max) | 22.48 ms (14.17–51.42 ms) | 1.52–4.14 ms (1.31–8.45 ms) | **5.4–14.8× faster** |
+| Activity chunk React Profiler | 16.48 ms/chunk | 0.88–2.77 ms/chunk | **5.9–18.7× faster** |
+| Text chunk median (min–max) | 3.85 ms (2.30–8.90 ms) | 1.47–2.62 ms (1.27–7.25 ms) | **1.5–2.6× faster** |
+| Text chunk React Profiler | 2.58 ms/chunk | 1.02–2.88 ms/chunk | **up to 2.5× faster** |
+| Total 70-chunk benchmark duration | 1,716 ms | 429–481 ms | **3.6–4.0× faster** |
 
 ## Re-run
 

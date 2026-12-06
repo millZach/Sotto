@@ -759,6 +759,17 @@ function StepsButton({ steps }: { readonly steps: StepsDisclosure }): ReactNode 
     onClick={steps.onToggle}>{steps.label}<ChevronRight className="thread-activity__chevron" size={14} aria-hidden="true" /></button>
 }
 
+/**
+ * The running turn's ID, memoising the scan over `thread.activities` so text streaming chunks never re-scan every
+ * activity record while falling back to the newest user message when no lifecycle record runs.
+ */
+export function useLiveTurnId(thread: Pick<AgentThread, 'status' | 'activities' | 'messages'>): string | null {
+  const activeTurn = useMemo(() => runningTurnRecord(thread.activities), [thread.activities])
+  if (thread.status !== 'running') return null
+  if (activeTurn !== undefined) return activeTurn.turnId
+  return liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
+}
+
 /** How a running turn's working line starts: as the user left it, or else folded. */
 function lineStart(threadId: string, turnId: string | null): { readonly threadId: string; readonly turnId: string | null; readonly open: boolean } {
   return { threadId, turnId, open: turnId !== null && stepsOpen(threadId, turnId) }
@@ -787,19 +798,16 @@ export function LiveActivity({ thread, connected, provider, onDisclosure, sendin
   const { t, i18n } = useLingui()
   const stepsId = useId()
   const activities = thread.activities
-  // Memoise the running lifecycle record on `activities` alone so text streaming chunks never scan every activity.
-  const activeTurn = useMemo(() => runningTurnRecord(activities), [activities])
-  const turnId = thread.status !== 'running' ? null
-    : activeTurn !== undefined ? activeTurn.turnId
-      : liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
+  const turnId = useLiveTurnId(thread)
   // The line stays mounted between turns and threads. Each turn holds what the user chose on its line, kept for the
   // window's life so it holds when the thread is shown again; until then it starts folded.
   const [held, setHeld] = useState(() => lineStart(thread.id, turnId))
   const start = held.threadId === thread.id && held.turnId === turnId ? held : lineStart(thread.id, turnId)
   if (start !== held) setHeld(start)
+  // Keep first-matching lifecycle semantics when two lifecycle records share one turnId, memoised on activities.
   const turn = useMemo(
-    () => turnId === null ? undefined : activeTurn?.turnId === turnId ? activeTurn : activities?.find(record => record.turnId === turnId && isTurnRecord(record)),
-    [turnId, activeTurn, activities],
+    () => turnId === null ? undefined : activities?.find(record => record.turnId === turnId && isTurnRecord(record)),
+    [turnId, activities],
   )
   // On Owl the calls a browser line stands for are in the transcript already (ADR-0154), so they are not here too. A call
   // under a subagent keeps its row, under that subagent.

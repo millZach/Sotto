@@ -26,7 +26,7 @@ import { MessageContent, AttachmentPreviews } from './MessageContent'
 import { SentSkillsContext, useSentSkills } from './sentSkills'
 import { renderedPlainText, useTransientFlag, writeClipboard } from './richActions'
 import { LinkMenu, type LinkMenuItem } from '../tools/webLinks'
-import { ActivityGroupView, BrowserLinesContext, CompactionLine, foldOnEscape, LiveActivity, LiveBrowserLines, ThreadFolderContext, TurnChangedFiles } from './ThreadActivity'
+import { ActivityGroupView, BrowserLinesContext, CompactionLine, foldOnEscape, LiveActivity, LiveBrowserLines, ThreadFolderContext, TurnChangedFiles, useLiveTurnId } from './ThreadActivity'
 import { resolveThreadWorkingDirectory } from '../../../shared/threadWorkingDirectory'
 import { Fold, FOLD_MS } from './Fold'
 import { BrowserLinesStore } from './browserLine'
@@ -76,7 +76,7 @@ import { aboveWindow, joinedMarks, scrubberMarks, storedMarks, SCRUBBER_FEWEST, 
 import { useSlidMarks, useStoredPrompts } from './useStoredPrompts'
 import { shownWords, type LaterWords } from './interfaceWords'
 import { shownCount } from '../state/interfaceNumbers'
-import { compactionOf, isStep, isTurnRecord, liveTurnId, newsWorkLabel, onlyAMoment, placeActivities, quietTurn, runningTurnRecord, splitTurns, stepsLabel, turnChanges, workHeadline, workSummary, type ActivityGroup, type ActivityPlacement, type TranscriptTurn, type TurnChange } from './threadActivityView'
+import { compactionOf, isStep, isTurnRecord, newsWorkLabel, onlyAMoment, placeActivities, quietTurn, splitTurns, stepsLabel, turnChanges, workHeadline, workSummary, type ActivityGroup, type ActivityPlacement, type TranscriptTurn, type TurnChange } from './threadActivityView'
 
 type Command = AgentConnection['command']
 /** No message is left behind while no fork card is open. */
@@ -119,8 +119,10 @@ function scopeTurnPlacement(
     if (previous.after.size === count) {
       let same = true
       if (afterEntries !== undefined) {
-        for (const [id, groups] of afterEntries) {
-          if (previous.after.get(id) !== groups) { same = false; break }
+        let index = 0
+        for (const [prevId, prevGroups] of previous.after) {
+          const [nextId, nextGroups] = afterEntries[index++]!
+          if (prevId !== nextId || prevGroups !== nextGroups) { same = false; break }
         }
       }
       if (same) return previous
@@ -138,6 +140,20 @@ function scopeTurnPlacement(
     groups = combined
   }
   return { opening, after, groups }
+}
+
+function scopeTurnPlacements(
+  turns: readonly TranscriptTurn[],
+  placement: ActivityPlacement,
+  previousCache: ReadonlyMap<string, TurnPlacement> | undefined,
+): { readonly turnPlacements: readonly TurnPlacement[]; readonly nextCache: Map<string, TurnPlacement> } {
+  const nextCache = new Map<string, TurnPlacement>()
+  const turnPlacements = turns.map(turn => {
+    const value = scopeTurnPlacement(turn, placement, previousCache?.get(turn.key))
+    nextCache.set(turn.key, value)
+    return value
+  })
+  return { turnPlacements, nextCache }
 }
 
 /** Preserves unchanged `TranscriptTurn` references by message identity without deep-walking message text. */
@@ -203,13 +219,14 @@ function samePlacementActivity(left: AgentActivity, right: AgentActivity): boole
   )
 }
 
-function patchGroupRecords(group: ActivityGroup, replacements: ReadonlyMap<AgentActivity, AgentActivity>): ActivityGroup {
-  const nextTurn = group.turn === undefined ? undefined : replacements.get(group.turn)
+function patchGroupRecords(group: ActivityGroup, replacements: ReadonlyMap<string, AgentActivity>): ActivityGroup {
+  const candidateTurn = group.turn === undefined ? undefined : replacements.get(group.turn.id)
+  const nextTurn = candidateTurn !== undefined && candidateTurn !== group.turn ? candidateTurn : undefined
   let nextRecords: AgentActivity[] | undefined
   for (let index = 0; index < group.records.length; index += 1) {
     const record = group.records[index]!
-    const replaced = replacements.get(record)
-    if (replaced !== undefined) {
+    const replaced = replacements.get(record.id)
+    if (replaced !== undefined && replaced !== record) {
       if (nextRecords === undefined) nextRecords = [...group.records]
       nextRecords[index] = replaced
     }
@@ -225,7 +242,7 @@ function patchGroupRecords(group: ActivityGroup, replacements: ReadonlyMap<Agent
   }
 }
 
-function patchGroupList(groups: readonly ActivityGroup[], replacements: ReadonlyMap<AgentActivity, AgentActivity>): readonly ActivityGroup[] {
+function patchGroupList(groups: readonly ActivityGroup[], replacements: ReadonlyMap<string, AgentActivity>): readonly ActivityGroup[] {
   let next: ActivityGroup[] | undefined
   for (let index = 0; index < groups.length; index += 1) {
     const group = groups[index]!
@@ -240,7 +257,7 @@ function patchGroupList(groups: readonly ActivityGroup[], replacements: Readonly
 
 function patchGroupMap(
   map: ReadonlyMap<string, readonly ActivityGroup[]>,
-  replacements: ReadonlyMap<AgentActivity, AgentActivity>,
+  replacements: ReadonlyMap<string, AgentActivity>,
 ): ReadonlyMap<string, readonly ActivityGroup[]> {
   let next: Map<string, readonly ActivityGroup[]> | undefined
   for (const [key, groups] of map) {
@@ -255,7 +272,7 @@ function patchGroupMap(
 
 function patchPlacementActivities(
   placement: ActivityPlacement,
-  replacements: ReadonlyMap<AgentActivity, AgentActivity>,
+  replacements: ReadonlyMap<string, AgentActivity>,
 ): ActivityPlacement {
   const after = patchGroupMap(placement.after, replacements)
   const unshown = patchGroupMap(placement.unshown, replacements)
@@ -303,13 +320,13 @@ function useActivityPlacement(
       }
       if (previous.activities !== undefined && activities !== undefined && previous.activities.length === activities.length) {
         let sameStructure = true
-        const replacements = new Map<AgentActivity, AgentActivity>()
+        const replacements = new Map<string, AgentActivity>()
         for (let index = activities.length - 1; index >= 0; index -= 1) {
           const prevRecord = previous.activities[index]!
           const nextRecord = activities[index]!
           if (prevRecord === nextRecord) continue
           if (!samePlacementActivity(prevRecord, nextRecord)) { sameStructure = false; break }
-          replacements.set(prevRecord, nextRecord)
+          replacements.set(nextRecord.id, nextRecord)
         }
         if (sameStructure) {
           const placement = replacements.size === 0 ? previous.placement : patchPlacementActivities(previous.placement, replacements)
@@ -975,8 +992,8 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
   /** Sotto moved this thread off a retired model (ADR-0171); its note follows the turn begun last before the move. */
   readonly modelMoved?: ThreadModelMoved | undefined
 }): ReactNode {
-  // Turns are re-split on arrival; when only the newest non-user reply updated in place (streaming text), update
-  // only the last turn in O(1) without re-splitting every earlier turn or rebuilding per-turn placements.
+  // Turns are re-split on arrival; when only the newest non-user reply updated in place (streaming text, including
+  // Watcher news turns), replace only that reply without calling `splitTurns` or rebuilding per-turn placements.
   const turnsState = useRef<{
     messages: readonly AgentMessage[]
     unshown: ReadonlyMap<string, readonly ActivityGroup[]>
@@ -1002,44 +1019,29 @@ export const MessageList = memo(function MessageList({ messages, provider, runni
       const nextLast = messages[lastIndex]!
       if (prefixSame && prevLast === nextLast) {
         if (previous.placement === placement) return { turns: previous.turns, turnPlacements: previous.turnPlacements }
-        const nextPlacements = previous.turns.map(turn => {
-          const value = scopeTurnPlacement(turn, placement, previous.turnPlacementCache.get(turn.key))
-          previous.turnPlacementCache.set(turn.key, value)
-          return value
-        })
-        turnsState.current = { ...previous, messages, placement, turnPlacements: nextPlacements }
+        const { turnPlacements: nextPlacements, nextCache } = scopeTurnPlacements(previous.turns, placement, previous.turnPlacementCache)
+        turnsState.current = { ...previous, messages, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
         return { turns: previous.turns, turnPlacements: nextPlacements }
       } else if (
         prefixSame
         && prevLast.id === nextLast.id
         && prevLast.role !== 'user'
         && nextLast.role !== 'user'
-        && !placement.unshown.has(nextLast.id)
       ) {
         const prevLastTurn = previous.turns.at(-1)
         if (prevLastTurn !== undefined && prevLastTurn.replies.at(-1) === prevLast) {
           const nextLastTurn: TranscriptTurn = { ...prevLastTurn, replies: [...prevLastTurn.replies.slice(0, -1), nextLast] }
           const nextTurns = [...previous.turns.slice(0, -1), nextLastTurn]
-          const nextPlacements = previous.placement === placement
-            ? previous.turnPlacements
-            : nextTurns.map(turn => {
-                const value = scopeTurnPlacement(turn, placement, previous.turnPlacementCache.get(turn.key))
-                previous.turnPlacementCache.set(turn.key, value)
-                return value
-              })
-          turnsState.current = { messages, unshown: placement.unshown, turns: nextTurns, placement, turnPlacements: nextPlacements, turnPlacementCache: previous.turnPlacementCache }
+          const { turnPlacements: nextPlacements, nextCache } = previous.placement === placement
+            ? { turnPlacements: previous.turnPlacements, nextCache: previous.turnPlacementCache }
+            : scopeTurnPlacements(nextTurns, placement, previous.turnPlacementCache)
+          turnsState.current = { messages, unshown: placement.unshown, turns: nextTurns, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
           return { turns: nextTurns, turnPlacements: nextPlacements }
         }
       }
     }
     const nextTurns = shareTurnsByIdentity(previous?.turns, splitTurns(messages, placement.unshown))
-    const prevCache = previous?.turnPlacementCache
-    const nextCache = new Map<string, TurnPlacement>()
-    const nextPlacements = nextTurns.map(turn => {
-      const value = scopeTurnPlacement(turn, placement, prevCache?.get(turn.key))
-      nextCache.set(turn.key, value)
-      return value
-    })
+    const { turnPlacements: nextPlacements, nextCache } = scopeTurnPlacements(nextTurns, placement, previous?.turnPlacementCache)
     turnsState.current = { messages, unshown: placement.unshown, turns: nextTurns, placement, turnPlacements: nextPlacements, turnPlacementCache: nextCache }
     return { turns: nextTurns, turnPlacements: nextPlacements }
   }, [messages, placement])
@@ -1393,10 +1395,7 @@ export function ThreadTranscript({ row, state, command, store, followSignal, chi
   const lastMessageId = thread.messages.at(-1)?.id
   // Placement is skipped when only message text or attachments streamed in and all placement inputs are unchanged.
   const placement = useActivityPlacement(thread.messages, messages, thread.activities, thread.historyStatus === 'loading', thread.earlierAvailable === true)
-  const activeTurnRecord = useMemo(() => runningTurnRecord(thread.activities), [thread.activities])
-  const liveTurn = thread.status !== 'running' ? null
-    : activeTurnRecord !== undefined ? activeTurnRecord.turnId
-      : liveTurnId({ status: thread.status, activities: undefined, messages: thread.messages })
+  const liveTurn = useLiveTurnId(thread)
   const isSending = sending.some(item => item.status === 'queued' || item.status === 'submitting' || item.status === 'accepted')
   const live = thread.status === 'running' && !(watcher && placement.newestTurnEnded === true)
   const liveTurnFacts = useMemo(() => {

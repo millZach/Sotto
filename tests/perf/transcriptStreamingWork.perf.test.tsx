@@ -501,6 +501,57 @@ describe('transcript and activity streaming work budget', () => {
     expect(appendedStep.workSummary).toBe(0)
     expect(appendedStep.messageContents).toBe(0)
   })
+
+  it('keeps helper and render counts flat across 10 and 38 finished turns, including Watcher news replies', () => {
+    const runAtSize = (finishedTurns: number) => {
+      cleanup()
+      clearSettledReplies()
+      mockApp()
+      let state = buildLongStreamingState(finishedTurns, true)
+      // Give the newest assistant reply a turnMessageId pointing at an unshown news wake-up so it opens an unshown turn.
+      const thread = state.host.threads[0]!
+      const newsReplyId = 'a-news-live'
+      const withNews: AgentThread = {
+        ...thread,
+        messages: [
+          ...thread.messages.slice(0, -1),
+          { id: newsReplyId, role: 'assistant', turnMessageId: 'unshown-wake-1', text: 'Checking news.', createdAt: new Date(NOW - 1_000).toISOString() },
+        ],
+        activities: (thread.activities ?? []).map((record, index, list) => index === list.length - 1
+          ? { ...record, status: 'running' as const }
+          : record),
+      }
+      state = { ...state, host: { ...state.host, threads: [withNews] } }
+      const command = vi.fn(async () => state)
+      const store = new ThreadDraftStore(command)
+      store.receive(state)
+      const rowOf = (s: AgentState) => describeThreads(s, NOW)[0]!
+      const view = (s: AgentState): ReactNode => <ThreadTranscript row={rowOf(s)} state={s} command={command} store={store} followSignal={0} watcher />
+      const rendered = render(view(state))
+      const newsTextChunk = measure(() => {
+        state = appendTextChunk(state, ' More news details.')
+        act(() => { rendered.rerender(view(state)) })
+      })
+      const newsActivityChunk = measure(() => {
+        state = appendActivityOutputChunk(state, 'extra command line')
+        act(() => { rendered.rerender(view(state)) })
+      })
+      return { newsTextChunk, newsActivityChunk }
+    }
+
+    const small = runAtSize(10)
+    const large = runAtSize(38)
+
+    expect(large.newsTextChunk).toEqual(small.newsTextChunk)
+    expect(large.newsActivityChunk).toEqual(small.newsActivityChunk)
+    expect(large.newsTextChunk.placeActivities).toBe(0)
+    expect(large.newsTextChunk.splitTurns).toBe(0)
+    expect(large.newsTextChunk.turnChanges).toBe(0)
+    expect(large.newsTextChunk.messageContents).toBe(1)
+    expect(large.newsActivityChunk.placeActivities).toBe(0)
+    expect(large.newsActivityChunk.splitTurns).toBe(0)
+    expect(large.newsActivityChunk.turnChanges).toBe(0)
+  })
 })
 
 describe.skipIf(!PERF_BENCH)('transcript streaming wall-clock benchmark (requires SOTTO_PERF_BENCH=1)', () => {
