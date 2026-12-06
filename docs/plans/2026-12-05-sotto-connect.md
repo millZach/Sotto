@@ -66,6 +66,6 @@ Each line is one pull request. **Needs** says what has to come from Zach before 
 - **Waits on Cloudflare:** the measurements in 5, and all of 13. Slice 5's code merges without it.
 - **Waits on Apple:** 16's secrets and all of 18.
 
-## Still open
+## Decided after the layout
 
-1. **Copy link on the desktop.** The link holds a five-minute, one-use secret. Copying it is handy for AirDrop to the phone, but anything that syncs the clipboard sees it. The prototype offers it; it can be dropped with no other change.
+1. **Copy link on the desktop stays** (Zach, December 6, 2026). The link holds a five-minute, one-use secret. Copying it is handy for AirDrop or Messages to the phone, and anything that syncs or reads the clipboard sees the secret until it is spent or expires. Sotto does not clear the clipboard afterwards. Slice 11 builds it as the prototype shows it.

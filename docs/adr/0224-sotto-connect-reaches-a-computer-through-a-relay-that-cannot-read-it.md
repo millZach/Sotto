@@ -19,6 +19,7 @@ This record supersedes one line of [ADR-0088](0088-sotto-leans-on-tailscale.md),
 
 - **Desktop, layout B, "two ways in".** Settings › Hosts & phones and a host's Phones dialog show the tailnet and Sotto Connect as two cards, each with its own switch. **Pair a phone** opens a dialog with the Connect link.
 - **iPhone, variant 2, "choose first".** **Add computer** offers **Scan code**, then **Type a machine name**. Scan code opens the camera.
+- **Copy link stays** in the Connect link dialog, as the prototype shows it. The copied secret is good for five minutes and one try, like the QR code's.
 - **Changing the Relay address.** Phones paired before the change need a new Connect link. Until they get one, they reach the computer on the tailnet. The computer does not send them the new address.
 
 The plan is [`docs/plans/2026-12-05-sotto-connect.md`](../plans/2026-12-05-sotto-connect.md).
