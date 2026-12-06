@@ -163,6 +163,8 @@ export class DesktopRemoteDelegations {
   private readonly byRetry = new Map<string, RemoteRecord>()
   /** Single-flight remote admission per `(callerId, retryKey)` across `save()` and initial host RPC. */
   private readonly askingByRetry = new Map<string, { readonly inputDigest?: string | undefined; readonly isSwarm?: boolean | undefined; readonly promise: Promise<Record<string, unknown>> }>()
+  /** Provisional record IDs whose initial `save()` + `delegate` RPC have not yet returned; skipped by `reconcile()`. */
+  private readonly askingRecordIds = new Set<string>()
   /**
    * Each host's live records: open, untold, or never matched to the host's own ID. Only these are in
    * `delegation-remote.json`, written whole on a change; the rest are history, appended once to
@@ -419,27 +421,32 @@ export class DesktopRemoteDelegations {
       outcome: 'working', createdAt: time, updatedAt: time }
     this.add(record); this.dirty.add(record)
     if (record.action === 'start') this.reserve(record)
-    try { await this.save() } catch (error) {
-      this.forget(record)
-      this.release(record)
-      if (ask.branch) await this.options.letGo?.({ hostId: base.hostId, projectId: base.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
-      if (ask.reservation) await this.releasePlace(base.callerId, base.hostId, ask.reservation, record.wireCaller).catch(() => undefined)
-      throw error
-    }
+    this.askingRecordIds.add(record.id)
     let answer: unknown
     try {
-      // The host answers at once: a call that waits for its outcome waits here, on the news, so nothing stays open there.
-      answer = await connection.service.delegationRemoteAsk!({ type: 'delegate', caller: record.wireCaller ?? base.callerId, levels: ask.levels, rootUserMessageId: ask.rootUserMessageId,
-        ...ask.callerMessageId ? { callerMessageId: ask.callerMessageId } : {}, runtimeMode: ask.runtimeMode, projectId: base.projectId,
-        input: { ...ask.input, retry_key: record.id, wait_seconds: 0 }, waitMs: 0, ...ask.branch ? { branch: ask.branch } : {},
-        ...ask.reservation ? { reservation: ask.reservation } : {} }, DELEGATION_RELAY_ANSWER_GRACE_MS + DELEGATION_RELAY_READ_MS)
-    } catch {
-      // The counting rule (Zach, October 23): what cannot be told apart from a start counts as one, and is read once the host is back.
-      this.options.log?.('delegation-remote-answer-lost')
-      this.update(record, saved => { saved.outcome = 'unknown'; saved.told = 'unknown'; saved.unread = true })
-      await this.persist()
-      return { status: 'ok', delegation: { id: record.id, work: base.work, action: base.action, outcome: 'unknown',
-        note: (base.action === 'start' ? REMOTE_LOST_START : REMOTE_LOST_SEND)(this.name(record)), createdAt: record.createdAt } }
+      try { await this.save() } catch (error) {
+        this.forget(record)
+        this.release(record)
+        if (ask.branch) await this.options.letGo?.({ hostId: base.hostId, projectId: base.projectId, moveId: ask.branch.moveId }).catch(() => undefined)
+        if (ask.reservation) await this.releasePlace(base.callerId, base.hostId, ask.reservation, record.wireCaller).catch(() => undefined)
+        throw error
+      }
+      try {
+        // The host answers at once: a call that waits for its outcome waits here, on the news, so nothing stays open there.
+        answer = await connection.service.delegationRemoteAsk!({ type: 'delegate', caller: record.wireCaller ?? base.callerId, levels: ask.levels, rootUserMessageId: ask.rootUserMessageId,
+          ...ask.callerMessageId ? { callerMessageId: ask.callerMessageId } : {}, runtimeMode: ask.runtimeMode, projectId: base.projectId,
+          input: { ...ask.input, retry_key: record.id, wait_seconds: 0 }, waitMs: 0, ...ask.branch ? { branch: ask.branch } : {},
+          ...ask.reservation ? { reservation: ask.reservation } : {} }, DELEGATION_RELAY_ANSWER_GRACE_MS + DELEGATION_RELAY_READ_MS)
+      } catch {
+        // The counting rule (Zach, October 23): what cannot be told apart from a start counts as one, and is read once the host is back.
+        this.options.log?.('delegation-remote-answer-lost')
+        this.update(record, saved => { saved.outcome = 'unknown'; saved.told = 'unknown'; saved.unread = true })
+        await this.persist()
+        return { status: 'ok', delegation: { id: record.id, work: base.work, action: base.action, outcome: 'unknown',
+          note: (base.action === 'start' ? REMOTE_LOST_START : REMOTE_LOST_SEND)(this.name(record)), createdAt: record.createdAt } }
+      }
+    } finally {
+      this.askingRecordIds.delete(record.id)
     }
     const delegation = isObject(answer) && isObject(answer.delegation) ? answer.delegation : undefined
     if (!isObject(answer) || answer.status !== 'ok' || !delegation || typeof delegation.id !== 'string') {
@@ -582,6 +589,7 @@ export class DesktopRemoteDelegations {
         || record.callerId === unresolvedOf && record.delegation === undefined))
       const moved = new Map<string, { record: RemoteRecord; item: DelegationNews['items'][number] }[]>()
       for (const record of open) {
+        if (this.askingRecordIds.has(record.id)) continue
         const connection = this.connection(hostId)
         if (!connection || this.closed) break
         try {

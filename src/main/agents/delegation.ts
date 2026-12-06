@@ -625,6 +625,7 @@ export class DelegationService {
   /** Memoizes the last non-wakeup lead head scanned for synthesis recovery so repeated observations stay O(1). */
   private readonly synthesisScanHead = new Map<string, string>()
   private readonly swarmCounts = new WeakMap<WorkerSwarm, { done: number; failed: number; queued: number }>()
+  private readonly swarmNewsIdSets = new WeakMap<WorkerSwarm, ReadonlySet<string>>()
   /** Briefs a Stop fenced while they were on their way: their guard refuses them at the writer. */
   private readonly fenced = new Set<string>()
   /**
@@ -804,6 +805,7 @@ export class DelegationService {
 
   private indexSwarm(swarm: WorkerSwarm): void {
     this.swarmCounts.delete(swarm)
+    this.swarmNewsIdSets.delete(swarm)
     this.swarms.set(swarm.id, swarm)
     this.swarmByLeadKey.set(swarm.leadKey, swarm)
     this.swarmByRetry.set(retryIndex(swarm.ownerThreadId, swarm.retryKey), swarm)
@@ -818,6 +820,7 @@ export class DelegationService {
 
   private unindexSwarm(swarm: WorkerSwarm): void {
     this.swarmCounts.delete(swarm)
+    this.swarmNewsIdSets.delete(swarm)
     this.synthesisScanHead.delete(swarm.id)
     if (this.swarms.get(swarm.id) === swarm) this.swarms.delete(swarm.id)
     if (this.swarmByLeadKey.get(swarm.leadKey) === swarm) this.swarmByLeadKey.delete(swarm.leadKey)
@@ -832,8 +835,13 @@ export class DelegationService {
   }
 
   private swarmNewsIds(swarm: WorkerSwarm): ReadonlySet<string> {
-    const ids = new Set<string>([swarm.id])
-    for (const member of swarm.members) if (member.delegationId) ids.add(member.delegationId)
+    let ids = this.swarmNewsIdSets.get(swarm)
+    if (!ids) {
+      const built = new Set<string>([swarm.id])
+      for (const member of swarm.members) if (member.delegationId) built.add(member.delegationId)
+      this.swarmNewsIdSets.set(swarm, built)
+      ids = built
+    }
     return ids
   }
 
@@ -966,7 +974,7 @@ export class DelegationService {
         } else if (thread.historyStatus !== 'loading') {
           const scanKey = `${head}\n${thread.hiddenWakeUpMessageIds?.length ?? 0}\n${thread.hiddenWakeUpMessageIds?.at(-1) ?? ''}\n${thread.historyStatus ?? ''}\n${thread.historyEpoch ?? ''}`
           if (this.synthesisScanHead.get(swarm.id) !== scanKey) {
-            if (thread.messages.length > 0 && thread.historyStatus !== 'error') this.synthesisScanHead.set(swarm.id, scanKey)
+            if (thread.messages.length > 0) this.synthesisScanHead.set(swarm.id, scanKey)
             if (thread.hiddenWakeUpMessageIds?.includes(head)) {
               candidate = head
             } else {
@@ -985,9 +993,10 @@ export class DelegationService {
         if (candidate) {
           this.synthesisScanHead.delete(swarm.id)
           swarm.synthesisMessageId = candidate
-          if (swarm.synthesisFailed) {
+          const leadRecord = swarm.leadDelegationId ? this.byId.get(swarm.leadDelegationId) : undefined
+          if (swarm.synthesisFailed || (leadRecord && !this.open(leadRecord))) {
             delete swarm.synthesisFailed
-            // The lead delegation represents the whole swarm. Its failed attempt ended, but this later turn retries it.
+            // The lead delegation represents the whole swarm. Reopen it for this synthesis turn if a failed attempt or prior planning turn closed it.
             if (swarm.leadDelegationId) this.update(swarm.leadDelegationId, record => {
               record.outcome = 'working'; record.outcomeAt = now()
               delete record.turnMessageId; delete record.nativeTurnId; delete record.replyMessageId
@@ -1218,7 +1227,7 @@ export class DelegationService {
   }
 
   private sendSwarmCompletion(swarm: WorkerSwarm): void {
-    if (this.closed || !this.options.swarms || !swarmReady(swarm) || !swarm.leadThreadId || swarm.stopped || swarm.synthesisDone || swarm.synthesisFailed) return
+    if (this.closed || !this.options.swarms || !swarmReady(swarm) || !swarm.leadThreadId || swarm.stopped || swarm.synthesisDone || swarm.synthesisFailed || !this.activeSwarms.has(swarm.id)) return
     if (this.recoveringSwarmCompletions.has(swarm.id)) {
       const lead = this.snapshot().threads.find(thread => thread.id === swarm.leadThreadId)
       if (!lead) return
@@ -1227,7 +1236,8 @@ export class DelegationService {
       } else if (this.options.control.hasQueuedDelegationNews?.(lead.id, this.swarmNewsIds(swarm))) {
         swarm.completionSent = true; swarm.synthesisStarted = true
         return
-      } else if (this.options.control.hasPendingThreadWork(lead.id) || isThreadTurnRunning(lead)) return
+      } else if (this.options.control.hasPendingThreadWork(lead.id) || isThreadTurnRunning(lead)
+        || lead.historyStatus === 'loading' || lead.historyStatus === 'error') return
       else {
         swarm.completionSent = false; swarm.synthesisStarted = false
         this.recoveringSwarmCompletions.delete(swarm.id)
@@ -3090,7 +3100,8 @@ export class DelegationService {
       if (leadSwarm?.leadDelegationId === record.id && !this.restarted(record) && !leadSwarm.synthesisDone && !leadSwarm.synthesisFailed && !leadSwarm.stopped) {
         const finalOutcome = this.outcomeOf(record)
         const sendingSynthesis = this.sendingSwarmCompletions.has(leadSwarm.id)
-        if (finalOutcome === 'unknown' || !sendingSynthesis && (leadSwarm.synthesisStarted || finalOutcome === 'paused')) {
+        const leadGone = finalOutcome === 'unknown' && record.unknownBecause === 'gone'
+        if (leadGone || !sendingSynthesis && (leadSwarm.synthesisStarted || finalOutcome === 'unknown' || finalOutcome === 'paused')) {
           if (leadSwarm.synthesisStarted) {
             leadSwarm.synthesisFailed = finalOutcome === 'stopped' ? 'stopped' : 'failed'
             delete leadSwarm.synthesisMessageId
@@ -3116,7 +3127,8 @@ export class DelegationService {
     if (swarm) return
     const lead = this.swarmByLead.get(record.delegatedThreadId)
     if (lead && !lead.synthesisDone && !lead.synthesisFailed && !lead.stopped
-      && outcome !== 'failed' && outcome !== 'stopped' && outcome !== 'paused' && (outcome !== 'unknown' || this.restarted(record))) return
+      && (this.sendingSwarmCompletions.has(lead.id) && !(outcome === 'unknown' && record.unknownBecause === 'gone')
+        || outcome !== 'failed' && outcome !== 'stopped' && outcome !== 'paused' && (outcome !== 'unknown' || this.restarted(record)))) return
     const pending = this.untold.get(record.delegatingThreadId) ?? { ids: new Set<string>(), attempts: 0 }
     pending.ids.add(record.id); this.untold.set(record.delegatingThreadId, pending)
     this.scheduleNews()

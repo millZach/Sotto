@@ -1041,8 +1041,12 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
     expect(wakeUpCalls).toBe(1)
     await fL1.finish(rL1.lead.thread)
     expect(fL1.delegation.swarmForThread(rL1.lead.thread)).toMatchObject({ synthesisDone: true })
+    expect(await fL1.delegation.read('parent', { delegation: rL1.lead.delegation! })).toMatchObject({
+      status: 'ok',
+      delegation: { outcome: 'answered' },
+    })
 
-    // SBB-3018-N1: scanning before history loads (empty messages or historyStatus: 'error') must not poison synthesisScanHead.
+    // SBB-3018-N1: idle lead after restart with empty/errored history must neither resend synthesis nor poison synthesisScanHead.
     const fN1 = await swarmFixture()
     const { receipt: rN1 } = await fN1.start(['Angle N1', 'Angle N2'])
     await fN1.finish(rN1.lead.thread)
@@ -1052,17 +1056,23 @@ describe('Invariant 3: Synthesis wake-up recovery, O(1) observation, and stale a
 
     const diskN1 = await fN1.readDisk()
     delete diskN1.swarms![0]!.synthesisMessageId
+    diskN1.swarms![0]!.completionSent = false
     await writeFile(join(fN1.root, 'delegations.json'), JSON.stringify(diskN1))
     const leadN1 = fN1.snapshot.threads.find(item => item.id === rN1.lead.thread)!
     const synthMsg = leadN1.messages.at(-1)!
     const laterUser = randomUUID()
-    // Before history loads: summary names laterUser as head, but messages are empty and historyStatus is 'error'.
+    // Before history loads: lead is idle, summary names laterUser as head, messages are empty, and historyStatus is 'error'.
+    leadN1.status = 'idle'
+    leadN1.lastTurn = { id: laterUser, status: 'completed' }
     leadN1.messages = []
     leadN1.lastUserMessageId = undefined
     leadN1.summary = { lastUser: { id: laterUser, text: 'Later user turn', createdAt: AT } } as never
     leadN1.historyStatus = 'error'
 
     const restoredN1 = await swarmFixture({ root: fN1.root, snapshot: fN1.snapshot })
+    restoredN1.observe()
+    await restoredN1.flushSaves()
+    expect(restoredN1.told.filter(item => item.threadId === rN1.lead.thread)).toHaveLength(0)
     expect(restoredN1.delegation.swarmOutcome(rN1.lead.thread, leadN1)).toEqual({ pending: true })
 
     // History later loads with the SAME head: must rescan and recover synthMsg!
