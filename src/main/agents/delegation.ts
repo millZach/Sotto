@@ -30,6 +30,7 @@ import { cancelDelegationInputSchema, delegatedThreadsBelow, delegateInputSchema
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { userWordsOf } from './continueThread'
 import { WATCHER_FINAL_OUTCOMES, watcherBriefTurnIsNewest, watcherNewestTurnReply, watcherTurnOutcome } from './watcherOutcomes'
+import { watcherBackgroundWorkCount } from './watcherWakeUp'
 import { delegationNewsText, foldDelegationNews, heldWords, type DelegationNewsDetail } from './delegationNews'
 import { WATCHER_QUIET_MS } from '../../shared/watcherOverview'
 import type { AgentState } from '../../shared/agents'
@@ -1870,7 +1871,14 @@ export class DelegationService {
         ?? (lead?.leadDelegationId === parsed.data.delegation ? lead : undefined) : undefined
       if (swarm && (swarm.ownerThreadId === caller.id || swarm.leadThreadId === caller.id)) {
         this.markSwarmStopped(swarm)
-        if (swarm.leadThreadId) await this.stopThreads([swarm.leadThreadId], new Set([caller.id]))
+        if (swarm.leadThreadId) {
+          const leadRecord = swarm.leadDelegationId ? this.record(swarm.leadDelegationId) : undefined
+          await this.stopThreads([swarm.leadThreadId], new Set([caller.id]), {
+            stopAboveElsewhere: false,
+            checkOwnership: true,
+            ...(leadRecord ? { primaryRecord: leadRecord } : {}),
+          })
+        }
         this.options.swarms!.changed?.(swarm)
         await this.persist()
         return await this.swarmResult(swarm)
@@ -1885,15 +1893,35 @@ export class DelegationService {
       const queuedCheck = this.waitingChecks.has(record.id)
       const queued = queuedCheck || this.waitingWorkers.has(record.id)
       this.update(record.id, saved => { saved.told = 'stopped' })
+      // A background delegation's own turn already ended: close it synchronously before any await so a concurrent
+      // observation cannot flip it to answered while an in-flight dispatch finishes persisting.
+      const closedBackground = this.outcomeOf(record) === 'background'
+      if (closedBackground) this.closeBackgroundAsStopped(record)
       // A brief on its way is fenced as a Stop fences it: the writer refuses it, or it landed and its turn is stopped below.
       if (record.deliveryState === 'queued' || record.deliveryState === 'dispatching') this.fenced.add(record.id)
       if (record.deliveryState === 'queued') this.fail(record.id, 'stopped')
-      else await this.dispatches.get(record.id)
+      else {
+        const dispatch = this.dispatches.get(record.id)
+        if (dispatch) await dispatch
+      }
       let stopping = false
       const current = this.record(record.id)!
-      if (this.open(current)) {
+      const background = closedBackground || (this.open(current) && this.outcomeOf(current) === 'background')
+      if (background && !closedBackground) this.closeBackgroundAsStopped(current)
+      if (this.open(current) || background) {
         const thread = this.snapshot().threads.find(item => item.id === current.delegatedThreadId)
-        if (thread && isThreadTurnRunning(thread) && this.answering(current, thread)) { await this.stopThreads([current.delegatedThreadId], new Set([caller.id])); stopping = true }
+        if (thread && (isThreadTurnRunning(thread) || background) && this.answering(current, thread)) {
+          await this.stopThreads([current.delegatedThreadId], new Set([caller.id]), {
+            stopAboveElsewhere: false,
+            primaryRecord: current,
+            checkOwnership: true,
+          })
+          stopping = true
+        }
+        if (background) {
+          this.changed(current.id, this.snapshot().threads.find(item => item.id === current.delegatedThreadId))
+          this.options.control.refreshDelegationObservation()
+        }
       }
       const answer = await this.result(this.record(record.id)!)
       if (queued) return { ...answer, note: queuedCheck
@@ -2223,7 +2251,7 @@ export class DelegationService {
       createdAt: refused.createdAt, refusal: refused.code }
     return { status: 'ok' as const, delegation: read, limits: this.limits() }
   }
-  private record(delegationId: string): DelegationRecord | undefined { return this.records.find(record => record.id === delegationId) }
+  private record(delegationId: string): DelegationRecord | undefined { return this.byId.get(delegationId) }
   /** Adds a newly admitted delegation to the record and to its threads' parts of it. */
   private add(record: DelegationRecord): void {
     this.entries.push(record)
@@ -2854,7 +2882,27 @@ export class DelegationService {
    * stop came from: news of a stop the user asked for is not news to the threads above it. Answers what it left on other
    * machines: the delegated threads there it did not see stop.
    */
-  private async stopThreads(threadIds: readonly string[], above: ReadonlySet<string>): Promise<StopLeft[]> {
+  private closeBackgroundAsStopped(record: DelegationRecord): void {
+    const at = now()
+    record.outcome = 'stopped'
+    record.outcomeAt = at
+    record.told = 'stopped'
+    record.updatedAt = at
+    delete record.releasedAt
+    delete record.releaseTold
+    this.lastWorking.delete(record.id)
+    this.touched(record)
+  }
+
+  private async stopThreads(
+    threadIds: readonly string[],
+    above: ReadonlySet<string>,
+    options: {
+      readonly stopAboveElsewhere?: boolean
+      readonly primaryRecord?: DelegationRecord
+      readonly checkOwnership?: boolean
+    } = {},
+  ): Promise<StopLeft[]> {
     const targets = [...new Set(threadIds.flatMap(threadId => [threadId, ...this.below(threadId)]))]
     for (const target of targets) this.stopSwarm(target)
     // What these threads delegated to on other machines is stopped there too, through the asks each delegation already makes
@@ -2863,19 +2911,62 @@ export class DelegationService {
     // Each side is asked once for the whole Stop, and saves once.
     const elsewhere = async (threads: ReadonlySet<string>): Promise<StopLeft[]> => (await Promise.allSettled([this.options.relay?.stopFor(threads), this.options.remote?.stopFor(threads)]))
       .flatMap(stopped => stopped.status === 'fulfilled' ? stopped.value ?? [] : [])
-    if (!targets.length) return await elsewhere(above)
+    if (!targets.length) return options.stopAboveElsewhere === false ? [] : await elsewhere(above)
+    const targetSet = new Set(targets)
     const quiet = new Set([...above, ...targets])
-    for (const record of this.records) if (targets.includes(record.delegatedThreadId) && quiet.has(record.delegatingThreadId)) {
-      if (this.open(record)) record.told = 'stopped'
+    const elsewhereTargets = options.stopAboveElsewhere === false ? targetSet : quiet
+    const stoppedBackground: DelegationRecord[] = []
+    const recordByTarget = new Map<string, DelegationRecord>()
+    if (options.primaryRecord) recordByTarget.set(options.primaryRecord.delegatedThreadId, options.primaryRecord)
+    for (const record of this.records) if (targetSet.has(record.delegatedThreadId) && quiet.has(record.delegatingThreadId)) {
+      if (this.open(record)) {
+        recordByTarget.set(record.delegatedThreadId, record)
+        record.told = 'stopped'
+        if (this.outcomeOf(record) === 'background') {
+          this.closeBackgroundAsStopped(record)
+          stoppedBackground.push(record)
+        }
+      }
       if (record.deliveryState === 'queued' || record.deliveryState === 'dispatching') this.fenced.add(record.id)
       if (record.deliveryState === 'queued') this.fail(record.id, 'stopped')
     }
     for (const delegatingId of quiet) for (const record of this.records) if (record.delegatingThreadId === delegatingId) this.waiters.get(record.id)?.forEach(wake => wake())
     await this.persist()
-    const threads = new Map(this.snapshot().threads.map(thread => [thread.id, thread]))
-    const [, left] = await Promise.all([Promise.allSettled(targets.filter(threadId => { const thread = threads.get(threadId); return thread !== undefined && isThreadTurnRunning(thread) })
-      .map(threadId => this.options.control.commandFromDelegation({ type: 'interrupt', threadId }, () => { if (this.closed) throw new Error('Sotto is stopping.') }))),
-    elsewhere(quiet)])
+    const currentSnapshot = this.snapshot()
+    const threads = new Map(currentSnapshot.threads.map(thread => [thread.id, thread]))
+    let cachedThreadsList = currentSnapshot.threads
+    let cachedThreadsMap = threads
+    const latestThread = (threadId: string): AgentThread | undefined => {
+      const list = this.snapshot().threads
+      if (list !== cachedThreadsList) {
+        cachedThreadsList = list
+        cachedThreadsMap = new Map(list.map(thread => [thread.id, thread]))
+      }
+      return cachedThreadsMap.get(threadId)
+    }
+    const ownsTurn = (threadId: string, thread: AgentThread): boolean => {
+      if (!options.checkOwnership) return true
+      const owned = recordByTarget.get(threadId)
+      return owned !== undefined && this.answering(owned, thread)
+    }
+    const hasStoppableWork = (thread: AgentThread): boolean => isThreadTurnRunning(thread) || watcherBackgroundWorkCount(thread) > 0
+    const [, left] = await Promise.all([Promise.allSettled(targets.filter(threadId => {
+      const thread = threads.get(threadId)
+      return thread !== undefined && hasStoppableWork(thread) && ownsTurn(threadId, thread)
+    })
+      .map(threadId => this.options.control.commandFromDelegation({ type: 'interrupt', threadId }, () => {
+        if (this.closed) throw new Error('Sotto is stopping.')
+        if (options.checkOwnership) {
+          const latest = latestThread(threadId)
+          if (!latest || !ownsTurn(threadId, latest)) throw new Error('This thread moved on to another turn.')
+        }
+      }))),
+    elsewhere(elsewhereTargets)])
+    if (stoppedBackground.length) {
+      const latest = new Map(this.snapshot().threads.map(thread => [thread.id, thread]))
+      for (const record of stoppedBackground) this.changed(record.id, latest.get(record.delegatedThreadId))
+      this.options.control.refreshDelegationObservation()
+    }
     return left
   }
 
@@ -3168,7 +3259,11 @@ export class DelegationService {
           await relayed!.tell(threadId, news, replies)
         }
         else await this.options.control.deliverWakeUp(threadId, news, { tool: this.options.tool?.(threadId) ?? false })
-        for (const { record, outcome, held } of told) { record.told = outcome; if (held !== undefined) record.releaseTold = true; pending.ids.delete(record.id) }
+        for (const { record, outcome, held } of told) {
+          if (record.told !== this.outcomeOf(record)) record.told = outcome
+          if (held !== undefined && record.releasedAt !== undefined) record.releaseTold = true
+          pending.ids.delete(record.id)
+        }
         // News that came while this was being told goes next, rather than wait for another snapshot.
         if (!pending.ids.size) this.untold.delete(threadId)
         else { pending.attempts = 0; this.scheduleNews() }
@@ -3379,10 +3474,12 @@ export class DelegationService {
         ...this.options.swarms ? { workers: workerCounts(work, choices) } : {} }]
     })
   }
-  /** Whether the thread's running turn is this brief's own. */
+  /** Whether the thread's running turn is this brief's own (or its lead synthesis turn). */
   private answering(record: DelegationRecord, thread: AgentThread): boolean {
     const head = nativeHead(thread)
-    return head === record.messageId || record.deliveryState !== 'accepted'
+    if (head === record.messageId || record.deliveryState !== 'accepted') return true
+    const swarm = this.swarmByLead.get(thread.id)
+    return swarm?.leadDelegationId === record.id && swarm.synthesisMessageId !== undefined && head === swarm.synthesisMessageId
   }
 
   private transaction<T>(work: () => Promise<T>): Promise<T> {
