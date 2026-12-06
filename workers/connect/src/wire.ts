@@ -25,8 +25,11 @@ export const LIMITS = {
   /** A computer that has not signed the challenge by then is closed. */
   proveWithinMs: 10_000,
   phoneIdleMs: 5 * 60_000,
-  /** How long an address's hold on a relay ID lasts without a word from that relay. */
-  addressHoldMs: 10 * 60_000,
+  /**
+   * How long an address's hold on a relay ID lasts without a word from that relay. Long, so a waiting computer wakes
+   * its relay rarely; short enough that a release lost to a failed call frees its place within the hour.
+   */
+  addressHoldMs: 60 * 60_000,
 } as const
 
 /** Bytes moved in one clock minute; a count from an earlier minute starts again from nothing. */

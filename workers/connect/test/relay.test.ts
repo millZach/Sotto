@@ -175,6 +175,33 @@ describe('admission and the computer', () => {
     expect(await phone.closeReason()).toBe('idle')
   })
 
+  it('closes an idle phone that sends again before the alarm has run, rather than reviving it', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.admit, connection))
+    computer.send(toPhone(FROM_COMPUTER.record, connection, Uint8Array.of(1)))
+    await phone.message()
+    await moveClock(key.relayId, LIMITS.phoneIdleMs)
+    phone.send(Uint8Array.of(2))
+    expect(await phone.closeReason()).toBe('idle')
+    // Its record went nowhere: the computer hears only that the phone has gone.
+    expect((await computer.message())[0]).toBe(TO_COMPUTER.phoneClosed)
+  })
+
+  it('closes an idle phone the computer writes to before the alarm has run', async () => {
+    const key = await makeComputerKey()
+    const computer = await attachComputer(key)
+    const { phone, connection } = await attachPhone(computer, key.relayId)
+    computer.send(toPhone(FROM_COMPUTER.admit, connection))
+    computer.send(toPhone(FROM_COMPUTER.record, connection, Uint8Array.of(1)))
+    await phone.message()
+    await moveClock(key.relayId, LIMITS.phoneIdleMs)
+    computer.send(toPhone(FROM_COMPUTER.record, connection, Uint8Array.of(2)))
+    expect(await phone.closeReason()).toBe('idle')
+    expect(phone.received).toEqual([])
+  })
+
   it('closes the phone the computer names', async () => {
     const key = await makeComputerKey()
     const computer = await attachComputer(key)

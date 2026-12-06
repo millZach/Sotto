@@ -50,7 +50,10 @@ const BUDGET_REPORT_BYTES = 16 * 1024 * 1024
 const ADDRESSES_BEFORE_REPORT = 16
 /** While phones are connected the relay wakes this often to report its bytes and check the day's budget. */
 const REPORT_EVERY_MS = 60_000
-/** While a computer holds the relay ID the relay wakes this often to keep its address's hold, which would lapse. */
+/**
+ * While a computer holds the relay ID the relay wakes this often to keep its address's hold, which would lapse. It is
+ * the only cost of a waiting computer: two short wake-ups an hour, with nothing sent on its socket.
+ */
 const HOLD_EVERY_MS = LIMITS.addressHoldMs / 2
 
 /**
@@ -129,13 +132,8 @@ export class Relay extends DurableObject<Env> {
     for (const socket of this.ctx.getWebSockets()) {
       const state = stateOf(socket)
       if (!state) continue
-      if (state.role === 'computer') {
-        if (state.challenge !== null && now >= state.opened + LIMITS.proveWithinMs) this.drop(socket, 'not-proven')
-      } else if (!state.admitted && now >= state.opened + LIMITS.admitWithinMs) {
-        this.drop(socket, 'not-admitted')
-      } else if (now >= state.lastActive + LIMITS.phoneIdleMs) {
-        this.drop(socket, 'idle')
-      }
+      const late = state.role === 'computer' ? (state.challenge !== null && now >= state.opened + LIMITS.proveWithinMs ? 'not-proven' : null) : pastDeadline(state, now)
+      if (late) this.drop(socket, late)
     }
     await this.report({ addresses: true, budget: true })
     await this.schedule(true)
@@ -144,6 +142,8 @@ export class Relay extends DurableObject<Env> {
   private async fromPhone(phone: Open<PhoneSocket>, record: ArrayBuffer): Promise<void> {
     if (record.byteLength === 0) return this.drop(phone.socket, 'malformed')
     if (record.byteLength > MAX_RECORD) return this.drop(phone.socket, 'record-too-large')
+    const late = pastDeadline(phone.state)
+    if (late) return this.drop(phone.socket, late)
     const computer = this.computer()
     if (!computer) return this.drop(phone.socket, 'computer-gone')
     if (!this.count(phone, computer, record.byteLength)) return
@@ -180,13 +180,14 @@ export class Relay extends DurableObject<Env> {
     const target = this.phone(received.connection)
     // A phone that has just gone: its phoneClosed is already on the way to the computer.
     if (!target) return
+    // A phone past its deadline is over, even when the alarm has not closed it yet: a record or an admit cannot revive it.
+    const late = pastDeadline(target.state)
+    if (late) return this.drop(target.socket, late)
     if (received.kind === FROM_COMPUTER.record) {
       if (!this.count(target, computer, received.body.length)) return
       target.socket.send(received.body)
       target.socket.serializeAttachment({ ...target.state, lastActive: Date.now() } satisfies PhoneSocket)
     } else if (received.kind === FROM_COMPUTER.admit) {
-      // An admit after the deadline comes too late, even when the alarm has not closed the phone yet.
-      if (Date.now() >= target.state.opened + LIMITS.admitWithinMs) return this.drop(target.socket, 'not-admitted')
       target.socket.serializeAttachment({ ...target.state, admitted: true } satisfies PhoneSocket)
       logEvent('phone-admitted')
       await this.schedule()
@@ -376,6 +377,12 @@ export class Relay extends DurableObject<Env> {
       if (!this.phone(connection)) return connection
     }
   }
+}
+
+/** The deadline a phone has passed, by the name it is closed with, or null while it may stay. */
+function pastDeadline(state: PhoneSocket, now = Date.now()): CloseReason | null {
+  if (!state.admitted) return now >= state.opened + LIMITS.admitWithinMs ? 'not-admitted' : null
+  return now >= state.lastActive + LIMITS.phoneIdleMs ? 'idle' : null
 }
 
 function noCounts(): Counts {
