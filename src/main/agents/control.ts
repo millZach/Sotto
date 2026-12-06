@@ -3726,9 +3726,9 @@ export class AgentControl {
       if (!fromWatcher) this.watcherHooks?.userCommand(command, targetId, answersQuestion)
     } catch (error) { return Promise.resolve({ ...this.reply(), error: error instanceof Error ? error.message : 'Watcher could not accept this instruction. Nothing was sent.' }) }
     // The user's own send pauses delegated sends to the thread, and their Stop stops the threads it delegated to (ADR-0081).
-    // Watcher's Stop notifies delegation only after interruptThread validates and executes the stop so a refused stop never stops swarms.
+    // Watcher's Stop notifies delegation and coordination only after interruptThread validates and executes so a refused stop touches nothing.
     if (!fromWatcher) try { this.delegationHooks?.userCommand(command, targetId, answersQuestion) } catch { /* The next snapshot reconciles it. */ }
-    if (!fromWatcher || command.type === 'interrupt' || command.type === 'settle-thread') try { this.coordinationHooks?.userCommand(command, targetId) } catch { /* The next snapshot reconciles it. */ }
+    if (!fromWatcher || command.type === 'settle-thread') try { this.coordinationHooks?.userCommand(command, targetId) } catch { /* The next snapshot reconciles it. */ }
     // Reserve before the command waits for its lane. This token is distinct from the native dispatch token.
     const releaseAnswer = answerThreadId ? this.holdAnswer(answerThreadId) : () => undefined
     let pending: Promise<AgentState>
@@ -4428,29 +4428,32 @@ export class AgentControl {
     }
   }
   private async interruptThread(command: Extract<AgentCommand, { type: 'interrupt' }>): Promise<AgentState> {
-    const turn = this.beginTurn({ source: 'command', commandType: 'interrupt', text: '', threadId: command.threadId,
-      projectId: this.state.host.threads.find(thread => thread.id === command.threadId)?.projectId ?? null })
-    let failure: string | undefined
+    const id = command.threadId
+    const turn = this.beginTurn({ source: 'command', commandType: 'interrupt', text: '', threadId: id,
+      projectId: this.state.host.threads.find(t => t.id === id)?.projectId ?? null })
+    let err: string | undefined, pauseErr: string | undefined
     // Stopping a turn waits for nothing, not even that thread's own lane, but the thread is working on it.
-    const release = this.mark(this.busyThreads, command.threadId)
+    const done = this.mark(this.busyThreads, id)
     try {
-      this.setCommandError(undefined, null)
-      this.publish()
+      this.setCommandError(undefined, null); this.publish()
       const origin = this.watcherOrigins.get(command); origin?.guard()
-      this.validateInterrupt(command.threadId)
-      let pauseFailure: string | undefined
-      try { if (!origin) await this.followupStore.pause(command.threadId, 'The turn was interrupted. Review the thread and resume its queue when ready.') }
-      catch { pauseFailure = 'Stop was sent, but the queue pause could not be saved. Your queued messages are still saved. Check them before sending another message.' }
-      this.syncFollowups(); await this.execute(command, turn)
-      if (origin && !this.delegationOrigins.has(command)) try { this.delegationHooks?.userCommand(command, command.threadId, false) } catch { /* The next snapshot reconciles it. */ }
+      this.validateInterrupt(id)
+      try { if (!origin) await this.followupStore.pause(id, 'The turn was interrupted. Review the thread and resume its queue when ready.') }
+      catch { pauseErr = 'Stop was sent, but the queue pause could not be saved. Your queued messages are still saved. Check them before sending another message.' }
+      this.syncFollowups()
+      if (!origin?.operationId || this.thread(id).nativeSessionStarted !== false) await this.execute(command, turn)
+      if (origin) {
+        if (!this.delegationOrigins.has(command)) try { this.delegationHooks?.userCommand(command, id, false) } catch { /* The next snapshot reconciles it. */ }
+        try { this.coordinationHooks?.userCommand(command, id) } catch { /* The next snapshot reconciles it. */ }
+      }
       await this.persist()
-      if (pauseFailure) this.setCommandError(undefined, pauseFailure)
-    } catch (error) {
-      failure = error instanceof Error ? error.message : 'Could not interrupt this thread.'
-      this.setCommandError(error, failure)
+      if (pauseErr) this.setCommandError(undefined, pauseErr)
+    } catch (caught) {
+      err = caught instanceof Error ? caught.message : 'Could not interrupt this thread.'
+      this.setCommandError(caught, err)
     }
-    release()
-    this.publish(); await this.finishTurn(turn, failure); return failure ? { ...this.reply(), error: failure } : this.reply()
+    done()
+    this.publish(); await this.finishTurn(turn, err); return { ...this.reply(), error: err ?? pauseErr ?? null }
   }
   private validateInterrupt(threadId: string): void {
     try {

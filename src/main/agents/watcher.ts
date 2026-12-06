@@ -219,6 +219,8 @@ function settleAgreement(args: unknown): { call: unknown; userAgreed: boolean } 
 }
 const STOP_USER_TURN_HOLD = 'The user’s own turn in this thread is running, and Watcher does not stop it. Nothing was stopped.'
 const incrementPromptCount = (count: number): number => Math.min(WATCHER_PROMPTS_PER_THREAD, count + 1)
+const requestHasMessage = (request: Readonly<WatcherRequest>, messageId: string | null): boolean =>
+  messageId !== null && (request.rootUserMessageId === messageId || request.userFollowups?.some(item => item.messageId === messageId) === true)
 
 export function watcherRefusal(code: WatcherRefusal['code'], message: string, retryable = false): WatcherRefusal {
   return { status: 'refused', code, message, retryable }
@@ -4522,6 +4524,9 @@ export class WatcherService implements WatcherControlHooks {
           if (followup) followup.messageId = command.messageId
           else request.userFollowups.push({ draftId: _draftId, messageId: command.messageId })
         })
+        if (this.lastSteer?.threadId === command.threadId && this.lastSteer.requestId === answered.id) {
+          this.lastSteer = { ...this.lastSteer, messageId: command.messageId }
+        }
         return command
       }
       // A turn that answers none, as one Sotto's news started, gets the steer as the user's fresh word: it opens a request
@@ -5091,7 +5096,7 @@ export class WatcherService implements WatcherControlHooks {
     // Asked again as it goes, so an operation an older build admitted for a delegated thread goes no further (#1217).
     if (operation.action !== 'start') this.checkNotDelegated(thread, operation.action)
     if (!this.connected(thread)) refuse('HOST_DISCONNECTED', 'This thread is disconnected. Nothing was sent. Reconnect its provider.', true)
-    if (operation.action === 'stop') this.checkStopTurn(thread, record, operation.requestId, this.stopAskedNow(record, request, operation))
+    if (operation.action === 'stop') this.checkStopTurn(thread, record, operation.requestId, this.mayStopUserTurn(record, request, operation))
     if (operation.action === 'start' || operation.action === 'send') {
       this.checkHumanTurn(thread, record, operation.delivery)
       this.pending(thread)
@@ -5123,16 +5128,16 @@ export class WatcherService implements WatcherControlHooks {
     const wakeUpTurn = this.options.control.watcherWakeUpTurn(current.target.threadId)
     // A steer authorizes only the running turn it entered, never a new wake-up dispatching while Watcher is idle.
     const steered = this.lastSteer?.threadId === current.target.threadId && this.lastSteer.requestId === request.id
-      && (head === this.lastSteer.messageId || head === this.lastSteer.headBefore)
+      && (head === this.lastSteer.messageId || head === this.lastSteer.headBefore || requestHasMessage(request, head))
       && (!wakeUpTurn || isThreadTurnRunning(master))
     if (steered) return true
     if (wakeUpTurn) return false
     const sent = this.currentSend(current.target.threadId, head)
-    if (sent) return !sent.wakeUp && (request.rootUserMessageId === sent.messageId || request.userFollowups?.some(item => item.messageId === sent.messageId) === true)
-    return head !== null && (request.rootUserMessageId === head || request.userFollowups?.some(item => item.messageId === head) === true)
+    if (sent) return !sent.wakeUp && requestHasMessage(request, sent.messageId)
+    return requestHasMessage(request, head)
   }
   /** Whether a stop may interrupt the user's own running turn: explicit confirmed Stop, a paired master's admitted stop, or the admission-time user-turn decision. */
-  private stopAskedNow(record: Readonly<WatcherRecord>, request: WatcherRecord['requests'][number], operation?: Pick<WatcherOperation, 'id' | 'confirmedStop'>): boolean {
+  private mayStopUserTurn(record: Readonly<WatcherRecord>, request: WatcherRecord['requests'][number], operation?: Pick<WatcherOperation, 'id' | 'confirmedStop'>): boolean {
     if (operation?.confirmedStop || request.remoteOrigin) return true
     if (operation?.id !== undefined && this.stopAsked.has(operation.id)) return this.stopAsked.get(operation.id)!
     return this.answersUserNow(record, request)
@@ -5146,7 +5151,7 @@ export class WatcherService implements WatcherControlHooks {
     const head = current && nativeHead(master ?? this.thread(current.target))
     return head ? record.requests.findLast(request => request.state === 'active' && !request.standingWatchId && !request.remoteOrigin
       && key(request.watcher) === key(current.target)
-      && (request.rootUserMessageId === head || request.userFollowups?.some(followup => followup.messageId === head))) : undefined
+      && requestHasMessage(request, head)) : undefined
   }
   /**
    * The user's active request the running Watcher turn answers: the one whose message this run last sent Watcher, or the
@@ -5318,7 +5323,7 @@ export class WatcherService implements WatcherControlHooks {
       const requestId = 'requestId' in parsed.data ? parsed.data.requestId : undefined
       // Capture stop authority before any connection/reconcile awaits so a news-turn stop cannot inherit a later user continuation.
       const initialStopAsked = name === 'stop_thread' && requestId
-        ? (() => { const record = this.view(), req = record.requests.find(item => item.id === requestId); return req ? this.stopAskedNow(record, req) : false })()
+        ? (() => { const record = this.view(), req = record.requests.find(item => item.id === requestId); return req ? this.mayStopUserTurn(record, req) : false })()
         : undefined
       if (hostId && hostId !== this.hostId()) await this.waitForRemoteConnected(hostId)
       else if (input.target) await this.waitForLocalTargetConnected(input.target)
@@ -5633,7 +5638,7 @@ export class WatcherService implements WatcherControlHooks {
       if (send && previous?.automationStopped) refuse('REQUEST_NOT_ACTIVE', 'Watcher stopped this participation. It will not send another prompt for this request.')
       if (thread && (send || name === 'settle_thread')) this.pending(thread)
       // A paired master decided whether its Watcher turn answers the user; this host cannot read that thread.
-      const stopAsked = name === 'stop_thread' ? Boolean(imported) || (initialStopAsked ?? this.stopAskedNow(record, request)) : false
+      const stopAsked = name === 'stop_thread' ? Boolean(imported) || (initialStopAsked ?? this.mayStopUserTurn(record, request)) : false
       if (thread && name === 'stop_thread') {
         this.checkStopTurn(thread, record, request.id, stopAsked)
       }
@@ -5800,20 +5805,26 @@ export class WatcherService implements WatcherControlHooks {
       if (name === 'stop_thread') {
         const waiting = this.queuedWorker(operation.target.threadId)
         this.guardOperation(operation.id, true)
-        if (waiting || this.options.swarms?.service()?.cancelQueued(operation.target.threadId)) {
+        const queuedSwarm = !waiting && this.options.swarms?.service()?.swarmForThread(operation.target.threadId)?.state === 'queued'
+        if (waiting || queuedSwarm) {
+          let cancelledQueued = false
           await this.options.control.watcherRecords.update(record => {
             this.guardOperation(operation.id, true)
+            if (!waiting && this.options.swarms?.service()?.swarmForThread(operation.target.threadId)?.state !== 'queued') return
             const start = record.operations.find(item => item.id === waiting)
             if (start) this.recordOutcome(record, start, 'failed', 'REQUEST_NOT_ACTIVE')
             this.recordOutcome(record, record.operations.find(item => item.id === operation.id)!, 'accepted')
+            cancelledQueued = true
           })
-          if (waiting) {
-            const landed = this.workerStarts.get(waiting)?.landed
-            this.options.swarms!.admission.leave(waiting); this.workerStarts.delete(waiting)
-            if (landed) await this.releaseMove(landed)
+          if (cancelledQueued) {
+            if (waiting) {
+              const landed = this.workerStarts.get(waiting)?.landed
+              this.options.swarms!.admission.leave(waiting); this.workerStarts.delete(waiting)
+              if (landed) await this.releaseMove(landed)
+            } else this.options.swarms?.service()?.cancelQueued(operation.target.threadId)
+            this.releaseChecks()
+            return this.operationResult(name, this.view().operations.find(item => item.id === operation.id)!, input, true)
           }
-          this.releaseChecks()
-          return this.operationResult(name, this.view().operations.find(item => item.id === operation.id)!, input, true)
         }
       }
       // A paired desktop's stop_thread for a check still waiting its turn here takes it out of the queue (#1637).
@@ -5913,55 +5924,68 @@ export class WatcherService implements WatcherControlHooks {
         command = { type: sent.delivery === 'now' ? 'manual-send' : sent.delivery === 'queue' ? 'queue-followup' : 'steer',
           threadId: operation.target.threadId, draftId: operation.draftId!, text: sent.text }
       } else command = { type: name === 'stop_thread' ? 'interrupt' : 'settle-thread', threadId: operation.target.threadId }
-      let stoppedTurnSnapshot: Pick<AgentThread, 'status' | 'lastTurn'> | undefined
       if (operation.action === 'stop') {
-        this.guardOperation(operation.id)
-        const targetThread = this.thread(operation.target)
-        stoppedTurnSnapshot = { status: targetThread.status, lastTurn: targetThread.lastTurn }
+        const preStopIds = new Set<string>()
+        const targetKey = key(operation.target), priorStoppedTurn = this.stoppedTurns.get(targetKey)
+        let notedStoppedTurn = false
+        try {
+          await this.options.control.watcherRecords.update(record => {
+            // Recheck stop authority and thread-interrupt preconditions inside the record lock before mutating
+            // anything, so a stop refused after stopQueuedCheck or while awaiting the lock leaves record, queue,
+            // swarms, and stoppedTurns untouched.
+            this.guardOperation(operation.id)
+            const targetThread = this.thread(operation.target)
+            if (isThreadClosed(targetThread)) throw new Error('This thread is settled or archived. There is no open work to stop.')
+            if (capabilitiesForThread(this.options.control.watcherSnapshot(), targetThread).interrupt !== true) throw new Error('This connection cannot stop agent work.')
+            const request = record.requests.find(item => item.id === operation.requestId)!
+            const parts = record.requests.flatMap(item => item.participants).filter(item => key(item.target) === key(operation.target) && item.state === 'participating')
+            if (operation.confirmedStop) {
+              // The user's confirmed Stop ends Watcher's work with the thread under every request (ADR-0073).
+              const watch = record.watches?.find(item => item.id === (request.standingWatchId ?? operation.standingWatchId))
+              if (watch) watch.generation++
+              for (const participant of parts) { participant.generation++; participant.automationStopped = true }
+            } else {
+              // Watcher's own stop_thread interrupts the turn and voids what Watcher prepared before it, and the thread stays
+              // Watcher's to send to or start beside at once (Zach, November 29, 2026): its watch and every participation
+              // move to one new generation, so a send admitted after the stop lines up with both.
+              const watch = record.watches?.find(item => key(item.target) === key(operation.target))
+              const generation = Math.max(watch?.generation ?? 0, ...parts.map(item => item.generation)) + 1
+              if (watch) watch.generation = generation
+              for (const participant of parts) participant.generation = generation
+            }
+            const participant = record.requests.find(item => item.id === operation.requestId)!.participants.find(item => key(item.target) === key(operation.target))!
+            record.operations.find(item => item.id === operation.id)!.generation = participant.generation
+            for (const pending of record.operations) if (pending.id !== operation.id && key(pending.target) === key(operation.target)) {
+              if (pending.action !== 'stop') preStopIds.add(pending.id)
+              if (pending.deliveryState === 'queued') { pending.deliveryState = 'failed'; pending.refusalCode = 'REQUEST_NOT_ACTIVE' }
+            }
+            // Note the stopping turn synchronously with the new generation so a send admitted during persistence queues behind it.
+            this.noteStoppedTurn(operation.target, targetThread)
+            notedStoppedTurn = true
+          })
+        } catch (error) {
+          if (notedStoppedTurn) {
+            if (priorStoppedTurn !== undefined) this.stoppedTurns.set(targetKey, priorStoppedTurn)
+            else this.stoppedTurns.delete(targetKey)
+          }
+          throw error
+        }
+        if (preStopIds.size) await this.options.control.cancelWatcherQueue(preStopIds)
       }
       const result = await this.options.control.commandFromWatcher(command, origin)
       const guardedRefusal = dispatchRefusal ?? this.dispatchRefusals.get(operation.id)
       if (result.error && guardedRefusal) throw guardedRefusal
+      if (operation.action === 'stop' && !result.error) this.options.swarms?.service()?.stopSwarm(operation.target.threadId)
       // A prompt is what Watcher can change and send again; a stop or a settle keeps the general words.
       if (result.error && operation.draftId) this.providerRefusals.set(operation.id, result.error)
       // Stop and settle are commands, not prompt deliveries; their successful reply is their evidence.
       const outcome = operation.draftId ? sendOutcome(result, operation.target.threadId, operation.draftId) : undefined
-      if (operation.action === 'stop' && !result.error) {
-        if (stoppedTurnSnapshot) this.noteStoppedTurn(operation.target, stoppedTurnSnapshot)
-        this.options.swarms?.service()?.stopSwarm(operation.target.threadId)
-        await this.options.control.watcherRecords.update(record => {
-          const request = record.requests.find(item => item.id === operation.requestId)!
-          const parts = record.requests.flatMap(item => item.participants).filter(item => key(item.target) === key(operation.target) && item.state === 'participating')
-          if (operation.confirmedStop) {
-            // The user's confirmed Stop ends Watcher's work with the thread under every request (ADR-0073).
-            const watch = record.watches?.find(item => item.id === (request.standingWatchId ?? operation.standingWatchId))
-            if (watch) watch.generation++
-            for (const participant of parts) { participant.generation++; participant.automationStopped = true }
-          } else {
-            // Watcher's own stop_thread interrupts the turn and voids what Watcher prepared before it, and the thread stays
-            // Watcher's to send to or start beside at once (Zach, November 29, 2026): its watch and every participation
-            // move to one new generation, so a send admitted after the stop lines up with both.
-            const watch = record.watches?.find(item => key(item.target) === key(operation.target))
-            const generation = Math.max(watch?.generation ?? 0, ...parts.map(item => item.generation)) + 1
-            if (watch) watch.generation = generation
-            for (const participant of parts) participant.generation = generation
-          }
-          const participant = record.requests.find(item => item.id === operation.requestId)!.participants.find(item => key(item.target) === key(operation.target))!
-          const saved = record.operations.find(item => item.id === operation.id)!
-          saved.generation = participant.generation
-          for (const pending of record.operations) if (pending.id !== operation.id && key(pending.target) === key(operation.target)
-            && pending.deliveryState === 'queued') { pending.deliveryState = 'failed'; pending.refusalCode = 'REQUEST_NOT_ACTIVE' }
-          this.recordOutcome(record, saved, 'accepted')
-        })
-        await this.options.control.cancelWatcherQueue(new Set(this.view().operations.filter(item => key(item.target) === key(operation.target) && item.action !== 'stop').map(item => item.id)))
-      } else {
-        await this.options.control.watcherRecords.update(record => {
-          const saved = record.operations.find(item => item.id === operation.id)!
-          const state = outcome ? outcome.status === 'unconfirmed' ? 'uncertain' : outcome.status : result.error ? 'failed' : 'accepted'
-          this.recordOutcome(record, saved, state)
-          if (outcome?.queue) saved.itemId = outcome.queue.id
-        })
-      }
+      await this.options.control.watcherRecords.update(record => {
+        const saved = record.operations.find(item => item.id === operation.id)!
+        const state = outcome ? outcome.status === 'unconfirmed' ? 'uncertain' : outcome.status : result.error ? 'failed' : 'accepted'
+        this.recordOutcome(record, saved, state)
+        if (outcome?.queue) saved.itemId = outcome.queue.id
+      })
     } catch (error) {
       await this.options.control.watcherRecords.update(record => {
         const saved = record.operations.find(item => item.id === operation.id)!
@@ -6320,7 +6344,7 @@ ${operation.draftId}`)
         if (scope.standingWatchId && !record.watches?.some(watch => watch.id === scope.standingWatchId && watch.generation === live.generation)) refuse('REQUEST_NOT_ACTIVE', 'This watch changed. Nothing was sent.')
         if (live.standingWatchId && !record.watches?.some(watch => watch.id === live.standingWatchId && watch.generation === live.generation)) refuse('REQUEST_NOT_ACTIVE', 'This watch changed. Nothing was sent.')
         if (live.action === 'send') this.checkHumanTurn(this.thread(live.target), record, live.delivery)
-        if (live.action === 'stop' && !this.queuedCheck(live.target) && !this.queuedRemoteWorker(live.target)) this.checkStopTurn(this.thread(live.target), record, live.requestId, this.stopAskedNow(record, scope, live))
+        if (live.action === 'stop' && !this.queuedCheck(live.target) && !this.queuedRemoteWorker(live.target)) this.checkStopTurn(this.thread(live.target), record, live.requestId, this.mayStopUserTurn(record, scope, live))
       }
       if (confirmedStop) confirmedStop()
       else if (this.view().requests.find(item => item.id === operation.requestId)?.state !== 'active') refuse('REQUEST_NOT_ACTIVE', 'This Watcher request has stopped. Nothing was sent.')
@@ -6357,6 +6381,10 @@ ${operation.draftId}`)
       const { promptTurnId: _turn, promptRefunded: _refunded, standingWatchId: _watch, ...legacyOperation } = operation
       void _turn; void _refunded; void _watch
       sent = true
+      // Record the stopping remote turn once the master's stop guard passes so a concurrent send queues behind it.
+      if (operation.action === 'stop' && !this.queuedCheck(operation.target) && !this.queuedRemoteWorker(operation.target)) {
+        this.noteStoppedTurn(operation.target, this.thread(operation.target))
+      }
       // An older host knows a replaced Watcher's request only under the conversation that made it, and takes it from that
       // one while no newer Watcher of this computer has reached it; one that lists watcher-new-owner, under the current one.
       const master = this.hostMaster(request, operation.target.hostId, this.view())!

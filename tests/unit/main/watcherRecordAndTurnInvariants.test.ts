@@ -3,9 +3,12 @@
  * Counterexample regressions and finite-state invariant checks for Watcher record boundedness and turn authority (Slice #2):
  * 1. `participant.promptCount` stays within `[0, WATCHER_PROMPTS_PER_THREAD]` across admission, refunds, and late-echo acceptance,
  *    never throwing `ZodError` from `watcherRecordSchema.parse`.
- * 2. `executeOperation('stop')` dispatches `interrupt` through `commandFromWatcher` (fencing concurrent non-stop ops with
- *    `stoppingTargets`) before mutating generations, failing queued ops, cancelling queues, or stopping swarms; and `checkStopTurn`
- *    pins admission-time `askedNow` (honoring user steers into news turns while blocking pre-ack, pre-echo, and post-echo wake-up turns).
+ * 2. `executeOperation('stop')` validates `guardOperation` and interrupt preconditions inside `watcherRecords.update` before
+ *    mutating generations, failing pre-stop queued ops, noting `stoppedTurns`, stopping swarms, and cancelling pre-stop queues;
+ *    concurrent sends admitted while `interrupt` is in flight keep the post-stop generation and `resumeAfterTurnId`; `interruptThread`
+ *    handles unstarted Watcher threads (`nativeSessionStarted === false`), defers delegation/coordination hooks until validated,
+ *    and preserves its own error result; and `checkStopTurn` pins admission-time `mayStopUserTurn` (honoring user steers into
+ *    news turns while blocking pre-ack, pre-echo, and post-echo wake-up turns).
  * 3. `dispatchAborted` (synchronously before settlement persistence) and `wakeUpSettled(..., 'failed' | 'withdrawn')` clear
  *    `told.sentHead`, while `endToldTurns()` closes completed told turns even when unrelated news is queued, and unsent told events
  *    survive idle gaps, restarts, and reconnect-driven redelivery.
@@ -22,6 +25,9 @@ import { EMPTY_AGENT_HOST, type AgentCommand, type AgentDelivery, type AgentHost
 import { emptyWatcherRecord, WATCHER_PROMPTS_PER_THREAD, watcherRecordSchema, type WatcherOperation, type WatcherRecord } from '../../../src/shared/watcher'
 import type { WatcherRemoteHosts } from '../../../src/shared/watcherHost'
 import type { WatcherEvent, WatcherNews } from '../../../src/shared/watcherNews'
+import { agentControlFixture } from '../../fixtures/agentControlFixture'
+import { FakeProviderHost } from '../../fixtures/fakeProviderHost'
+import { deferred } from '../../fixtures/deferred'
 
 const HOST = '11111111-1111-4111-8111-111111111111'
 const REMOTE = '22222222-2222-4222-8222-222222222222'
@@ -136,7 +142,7 @@ function createHarness(options: {
     hostId: HOST,
     connected: true,
     capabilities: { ...EMPTY_AGENT_HOST.capabilities, threads: true, submit: true, reconcile: true, observe: true, interrupt: true },
-    providers: [{ id: 'codex', name: 'Codex', connection: 'connected', version: '1', capabilities: EMPTY_AGENT_HOST.capabilities }],
+    providers: [{ id: 'codex', name: 'Codex', connection: 'connected', version: '1', capabilities: { ...EMPTY_AGENT_HOST.capabilities, threads: true, submit: true, reconcile: true, observe: true, interrupt: true } }],
     models: [{ id: 'codex:model', provider: 'Codex', providerId: 'codex', name: 'Codex', ready: true, reasoningEfforts: [], runtimeModes: ['approval-required', 'full-access'] }],
     projects: [{ id: 'project', title: 'Project', path: 'C:\\synthetic\\project' }],
     threads: [watcherThread, workerThread],
@@ -225,6 +231,7 @@ function createHarness(options: {
 
   return {
     service,
+    control,
     recordRef,
     update,
     requestId,
@@ -327,23 +334,28 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
         record.operations = [op]
 
         internal.recordAccepted(record, op)
+        expect(record.requests[0]!.participants[0]!.promptCount).toBe(
+          refunded ? Math.min(WATCHER_PROMPTS_PER_THREAD, initial + 1) : initial,
+        )
         expectPromptCountBounded(record)
 
+        const afterAccept = record.requests[0]!.participants[0]!.promptCount
         internal.refundPrompt(record, op, 'PROVIDER_UNAVAILABLE')
+        expect(record.requests[0]!.participants[0]!.promptCount).toBe(Math.max(0, afterAccept - 1))
         expectPromptCountBounded(record)
       }
     }
   })
 
-  it('keeps refused stop_thread atomic with zero record, queue, swarm, or stoppedTurn mutations across stopQueuedCheck and commandFromWatcher awaits', async () => {
-    for (const stage of ['stopQueuedCheck', 'commandFromWatcher'] as const) {
+  it('keeps refused stop_thread atomic before the record lock, guards dispatch after the lock, and records plain interrupt errors as failed', async () => {
+    for (const stage of ['stopQueuedCheck', 'recordLock', 'commandFromWatcher', 'plainError'] as const) {
       const target = { hostId: HOST, threadId: 'worker-1' }
       let queuedSendId = ''
-      const triggerTakeover = (recordRef: { current: WatcherRecord }) => {
+      const triggerTakeover = (recordRef: { current: WatcherRecord }, generation: number) => {
         const next = structuredClone(recordRef.current)
-        next.watches![0]!.generation = 2
+        next.watches![0]!.generation = generation
         next.watches![0]!.pausedByUserMessageId = 'u-takeover'
-        next.requests[0]!.participants[0]!.generation = 2
+        next.requests[0]!.participants[0]!.generation = generation
         next.requests[0]!.participants[0]!.state = 'taken-over'
         next.requests[0]!.participants[0]!.takeover = { at: AT, reason: 'native-user-send' }
         recordRef.current = watcherRecordSchema.parse(next)
@@ -356,11 +368,15 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
           messages: [{ id: 'w-1', role: 'user', text: 'Start work.', createdAt: AT }],
         }),
         beforeCommandGuard: stage === 'commandFromWatcher' ? () => {
-          // Concurrent queued send must NOT be permanently failed while stop awaits its provider.
-          expect(() => h.service.guardOperation(queuedSendId)).not.toThrow()
-          triggerTakeover(h.recordRef)
+          triggerTakeover(h.recordRef, 3)
         } : undefined,
       })
+      if (stage === 'plainError') {
+        vi.spyOn(h.control, 'commandFromWatcher').mockResolvedValueOnce({
+          host: h.snapshot,
+          error: 'Provider interrupt timed out.',
+        } as Awaited<ReturnType<AgentControl['commandFromWatcher']>>)
+      }
       h.update(record => {
         record.watches = [{ id: randomUUID(), target, generation: 1, createdAt: AT }]
         record.requests[0]!.participants.push({
@@ -388,8 +404,16 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
 
       if (stage === 'stopQueuedCheck') {
         vi.spyOn(h.service as unknown as { stopQueuedCheck: () => Promise<boolean> }, 'stopQueuedCheck').mockImplementation(async () => {
-          triggerTakeover(h.recordRef)
+          triggerTakeover(h.recordRef, 2)
           return false
+        })
+      } else if (stage === 'recordLock') {
+        const originalUpdate = h.control.watcherRecords.update
+        let calls = 0
+        vi.spyOn(h.control.watcherRecords, 'update').mockImplementation(async change => {
+          calls++
+          if (calls === 2) triggerTakeover(h.recordRef, 2)
+          return originalUpdate(change)
         })
       }
 
@@ -399,15 +423,236 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
         target,
       })
 
-      expect(res, `${stage}: ${JSON.stringify(res)}`).toMatchObject({ status: 'refused', code: 'THREAD_TAKEN_OVER' })
-      expect(h.stopSwarm).not.toHaveBeenCalled()
-      expect(h.cancelWatcherQueue).not.toHaveBeenCalled()
-      expect(h.commands).toEqual([])
-      expect(h.service.stoppedTurn('worker-1')).toBeUndefined()
-      expect(h.recordRef.current.watches![0]!.generation).toBe(2)
-      expect(h.recordRef.current.requests[0]!.participants[0]!.generation).toBe(2)
-      expect(h.recordRef.current.operations.find(item => item.id === queuedSendId)?.deliveryState).toBe('queued')
+      if (stage === 'stopQueuedCheck' || stage === 'recordLock') {
+        expect(res, `${stage}: ${JSON.stringify(res)}`).toMatchObject({ status: 'refused', code: 'THREAD_TAKEN_OVER' })
+        expect(h.stopSwarm).not.toHaveBeenCalled()
+        expect(h.cancelWatcherQueue).not.toHaveBeenCalled()
+        expect(h.commands).toEqual([])
+        expect(h.service.stoppedTurn('worker-1')).toBeUndefined()
+        expect(h.recordRef.current.watches![0]!.generation).toBe(2)
+        expect(h.recordRef.current.requests[0]!.participants[0]!.generation).toBe(2)
+        expect(h.recordRef.current.operations.find(item => item.id === queuedSendId)?.deliveryState).toBe('queued')
+      } else if (stage === 'commandFromWatcher') {
+        expect(res, `${stage}: ${JSON.stringify(res)}`).toMatchObject({ status: 'refused', code: 'THREAD_TAKEN_OVER' })
+        expect(h.commands).toEqual([])
+        expect(h.recordRef.current.watches![0]!.generation).toBe(3)
+      } else {
+        expect(res, `${stage}: ${JSON.stringify(res)}`).toMatchObject({
+          status: 'refused',
+          code: 'PROVIDER_UNAVAILABLE',
+          receipt: { deliveryState: 'failed' },
+        })
+      }
     }
+  })
+
+  it('keeps a send_to_thread admitted during a deferred stop interrupt queued at the post-stop generation with stoppedTurn intact (SBB-3009-L2)', async () => {
+    const target = { hostId: HOST, threadId: 'worker-1' }
+    const watchId = randomUUID()
+    const interruptEntered = deferred<void>()
+    const releaseInterrupt = deferred<void>()
+    const h = createHarness({
+      workerThread: makeThread('worker-1', {
+        status: 'running',
+        lastTurn: { id: 'turn-running', status: 'running' },
+        messages: [{ id: 'w-1', role: 'user', text: 'Start work.', createdAt: AT }],
+      }),
+      beforeCommandGuard: async command => {
+        if (command.type === 'interrupt') {
+          interruptEntered.resolve()
+          await releaseInterrupt.promise
+        }
+      },
+    })
+    let preStopQueuedId = ''
+    h.update(record => {
+      record.watches = [{ id: watchId, target, generation: 1, createdAt: AT }]
+      record.requests[0]!.participants.push({
+        requestId: h.requestId,
+        target,
+        startedBy: 'watcher',
+        generation: 1,
+        state: 'participating',
+        promptCount: 1,
+        lastUserMessageId: 'w-1',
+      })
+      record.operations.push(makeOperation({
+        id: randomUUID(),
+        requestId: h.requestId,
+        action: 'send',
+        target,
+        standingWatchId: watchId,
+        generation: 1,
+        deliveryState: 'accepted',
+        draftId: randomUUID(),
+        messageId: 'w-1',
+        delivery: 'now',
+      }))
+      preStopQueuedId = addQueuedSend(record, h.requestId, target, 1)
+    })
+
+    const stopPromise = h.service.invoke('watcher', 'stop_thread', {
+      requestId: h.requestId,
+      retryKey: randomUUID(),
+      target,
+    })
+    await interruptEntered.promise
+
+    // Pre-stop fence and stoppedTurn are live before interrupt finishes.
+    expect(h.service.stoppedTurn('worker-1')).toBe('turn-running')
+    expect(h.recordRef.current.watches![0]!.generation).toBe(2)
+    expect(h.recordRef.current.operations.find(item => item.id === preStopQueuedId)).toMatchObject({
+      deliveryState: 'failed',
+      refusalCode: 'REQUEST_NOT_ACTIVE',
+    })
+
+    // A send admitted while interrupt is in flight gets queued behind the stopping turn at generation 2.
+    const postStopSend = await h.service.invoke('watcher', 'send_to_thread', {
+      requestId: h.requestId,
+      retryKey: randomUUID(),
+      target,
+      text: 'Follow up right after the stopped turn.',
+      delivery: 'now',
+    }) as { status: string; receipt?: { operationId: string } }
+    expect(postStopSend).toMatchObject({ status: 'ok' })
+    const postStopOpId = postStopSend.receipt!.operationId
+    expect(h.commands).toContainEqual(expect.objectContaining({ type: 'queue-followup', threadId: 'worker-1' }))
+    expect(h.recordRef.current.operations.find(item => item.id === postStopOpId)).toMatchObject({
+      generation: 2,
+      delivery: 'queue',
+    })
+
+    releaseInterrupt.resolve()
+    const stopResult = await stopPromise
+    expect(stopResult).toMatchObject({ status: 'ok', stopRequested: true, receipt: { deliveryState: 'accepted' } })
+
+    // Pre-stop operation was cancelled; post-stop send was NEVER cancelled or failed by the stop.
+    expect(h.cancelWatcherQueue).toHaveBeenCalledTimes(1)
+    const cancelledIds = (h.cancelWatcherQueue.mock.calls[0] as unknown as [ReadonlySet<string>])[0]
+    expect(cancelledIds.has(preStopQueuedId)).toBe(true)
+    expect(cancelledIds.has(postStopOpId)).toBe(false)
+    expect(h.recordRef.current.operations.find(item => item.id === postStopOpId)?.deliveryState).not.toBe('failed')
+    expect(() => h.service.guardOperation(postStopOpId)).not.toThrow()
+  })
+
+  it('handles unstarted Watcher interrupts, deferred hooks, and explicit error isolation in AgentControl.interruptThread (SBB-3009-L1)', async () => {
+    const host = new FakeProviderHost()
+    const fixture = await agentControlFixture({ host, credentialOptions: { mode: 'unavailable' } })
+    cleanups.push(() => fixture.dispose())
+    await fixture.control.start()
+    await fixture.control.command({ type: 'connect' })
+
+    const delegationUserCommand = vi.fn()
+    const coordinationUserCommand = vi.fn()
+    fixture.control.useWatcher({
+      observe: () => undefined,
+      userCommand: () => undefined,
+      beforeDispatch: () => undefined,
+      dispatched: () => undefined,
+      guardOperation: () => undefined,
+      preserveUserQueue: () => false,
+    } as never)
+    fixture.control.useDelegation({
+      userCommand: delegationUserCommand,
+      guardFor: () => undefined,
+      observe: () => undefined,
+      observedThreadIds: () => [],
+      wakeUpSettled: () => undefined,
+    } as never)
+    fixture.control.useCoordination({
+      userCommand: coordinationUserCommand,
+      guardFor: () => undefined,
+      observe: () => undefined,
+      observedThreadIds: () => [],
+    } as never)
+
+    const thread = fixture.control.shell().host.threads[0]!
+    const liveThread = (fixture.control as unknown as { state: { host: { threads: AgentThread[] } } }).state.host.threads[0]!
+    const executeSpy = vi.spyOn(host, 'execute')
+
+    // 1. Refused Watcher stop inside interruptThread notifies neither delegation nor coordination hooks.
+    let guardCalls = 0
+    const refused = await fixture.control.commandFromWatcher(
+      { type: 'interrupt', threadId: thread.id },
+      { operationId: randomUUID(), guard: () => { if (++guardCalls > 1) throw new Error('Watcher stop refused.') } },
+    )
+    expect(refused.error).toBe('Watcher stop refused.')
+    expect(delegationUserCommand).not.toHaveBeenCalled()
+    expect(coordinationUserCommand).not.toHaveBeenCalled()
+
+    // 2. Unstarted thread (nativeSessionStarted === false) succeeds for Watcher without invoking provider interrupt, while notifying both hooks.
+    liveThread.nativeSessionStarted = false
+    const unstarted = await fixture.control.commandFromWatcher(
+      { type: 'interrupt', threadId: thread.id },
+      { operationId: randomUUID(), guard: () => undefined },
+    )
+    expect(unstarted.error).toBeNull()
+    expect(executeSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'interrupt' }))
+    expect(delegationUserCommand).toHaveBeenCalledTimes(1)
+    expect(coordinationUserCommand).toHaveBeenCalledTimes(1)
+
+    // 2b. Non-Watcher coordinator origin (no operationId, e.g. delegation/Council/automation) on an unstarted thread still invokes provider interrupt.
+    const nonWatcherUnstarted = await fixture.control.commandFromDelegation(
+      { type: 'interrupt', threadId: thread.id },
+      () => undefined,
+    )
+    expect(nonWatcherUnstarted.error).toBeNull()
+    expect(executeSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'interrupt', threadId: thread.id }))
+
+    // 2c. A Watcher queue-followup admitted while stoppedTurn reports the interrupting turn stores resumeAfterTurnId in followupStore.
+    const runningThread = (fixture.control as unknown as { state: { host: { threads: AgentThread[] } } }).state.host.threads[0]!
+    runningThread.nativeSessionStarted = true
+    runningThread.status = 'running'
+    runningThread.lastTurn = { id: 'turn-stopping', status: 'running' }
+    fixture.control.useWatcher({
+      observe: () => undefined,
+      userCommand: () => undefined,
+      beforeDispatch: () => undefined,
+      dispatched: () => undefined,
+      guardOperation: () => undefined,
+      preserveUserQueue: () => false,
+      stoppedTurn: (id: string) => (id === thread.id ? 'turn-stopping' : undefined),
+    } as never)
+    const followDraft = randomUUID()
+    const queued = await fixture.control.commandFromWatcher(
+      { type: 'queue-followup', threadId: thread.id, draftId: followDraft, text: 'Continue after stop.' },
+      { operationId: randomUUID(), guard: () => undefined },
+    )
+    expect(queued.error).toBeNull()
+    const queuedEntry = (fixture.control as unknown as { followupStore: { peek(): { items: Array<{ draftId: string; resumeAfterTurnId?: string }> } } })
+      .followupStore.peek().items.find(item => item.draftId === followDraft)
+    expect(queuedEntry?.resumeAfterTurnId).toBe('turn-stopping')
+    runningThread.status = 'idle'
+    runningThread.lastTurn = { id: 'turn-stopping', status: 'interrupted' }
+
+    // 3. Explicit error preservation: a failed interrupt returns its own error even if another command clears state.error during finishTurn.
+    liveThread.nativeSessionStarted = true
+    const controlInternal = fixture.control as unknown as {
+      finishTurn(turn: unknown, failure?: string): Promise<void>
+      setCommandError(error: unknown, message: string | null): void
+    }
+    const realFinishTurn = controlInternal.finishTurn.bind(fixture.control)
+    vi.spyOn(controlInternal, 'finishTurn').mockImplementationOnce(async (turn, failure) => {
+      controlInternal.setCommandError(undefined, null)
+      return realFinishTurn(turn, failure)
+    })
+    let failGuardCalls = 0
+    const failedInterrupt = await fixture.control.commandFromWatcher(
+      { type: 'interrupt', threadId: thread.id },
+      { operationId: randomUUID(), guard: () => { if (++failGuardCalls > 1) throw new Error('Explicit interrupt refusal.') } },
+    )
+    expect(failedInterrupt.error).toBe('Explicit interrupt refusal.')
+
+    // 4. Error isolation: a succeeded interrupt returns error: null even if an unrelated command sets state.error during finishTurn.
+    vi.spyOn(controlInternal, 'finishTurn').mockImplementationOnce(async (turn, failure) => {
+      controlInternal.setCommandError(new Error('Unrelated banner.'), 'Unrelated banner.')
+      return realFinishTurn(turn, failure)
+    })
+    const okInterrupt = await fixture.control.commandFromWatcher(
+      { type: 'interrupt', threadId: thread.id },
+      { operationId: randomUUID(), guard: () => undefined },
+    )
+    expect(okInterrupt.error).toBeNull()
   })
 
   it('prevents a news-turn stop_thread from interrupting a human turn that starts before local dispatch, even if a user continuation arrives during connection wait or before dispatch', async () => {
@@ -578,6 +823,17 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
     expect(h.commands).toEqual([{ type: 'interrupt', threadId: 'worker-1' }])
     h.commands.length = 0
 
+    // 2a. A second user steer into the same running news turn updates lastSteer and retains stop authority after its echo becomes head.
+    h.service.beforeDispatch({ type: 'steer', commandId: 'cmd-steer-2', threadId: 'watcher', messageId: 'u-steer-2', text: 'And cancel worker-1 too.' }, randomUUID())
+    h.watcherThread.messages = [...h.watcherThread.messages, { id: 'u-steer-2', role: 'user', text: 'And cancel worker-1 too.', createdAt: AT }]
+    expect(await h.service.invoke('watcher', 'stop_thread', {
+      requestId: h.requestId,
+      retryKey: randomUUID(),
+      target,
+    })).toMatchObject({ status: 'ok', stopRequested: true })
+    expect(h.commands).toEqual([{ type: 'interrupt', threadId: 'worker-1' }])
+    h.commands.length = 0
+
     // 2b. Once that steered turn ends (Watcher idle) and a new wake-up begins dispatching, the previous steer must NOT authorize it.
     h.watcherThread.status = 'idle'
     expect(await h.service.invoke('watcher', 'stop_thread', {
@@ -676,9 +932,14 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
       expect(internal.toldNews.has(eventId)).toBe(true)
       expect(h.recordRef.current.requests.find(item => item.id === toldRequestId)?.state).toBe('active')
 
-      // 3. wakeUpSettled completes idempotently (and handles direct failed/withdrawn calls even without dispatchAborted).
+      // 3. Direct failed/withdrawn wakeUpSettled clears sentHead even without dispatchAborted (kills wakeUpSettled clear mutation).
+      h.service.newsDetail()(event)
+      h.service.beforeDispatch({ type: 'send', commandId: 'cmd-wake-settle', threadId: 'watcher', messageId: 'm-wake-settle', text: 'news', wakeUp: true }, undefined)
+      expect(internal.toldNews.get(eventId)?.sentHead).toBe('u-2')
+      expect(internal.inToldTurn()).toBe(true)
       h.service.wakeUpSettled([event], outcome)
       expect(internal.toldNews.get(eventId)?.sentHead).toBeUndefined()
+      expect(internal.inToldTurn()).toBe(false)
       expect(h.recordRef.current.requests.find(item => item.id === toldRequestId)?.state).toBe('active')
 
       // 4. Event is re-composed and delivered; even if unrelated news is queued in followupStore, completing the told turn closes the request.
