@@ -183,6 +183,7 @@ export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc,
       sessionIdleMs: options.sessionIdleMs,
       processLostMessage: PROCESS_LOST,
       openFailedMessage: 'A Cursor thread could not be opened. Your thread is kept. Reconnect Cursor to try again.',
+      suppressWatcherHistoryError: true,
     })
     this.configDirectory = options.configDirectory ?? join(userDataDirectory, 'cursor', 'config')
   }
@@ -192,7 +193,7 @@ export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc,
   get folder(): string { return this.configDirectory }
   protected sessionIdOf(alias: Alias): string | undefined { return alias.cursorSessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new ReplayableAcpThreadIndex(alias) }
-  protected async guardSessionAccess(id: string): Promise<void> { await this.checkLaunchProfile(id) }
+  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
   protected declinePending(pending: Pending): unknown { return cursorDecline(pending) }
   protected override onStopSession(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }
   protected override onProcessLost(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }

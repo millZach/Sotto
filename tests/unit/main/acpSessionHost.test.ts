@@ -53,8 +53,12 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   failLoadWith: Error | undefined
 
   timeoutMs: number
+  timeoutReads = 0
+  currentCalls = 0
+  activitySnapshotCalls = 0
+  activityThreadCalls = 0
 
-  constructor(dir: string, requestTimeoutMs = 200) {
+  constructor(dir: string, requestTimeoutMs = 200, suppressWatcherHistoryError = false) {
     super({
       state: {
         connected: false,
@@ -67,11 +71,27 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
       },
       aliasStore: new AtomicJsonStore(join(dir, 'threads.json'), parseEntries(aliasSchema), () => ({})),
       projectStore: new AtomicJsonStore(join(dir, 'projects.json'), acpProjectListSchema.parse, () => []),
-      requestTimeoutMs: () => this.timeoutMs,
+      requestTimeoutMs: () => { this.timeoutReads++; return this.timeoutMs },
       processLostMessage: 'TestAcp stopped unexpectedly.',
       openFailedMessage: 'A TestAcp thread could not be opened.',
+      suppressWatcherHistoryError,
     })
     this.timeoutMs = requestTimeoutMs
+  }
+
+  protected override current(historyFromEvents = false): AgentHostSnapshot {
+    this.currentCalls++
+    return super.current(historyFromEvents)
+  }
+
+  protected override activitySnapshot(historyFromEvents: boolean): AgentHostSnapshot {
+    this.activitySnapshotCalls++
+    return super.activitySnapshot(historyFromEvents)
+  }
+
+  protected override activityThread(id: string, historyFromEvents: boolean) {
+    this.activityThreadCalls++
+    return super.activityThread(id, historyFromEvents)
   }
 
   async connect(): Promise<AgentHostSnapshot> {
@@ -146,6 +166,17 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   bumpClientRevisionAndOutdate(id: string): void { this.clientRevision++; this.outdated.add(id); this.emit() }
   triggerOpenFailed(id: string, error: unknown): void { this.markOpenFailed(id, error) }
   hasConnection(id: string): boolean { return this.connections.has(id) }
+  emitSnapshot(): void { this.emit(false) }
+  streamAppend(id: string, text: string): void {
+    this.thread(id)
+    this.log.appendText(id, 'reply', text)
+    this.emit(true)
+  }
+  seedReply(id: string): void {
+    this.thread(id)
+    this.log.add(id, { id: 'reply', role: 'assistant', text: 'First', createdAt: '2026-12-06T00:00:00Z' })
+    this.emit(false)
+  }
 }
 
 describe('AcpSessionHost', () => {
@@ -190,10 +221,10 @@ describe('AcpSessionHost', () => {
     await host.closed()
   })
 
-  it('wakes awaitTaken when taken, returns uncertain on timeout or disconnect, and declines pending requests on interrupt/disconnect', async () => {
+  it('wakes awaitTaken when taken, returns uncertain on dynamic timeout or live disconnect, and declines pending requests', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-host-'))
     dirs.push(dir)
-    const host = new TestAcpHost(dir, 40)
+    const host = new TestAcpHost(dir, 5_000)
     await host.connect()
     host.addAlias('t1', 'sess-1')
     const conn = await host.openForTest('t1')
@@ -203,12 +234,16 @@ describe('AcpSessionHost', () => {
     const wait1 = host.waitTaken('cmd-1', turn1)
     host.markTaken('t1')
     expect(await wait1).toEqual({ accepted: true })
+    expect(host.timeoutReads).toBe(1)
 
-    // Dynamic timeout getter is read on each awaitTaken call, not frozen at construction.
-    host.timeoutMs = 25
+    // Dynamic timeout getter is re-read on each awaitTaken call rather than frozen at the initial 5,000 ms value.
+    host.timeoutMs = 20
     const turn2: FakeTurn = { places: new AcpTurnPlaces('test', 'u2'), origin: undefined, taken: false, ended: false, wake: undefined }
     host.setTurn('t1', turn2)
+    const started = Date.now()
     expect(await host.waitTaken('cmd-2', turn2)).toEqual({ accepted: false, uncertain: true })
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(host.timeoutReads).toBe(2)
 
     // Interrupt declines unanswered requests and sends session/cancel.
     host.addPending('t1', 'req-int', conn)
@@ -216,9 +251,14 @@ describe('AcpSessionHost', () => {
     expect(conn.rpc.replies).toEqual([{ id: 7, result: { outcome: { outcome: 'cancelled' } } }])
     expect(conn.rpc.written).toContainEqual({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-1' } })
 
-    // Disconnect declines waiting requests and settles active turns.
+    // Disconnecting while awaitTaken is actively waiting returns uncertain (never falsely acknowledged) and declines pending requests.
+    host.timeoutMs = 5_000
+    const turn3: FakeTurn = { places: new AcpTurnPlaces('test', 'u3'), origin: undefined, taken: false, ended: false, wake: undefined }
+    host.setTurn('t1', turn3)
+    const waitDisc = host.waitTaken('cmd-disc', turn3)
     host.addPending('t1', 'req-disc', conn)
     host.disconnect()
+    expect(await waitDisc).toEqual({ accepted: false, uncertain: true })
     expect(conn.rpc.written).toContainEqual({ jsonrpc: '2.0', id: 7, result: { outcome: { outcome: 'cancelled' } } })
     await host.closed()
   })
@@ -226,7 +266,7 @@ describe('AcpSessionHost', () => {
   it('validates createProject, refreshThread, and WatcherHistoryRefusal in markOpenFailed', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-host-'))
     dirs.push(dir)
-    const host = new TestAcpHost(dir)
+    const host = new TestAcpHost(dir, 200, false)
     await host.connect()
 
     await expect(host.execute({ type: 'create-project', commandId: 'cmd-p0', projectId: 'p1', title: 'Rel', path: 'relative/path' }))
@@ -235,17 +275,78 @@ describe('AcpSessionHost', () => {
       .toEqual({ accepted: true })
 
     host.addAlias('no-sess')
-    await expect(host.refreshThread('no-sess')).rejects.toThrow('This TestAcp thread has no confirmed session.')
+    await expect(host.refreshThread('no-sess')).rejects.toThrow(
+      'This TestAcp thread has no confirmed provider session. Your thread is kept. Start a new thread to carry on.',
+    )
 
-    // WatcherHistoryRefusal marks the thread errored without setting host-level state.error.
+    // Without suppressWatcherHistoryError (DeepSeek/Hermes), WatcherHistoryRefusal sets host-level state.error.
     host.triggerOpenFailed('no-sess', new WatcherHistoryRefusal())
-    expect((await host.snapshot()).error).toBeUndefined()
+    expect((await host.snapshot()).error).toBeTruthy()
 
-    // Generic error sets host-level state.error.
+    // Generic error falls back to openFailedMessage when message is empty.
     host.triggerOpenFailed('no-sess', new Error(''))
     expect((await host.snapshot()).error).toBe('A TestAcp thread could not be opened.')
 
     host.disconnect()
     await host.closed()
+
+    // With suppressWatcherHistoryError (Cursor/Antigravity), WatcherHistoryRefusal leaves host-level state.error unset.
+    const suppressingDir = await mkdtemp(join(tmpdir(), 'sotto-acp-host-'))
+    dirs.push(suppressingDir)
+    const suppressingHost = new TestAcpHost(suppressingDir, 200, true)
+    await suppressingHost.connect()
+    suppressingHost.addAlias('no-sess')
+    suppressingHost.triggerOpenFailed('no-sess', new WatcherHistoryRefusal())
+    expect((await suppressingHost.snapshot()).error).toBeUndefined()
+    suppressingHost.disconnect()
+    await suppressingHost.closed()
+  })
+
+  it('keeps streamed publish work O(1) with zero whole-state snapshot copies at 20 and 200 threads', async () => {
+    const measure = async (threadCount: number) => {
+      const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-stream-'))
+      dirs.push(dir)
+      const host = new TestAcpHost(dir)
+      await host.connect()
+      for (let i = 0; i < threadCount; i++) {
+        host.addAlias(`t-${i}`, `sess-${i}`)
+        host.seedReply(`t-${i}`)
+      }
+      let deliveredBatches = 0
+      const subscription = host.subscribeActivityChanges(() => { deliveredBatches++ }, { historyFromEvents: true })
+      // Flush the mandatory initial whole-snapshot baseline publication before measuring streamed deltas.
+      host.emitSnapshot()
+      deliveredBatches = 0
+      host.currentCalls = 0
+      host.activitySnapshotCalls = 0
+      host.activityThreadCalls = 0
+      for (let chunk = 0; chunk < 40; chunk++) {
+        host.streamAppend('t-0', ` word${chunk}`)
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      await new Promise(resolve => setTimeout(resolve, 120))
+      subscription()
+      host.disconnect()
+      await host.closed()
+      return {
+        deliveredBatches,
+        currentCalls: host.currentCalls,
+        activitySnapshotCalls: host.activitySnapshotCalls,
+        activityThreadCalls: host.activityThreadCalls,
+      }
+    }
+
+    const small = await measure(20)
+    const large = await measure(200)
+    expect(small.deliveredBatches).toBeGreaterThan(0)
+    expect(large.deliveredBatches).toBeGreaterThan(0)
+    // Shared publisher must never rebuild full snapshots while streaming to activity-change subscribers.
+    expect(small.currentCalls).toBe(0)
+    expect(large.currentCalls).toBe(0)
+    expect(small.activitySnapshotCalls).toBe(0)
+    expect(large.activitySnapshotCalls).toBe(0)
+    // Per-batch work touches only the single changed thread (1 activityThread call per delivered batch), independent of thread count.
+    expect(small.activityThreadCalls).toBe(small.deliveredBatches)
+    expect(large.activityThreadCalls).toBe(large.deliveredBatches)
   })
 })

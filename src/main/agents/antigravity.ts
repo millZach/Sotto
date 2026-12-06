@@ -3,7 +3,7 @@ import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, type AgentHostSnapshot, type AgentModel } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, settleSubagentSteps, type AgentActivity } from '../../shared/agentActivity'
 import { BACKGROUND_WORK_LABELS, type AgentBackgroundWork } from '../../shared/agentMonitoring'
 import { compactionPending, idleMark } from '../../shared/compaction'
@@ -313,6 +313,7 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
       sessionIdleMs: options.sessionIdleMs,
       processLostMessage: PROCESS_LOST,
       openFailedMessage: 'An Antigravity thread could not be opened. Your thread is kept. Reconnect Antigravity to try again.',
+      suppressWatcherHistoryError: true,
     })
     this.folders = antigravityFolders(directory)
     // Usage knows each session Sotto owns by its `agy` session ID, so Sotto's own threads count as Sotto's, not Antigravity's app.
@@ -331,12 +332,12 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
   async signInNow(): Promise<AntigravitySignIn> { return await this.options.signIn?.() ?? GOOGLE_ACCOUNT }
   protected sessionIdOf(alias: Alias): string | undefined { return alias.antigravitySessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new AcpThreadIndex(alias, KEPT) }
-  protected async guardSessionAccess(id: string): Promise<void> { await this.checkLaunchProfile(id) }
+  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
   protected declinePending(pending: Pending): unknown { return antigravityDecline(pending) }
   protected override working(id: string): boolean { return this.foregroundWorking(id) || this.backgroundWorking(id) }
   protected override whyReaperBusy(id: string): readonly SessionBusyHold[] { return busyHolds({ busy: this.foregroundWorking(id), request: this.asking(id), background: this.backgroundWorking(id) }) }
   protected override onStopSession(id: string): void { this.backgroundGone(id) }
-  protected override onProcessLost(id: string): void { this.backgroundGone(id) }
+  protected override beforeProcessLostClearRequests(id: string): void { this.backgroundGone(id) }
   protected override onForgetBeforeEndTurn(id: string): void { this.backgroundGone(id) }
   protected override onForgetThread(id: string): void {
     this.reactiveTurnCounts.delete(id)
@@ -362,7 +363,10 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
     for (const [id, commandId] of [...this.compactions]) this.settleCompaction(id, commandId, undefined, COMPACTION_LOST, false)
     this.compactedSince.clear(); this.compactionAnswered.clear()
     this.children.clear(); if (this.childTimer) { clearInterval(this.childTimer); this.childTimer = undefined }
-    for (const thread of this.threads.values()) delete thread.backgroundWork
+  }
+  protected override clearThreadOnDisconnect(thread: AgentThread): void {
+    thread.requests = []
+    delete thread.backgroundWork
   }
   protected assertGeneration(generation: number): void {
     if (generation !== this.generation) throw new AntigravityUncertain('Antigravity’s connection changed before this could finish.')
@@ -683,8 +687,7 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
   // ---- Sessions ------------------------------------------------------------------------------------------------------
 
   private foregroundWorking(id: string): boolean {
-    const turn = this.turns.get(id)
-    return this.dispatching.has(id) || this.loading.has(id) || this.stopping.has(id) || this.compactions.has(id) || (turn !== undefined && !turn.ended)
+    return super.working(id) || this.compactions.has(id)
   }
   private backgroundWorking(id: string): boolean {
     return [...this.children.values()].some(watch => watch.threadId === id && watch.answeredAt === undefined)
@@ -1684,14 +1687,14 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
       this.removeRequest(requestId); void pending.connection.rpc.reply(pending.wireId, antigravityDecline(pending)).catch(() => undefined)
     }
   }
-  protected override removeRequest(requestId: string): void {
-    const pending = this.pending.get(requestId); if (!pending) return
-    super.removeRequest(requestId)
+  protected override removeRequest(requestId: string): Pending | undefined {
+    const pending = super.removeRequest(requestId); if (!pending) return undefined
     const turn = this.turns.get(pending.threadId)
     if (turn?.reactive && !turn.ended && !this.asking(pending.threadId)) {
       this.armReactiveSettle(pending.threadId, turn)
       this.armReactiveMaxTimer(pending.threadId, turn)
     }
+    return pending
   }
 
   // ---- Skills and short text -----------------------------------------------------------------------------------------

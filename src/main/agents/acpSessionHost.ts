@@ -66,6 +66,7 @@ export interface AcpSessionHostConfig<Alias> {
   readonly sessionIdleMs?: number | undefined
   readonly processLostMessage: string
   readonly openFailedMessage: string
+  readonly suppressWatcherHistoryError?: boolean | undefined
 }
 
 /**
@@ -119,6 +120,7 @@ export abstract class AcpSessionHost<
   private readonly getRequestTimeoutMs: (() => number | undefined) | undefined
   private readonly processLostMessage: string
   private readonly openFailedMessage: string
+  private readonly suppressWatcherHistoryError: boolean
 
   protected constructor(config: AcpSessionHostConfig<Alias>) {
     this.state = config.state
@@ -127,6 +129,7 @@ export abstract class AcpSessionHost<
     this.getRequestTimeoutMs = config.requestTimeoutMs
     this.processLostMessage = config.processLostMessage
     this.openFailedMessage = config.openFailedMessage
+    this.suppressWatcherHistoryError = config.suppressWatcherHistoryError ?? false
     this.threadChanges = new AdapterThreadChanges({
       view: historyFromEvents => this.activitySnapshot(historyFromEvents),
       thread: (id, historyFromEvents) => this.activityThread(id, historyFromEvents),
@@ -153,7 +156,7 @@ export abstract class AcpSessionHost<
   protected abstract sessionIdOf(alias: Alias): string | undefined
   protected abstract createIndex(alias: Alias): Index
   protected abstract assertGeneration(generation: number): void
-  protected abstract guardSessionAccess(id: string): Promise<void>
+  protected abstract guardSessionAccess(id: string): Promise<unknown>
   protected abstract load(id: string): Promise<Connection>
   protected abstract endTurn(id: string, status: 'completed' | 'interrupted' | 'failed', error?: string): void
   protected abstract declinePending(pending: Pending): unknown
@@ -269,7 +272,7 @@ export abstract class AcpSessionHost<
   protected markOpenFailed(id: string, error: unknown): void {
     if (!this.aliases[id]) return
     this.thread(id).status = 'error'
-    if (error instanceof WatcherHistoryRefusal) { this.emit(); return }
+    if (this.suppressWatcherHistoryError && error instanceof WatcherHistoryRefusal) { this.emit(); return }
     this.state.error = error instanceof Error && error.message ? error.message : this.openFailedMessage
     this.emit()
   }
@@ -308,12 +311,16 @@ export abstract class AcpSessionHost<
     return work
   }
 
+  protected beforeStopSession(id: string, connection: Connection): void { void id; void connection }
   protected onStopSession(id: string, connection: Connection): void { void id; void connection }
+  protected beforeProcessLost(id: string, connection: Connection): void { void id; void connection }
+  protected beforeProcessLostClearRequests(id: string, connection: Connection): void { void id; void connection }
   protected onProcessLost(id: string, connection: Connection): void { void id; void connection }
   protected onForgetBeforeEndTurn(id: string): void { void id }
   protected onForgetThread(id: string): void { void id }
   protected beforeDisconnectEndTurns(): void { /* Provider-specific disconnect cleanup before turns settle. */ }
   protected afterDisconnectEndTurns(): void { /* Provider-specific disconnect cleanup after turns settle. */ }
+  protected clearThreadOnDisconnect(thread: AgentThread): void { thread.requests = [] }
   protected afterDisconnectClose(): void { /* Provider-specific disconnect teardown after processes close. */ }
 
   /** Stop this thread's session: its process ends, and the next action starts one and resumes the session again. */
@@ -322,6 +329,7 @@ export abstract class AcpSessionHost<
     const connection = this.connections.get(id)
     if (!connection) return Promise.resolve()
     const work = (async () => {
+      this.beforeStopSession(id, connection)
       this.connections.delete(id); this.outdated.delete(id)
       this.onStopSession(id, connection)
       if (this.loaded.delete(id)) this.emit()
@@ -335,7 +343,9 @@ export abstract class AcpSessionHost<
   /** A thread's process ended without Sotto asking: only that thread is affected, and the next action starts a new one. */
   protected processLost(id: string, connection: Connection): void {
     if (connection.closing || this.connections.get(id) !== connection) return
+    this.beforeProcessLost(id, connection)
     this.connections.delete(id); this.outdated.delete(id); this.loaded.delete(id); this.log.release(id); this.reaper.forget(id)
+    this.beforeProcessLostClearRequests(id, connection)
     this.clearRequests(id)
     this.onProcessLost(id, connection)
     this.endTurn(id, 'failed', this.processLostMessage)
@@ -371,7 +381,9 @@ export abstract class AcpSessionHost<
 
   async refreshThread(id: string, purpose?: ThreadReadPurpose): Promise<AgentHostSnapshot> {
     const alias = this.aliases[id]
-    if (!alias || !this.sessionIdOf(alias)) throw new Error(`This ${this.state.name} thread has no confirmed session.`)
+    if (!alias || !this.sessionIdOf(alias)) {
+      throw new Error(`This ${this.state.name} thread has no confirmed provider session. Your thread is kept. Start a new thread to carry on.`)
+    }
     const generation = this.generation
     await this.guardSessionAccess(id)
     this.assertGeneration(generation)
@@ -452,6 +464,7 @@ export abstract class AcpSessionHost<
         turn.wake = done
       })
     }
+    if (generation !== this.generation) return { accepted: false, uncertain: true }
     markSendStage(commandId, 'acknowledged')
     return { accepted: true }
   }
@@ -472,11 +485,12 @@ export abstract class AcpSessionHost<
 
   protected onInterruptAfterCancel(id: string): void { void id }
 
-  protected removeRequest(requestId: string): void {
-    const pending = this.pending.get(requestId); if (!pending) return
+  protected removeRequest(requestId: string): Pending | undefined {
+    const pending = this.pending.get(requestId); if (!pending) return undefined
     this.pending.delete(requestId)
     const thread = this.threads.get(pending.threadId)
     if (thread) { thread.requests = thread.requests.filter(request => request.id !== requestId); this.changed(pending.threadId) }
+    return pending
   }
 
   protected clearRequests(id: string): void {
@@ -498,7 +512,7 @@ export abstract class AcpSessionHost<
     for (const id of this.turns.keys()) this.endTurn(id, 'interrupted')
     this.turns.clear()
     this.afterDisconnectEndTurns()
-    for (const thread of this.threads.values()) thread.requests = []
+    for (const thread of this.threads.values()) this.clearThreadOnDisconnect(thread)
     this.threadChanges.markAll()
     for (const connection of this.connections.values()) this.close(connection)
     for (const rpc of this.processes) rpc.close()

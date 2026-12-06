@@ -144,8 +144,8 @@ export class HermesAcpHost extends AcpSessionHost<Alias, ThreadIndex, HermesRpc,
   // Background commands hold the session from the reaper, which would leave them unwatched, but nothing else (#2652).
   protected override isReaperBusy(id: string): boolean { return this.busy(id) || this.inBackground(id) }
   protected override whyReaperBusy(id: string): readonly SessionBusyHold[] { return busyHolds({ busy: this.working(id), request: this.asking(id), background: this.inBackground(id) }) }
-  protected override onStopSession(id: string): void { this.backgroundGone(id) }
-  protected override onProcessLost(id: string): void { this.backgroundGone(id) }
+  protected override beforeStopSession(id: string): void { this.backgroundGone(id) }
+  protected override beforeProcessLost(id: string): void { this.backgroundGone(id) }
   protected override afterDisconnectEndTurns(): void { for (const id of [...this.backgroundCommands.keys()]) this.backgroundGone(id) }
   protected override afterDisconnectClose(): void { this.runtime.stop() }
   override async closed(): Promise<void> { await this.runtime.closed(); await super.closed() }
