@@ -18,9 +18,9 @@ import {
   secretMatchers,
   tidyWords,
   type Tidy,
-} from '../../../src/main/tools/secretMask'
-import { BROKEN_SURROGATE_RE } from '../shared/activityGenerators'
-import { assertProperty, type SeededRng } from '../shared/seededProperty'
+} from '../../../../src/main/tools/secretMask'
+import { BROKEN_SURROGATE_RE } from '../../shared/activityGenerators'
+import { assertProperty, type SeededRng } from '../../shared/seededProperty'
 
 const UNICODE_ATOMS = [
   'a', 'b', 'Z', '0', '9', '_', '-', '.', ' ',
@@ -35,7 +35,8 @@ const SECRET_ATOMS = [
   'é', 'ö', '中', '😀', '🚀',
 ] as const
 
-const SAFE_PROSE_ATOMS = ['q', 'w', 'r', 'y', 'p', 'k', 'm', 'v', '3', '8', '-', '_'] as const
+/** Strictly disjoint from `SECRET_ATOMS` so negative samples cannot accidentally spell a generated secret. */
+const DISJOINT_PROSE_ATOMS = ['q', 'w', 'r', 'y', 'p', 'k', 'm', 'v', '3', '8', '5', '6'] as const
 const TIDY_MODES: readonly Tidy[] = ['words', 'line', 'title']
 const CONTROL_AND_BIDI_MARKS = [
   '\x00', '\x01', '\x07', '\x08', '\x0b', '\x0c', '\x0d', '\x1f', '\x7f',
@@ -189,30 +190,39 @@ describe('secretMask property tests', () => {
     })
   })
 
-  it('masks secrets across raw, JSON, single/double percent, and form encodings with zero false positives (66a927015)', () => {
+  it('masks secrets across raw, JSON, single/double percent, form, and overlapping encodings with zero false positives (66a927015)', () => {
     interface EncodingCase {
       readonly secret: string
       readonly prefix: string
       readonly suffix: string
       readonly lowerHex: boolean
+      readonly overlapBase: string
+      readonly overlapMid: string
     }
 
     assertProperty<EncodingCase>({
-      name: 'maskSecrets across all four KMP readings and overlapping runs',
+      name: 'maskSecrets across all four KMP readings and true overlapping matches',
       seed: 0x66a9_2701,
       trials: 140,
       generate: (rng) => {
         const secret = exactCodePoints(rng, SECRET_ATOMS, rng.int(MASK_MINIMUM, 10))
-        // Use a disjoint safe alphabet for surrounding prose so prefix/suffix cannot accidentally form `secret`.
-        const rawPrefix = exactCodePoints(rng, SAFE_PROSE_ATOMS, rng.int(0, 8))
-        const rawSuffix = exactCodePoints(rng, SAFE_PROSE_ATOMS, rng.int(0, 8))
+        // Strictly disjoint alphabet guarantees unrelated prose never contains `secret` by coincidence.
+        const rawPrefix = exactCodePoints(rng, DISJOINT_PROSE_ATOMS, rng.int(0, 8))
+        const rawSuffix = exactCodePoints(rng, DISJOINT_PROSE_ATOMS, rng.int(0, 8))
         // Optionally place stray `%` or `\` right before the secret to exercise parser fallbacks.
         const stray = rng.pick(['', '100%', '%2', '\\', '\\x', '%25'] as const)
-        const prefix = `${rawPrefix}${stray}`
-        const suffix = rawSuffix
-        return { secret, prefix, suffix, lowerHex: rng.bool() }
+        const overlapBase = exactCodePoints(rng, ['a', 'b', 'é', '😀'], rng.int(1, 2))
+        const overlapMid = exactCodePoints(rng, ['c', 'd', 'ö', '🚀'], rng.int(1, 2))
+        return {
+          secret,
+          prefix: `${rawPrefix}${stray}`,
+          suffix: rawSuffix,
+          lowerHex: rng.bool(),
+          overlapBase,
+          overlapMid,
+        }
       },
-      check: ({ secret, prefix, suffix, lowerHex }) => {
+      check: ({ secret, prefix, suffix, lowerHex, overlapBase, overlapMid }) => {
         const matcher = secretMatcher(secret)
         expect(matcher).not.toBeNull()
 
@@ -230,16 +240,23 @@ describe('secretMask property tests', () => {
 
         for (const encoded of forms) {
           const text = `${prefix}|${encoded}|${suffix}`
-          const masked = maskSecrets(text, [matcher])
-          expect(masked).toBe(`${prefix}|${MASK}|${suffix}`)
+          expect(maskSecrets(text, [matcher])).toBe(`${prefix}|${MASK}|${suffix}`)
         }
 
-        // Unrelated text built from disjoint prose stays verbatim.
-        const unrelated = `${SAFE_PROSE_ATOMS.join('')}-${prefix.replace(/[%\\]/gu, 'q')}-${suffix}`
+        // Unrelated text built exclusively from `DISJOINT_PROSE_ATOMS` stays verbatim.
+        const unrelated = `${DISJOINT_PROSE_ATOMS.join('')}q${prefix.replace(/[^qwrypkmv3856]/gu, 'q')}5${suffix}`
         expect(maskSecrets(unrelated, [matcher])).toBe(unrelated)
 
-        // Back-to-back copies coalesce into a single MASK without doubling.
+        // Adjacent copies coalesce into a single MASK without doubling.
         expect(maskSecrets(`(${secret}${secret})`, [matcher])).toBe(`(${MASK})`)
+
+        // True overlapping occurrences (e.g. `ababa` in `abababa`): KMP fallback must catch the
+        // second overlapping match and coalesce the entire overlapping span into one MASK.
+        const overlapSecret = `${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}`
+        const overlapText = `${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}${overlapMid}${overlapBase}`
+        const overlapMatcher = secretMatcher(overlapSecret)
+        expect(overlapMatcher).not.toBeNull()
+        expect(maskSecrets(`(${overlapText})`, [overlapMatcher])).toBe(`(${MASK})`)
       },
     })
   })
@@ -285,6 +302,7 @@ describe('secretMask property tests', () => {
         // 3. Secret straddling the start of `origin` (`at https://`) is NOT wholly inside `origin`, so it MUST be masked.
         const straddleStartSecret = 'at https://'
         const straddleStartMatcher = secretMatcher(straddleStartSecret)
+        expect(straddleStartMatcher).not.toBeNull()
         expect(maskSecrets(`at ${origin}/ok`, [straddleStartMatcher], origin)).toBe(
           `${MASK}${hostLabel}.example:${port}/ok`,
         )
