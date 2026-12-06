@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { findCli, withCliPath, type CliLookupOptions } from './cliLookup'
 import { comparePrereleaseVersions, parsePrereleaseVersion } from './clientVersions'
-import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { AcpStdioJsonRpc, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /** The oldest Hermes this adapter was tested with; a newer one runs and is shown as past the verified version. */
 export const HERMES_CLI_VERSION = '0.23.0'
@@ -122,23 +122,20 @@ export async function readHermesVersion(executable: string, env: NodeJS.ProcessE
 }
 
 export type HermesFrame = AcpFrame
-const HERMES_MESSAGES = acpRpcMessages('Hermes')
 
 /** One `hermes acp` viewer over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class HermesRpc extends AcpStdioJsonRpc<HermesFrame> {
+export class HermesRpc extends AcpStdioJsonRpc {
   constructor(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: HermesFrame) => Promise<void> | void, lost: () => void, pathExecutable = executable) {
     super({
+      name: 'Hermes',
       child: spawnStdioRpcProcess(executable, args, cwd, withHermesPath(env, pathExecutable), false),
       timeoutMs,
-      parseFrame: value => acpFrameSchema.parse(value),
       receive,
       lost,
-      messages: HERMES_MESSAGES,
       uncertain: message => new HermesUncertain(message),
       rejected: error => new HermesRejected(error?.code),
       applyError: error => error instanceof HermesRefusal ? error : new HermesUncertain('Hermes sent an answer Sotto could not read.'),
-      maxWriteBytes: ACP_MAX_WRITE_BYTES,
     })
   }
 }

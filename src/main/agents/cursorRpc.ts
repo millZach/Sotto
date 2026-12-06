@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
 import { environmentFolder, executableFile, findCli, withCliPath, type CliLookupOptions } from './cliLookup'
-import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { AcpStdioJsonRpc, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, TEMP_ENVIRONMENT_KEYS, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /**
  * Cursor's floor: the oldest client Sotto connects (ADR-0042, ADR-0128). 2026.10.22-27dcf5f is the version whose ACP
@@ -201,23 +201,20 @@ async function writeCursorRules(configDirectory: string, permissions: { allow: s
 }
 
 export type CursorFrame = AcpFrame
-const CURSOR_MESSAGES = acpRpcMessages('Cursor')
 
 /** One Cursor `agent acp` process over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class CursorRpc extends AcpStdioJsonRpc<CursorFrame> {
+export class CursorRpc extends AcpStdioJsonRpc {
   constructor(program: CursorProgram, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: CursorFrame) => Promise<void> | void, lost: () => void) {
     super({
+      name: 'Cursor',
       child: spawnStdioRpcProcess(program.executable, [...program.args, ...args], cwd, env),
       timeoutMs,
-      parseFrame: value => acpFrameSchema.parse(value),
       receive,
       lost,
-      messages: CURSOR_MESSAGES,
       uncertain: message => new CursorUncertain(message),
       rejected: error => new CursorRejected(error?.code),
       applyError: error => error instanceof CursorRefusal ? error : new CursorUncertain('Cursor sent an answer Sotto could not read.'),
-      maxWriteBytes: ACP_MAX_WRITE_BYTES,
     })
   }
 }

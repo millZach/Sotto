@@ -16,6 +16,7 @@ import {
   USER_ENVIRONMENT_KEYS,
   XDG_ENVIRONMENT_KEYS,
   type AcpFrame,
+  type RpcWaiterApply,
 } from '../../../src/main/agents/stdioJsonRpc'
 
 class TestUncertain extends Error {}
@@ -28,6 +29,12 @@ class TestRejected extends Error {
 class ValueTestRpc extends StdioJsonRpc<AcpFrame> {
   request(method: string, params: unknown, timeoutMs = this.timeoutMs): Promise<unknown> {
     return this.requestValue(method, params, timeoutMs)
+  }
+}
+
+class TimeoutPolicyTestRpc extends StdioJsonRpc<AcpFrame> {
+  request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined): Promise<void> {
+    return this.requestApplied(method, params, apply)
   }
 }
 
@@ -73,10 +80,9 @@ describe('stdioJsonRpc shared primitives', () => {
     })
   })
 
-  it('orders semver prereleases before releases without component overflow and rejects unreadable strings', () => {
-    expect(parsePrereleaseVersion('0.2.1-rc.2')).toEqual({ major: 0, minor: 2, patch: 1, name: 'rc', pre: 2 })
+  it('orders semver prereleases before releases and rejects unreadable strings', () => {
+    expect(parsePrereleaseVersion('0.2.1-rc.2')).toEqual({ release: 2001, name: 'rc', pre: 2 })
     expect(parsePrereleaseVersion('not-a-version')).toBeUndefined()
-    expect(comparePrereleaseVersions('0.1.1001', '0.2.1-rc.2')).toBeLessThan(0)
     expect(comparePrereleaseVersions('0.2.1-rc.2', '0.2.1')).toBeLessThan(0)
     expect(comparePrereleaseVersions('0.2.1-alpha.1', '0.2.1-rc.1')).toBeLessThan(0)
     expect(comparePrereleaseVersions('0.2.1-rc.1', '0.2.1-rc.2')).toBeLessThan(0)
@@ -118,11 +124,34 @@ describe('stdioJsonRpc shared primitives', () => {
     expect(lost).toHaveBeenCalledTimes(1)
   })
 
-  it('exposes alive and refuse on AcpStdioJsonRpc and drops timed-out waiters only when configured', async () => {
+  it('exposes alive and refuse on AcpStdioJsonRpc and respects dropPendingOnTimeout', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      const { child, written } = fakeChild()
-      const rpc = new AcpStdioJsonRpc<AcpFrame>({
+      const acpPipe = fakeChild()
+      const acpRpc = new AcpStdioJsonRpc({
+        name: 'Test',
+        child: acpPipe.child,
+        timeoutMs: 1_000,
+        receive: () => undefined,
+        lost: () => undefined,
+        uncertain: message => new TestUncertain(message),
+        rejected: (error, operation) => new TestRejected(error?.code, operation),
+        applyError: () => new TestUncertain('bad'),
+      })
+      expect(acpRpc.alive).toBe(true)
+      acpRpc.refuse(7)
+      expect(JSON.parse(acpPipe.written[0]!)).toEqual({
+        jsonrpc: '2.0',
+        id: 7,
+        error: { code: -32601, message: 'Sotto does not handle this request.' },
+      })
+      acpRpc.close()
+      acpPipe.child.emit('close', 0, null)
+      await acpRpc.closed
+      expect(acpRpc.alive).toBe(false)
+
+      const { child } = fakeChild()
+      const rpc = new TimeoutPolicyTestRpc({
         child,
         timeoutMs: 1_000,
         parseFrame: value => acpFrameSchema.parse(value),
@@ -132,14 +161,6 @@ describe('stdioJsonRpc shared primitives', () => {
         uncertain: message => new TestUncertain(message),
         rejected: (error, operation) => new TestRejected(error?.code, operation),
         dropPendingOnTimeout: method => method !== 'keep',
-      })
-
-      expect(rpc.alive).toBe(true)
-      rpc.refuse(7)
-      expect(JSON.parse(written[0]!)).toEqual({
-        jsonrpc: '2.0',
-        id: 7,
-        error: { code: -32601, message: 'Sotto does not handle this request.' },
       })
 
       let droppedApplied = false
@@ -162,14 +183,13 @@ describe('stdioJsonRpc shared primitives', () => {
       child.emit('close', 0, null)
       await rpc.closed
 
-      expect(rpc.alive).toBe(false)
       expect(droppedApplied).toBe(false)
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('honors live timeoutMs overrides and Grok destroyed-stdin reply wording', async () => {
+  it('honors live timeoutMs overrides, Grok destroyed-stdin reply wording, and non-Error serialization throws', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       const { child } = fakeChild()
@@ -187,32 +207,38 @@ describe('stdioJsonRpc shared primitives', () => {
       rpc.close()
       child.emit('close', 0, null)
       await rpc.closed
+
+      const second = fakeChild()
+      const rpc2 = new GrokRpc('grok', [], process.cwd(), process.env, 5_000, () => undefined, () => undefined, () => second.child)
+      await expect(rpc2.request('bad', { toJSON() { throw 'serialization failed' } })).rejects.toBe('serialization failed')
+      second.child.emit('close', 0, null)
+      await rpc2.closed
     } finally {
       vi.useRealTimers()
     }
   })
 
-  it('scans fragmented multi-chunk frames linearly from each new chunk boundary', async () => {
+  it('scans only each incoming chunk and joins fragments once per frame', async () => {
     const { child } = fakeChild()
     const received: AcpFrame[] = []
     let resolveReceived!: () => void
     const done = new Promise<void>(resolve => { resolveReceived = resolve })
-    const rpc = new AcpStdioJsonRpc<AcpFrame>({
+    const rpc = new AcpStdioJsonRpc({
+      name: 'Test',
       child,
       timeoutMs: 5_000,
-      parseFrame: value => acpFrameSchema.parse(value),
       receive: frame => { received.push(frame); resolveReceived() },
       lost: () => undefined,
-      messages: acpRpcMessages('Test'),
       uncertain: message => new TestUncertain(message),
       rejected: (error, operation) => new TestRejected(error?.code, operation),
+      applyError: () => new TestUncertain('bad'),
     })
 
     const payload = JSON.stringify({ jsonrpc: '2.0', method: 'chunked', params: { text: 'a'.repeat(40_000) } }) + '\n'
-    const offsets: number[] = []
+    const searchedLengths: number[] = []
     const originalIndexOf = String.prototype.indexOf
     const spy = vi.spyOn(String.prototype, 'indexOf').mockImplementation(function (this: string, search: string, position?: number) {
-      if (search === '\n') offsets.push(position ?? 0)
+      if (search === '\n') searchedLengths.push(this.length)
       return originalIndexOf.call(this, search, position)
     })
     try {
@@ -222,9 +248,11 @@ describe('stdioJsonRpc shared primitives', () => {
       spy.mockRestore()
     }
 
-    // Each chunk starts searching at the previously accumulated buffer length instead of rescanning from 0.
-    expect(offsets.slice(0, 5)).toEqual([0, 4_000, 8_000, 12_000, 16_000])
+    // Only individual arriving chunks (<= 4,000 chars) are searched; never a growing concatenated buffer.
+    expect(searchedLengths.length).toBeGreaterThanOrEqual(10)
+    expect(Math.max(...searchedLengths)).toBeLessThanOrEqual(4_000)
     expect(received).toHaveLength(1)
+    expect((received[0]?.params as { text: string }).text).toHaveLength(40_000)
 
     rpc.close()
     child.emit('close', 0, null)

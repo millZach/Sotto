@@ -77,6 +77,7 @@ export class GrokRpc extends StdioJsonRpc<GrokFrame> {
       // Sotto's own refusal is the one answer worth repeating; anything else is a shape it could not read.
       applyError: error => error instanceof GrokUnsupported ? error : new GrokUnreadable('Grok sent an invalid response.'),
       failOnApplyError: true,
+      replyViaEncode: false,
       closeKillMs: 200,
       dropPendingOnTimeout: method => !GROK_RETAINED_TIMEOUT_METHODS.has(method),
       writeErrorMode: 'reject-and-fail',

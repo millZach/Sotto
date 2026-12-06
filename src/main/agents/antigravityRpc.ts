@@ -7,7 +7,7 @@ import { ANTIGRAVITY_APP_DATA, type AntigravityFolders } from './antigravityFold
 import { withCliPath } from './cliLookup'
 import { ANTIGRAVITY_SIGN_IN_METHODS, type AntigravitySignInMethod } from '../../shared/antigravity'
 export { ANTIGRAVITY_SIGN_IN_METHODS, type AntigravitySignInMethod }
-import { ACP_MAX_WRITE_BYTES, AcpStdioJsonRpc, acpFrameSchema, acpRpcMessages, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
+import { AcpStdioJsonRpc, pickSafeEnvironment, safeEnvironmentSet, spawnStdioRpcProcess, USER_ENVIRONMENT_KEYS, XDG_ENVIRONMENT_KEYS, type AcpFrame } from './stdioJsonRpc'
 
 /** Antigravity's `agy acp` over stdio, as T3 Code drives it (the research note, "Launch" and "The protocol"). */
 export { ANTIGRAVITY_CLI_FLOOR, compareAntigravityVersions, meetsAntigravityFloor } from './antigravityRelease'
@@ -135,25 +135,22 @@ async function writeAntigravitySettingsOnce(folders: AntigravityFolders, path: s
 }
 
 export type AntigravityFrame = AcpFrame
-const ANTIGRAVITY_MESSAGES = acpRpcMessages('Antigravity')
 
 /** One `agy acp` process over stdio. A timeout leaves a request pending, so a late answer still applies and nothing is retried. */
-export class AntigravityRpc extends AcpStdioJsonRpc<AntigravityFrame> {
+export class AntigravityRpc extends AcpStdioJsonRpc {
   constructor(executable: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number,
     receive: (frame: AntigravityFrame) => Promise<void> | void, lost: () => void) {
     super({
+      name: 'Antigravity',
       child: spawnStdioRpcProcess(executable, args, cwd, env),
       timeoutMs,
-      parseFrame: value => acpFrameSchema.parse(value),
       receive,
       lost,
-      messages: ANTIGRAVITY_MESSAGES,
       uncertain: message => new AntigravityUncertain(message),
       rejected: error => new AntigravityRejected(error?.code, error?.message),
       applyError: () => new AntigravityUncertain('Antigravity sent an answer Sotto could not read.'),
       // `agy` can print a line of its own before its first frame; only JSON is read.
       ignoreNonJsonLines: true,
-      maxWriteBytes: ACP_MAX_WRITE_BYTES,
     })
   }
 }

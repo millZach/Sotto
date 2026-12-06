@@ -48,7 +48,7 @@ export type RpcWaiterApply = (value: unknown) => Promise<void> | void
 type Waiter = {
   operation: string
   resolve(value: unknown): void
-  reject(error: Error): void
+  reject(error: unknown): void
   apply: RpcWaiterApply | undefined
   timer: ReturnType<typeof setTimeout> | undefined
 }
@@ -98,6 +98,7 @@ export interface StdioJsonRpcOptions<Frame extends JsonRpcFrameLike> {
   readonly failOnEncodeError?: boolean
   readonly ignoreNonJsonLines?: boolean
   readonly maxWriteBytes?: number
+  readonly replyViaEncode?: boolean
   readonly closeKillMs?: number
   readonly dropPendingOnTimeout?: (method: string) => boolean
   readonly writeErrorMode?: 'cleanup' | 'fail' | 'reject-and-fail'
@@ -139,19 +140,28 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
     this.child.once('exit', () => { this.child.stdout.destroy(); this.child.stderr.destroy() })
     this.child.on('error', () => this.fail())
     this.child.stdin.on('error', () => this.fail())
-    let buffer = ''; let bufferedBytes = 0; let queued = 0
+    // Keep partial line fragments in an array and search only each arriving chunk for `\n` so multi-chunk
+    // frames never trigger quadratic V8 ConsString flattening before the line finishes.
+    let parts: string[] = []; let bufferedBytes = 0; let queued = 0
     this.child.stdout.setEncoding('utf8')
     this.child.stdout.on('data', (data: Buffer | string) => {
       if (this.stopped) return
       const chunk = data as string
-      // Start scanning for `\n` at the boundary where the new chunk begins so fragmented frames stay O(n).
-      let scanFrom = buffer.length
-      buffer += chunk
       bufferedBytes += Buffer.byteLength(chunk)
       if (bufferedBytes > MAX_RPC_FRAME_BYTES) { this.fail(); return }
+      let start = 0
       let end: number
-      while ((end = buffer.indexOf('\n', scanFrom)) >= 0) {
-        const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); scanFrom = 0
+      while ((end = chunk.indexOf('\n', start)) >= 0) {
+        const piece = chunk.slice(start, end)
+        let line: string
+        if (parts.length === 0) {
+          line = piece
+        } else {
+          if (piece.length > 0) parts.push(piece)
+          line = parts.join('')
+          parts = []
+        }
+        start = end + 1
         const size = Buffer.byteLength(line); bufferedBytes -= size + 1
         const trimmed = line.trim()
         if (options.ignoreNonJsonLines ? !trimmed.startsWith('{') : !trimmed) continue
@@ -179,6 +189,7 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
           } finally { queued -= size }
         }).catch(() => this.fail())
       }
+      if (start < chunk.length) parts.push(start === 0 ? chunk : chunk.slice(start))
     })
     // Consume without decoding, retaining or logging native stderr.
     const stderrExceeded = stderrRateExceeded()
@@ -205,8 +216,8 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
       catch (error) {
         if (writeErrorMode === 'fail') { this.fail(); return }
         clearTimeout(timer); this.pending.delete(key)
+        if (writeErrorMode === 'reject-and-fail') { reject(error); this.fail(); return }
         reject(error instanceof Error ? error : uncertain(messages.disconnected))
-        if (writeErrorMode === 'reject-and-fail') this.fail()
       }
     })
   }
@@ -247,11 +258,11 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
   }
 
   protected replyFrame(id: string | number, result: unknown): Promise<void> {
-    const { messages, uncertain, maxWriteBytes } = this.options
+    const { messages, uncertain, replyViaEncode = true } = this.options
     const uncertainMessage = messages.replyUncertain ?? messages.closedBeforeAnswer
     return new Promise((resolve, reject) => {
       let line: string
-      if (maxWriteBytes === undefined) {
+      if (!replyViaEncode) {
         if (this.stopped) { reject(uncertain(messages.closedBeforeReply ?? messages.closedBeforeSend)); return }
         line = JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n'
       } else {
@@ -293,8 +304,35 @@ export class StdioJsonRpc<Frame extends JsonRpcFrameLike> {
   }
 }
 
-/** Shared ACP stdio transport surface for providers exposing `alive`, `request`, `reply` and `refuse`. */
-export class AcpStdioJsonRpc<Frame extends JsonRpcFrameLike = AcpFrame> extends StdioJsonRpc<Frame> {
+export interface AcpStdioJsonRpcOptions {
+  readonly name: string
+  readonly child: InteractiveProcess
+  readonly timeoutMs: number
+  readonly receive: (frame: AcpFrame) => Promise<void> | void
+  readonly lost: () => void
+  readonly uncertain: (message: string) => Error
+  readonly rejected: (error: AcpFrame['error'], operation: string) => Error
+  readonly applyError: (error: unknown) => Error
+  readonly ignoreNonJsonLines?: boolean
+}
+
+/** Shared strict-ACP stdio transport owning `acpFrameSchema`, `ACP_MAX_WRITE_BYTES`, `alive`, `request`, `reply` and `refuse`. */
+export class AcpStdioJsonRpc extends StdioJsonRpc<AcpFrame> {
+  constructor(options: AcpStdioJsonRpcOptions) {
+    super({
+      child: options.child,
+      timeoutMs: options.timeoutMs,
+      parseFrame: value => acpFrameSchema.parse(value),
+      receive: options.receive,
+      lost: options.lost,
+      messages: acpRpcMessages(options.name),
+      uncertain: options.uncertain,
+      rejected: options.rejected,
+      applyError: options.applyError,
+      ...(options.ignoreNonJsonLines ? { ignoreNonJsonLines: true } : {}),
+      maxWriteBytes: ACP_MAX_WRITE_BYTES,
+    })
+  }
   get alive(): boolean { return this.isAlive }
   request(method: string, params: unknown, apply: RpcWaiterApply = () => undefined, completionOnly = false, timeoutMs = this.timeoutMs): Promise<void> {
     return this.requestApplied(method, params, apply, completionOnly, timeoutMs)
