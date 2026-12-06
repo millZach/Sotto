@@ -1,5 +1,6 @@
 /**
- * Deterministic seeded property runner with bounded shrinking.
+ * Deterministic seeded property runner with bounded shrinking for shared unit
+ * property suites.
  *
  * Every property pins its own seed and trial count, so CI runs the exact same
  * cases in milliseconds on every machine with zero external dependencies.
