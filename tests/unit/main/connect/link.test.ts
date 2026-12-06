@@ -81,8 +81,7 @@ describe('the Connect link', () => {
 
   for (const refusal of vectors.refused) {
     it(`refuses a link with ${refusal.why}, naming the ${refusal.part}`, () => {
-      expect(() => readConnectLink(refusal.text)).toThrow(ConnectLinkError)
-      try { readConnectLink(refusal.text) } catch (error) { expect((error as ConnectLinkError).part).toBe(refusal.part) }
+      expect(() => readConnectLink(refusal.text)).toThrow(expect.objectContaining({ name: 'ConnectLinkError', part: refusal.part }))
     })
   }
 

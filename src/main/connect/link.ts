@@ -46,6 +46,7 @@ export class ConnectLinkError extends Error {
 const PARTS = { v: 'version', relay: 'relay address', id: 'relay ID', key: 'computer key', link: 'link ID', secret: 'secret', code: 'pairing code' } as const satisfies Record<string, ConnectLinkPart>
 type Parameter = keyof typeof PARTS
 const isParameter = (name: string): name is Parameter => Object.hasOwn(PARTS, name)
+const ORDER = Object.keys(PARTS) as Parameter[]
 
 /** The base64url parts: their parameter, the field they fill and their length in bytes. */
 const BINARY_PARTS = [
@@ -63,14 +64,15 @@ const NEW_LINK = 'Make a new link on the computer.'
 export function writeConnectLink(link: ConnectLink): string {
   const relay = relayOrigin(link.relayAddress)
   if (!relay) throw new ConnectLinkError('relay address', 'The relay address must be an https address with nothing after the host. Change it in Settings, then make a new link.')
+  // The rest come from this computer's own key and the link it just minted, so a failure is Sotto's: say so and offer a retry.
   for (const { parameter, field, length } of BINARY_PARTS) {
-    if (link[field].length !== length) throw new ConnectLinkError(PARTS[parameter], `A Connect link's ${PARTS[parameter]} must be ${length} bytes.`)
+    if (link[field].length !== length) throw new ConnectLinkError(PARTS[parameter], `Sotto could not make a Connect link: its ${PARTS[parameter]} must be ${length} bytes. Make a new link.`)
   }
-  if (!isUsableX25519PublicKey(link.handshakeKey)) throw new ConnectLinkError('computer key', 'A Connect link\'s computer key cannot take part in a handshake.')
-  if (!CODE.test(link.code)) throw new ConnectLinkError('pairing code', 'A Connect link\'s pairing code must be one this computer issued.')
+  if (!isUsableX25519PublicKey(link.handshakeKey)) throw new ConnectLinkError('computer key', 'Sotto could not make a Connect link: its computer key cannot take part in a handshake. Make a new link.')
+  if (!CODE.test(link.code)) throw new ConnectLinkError('pairing code', 'Sotto could not make a Connect link: its pairing code is not one Sotto issues. Make a new link.')
   const values = { v: VERSION, relay: encodeURIComponent(relay), code: link.code } as Record<Parameter, string>
   for (const { parameter, field } of BINARY_PARTS) values[parameter] = link[field].toString('base64url')
-  return CONNECT_LINK_PREFIX + Object.keys(PARTS).map(name => `${name}=${values[name as Parameter]}`).join('&')
+  return CONNECT_LINK_PREFIX + ORDER.map(name => `${name}=${values[name]}`).join('&')
 }
 
 /** Reads a Connect link, or refuses it naming the part that is wrong. */
@@ -78,11 +80,15 @@ export function readConnectLink(text: string): ConnectLink {
   const trimmed = text.trim()
   if (!trimmed.startsWith(CONNECT_LINK_PREFIX)) throw new ConnectLinkError('link', 'This is not a Sotto Connect link. Copy the link again from the computer, or make a new one there.')
   const values = new Map<Parameter, string>()
+  let last = -1
   for (const pair of trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')) {
     const equals = pair.indexOf('=')
     const name = equals < 0 ? pair : pair.slice(0, equals)
     if (!isParameter(name)) throw new ConnectLinkError('link', `This Connect link has a part Sotto does not know. ${NEW_LINK}`)
     if (values.has(name)) throw new ConnectLinkError(PARTS[name], `This Connect link has its ${PARTS[name]} twice. ${NEW_LINK}`)
+    const place = ORDER.indexOf(name)
+    if (place < last) throw new ConnectLinkError('link', `This Connect link's parts are out of order. ${NEW_LINK}`)
+    last = place
     values.set(name, equals < 0 ? '' : pair.slice(equals + 1))
   }
   const value = (name: Parameter): string => {
@@ -96,7 +102,8 @@ export function readConnectLink(text: string): ConnectLink {
   let decoded: string | null = null
   try { decoded = decodeURIComponent(encodedRelay) } catch { /* refused below */ }
   const relay = decoded === null ? null : relayOrigin(decoded)
-  if (!relay || encodeURIComponent(relay) !== encodedRelay) throw new ConnectLinkError('relay address', `This Connect link's relay address is not an https address. ${NEW_LINK}`)
+  if (!relay) throw new ConnectLinkError('relay address', `This Connect link's relay address is not an https address. ${NEW_LINK}`)
+  if (encodeURIComponent(relay) !== encodedRelay) throw new ConnectLinkError('relay address', `This Connect link's relay address is damaged. ${NEW_LINK}`)
 
   const binary = {} as Record<BinaryField, Buffer>
   for (const { parameter, field, length } of BINARY_PARTS) {
