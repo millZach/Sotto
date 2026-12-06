@@ -20,15 +20,19 @@ const CUTTABLE_KINDS = ['command', 'tool', 'plan', 'subagent', 'status', 'turn']
 const NON_RUNNING_STATUSES = ['completed', 'failed', 'interrupted', 'unknown'] as const
 
 describe('WindowActivityBodies property tests', () => {
-  it('replaces appends to a cut record sent via update with the current cut record, even without prior detail reads or after cache eviction (0858624d0)', () => {
+  it('replaces appends to a cut record sent via update or evicted from the kept cache with the current cut record (0858624d0)', () => {
     interface CutAppendCase {
       readonly kind: typeof CUTTABLE_KINDS[number]
       readonly status: typeof NON_RUNNING_STATUSES[number]
       readonly field: 'output' | 'text'
       readonly initialBody: string
       readonly appendedChunk: string
+      readonly seedViaDetail: boolean
       readonly evictingThreads: number
     }
+
+    let detailEvictionsChecked = 0
+    let updateOnlyChecked = 0
 
     assertProperty<CutAppendCase>({
       name: 'WindowActivityBodies.update never passes appends onto a held cut record (0858624d0)',
@@ -44,17 +48,19 @@ describe('WindowActivityBodies property tests', () => {
           lines.push(next)
           bytes += utf8Bytes(next) + 1
         }
+        const seedViaDetail = rng.bool(0.5)
         return {
           kind: rng.pick(CUTTABLE_KINDS),
           status: rng.pick(NON_RUNNING_STATUSES),
           field: rng.bool() ? 'output' : 'text',
           initialBody: lines.join('\n'),
           appendedChunk: `\n${rng.stringFrom(UNICODE_TOKENS, 6, 24)}`,
-          // Sometimes exceed KEPT_THREADS (16) to prove `held` survives `kept` cache eviction.
-          evictingThreads: rng.bool(0.5) ? rng.int(17, 20) : rng.int(0, 3),
+          seedViaDetail,
+          // When seeded via `detail()`, exceed KEPT_THREADS (16) so `thread-main` is actually evicted from `kept`.
+          evictingThreads: seedViaDetail ? rng.int(17, 20) : rng.int(0, 3),
         }
       },
-      check: ({ kind, status, field, initialBody, appendedChunk, evictingThreads }) => {
+      check: ({ kind, status, field, initialBody, appendedChunk, seedViaDetail, evictingThreads }) => {
         const threadId = 'thread-main'
         const activityId = 'act-cut'
         let currentWhole: AgentActivity | null = {
@@ -70,21 +76,34 @@ describe('WindowActivityBodies property tests', () => {
           tid === threadId && aid === activityId ? currentWhole : null,
         )
 
-        // 1. Send the cut record via `update` with NO prior `detail()` read.
-        const firstDelta: AgentThreadDetailDelta = {
-          threadId,
-          baseRevision: 1,
-          revision: 2,
-          messageDeltas: [],
-          activityDeltas: [{ record: currentWhole }],
+        // 1. Seed the cut record either through `detail()` (populating `kept` + `held`) or directly via `update()` (no prior `detail()` read).
+        if (seedViaDetail) {
+          detailEvictionsChecked++
+          const sentDetail = bodies.detail({
+            threadId,
+            revision: 2,
+            messages: [],
+            activities: [currentWhole],
+          })
+          expect(sentDetail?.activities).toEqual([cutActivityBodies(currentWhole)])
+          expect(sentDetail!.activities![0]!.cut).toBeDefined()
+        } else {
+          updateOnlyChecked++
+          const firstDelta: AgentThreadDetailDelta = {
+            threadId,
+            baseRevision: 1,
+            revision: 2,
+            messageDeltas: [],
+            activityDeltas: [{ record: currentWhole }],
+          }
+          const firstSent = bodies.update(firstDelta) as AgentThreadDetailDelta | null
+          expect(firstSent).not.toBeNull()
+          expect(firstSent!.activityDeltas).toEqual([{ record: cutActivityBodies(currentWhole) }])
+          const firstItem = firstSent!.activityDeltas[0]!
+          expect('record' in firstItem && firstItem.record.cut !== undefined).toBe(true)
         }
-        const firstSent = bodies.update(firstDelta) as AgentThreadDetailDelta | null
-        expect(firstSent).not.toBeNull()
-        expect(firstSent!.activityDeltas).toEqual([{ record: cutActivityBodies(currentWhole) }])
-        const firstItem = firstSent!.activityDeltas[0]!
-        expect('record' in firstItem && firstItem.record.cut !== undefined).toBe(true)
 
-        // 2. Optionally evict `threadId` from the bounded `kept` cache via other threads' `detail()` reads.
+        // 2. Evict `thread-main` from the bounded `kept` cache via other threads' `detail()` reads.
         for (let other = 0; other < evictingThreads; other++) {
           bodies.detail({
             threadId: `other-${other}`,
@@ -137,15 +156,35 @@ describe('WindowActivityBodies property tests', () => {
           activityDeltas: [{ id: activityId, removed: true }],
         })
         expect(removed).not.toBeNull()
-        const passthrough = bodies.update({
+        const replacementRunning: AgentActivity = {
+          id: activityId,
+          turnId: 'turn-2',
+          sequence: 1,
+          kind: 'command',
+          status: 'running',
+          title: 'Live command',
+          output: 'started\n',
+        }
+        const replaced = bodies.update({
           threadId,
           baseRevision: 5,
           revision: 6,
+          messageDeltas: [],
+          activityDeltas: [{ record: replacementRunning }],
+        }) as AgentThreadDetailDelta | null
+        expect(replaced?.activityDeltas).toEqual([{ record: replacementRunning }])
+        const passthrough = bodies.update({
+          threadId,
+          baseRevision: 6,
+          revision: 7,
           messageDeltas: [],
           activityDeltas: [{ id: activityId, appendOutput: 'live' }],
         }) as AgentThreadDetailDelta | null
         expect(passthrough?.activityDeltas).toEqual([{ id: activityId, appendOutput: 'live' }])
       },
     })
+
+    expect(detailEvictionsChecked).toBeGreaterThan(0)
+    expect(updateOnlyChecked).toBeGreaterThan(0)
   })
 })

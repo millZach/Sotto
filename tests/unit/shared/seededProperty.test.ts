@@ -46,6 +46,28 @@ describe('seededProperty', () => {
     expect(counterexample[0]!).toBeGreaterThan(5)
   })
 
+  it('preserves the initial failure message when shrinking produces a different error', () => {
+    let caught: Error | undefined
+    try {
+      assertProperty<number[]>({
+        name: 'non-empty array with all items <= 5',
+        seed: 7,
+        trials: 10,
+        generate: () => [1, 9],
+        shrink: shrinkArray,
+        check: (items) => {
+          if (items.length === 0) throw new Error('shrunk to empty')
+          if (items.some(value => value > 5)) throw new Error('value over limit')
+        },
+      })
+    } catch (error) {
+      caught = error as Error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught!.message).toContain('shrunk to empty')
+    expect(caught!.message).toContain('Initial failure: value over limit')
+  })
+
   it('never splits a UTF-16 surrogate pair when shrinking strings', () => {
     const emoji = '😀🚀🧪'
     for (const candidate of shrinkString(emoji)) {

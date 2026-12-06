@@ -33,22 +33,39 @@ import { assertProperty, shrinkString } from './seededProperty'
 
 const LONE_SURROGATE_TOKENS = [...UNICODE_TOKENS, '\ud800', '\udc00', '\udbff', '\udfff'] as const
 
-/** Recursively verifies every decoded string in a parsed JSON value holds no broken surrogate pairs. */
-function expectNoBrokenSurrogatesInJson(value: unknown): void {
-  if (typeof value === 'string') {
-    expect(value).not.toMatch(BROKEN_SURROGATE_RE)
+/**
+ * Recursively verifies that a cut JSON value preserves the original structure,
+ * keeps every string as a prefix of its original value, and introduces no split
+ * UTF-16 surrogate pairs.
+ */
+function expectCutJsonPreservesShape(original: unknown, cut: unknown): void {
+  if (typeof original === 'string') {
+    expect(typeof cut).toBe('string')
+    const decoded = cut as string
+    expect(decoded).not.toMatch(BROKEN_SURROGATE_RE)
+    expect(original.startsWith(decoded)).toBe(true)
     return
   }
-  if (Array.isArray(value)) {
-    for (const item of value) expectNoBrokenSurrogatesInJson(item)
-    return
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const [key, item] of Object.entries(value)) {
-      expect(key).not.toMatch(BROKEN_SURROGATE_RE)
-      expectNoBrokenSurrogatesInJson(item)
+  if (Array.isArray(original)) {
+    expect(Array.isArray(cut)).toBe(true)
+    expect(cut as unknown[]).toHaveLength(original.length)
+    for (let index = 0; index < original.length; index++) {
+      expectCutJsonPreservesShape(original[index], (cut as unknown[])[index])
     }
+    return
   }
+  if (original !== null && typeof original === 'object') {
+    expect(cut !== null && typeof cut === 'object' && !Array.isArray(cut)).toBe(true)
+    const originalEntries = Object.entries(original)
+    const cutRecord = cut as Record<string, unknown>
+    expect(Object.keys(cutRecord)).toEqual(originalEntries.map(([key]) => key))
+    for (const [key, value] of originalEntries) {
+      expect(key).not.toMatch(BROKEN_SURROGATE_RE)
+      expectCutJsonPreservesShape(value, cutRecord[key])
+    }
+    return
+  }
+  expect(cut).toEqual(original)
 }
 
 describe('activityBodies property tests', () => {
@@ -224,11 +241,21 @@ describe('activityBodies property tests', () => {
         if (record.text !== undefined && utf8Bytes(record.text) > limit) {
           const originalTextBytes = utf8Bytes(record.text)
           if (structuredJson) {
-            // Verify valid JSON AND check every decoded string value for split surrogate pairs.
+            const originalParsed = JSON.parse(record.text) as unknown
             const parsed = JSON.parse(cut.text!) as unknown
             expect(parsed !== null && typeof parsed === 'object').toBe(true)
-            expectNoBrokenSurrogatesInJson(parsed)
-            const compactBytes = utf8Bytes(JSON.stringify(JSON.parse(record.text)))
+            expectCutJsonPreservesShape(originalParsed, parsed)
+            // Short metadata fields stay whole, and when budget permits, long fields retain non-empty prefixes.
+            if (Array.isArray(parsed)) {
+              const entry = parsed[1] as { key: string; detail: string }
+              expect(entry.key).toBe('keep')
+              if (limit >= 256) expect((parsed[0] as string).length).toBeGreaterThan(0)
+            } else {
+              const obj = parsed as { file_path: string; body: string; note: string }
+              expect(obj.file_path).toBe('src/a.ts')
+              if (limit >= 256) expect(obj.body.length).toBeGreaterThan(0)
+            }
+            const compactBytes = utf8Bytes(JSON.stringify(originalParsed))
             if (compactBytes > limit) {
               expect(cut.cut?.text).toBe(originalTextBytes)
               expect(activityBodySize(cut, 'text')).toBe(originalTextBytes)

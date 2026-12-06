@@ -120,8 +120,13 @@ export function assertProperty<T>(spec: PropertySpec<T>): void {
       }
     }
 
+    const initialFailure = failureMessage(firstError)
+    const shrunkFailure = failureMessage(smallestError)
+    const initialNote = shrinkSteps > 0 && shrunkFailure !== initialFailure
+      ? `\nInitial failure: ${initialFailure}`
+      : ''
     throw new Error(
-      `Property "${spec.name}" failed (seed=${spec.seed}, trial=${trial}, shrinks=${shrinkSteps}): ${failureMessage(smallestError)}\nCounterexample: ${previewInput(smallest)}`,
+      `Property "${spec.name}" failed (seed=${spec.seed}, trial=${trial}, shrinks=${shrinkSteps}): ${shrunkFailure}${initialNote}\nCounterexample: ${previewInput(smallest)}`,
       { cause: smallestError },
     )
   }
