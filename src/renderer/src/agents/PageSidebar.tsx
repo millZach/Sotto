@@ -12,7 +12,8 @@ import { useDraftThreads } from './draftThreads'
 import { useClock } from './paneGrid'
 import { SidebarFoot, SidebarTop } from './SidebarFrame'
 import { useShared } from './stateSharing'
-import { EMPTY_NEEDS_YOU, organizeWorkspace, threadDescriber, useWordsRevision } from './threadFacts'
+import { threadDescriber, useWordsRevision } from './threadFacts'
+import { useWorkspaceOrganization } from './workspaceOrganization'
 import { useContinueEnabled } from './continuations'
 import { setNewThreadIntent } from './threadIntent'
 import { ThreadSidebar } from './ThreadSidebar'
@@ -59,13 +60,7 @@ export function PageSidebar({ now: fixedNow }: {
   useWakeWhenNeeded(rows, snoozes)
   // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
   const threadWords = useThreadWords(query)
-  const hostThreads = state?.host.threads
-  const hostProjects = state?.host.projects
-  const activeProjectId = state?.activeProjectId ?? null
-  const organization = useShared(useMemo(() => hostThreads === undefined || hostProjects === undefined
-    ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 }
-    : organizeWorkspace({ host: { threads: hostThreads, projects: hostProjects } }, sidebarRows, query, activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches),
-    [hostThreads, hostProjects, activeProjectId, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
+  const organization = useWorkspaceOrganization(state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords)
   const navigate = app?.actions.navigate
   const command = agents.command
   const openThread = useCallback((threadId: string): void => {

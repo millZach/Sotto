@@ -17,7 +17,8 @@ import { useRoomWatcherThreadId } from '../watcher/watcherRoom'
 import { useAgents, type AgentConnection } from './AgentContext'
 import { creationErrorWords, draftThreads, gateOnCreation, useDraftThreads } from './draftThreads'
 import { shownWords, type LaterWords } from './interfaceWords'
-import { EMPTY_NEEDS_YOU, organizeWorkspace, threadDescriber, useWordsRevision, type ThreadRow } from './threadFacts'
+import { threadDescriber, useWordsRevision, type ThreadRow } from './threadFacts'
+import { useWorkspaceOrganization } from './workspaceOrganization'
 import { useContinueEnabled } from './continuations'
 import { NewThreadDialog } from './NewThreadDialog'
 import { beginNewThread, unusedNewThread, type ThreadCreationStart } from './newThread'
@@ -167,6 +168,8 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   const roomWatcher = useRoomWatcherThreadId()
   const state = useMemo(() => threadsPageState(published, drafts, watcherEnabled, roomWatcher),
     [published, drafts, watcherEnabled, roomWatcher])
+  // Keep stateRef current before child effects (such as useAddProject's onAdded) invoke new-thread handlers.
+  stateRef.current = state
   const command = useMemo(() => gateOnCreation(agents.command), [agents.command])
   useEffect(() => { publishedRef.current = published; draftThreads.reconcile(published) }, [published])
   // Derived facts are shared with the ones on screen: an update that did not touch a thread leaves its row,
@@ -189,13 +192,7 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
   useWakeWhenNeeded(rows, snoozes)
   // Search threads also looks through what was said in each thread, on every computer, once typing pauses.
   const threadWords = useThreadWords(query)
-  const hostThreads = state?.host.threads
-  const hostProjects = state?.host.projects
-  const activeProjectId = state?.activeProjectId ?? null
-  const organization = useShared(useMemo(() => hostThreads === undefined || hostProjects === undefined
-    ? { open: [], settled: [], needsYou: EMPTY_NEEDS_YOU, matching: 0 }
-    : organizeWorkspace({ host: { threads: hostThreads, projects: hostProjects } }, sidebarRows, query, activeProjectId, delegation, now, swarms, snoozes, threadWords?.matches),
-    [hostThreads, hostProjects, activeProjectId, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords]))
+  const organization = useWorkspaceOrganization(state, sidebarRows, query, delegation, now, swarms, snoozes, words, threadWords)
   const originalStored = useSplitLayout(layoutStore)
   const stored = useMemo(() => qualifyLegacyLayout(originalStored, state?.hostId), [originalStored, state?.hostId])
   useEffect(() => { if (stored !== originalStored) layoutStore.set(stored) }, [stored, originalStored, layoutStore])
@@ -217,7 +214,6 @@ export function ThreadsView({ now: fixedNow, updateControl, tools, paneTools = f
     if (focusedId === null || !isSplit(layout) || layout.panes.includes(focusedId)) lastFocused.current = focusedId
     if (focusedId !== null && stored.panes.includes(focusedId)) layoutStore.set(setFocused(stored, focusedId))
   }, [focusedId, layout, stored, layoutStore])
-  useEffect(() => { stateRef.current = state })
   useEffect(() => {
     if (pending === null || state === null) return
     if (state.activeThreadId === pending.threadId || !rowsById.has(pending.threadId) || (pending.settled !== undefined && state !== pending.settled)) setPending(null)

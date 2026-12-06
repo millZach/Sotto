@@ -17,7 +17,8 @@ import { describeWorkingCopy, useSettleThread } from './ThreadWorkingCopy'
 import { useSidebarSize } from './sidebarSize'
 import type { AgentConnection } from './AgentContext'
 import { ProjectSettleAction, SidebarFrame } from './SidebarFrame'
-import { groupByStatus, holdSettledRows, SETTLED_SHELF_PAGE, settledShelfRows, settledWords, snoozedShelfRows, type SettledShelfRow, type StatusGroupName, rowStatus, unseenFailures, workingLabel, type ProjectFolder, type ThreadRow, type WorkspaceOrganization } from './threadFacts'
+import { groupByStatus, holdSettledRows, SETTLED_SHELF_PAGE, settledShelfRows, settledWords, snoozedShelfRows, type NeedsYouEntry, type SettledShelfRow, type StatusGroupName, rowStatus, unseenFailures, workingLabel, type ProjectFolder, type ThreadRow, type WorkspaceOrganization } from './threadFacts'
+import { useShared } from './stateSharing'
 import { THREAD_DRAG_TYPE } from './splitLayout'
 import { HostBadge, hostIdOf, listedHosts, type ListedHost } from './HostBadge'
 import { MainCheckoutLine } from './MainCheckoutLine'
@@ -141,51 +142,113 @@ export interface RowPaneActions extends Omit<PaneActions, 'currentThreadId' | 'l
   readonly hasFocused: boolean
 }
 
+/** Encoded open-pane membership for one group: empty when none, the single ID when one, or NUL-joined when several. */
+type OpenMembership = string
+
 /** Selection state scoped to one sidebar group or folder as primitives so unaffected groups keep memo equality. */
 interface SelectionScope {
   readonly listedId: string | null
   readonly focusedId: string | null
-  readonly openKey: string
+  readonly openKey: OpenMembership
   readonly swarmLeadId: string | null
   readonly swarmCurrentId: string | null
 }
 
-function openMatcher(openKey: string): (threadId: string) => boolean {
+/** Selection state scoped to a flat shelf (Snoozed or Settled), which has no swarm angles. */
+type ShelfSelectionScope = Pick<SelectionScope, 'listedId' | 'focusedId' | 'openKey'>
+
+const EMPTY_SELECTION: SelectionScope = { listedId: null, focusedId: null, openKey: '', swarmLeadId: null, swarmCurrentId: null }
+
+/** Pre-indexed open-pane lookup shared across every folder and group on a sidebar render. */
+interface OpenLookup {
+  readonly single: string | undefined
+  readonly set: ReadonlySet<string> | undefined
+  readonly count: number
+}
+
+function createOpenLookup(openThreadIds: readonly string[]): OpenLookup {
+  if (openThreadIds.length === 0) return { single: undefined, set: undefined, count: 0 }
+  if (openThreadIds.length === 1) return { single: openThreadIds[0], set: undefined, count: 1 }
+  return { single: undefined, set: new Set(openThreadIds), count: openThreadIds.length }
+}
+
+function openMatcher(openKey: OpenMembership): (threadId: string) => boolean {
   if (openKey === '') return () => false
   if (!openKey.includes('\0')) return threadId => threadId === openKey
   const ids = new Set(openKey.split('\0'))
   return threadId => ids.has(threadId)
 }
 
-function scopeSelection(
-  rows: readonly { readonly thread: { readonly id: string } }[],
+function scopeSelection<T>(
+  items: readonly T[],
+  idOf: (item: T) => string,
   listed: string | null,
   focused: string | null,
-  openThreadIds: readonly string[],
+  openLookup: OpenLookup,
   swarmLead: string | null = null,
 ): SelectionScope {
+  if (listed === null && focused === null && openLookup.count === 0 && swarmLead === null) return EMPTY_SELECTION
   let listedId: string | null = null
   let focusedId: string | null = null
   let swarmLeadId: string | null = null
-  let openKey = ''
-  const singleOpen = openThreadIds.length === 1 ? openThreadIds[0] : undefined
-  const multiOpen = openThreadIds.length > 1 ? new Set(openThreadIds) : undefined
-  for (const row of rows) {
-    const id = row.thread.id
+  let openKey: OpenMembership = ''
+  const { single, set } = openLookup
+  for (const item of items) {
+    const id = idOf(item)
     if (id === listed) listedId = listed
     if (id === focused) focusedId = focused
     if (id === swarmLead) swarmLeadId = swarmLead
-    if (singleOpen !== undefined) {
-      if (id === singleOpen) openKey = singleOpen
-    } else if (multiOpen !== undefined && multiOpen.has(id)) {
+    if (single !== undefined) {
+      if (id === single) openKey = single
+    } else if (set !== undefined && set.has(id)) {
       openKey = openKey === '' ? id : `${openKey}\0${id}`
     }
   }
   return { listedId, focusedId, openKey, swarmLeadId, swarmCurrentId: swarmLeadId !== null ? focused : null }
 }
 
+const rowIdOf = (row: ThreadRow): string => row.thread.id
+const settledRowIdOf = (item: SettledShelfRow): string => item.row.thread.id
+
 /** One tile on Owl's rail: what waits on you and what rests are told apart by position and by look. */
 type RailItem = { readonly row: ThreadRow; readonly status: ReturnType<typeof rowStatus>; readonly waiting: boolean; readonly resting: boolean }
+
+/** Memoised Owl rail tile so switching threads redraws only the tiles whose selection changed. */
+const OwlRailTile = memo(function OwlRailTile({ item, panes, current, focused, open, busy, watched, pops, cardOpen, railCardId, onOpen, onToggleCard, onCloseCard, command, settle }: {
+  readonly item: RailItem; readonly panes: RowPaneActions; readonly current: boolean; readonly focused: boolean; readonly open: boolean; readonly busy: boolean
+  readonly watched: boolean; readonly pops: NeedsYouEntry | undefined; readonly cardOpen: boolean; readonly railCardId: string
+  readonly onOpen: (threadId: string) => void; readonly onToggleCard: (threadId: string) => void; readonly onCloseCard: () => void
+  readonly command: Command; readonly settle: SettleThread
+}): ReactNode {
+  const { t } = useLingui()
+  const { row, status, waiting, resting } = item
+  const id = row.thread.id
+  return <RailTile row={row} panes={panes} focused={focused} open={open} busy={busy} command={command} settle={settle} onOpen={onOpen}
+    watched={watched} pressOpens={pops === undefined} data-rail-thread={id} {...{ [ROVING_KEY]: `rail:${id}` }}
+    className="thread-nav__rail-thread tt-focusable" data-resting={resting || undefined} data-waiting={waiting || undefined} aria-label={pops ? popWords(pops).name : row.thread.title}
+    title={[row.thread.title, row.project?.title ?? '', status.text, watched ? t`Watched by Watcher` : ''].filter(Boolean).join(' · ')}
+    aria-haspopup={pops ? 'dialog' : undefined} aria-expanded={pops ? cardOpen : undefined} aria-controls={pops && cardOpen ? railCardId : undefined}
+    aria-current={current ? 'page' : undefined} onClick={() => { if (pops) onToggleCard(id); else onOpen(id) }}
+    onKeyDown={event => { if (pops && cardOpen && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onCloseCard() } }}>
+    {watched ? <span className="thread-nav__rail-watched-mark" aria-hidden="true"><WatcherOwl size={10} /></span> : null}
+    <span className="thread-nav__mark thread-nav__rail-provider" data-provider={row.providerId} aria-hidden="true"><ProviderMark provider={row.providerId} name={row.provider} size={resting ? 13 : 16} /></span>
+    <StatusRing row={row} {...status} />
+  </RailTile>
+})
+
+/** Memoised plain rail tile (when Owl's rail feature is off). */
+const PlainRailTile = memo(function PlainRailTile({ row, status, panes, current, focused, open, busy, watched, onOpen, command, settle }: {
+  readonly row: ThreadRow; readonly status: ReturnType<typeof rowStatus>; readonly panes: RowPaneActions
+  readonly current: boolean; readonly focused: boolean; readonly open: boolean; readonly busy: boolean; readonly watched: boolean
+  readonly onOpen: (threadId: string) => void; readonly command: Command; readonly settle: SettleThread
+}): ReactNode {
+  const id = row.thread.id
+  return <RailTile row={row} panes={panes} focused={focused} open={open} busy={busy} command={command} settle={settle} onOpen={onOpen}
+    watched={watched} pressOpens className="thread-nav__rail-thread tt-focusable" {...{ [ROVING_KEY]: `rail:${id}` }}
+    aria-label={row.thread.title} title={`${row.thread.title} · ${status.text}`} aria-current={current ? 'page' : undefined} onClick={() => onOpen(id)}>
+    <span aria-hidden="true">{row.thread.title.slice(0, 1)}</span><StatusRing row={row} {...status} />
+  </RailTile>
+})
 
 /**
  * The status ring a row and its rail tile share; a Done thread something will still wake shows an hourglass (variant d).
@@ -488,10 +551,8 @@ const PEEK_DELAY_MS = 350
 const PEEK_GRACE_MS = 300
 
 /** One project folder and its rows. Memoised for the same reason a row is: its folder is shared across updates. */
-const FolderView = memo(function FolderView({ folder, section, panes, active, listedId, focusedId, openKey, swarmLeadId, swarmCurrentId, expanded, liveClock, onToggle, onOpen, onNewThread, command, settle, globalLaneBusy, busyThreadIds, host, newThreadShortcut, peekEnabled, indicatorsHidden, mainCheckout, swarmAngles, gaps, snoozes, queuedIds }: {
+const FolderView = memo(function FolderView({ folder, section, panes, active, listedId, focusedId, openKey, swarmLeadId, swarmCurrentId, expanded, liveClock, onToggle, onOpen, onNewThread, command, settle, globalLaneBusy, busyThreadIds, host, newThreadShortcut, peekEnabled, indicatorsHidden, mainCheckout, swarmAngles, gaps, snoozes, queuedIds }: SelectionScope & {
   readonly folder: ProjectFolder; readonly section: Section; readonly panes: RowPaneActions; readonly active: boolean
-  readonly listedId: string | null; readonly focusedId: string | null; readonly openKey: string
-  readonly swarmLeadId: string | null; readonly swarmCurrentId: string | null
   /** Each swarm lead's angles (Owl `worker-swarms`); absent while the feature is off. */
   readonly swarmAngles?: ReadonlyMap<string, readonly AgentThread[]> | undefined
   /** Keep main up to date's line for this project, when it has one (ADR-0142). */
@@ -647,9 +708,8 @@ const remoteHostOf = (hosts: readonly ListedHost[], row: ThreadRow): ListedHost 
  * The Snoozed shelf by status (ADR-0201): its threads as one flat list, each naming its project, with no project folder
  * (Zach's call, November 10, 2026). Memoised as a group is.
  */
-const SnoozedShelfRows = memo(function SnoozedShelfRows({ rows, panes, listedId, focusedId, openKey, liveClock, onOpen, command, settle, busyThreadIds, queuedIds, hosts, snoozes }: {
-  readonly rows: readonly ThreadRow[]; readonly panes: RowPaneActions; readonly listedId: string | null; readonly focusedId: string | null; readonly openKey: string
-  readonly liveClock: boolean; readonly onOpen: (threadId: string) => void
+const SnoozedShelfRows = memo(function SnoozedShelfRows({ rows, panes, listedId, focusedId, openKey, liveClock, onOpen, command, settle, busyThreadIds, queuedIds, hosts, snoozes }: ShelfSelectionScope & {
+  readonly rows: readonly ThreadRow[]; readonly panes: RowPaneActions; readonly liveClock: boolean; readonly onOpen: (threadId: string) => void
   readonly command: Command; readonly settle: ListSettle; readonly busyThreadIds: readonly string[] | undefined
   readonly queuedIds?: ReadonlySet<string> | undefined; readonly hosts: readonly ListedHost[]
   /** On the Snoozed shelf, when each thread wakes (ADR-0175). */
@@ -669,9 +729,8 @@ const SnoozedShelfRows = memo(function SnoozedShelfRows({ rows, panes, listedId,
  * project where another offers Restore. It shows thirty, and Show more adds thirty, as the iPhone's shelf does, so
  * opening it costs the same however many threads are settled; a search (`all`) lists every match. Memoised as a group is.
  */
-const SettledShelfRows = memo(function SettledShelfRows({ rows, all, panes, listedId, focusedId, openKey, liveClock, onOpen, command, settle, busyThreadIds, queuedIds, hosts, projectBusy }: {
-  readonly rows: readonly SettledShelfRow[]; readonly all: boolean; readonly panes: RowPaneActions; readonly listedId: string | null; readonly focusedId: string | null; readonly openKey: string
-  readonly liveClock: boolean; readonly onOpen: (threadId: string) => void
+const SettledShelfRows = memo(function SettledShelfRows({ rows, all, panes, listedId, focusedId, openKey, liveClock, onOpen, command, settle, busyThreadIds, queuedIds, hosts, projectBusy }: ShelfSelectionScope & {
+  readonly rows: readonly SettledShelfRow[]; readonly all: boolean; readonly panes: RowPaneActions; readonly liveClock: boolean; readonly onOpen: (threadId: string) => void
   readonly command: Command; readonly settle: ListSettle; readonly busyThreadIds: readonly string[] | undefined
   readonly queuedIds?: ReadonlySet<string> | undefined; readonly hosts: readonly ListedHost[]
   /** A project is being settled or restored, so each row's Restore project waits, as a folder's does. */
@@ -702,10 +761,8 @@ export const statusGroupKey = (group: 'working' | 'recent'): string => `group:${
  * One status group (ADR-0201): Working now or Recent, its name and count at its head, which folds it as a folder's head
  * does, and its rows, each naming its project. Memoised as a folder is: its rows are shared across updates.
  */
-const StatusGroupView = memo(function StatusGroupView({ group, label, rows, panes, listedId, focusedId, openKey, swarmLeadId, swarmCurrentId, expanded, liveClock, onToggle, onOpen, command, settle, busyThreadIds, gaps, queuedIds, swarmAngles, hosts, onRenaming }: {
+const StatusGroupView = memo(function StatusGroupView({ group, label, rows, panes, listedId, focusedId, openKey, swarmLeadId, swarmCurrentId, expanded, liveClock, onToggle, onOpen, command, settle, busyThreadIds, gaps, queuedIds, swarmAngles, hosts, onRenaming }: SelectionScope & {
   readonly group: 'working' | 'recent'; readonly label: string; readonly rows: readonly ThreadRow[]; readonly panes: RowPaneActions
-  readonly listedId: string | null; readonly focusedId: string | null; readonly openKey: string
-  readonly swarmLeadId: string | null; readonly swarmCurrentId: string | null
   readonly expanded: boolean; readonly liveClock: boolean; readonly onToggle: (key: string) => void; readonly onOpen: (threadId: string) => void
   readonly command: Command; readonly settle: ListSettle; readonly busyThreadIds: readonly string[] | undefined
   /** The held gaps among the group's rows (ADR-0167). */
@@ -830,7 +887,12 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
   const swarmsOn = useOwlFeature('worker-swarms')
   const hostThreads = state.host.threads
   const listedAs = organization.listedAs
-  const swarmAngles = useMemo(() => swarmsOn ? swarmAnglesByLead(hostThreads, listedAs) : undefined, [swarmsOn, hostThreads, listedAs])
+  const rawSwarmAngles = useMemo(() => {
+    if (!swarmsOn) return undefined
+    const angles = swarmAnglesByLead(hostThreads, listedAs)
+    return angles.size ? angles : undefined
+  }, [swarmsOn, hostThreads, listedAs])
+  const swarmAngles = useShared(rawSwarmAngles)
   const { collapsed: railStands, over, closeOver } = useSidebarSize()
   // The rail alone: the sidebar is collapsed and not standing open over the thread.
   const collapsed = railStands && !over
@@ -1035,16 +1097,37 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
   const hosts = useMemo(() => listedHosts({ connections }), [connections, locale])
   // Keep main up to date (ADR-0142): this computer's projects only, by their local ID, and only among open work.
   const mainCheckout = useMainCheckoutLines(useOwlFeature('keep-main-current') ? window.sotto?.mainCheckout : undefined)
+  const openLookup = useMemo(() => createOpenLookup(openThreadIds), [openThreadIds])
+  const toggleRailCard = useCallback((id: string): void => setRailCard(current => current === id ? null : id), [])
+  const closeRailCard = useCallback((): void => setRailCard(null), [])
   let swarmFocusLead: string | null = null
   if (swarmAngles !== undefined && currentThreadId !== null) {
     for (const [leadId, angles] of swarmAngles) {
       if (angles.some(angle => angle.id === currentThreadId)) { swarmFocusLead = leadId; break }
     }
   }
-  const folderView = (section: Section) => (folder: ProjectFolder): ReactNode => {
+  // Open-section selections are resolved first; once every tracked ID is matched in open work, snoozed and settled
+  // shelves skip scanning their rows completely.
+  const openMatched = { listed: listed === null, focused: currentThreadId === null, openCount: 0, swarm: swarmFocusLead === null }
+  const recordMatch = (scope: SelectionScope): SelectionScope => {
+    if (scope.listedId !== null) openMatched.listed = true
+    if (scope.focusedId !== null) openMatched.focused = true
+    if (scope.swarmLeadId !== null) openMatched.swarm = true
+    if (scope.openKey !== '') openMatched.openCount += scope.openKey.includes('\0') ? scope.openKey.split('\0').length : 1
+    return scope
+  }
+  const allTrackedInOpen = (): boolean => openMatched.listed && openMatched.focused && openMatched.openCount >= openLookup.count && openMatched.swarm
+  const workingSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.working, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)) : undefined
+  const recentSelection = statusGroups ? recordMatch(scopeSelection(statusGroups.recent, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)) : undefined
+  const openFolderSelections = !statusGroups
+    ? held.open.map(folder => recordMatch(scopeSelection(folder.rows, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)))
+    : undefined
+  const folderView = (section: Section) => (folder: ProjectFolder, index: number): ReactNode => {
     const key = folderKey(section, folder.id)
     const hostId = hosts.length ? hostIdOf(folder.project) ?? hostIdOf({ id: folder.id }) ?? folder.rows[0]?.thread.hostId : undefined
-    const selection = scopeSelection(folder.rows, listed, currentThreadId, openThreadIds, swarmFocusLead)
+    const selection = section === 'open' && openFolderSelections !== undefined
+      ? openFolderSelections[index]!
+      : allTrackedInOpen() ? EMPTY_SELECTION : scopeSelection(folder.rows, rowIdOf, listed, currentThreadId, openLookup, swarmFocusLead)
     return <FolderView key={key} folder={folder} section={section} panes={rowPanes} active={state.activeProjectId === folder.id} {...selection} liveClock={liveClock}
       host={hosts.find(item => item.hostId === hostId)} newThreadShortcut={newThreadShortcut} peekEnabled={folderPeek}
       mainCheckout={section === 'open' && mainCheckout.size ? mainCheckout.get(projectWorkingCopyDefaultKey(state, folder.id)) : undefined}
@@ -1057,7 +1140,9 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
   const railTileOf = (threadId: string | null): HTMLElement | null => threadId === null ? null
     : [...railNav.current?.querySelectorAll<HTMLElement>('[data-rail-thread]') ?? []].find(tile => tile.dataset.railThread === threadId) ?? null
   // The collapsed rail is mounted by SidebarFrame only while `railStands` is true; skip building it while expanded.
-  const railPops = railStands && railOn && queueOn ? new Map(organization.needsYou.entries.filter(entry => entry.action !== 'open').map(entry => [entry.row.thread.id, entry])) : undefined
+  const railPops = useMemo(() => railStands && railOn && queueOn
+    ? new Map(organization.needsYou.entries.filter(entry => entry.action !== 'open').map(entry => [entry.row.thread.id, entry]))
+    : undefined, [railStands, railOn, queueOn, organization.needsYou.entries])
   const railEntry = railCard !== null && collapsed ? railPops?.get(railCard) : undefined
   // The card closes when its thread stops waiting, is answered elsewhere, or the rail goes; a focus it held goes back to its tile.
   useLayoutEffect(() => {
@@ -1083,64 +1168,66 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
     [threadWords, organization.wordOnly])
   const settledFlat = useMemo(() => byStatus && settledShown ? settledShelfRows(settled, organization.wordOnly) : undefined, [byStatus, settledShown, settled, organization.wordOnly])
   const shelfFacts = { panes: rowPanes, liveClock, onOpen, command, settle: settleFromList, busyThreadIds: state.busyThreadIds, queuedIds, hosts }
-  let collapsedContent: ReactNode = undefined
-  if (railStands) {
-    // The collapsed rail's threads: every open one, and the focused one even once settled.
-    const railRows = [...open.flatMap(folder => folder.rows), ...settled.flatMap(folder => folder.rows).filter(row => row.thread.id === listed)]
-    // Each tile opens its thread's row menu (ADR-0164), through the same Settle as the list's rows.
-    const railTileFacts = (row: ThreadRow) => ({ row, panes, open: openThreadIds.includes(row.thread.id), busy: isThreadBusy({ busyThreadIds: state.busyThreadIds }, row.thread.id), command, settle, onOpen })
-    // A tile is its thread's provider mark and status ring (Zach's pick C, ADR-0146, November 5, 2026); its title, project and
-    // status are its tooltip, and the title its name.
-    const railTile = ({ row, status, waiting, resting }: RailItem, watched: boolean): ReactNode => {
-      const pops = railPops?.get(row.thread.id)
-      const id = row.thread.id
-      return <RailTile key={id} {...railTileFacts(row)} watched={watched} pressOpens={pops === undefined} data-rail-thread={id} {...{ [ROVING_KEY]: `rail:${id}` }}
-      className="thread-nav__rail-thread tt-focusable" data-resting={resting || undefined} data-waiting={waiting || undefined} aria-label={pops ? popWords(pops).name : row.thread.title}
-      title={[row.thread.title, row.project?.title ?? '', status.text, watched ? t`Watched by Watcher` : ''].filter(Boolean).join(' · ')}
-      aria-haspopup={pops ? 'dialog' : undefined} aria-expanded={pops ? railCard === id : undefined} aria-controls={pops && railCard === id ? railCardId : undefined}
-      aria-current={listed === id ? 'page' : undefined} onClick={() => { if (pops) setRailCard(current => current === id ? null : id); else onOpen(id) }}
-      onKeyDown={event => { if (pops && railCard === id && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setRailCard(null) } }}>
-      {watched ? <span className="thread-nav__rail-watched-mark" aria-hidden="true"><WatcherOwl size={10} /></span> : null}
-      <span className="thread-nav__mark thread-nav__rail-provider" data-provider={row.providerId} aria-hidden="true"><ProviderMark provider={row.providerId} name={row.provider} size={resting ? 13 : 16} /></span>
-      <StatusRing row={row} {...status} />
-    </RailTile>
+  // Focused settled thread for the collapsed rail: undefined whenever the focused thread is already open (99% of switches).
+  const railSettledListed = useMemo(() => {
+    if (!railStands || listed === null) return undefined
+    for (const folder of open) if (folder.rows.some(row => row.thread.id === listed)) return undefined
+    for (const folder of settled) {
+      const found = folder.rows.find(row => row.thread.id === listed)
+      if (found !== undefined) return found
     }
-    let owlRail: ReactNode = null
-    if (railOn) {
-      // Owl's rail (ADR-0146, Zach's pick C of November 5, 2026): the threads that wait on you or are moving, in a tray for
-      // each project with its name at the head, then the resting ones together in one tray at the foot, smaller. The
-      // projects come in the order of their first tile, and inside each what waits on you comes first, in the Needs you
-      // queue's order with settled threads included and edged in the attention colour, then what is moving. A thread Watcher
-      // watches wears the owl at its corner, and shows here even once settled.
-      const queued = organization.needsYou.entries.map(entry => entry.row)
-      const waitingIds = new Set(queued.map(row => row.thread.id))
-      const pool = [...new Map([...queued, ...railRows, ...settled.flatMap(folder => folder.rows).filter(row => watchedIds.has(row.thread.id))].map(row => [row.thread.id, row])).values()]
-      const items = pool.map(row => {
-        const status = rowStatus(row, { restart: restartOn })
-        const waiting = waitingIds.has(row.thread.id)
-        const moving = row.state === 'working' || status.finished || status.prototype || status.background || status.restart
-        return { row, status, waiting, resting: !waiting && !moving }
-      })
-      const awake = [...items.filter(item => item.waiting), ...items.filter(item => !item.waiting && !item.resting)]
-      const projects = new Map<string, RailItem[]>()
-      for (const item of awake) {
-        const key = item.row.thread.projectId ?? ''
-        let part = projects.get(key)
-        if (part === undefined) { part = []; projects.set(key, part) }
-        part.push(item)
-      }
-      const resting = items.filter(item => item.resting)
-      const tile = (item: RailItem): ReactNode => railTile(item, watchedIds.has(item.row.thread.id))
-      // The project's name tells its tray from the next one's: the app keeps no colour for a project, so every project's
-      // tray takes the same theme role, and the resting tray a quieter one.
-      owlRail = <>
-        {[...projects].map(([key, part]) => {
+    return undefined
+  }, [railStands, listed, open, settled])
+  const railModel = useMemo(() => {
+    if (!railStands) return null
+    const railRows = railSettledListed !== undefined ? [...open.flatMap(folder => folder.rows), railSettledListed] : open.flatMap(folder => folder.rows)
+    if (!railOn) {
+      return { kind: 'plain' as const, entries: railRows.map(row => ({ row, status: rowStatus(row, { restart: restartOn }) })) }
+    }
+    // Owl's rail (ADR-0146, Zach's pick C of November 5, 2026): the threads that wait on you or are moving, in a tray for
+    // each project with its name at the head, then the resting ones together in one tray at the foot, smaller. The
+    // projects come in the order of their first tile, and inside each what waits on you comes first, in the Needs you
+    // queue's order with settled threads included and edged in the attention colour, then what is moving. A thread Watcher
+    // watches wears the owl at its corner, and shows here even once settled.
+    const queued = organization.needsYou.entries.map(entry => entry.row)
+    const waitingIds = new Set(queued.map(row => row.thread.id))
+    const pool = [...new Map([...queued, ...railRows, ...settled.flatMap(folder => folder.rows).filter(row => watchedIds.has(row.thread.id))].map(row => [row.thread.id, row])).values()]
+    const items: RailItem[] = pool.map(row => {
+      const status = rowStatus(row, { restart: restartOn })
+      const waiting = waitingIds.has(row.thread.id)
+      const moving = row.state === 'working' || status.finished || status.prototype || status.background || status.restart
+      return { row, status, waiting, resting: !waiting && !moving }
+    })
+    const awake = [...items.filter(item => item.waiting), ...items.filter(item => !item.waiting && !item.resting)]
+    const projects = new Map<string, RailItem[]>()
+    for (const item of awake) {
+      const key = item.row.thread.projectId ?? ''
+      let part = projects.get(key)
+      if (part === undefined) { part = []; projects.set(key, part) }
+      part.push(item)
+    }
+    const resting = items.filter(item => item.resting)
+    return { kind: 'owl' as const, projects: [...projects], resting }
+  }, [railStands, railOn, open, settled, railSettledListed, organization.needsYou.entries, watchedIds, restartOn])
+  let collapsedContent: ReactNode = undefined
+  if (railModel !== null) {
+    const isRailOpen = (id: string): boolean => openLookup.single !== undefined ? id === openLookup.single : openLookup.set !== undefined && openLookup.set.has(id)
+    const owlTile = (item: RailItem): ReactNode => {
+      const id = item.row.thread.id
+      return <OwlRailTile key={id} item={item} panes={rowPanes} current={listed === id} focused={currentThreadId === id} open={isRailOpen(id)}
+        busy={isThreadBusy({ busyThreadIds: state.busyThreadIds }, id)} watched={watchedIds.has(id)} pops={railPops?.get(id)}
+        cardOpen={railCard === id} railCardId={railCardId} onOpen={onOpen} onToggleCard={toggleRailCard} onCloseCard={closeRailCard}
+        command={command} settle={settle} />
+    }
+    collapsedContent = <nav ref={railNav} aria-label={t`Threads`} data-region-entry="1" onKeyDown={event => { railName.onKeyDown(event); railKeys.onKeyDown(event) }} onFocus={event => { railKeys.onFocus(event); railName.onFocus(event) }} onBlur={railName.onBlur}>
+      {railModel.kind === 'owl' ? <>
+        {railModel.projects.map(([key, part]) => {
           const project = part[0]!.row.project?.title ?? t`Project`
           return <div key={`project:${key}`} className="thread-nav__rail-group thread-nav__rail-tray thread-nav__rail-project" role="group" aria-label={project}>
-            <span className="thread-nav__rail-label" aria-hidden="true">{project}</span>{part.map(tile)}
+            <span className="thread-nav__rail-label" aria-hidden="true">{project}</span>{part.map(owlTile)}
           </div>
         })}
-        {resting.length ? <div className="thread-nav__rail-group thread-nav__rail-tray thread-nav__rail-resting">{resting.map(tile)}</div> : null}
+        {railModel.resting.length ? <div className="thread-nav__rail-group thread-nav__rail-tray thread-nav__rail-resting">{railModel.resting.map(owlTile)}</div> : null}
         {railEntry ? <NeedsYouCard id={railCardId} entry={railEntry} state={state} command={command} anchor={() => railTileOf(railCard)} trigger={() => railTileOf(railCard)} placement="beside"
           dismissing={railDismissing} onClose={focusTile => { setRailCard(null); if (focusTile) railTileOf(railCard)?.focus() }}
           onOpen={() => { setRailCard(null); onOpen(railEntry.row.thread.id) }}
@@ -1148,19 +1235,21 @@ export function ThreadSidebar({ state, command, organization, query, threadWords
             setRailDismissing(true)
             void command({ type: 'dismiss-failures', failures: [entryFailure(railEntry)] }).finally(() => setRailDismissing(false))
           }} /> : null}
-      </>
-    }
-    collapsedContent = <nav ref={railNav} aria-label={t`Threads`} data-region-entry="1" onKeyDown={event => { railName.onKeyDown(event); railKeys.onKeyDown(event) }} onFocus={event => { railKeys.onFocus(event); railName.onFocus(event) }} onBlur={railName.onBlur}>{owlRail ?? railRows.map(row => {
-      const status = rowStatus(row, { restart: restartOn })
-      return <RailTile key={row.thread.id} {...railTileFacts(row)} watched={watchedIds.has(row.thread.id)} pressOpens className="thread-nav__rail-thread tt-focusable" {...{ [ROVING_KEY]: `rail:${row.thread.id}` }} aria-label={row.thread.title} title={`${row.thread.title} · ${status.text}`} aria-current={listed === row.thread.id ? 'page' : undefined} onClick={() => onOpen(row.thread.id)}>
-        <span aria-hidden="true">{row.thread.title.slice(0, 1)}</span><StatusRing row={row} {...status} />
-      </RailTile>
-    })}{railName.name}</nav>
+      </> : railModel.entries.map(({ row, status }) => {
+        const id = row.thread.id
+        return <PlainRailTile key={id} row={row} status={status} panes={rowPanes} current={listed === id} focused={currentThreadId === id}
+          open={isRailOpen(id)} busy={isThreadBusy({ busyThreadIds: state.busyThreadIds }, id)} watched={watchedIds.has(id)}
+          onOpen={onOpen} command={command} settle={settle} />
+      })}
+      {railName.name}
+    </nav>
   }
-  const workingSelection = statusGroups ? scopeSelection(statusGroups.working, listed, currentThreadId, openThreadIds, swarmFocusLead) : undefined
-  const recentSelection = statusGroups ? scopeSelection(statusGroups.recent, listed, currentThreadId, openThreadIds, swarmFocusLead) : undefined
-  const snoozedSelection = snoozedShown && snoozedFlat ? scopeSelection(snoozedFlat, listed, currentThreadId, openThreadIds) : undefined
-  const settledSelection = settledShown && settledFlat ? scopeSelection(settledFlat.map(item => item.row), listed, currentThreadId, openThreadIds) : undefined
+  const snoozedSelection = snoozedShown && snoozedFlat
+    ? (allTrackedInOpen() ? EMPTY_SELECTION : scopeSelection(snoozedFlat, rowIdOf, listed, currentThreadId, openLookup))
+    : undefined
+  const settledSelection = settledShown && settledFlat
+    ? (allTrackedInOpen() ? EMPTY_SELECTION : scopeSelection(settledFlat, settledRowIdOf, listed, currentThreadId, openLookup))
+    : undefined
   // The chord opens the chooser (what the top button does) only while no thread is focused; a focused thread
   // answers it from its own project's pen instead, so the top button's aria-keyshortcuts stands down then.
   const suffix = newThreadShortcut?.suffix

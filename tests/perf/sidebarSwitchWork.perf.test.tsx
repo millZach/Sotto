@@ -2,13 +2,14 @@
  * What the sidebar renders on a thread switch and on a streaming chunk, counted rather than timed in default CI,
  * and timed with `SOTTO_PERF_BENCH=1`.
  *
- * With 200 open threads across 10 projects (status-group mode and expanded project-folder mode, with Owl's
- * `sidebar-rail` enabled while the sidebar stands expanded):
+ * With 200 open threads across 10 projects (plus a hidden room Watcher thread and a swarm lead with two angles,
+ * with Owl's `sidebar-rail`, `needs-you-queue`, `thread-delegation` and `worker-swarms` enabled while the sidebar
+ * stands expanded):
  * - Switching the focused thread between two threads re-renders only the 2 rows whose selection changed, not all 200,
  *   does not build the collapsed rail while the sidebar is expanded, and does not re-run `organizeWorkspace` for a
- *   same-project switch.
- * - Streaming a chunk on one thread re-renders only that thread's row and runs `groupByStatus` at most once (not twice
- *   for `statusGroups` and `openOrder`).
+ *   same-project switch even when Watcher filtering creates a fresh wrapper array.
+ * - Streaming a chunk on one thread re-renders only that thread's row (even with worker swarms enabled) and runs
+ *   `groupByStatus` at most once (not twice for `statusGroups` and `openOrder`).
  *
  *   PowerShell:  $env:SOTTO_PERF_BENCH = '1'; npx vitest run tests/perf/sidebarSwitchWork.perf.test.tsx --maxWorkers=1 --disable-console-intercept
  *   sh:          SOTTO_PERF_BENCH=1 npx vitest run tests/perf/sidebarSwitchWork.perf.test.tsx --maxWorkers=1 --disable-console-intercept
@@ -60,7 +61,10 @@ vi.mock('../../src/renderer/src/agents/threadFacts', async importOriginal => {
   return {
     ...actual,
     rowStatus: (...args: Parameters<typeof actual.rowStatus>) => {
-      if (counts.measuring) { counts.rowStatusCalls += 1; counts.rowStatusIds.push(args[0].thread.id) }
+      if (counts.measuring) {
+        counts.rowStatusCalls += 1
+        counts.rowStatusIds.push(args[0].thread.id)
+      }
       return actual.rowStatus(...args)
     },
     organizeWorkspace: (...args: Parameters<typeof actual.organizeWorkspace>) => {
@@ -87,7 +91,13 @@ function mockApp(grouping: AppSettings['threadListGrouping']): void {
       currentVersion: '0.1.44',
       phase: { phase: 'up-to-date' },
       checkedAt: null,
-      owlFeatures: { 'needs-you-queue': true, 'sidebar-rail': true },
+      owlFeatures: {
+        watcher: true,
+        'needs-you-queue': true,
+        'sidebar-rail': true,
+        'thread-delegation': true,
+        'worker-swarms': true,
+      },
     },
   } as unknown as AppContextValue)
 }
@@ -122,8 +132,54 @@ function buildState(threadCount: number): AgentState {
       messages,
       requests: [],
       summary: { messageCount: 2, activityCount: 0, lastMessageAt: updatedAt },
+      ...(index === 5 ? { swarm: { id: 'swarm-1', leadThreadId: 'thread-5', count: 2, done: 1, failed: 0, queued: 0 } } : {}),
     }
   })
+  // Include a room Watcher thread (filtered by threadsPageState) and two swarm angles under thread-5.
+  const watcherTime = new Date(NOW).toISOString()
+  threads.push(
+    {
+      id: 'watcher-room',
+      kind: 'watcher',
+      title: 'Watcher',
+      projectId: projects[0]!.id,
+      providerId: 'claude',
+      modelId: 'claude:sonnet',
+      status: 'idle',
+      updatedAt: watcherTime,
+      messages: [],
+      requests: [],
+      summary: { messageCount: 0, activityCount: 0, lastMessageAt: watcherTime },
+    },
+    {
+      id: 'swarm-angle-1',
+      title: 'Angle 1',
+      projectId: projects[5]!.id,
+      providerId: 'claude',
+      modelId: 'claude:sonnet',
+      status: 'idle',
+      updatedAt: watcherTime,
+      messages: [],
+      requests: [],
+      delegatedBy: 'thread-5',
+      swarm: { id: 'swarm-1', leadThreadId: 'thread-5', index: 0, count: 2, done: 1, failed: 0, queued: 0, state: 'answered' },
+      summary: { messageCount: 0, activityCount: 0, lastMessageAt: watcherTime },
+    },
+    {
+      id: 'swarm-angle-2',
+      title: 'Angle 2',
+      projectId: projects[5]!.id,
+      providerId: 'claude',
+      modelId: 'claude:sonnet',
+      status: 'idle',
+      updatedAt: watcherTime,
+      messages: [],
+      requests: [],
+      delegatedBy: 'thread-5',
+      swarm: { id: 'swarm-1', leadThreadId: 'thread-5', index: 1, count: 2, done: 1, failed: 0, queued: 0, state: 'answered' },
+      summary: { messageCount: 0, activityCount: 0, lastMessageAt: watcherTime },
+    },
+  )
   return {
     configuration: { ...defaultAgentConfiguration(), enabled: true },
     connection: 'connected',
@@ -154,26 +210,40 @@ function buildState(threadCount: number): AgentState {
   }
 }
 
+function streamChunkOnFirst(state: AgentState): AgentState {
+  const nextThreads = state.host.threads.map((thread, index) => index === 0
+    ? {
+        ...thread,
+        updatedAt: new Date(NOW + 1_000).toISOString(),
+        messages: thread.messages.map((message, at) => at === thread.messages.length - 1 ? { ...message, text: `${message.text} word` } : message),
+      }
+    : thread)
+  return share(state, { ...state, host: { ...state.host, threads: nextThreads } })
+}
+
 function openAllProjectFolders(): void {
   const keys = Array.from({ length: PROJECT_COUNT }, (_, index) => folderKey('open', `project-${index}`))
   sessionStorage.setItem(FOLDER_TOGGLES_KEY, JSON.stringify(keys))
 }
 
-function resetCounts(): void {
+interface MeasuredCounts {
+  readonly rowRenders: number
+  readonly rowStatusCalls: number
+  readonly rowStatusIds: readonly string[]
+  readonly organizeCalls: number
+  readonly groupByStatusCalls: number
+}
+
+function measure(work: () => void): MeasuredCounts {
   counts.rowRenders = 0
   counts.rowStatusCalls = 0
   counts.rowStatusIds = []
   counts.organizeCalls = 0
   counts.groupByStatusCalls = 0
-}
-
-function measure<T>(work: () => T): { result: T; rowRenders: number; rowStatusCalls: number; rowStatusIds: string[]; organizeCalls: number; groupByStatusCalls: number } {
-  resetCounts()
   counts.measuring = true
   try {
-    const result = work()
+    work()
     return {
-      result,
       rowRenders: counts.rowRenders,
       rowStatusCalls: counts.rowStatusCalls,
       rowStatusIds: [...counts.rowStatusIds],
@@ -220,7 +290,7 @@ describe('sidebar work budget on thread switches and streaming updates', () => {
     const view = (): ReactNode => <ThreadsView now={NOW} layoutStore={layoutStore} paneAreaWidth={1200} paneAreaHeight={800} />
     const rendered = render(view())
 
-    // Same-project switch between thread-1 and thread-11 (both in project-1, both in Recent).
+    // Same-project switch between thread-1 and thread-11 (both in project-1, both in Recent, with Watcher present).
     const sameProjectTarget = state.host.threads[11]!
     const sameProjectSwitch = measure(() => {
       state = share(state, { ...state, activeThreadId: sameProjectTarget.id, activeProjectId: sameProjectTarget.projectId })
@@ -234,21 +304,14 @@ describe('sidebar work budget on thread switches and streaming updates', () => {
       act(() => { rendered.rerender(view()) })
     })
 
-    // Streaming chunk on thread-0 (in Working now): touches only thread-0.
+    // Streaming chunk on thread-0 (in Working now): touches only thread-0 even with worker swarms on.
     const streamChunk = measure(() => {
-      const nextThreads = state.host.threads.map((thread, index) => index === 0
-        ? {
-            ...thread,
-            updatedAt: new Date(NOW + 1_000).toISOString(),
-            messages: thread.messages.map((message, at) => at === thread.messages.length - 1 ? { ...message, text: `${message.text} word` } : message),
-          }
-        : thread)
-      state = share(state, { ...state, host: { ...state.host, threads: nextThreads } })
+      state = streamChunkOnFirst(state)
       act(() => { rendered.rerender(view()) })
     })
 
     if (PERF_BENCH) {
-      console.info(`sidebar status counts: ${JSON.stringify({ sameProjectSwitch: { ...sameProjectSwitch, result: undefined }, crossProjectSwitch: { ...crossProjectSwitch, result: undefined }, streamChunk: { ...streamChunk, result: undefined } })}`)
+      console.info(`sidebar status counts: ${JSON.stringify({ sameProjectSwitch, crossProjectSwitch, streamChunk })}`)
     }
 
     expect(sameProjectSwitch.rowRenders).toBeLessThanOrEqual(2)
@@ -287,21 +350,14 @@ describe('sidebar work budget on thread switches and streaming updates', () => {
       act(() => { rendered.rerender(view()) })
     })
 
-    // Streaming chunk on thread-0 (project-0): other 9 open folders and 199 rows stay untouched.
+    // Streaming chunk on thread-0 (project-0): other 9 open folders and 199 rows stay untouched even with swarms on.
     const streamChunk = measure(() => {
-      const nextThreads = state.host.threads.map((thread, index) => index === 0
-        ? {
-            ...thread,
-            updatedAt: new Date(NOW + 1_000).toISOString(),
-            messages: thread.messages.map((message, at) => at === thread.messages.length - 1 ? { ...message, text: `${message.text} word` } : message),
-          }
-        : thread)
-      state = share(state, { ...state, host: { ...state.host, threads: nextThreads } })
+      state = streamChunkOnFirst(state)
       act(() => { rendered.rerender(view()) })
     })
 
     if (PERF_BENCH) {
-      console.info(`sidebar project counts: ${JSON.stringify({ folderSwitch: { ...folderSwitch, result: undefined }, streamChunk: { ...streamChunk, result: undefined } })}`)
+      console.info(`sidebar project counts: ${JSON.stringify({ folderSwitch, streamChunk })}`)
     }
 
     expect(folderSwitch.rowRenders).toBeLessThanOrEqual(2)
