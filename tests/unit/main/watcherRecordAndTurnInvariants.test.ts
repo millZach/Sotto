@@ -823,7 +823,10 @@ describe('Watcher record boundedness and turn authority invariants (Slice #2)', 
     expect(h.commands).toEqual([{ type: 'interrupt', threadId: 'worker-1' }])
     h.commands.length = 0
 
-    // 2a. A second user steer into the same running news turn updates lastSteer and retains stop authority after its echo becomes head.
+    // 2a. A second user steer into the same running news turn retains stop authority (both if aborted before dispatch and after its echo becomes head).
+    h.service.beforeDispatch({ type: 'steer', commandId: 'cmd-steer-2-abort', threadId: 'watcher', messageId: 'u-steer-2-abort', text: 'Aborted steer.' }, randomUUID())
+    h.service.dispatchAborted({ type: 'steer', commandId: 'cmd-steer-2-abort', threadId: 'watcher', messageId: 'u-steer-2-abort', text: 'Aborted steer.' })
+    expect(internal.lastSteer?.messageId).toBe('u-steer')
     h.service.beforeDispatch({ type: 'steer', commandId: 'cmd-steer-2', threadId: 'watcher', messageId: 'u-steer-2', text: 'And cancel worker-1 too.' }, randomUUID())
     h.watcherThread.messages = [...h.watcherThread.messages, { id: 'u-steer-2', role: 'user', text: 'And cancel worker-1 too.', createdAt: AT }]
     expect(await h.service.invoke('watcher', 'stop_thread', {

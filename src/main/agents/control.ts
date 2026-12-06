@@ -4441,11 +4441,11 @@ export class AgentControl {
       try { if (!origin) await this.followupStore.pause(id, 'The turn was interrupted. Review the thread and resume its queue when ready.') }
       catch { pauseErr = 'Stop was sent, but the queue pause could not be saved. Your queued messages are still saved. Check them before sending another message.' }
       this.syncFollowups()
-      if (!origin?.operationId || this.thread(id).nativeSessionStarted !== false) await this.execute(command, turn)
       if (origin) {
         if (!this.delegationOrigins.has(command)) try { this.delegationHooks?.userCommand(command, id, false) } catch { /* The next snapshot reconciles it. */ }
         try { this.coordinationHooks?.userCommand(command, id) } catch { /* The next snapshot reconciles it. */ }
       }
+      if (!origin?.operationId || this.thread(id).nativeSessionStarted !== false) await this.execute(command, turn)
       await this.persist()
       if (pauseErr) this.setCommandError(undefined, pauseErr)
     } catch (caught) {

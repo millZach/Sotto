@@ -4524,9 +4524,6 @@ export class WatcherService implements WatcherControlHooks {
           if (followup) followup.messageId = command.messageId
           else request.userFollowups.push({ draftId: _draftId, messageId: command.messageId })
         })
-        if (this.lastSteer?.threadId === command.threadId && this.lastSteer.requestId === answered.id) {
-          this.lastSteer = { ...this.lastSteer, messageId: command.messageId }
-        }
         return command
       }
       // A turn that answers none, as one Sotto's news started, gets the steer as the user's fresh word: it opens a request
@@ -5243,6 +5240,11 @@ export class WatcherService implements WatcherControlHooks {
       const copy = name === 'start_thread' ? await this.startCopy(args) : undefined
       const parsed = watcherToolSchemas[name].input.safeParse(agreed ? agreed.call : copy ? copy.call : args)
       if (!parsed.success) refuse('INVALID_INPUT', 'This call has invalid or oversized arguments. Use the offered tool schema.')
+      // Capture stop authority before any await (delegated-target, connection, or reconcile) so a news-turn stop cannot inherit a later user continuation.
+      const stopRequestId = name === 'stop_thread' && 'requestId' in parsed.data ? parsed.data.requestId : undefined
+      const initialStopAsked = stopRequestId
+        ? (() => { const record = this.view(), req = record.requests.find(item => item.id === stopRequestId); return req ? this.mayStopUserTurn(record, req) : false })()
+        : undefined
       // Watcher talks only to parent threads (#1217), whatever else this call would be refused for.
       await this.checkTargetNotDelegated(name, parsed.data)
       // The user's Settle it on Watcher's own card for this thread is their agreement, in Sotto's record of their press (#2228).
@@ -5321,10 +5323,6 @@ export class WatcherService implements WatcherControlHooks {
       const input = parsed.data as { hostId?: string; target?: WatcherThreadTarget; project?: { hostId: string } }
       const hostId = input.hostId ?? input.target?.hostId ?? input.project?.hostId
       const requestId = 'requestId' in parsed.data ? parsed.data.requestId : undefined
-      // Capture stop authority before any connection/reconcile awaits so a news-turn stop cannot inherit a later user continuation.
-      const initialStopAsked = name === 'stop_thread' && requestId
-        ? (() => { const record = this.view(), req = record.requests.find(item => item.id === requestId); return req ? this.mayStopUserTurn(record, req) : false })()
-        : undefined
       if (hostId && hostId !== this.hostId()) await this.waitForRemoteConnected(hostId)
       else if (input.target) await this.waitForLocalTargetConnected(input.target)
       if (hostId && hostId !== this.hostId() && requestId && input.target) await this.reconcileRemote(hostId)
@@ -5810,7 +5808,7 @@ export class WatcherService implements WatcherControlHooks {
           let cancelledQueued = false
           await this.options.control.watcherRecords.update(record => {
             this.guardOperation(operation.id, true)
-            if (!waiting && this.options.swarms?.service()?.swarmForThread(operation.target.threadId)?.state !== 'queued') return
+            if (!waiting && !this.options.swarms?.service()?.cancelQueued(operation.target.threadId)) return
             const start = record.operations.find(item => item.id === waiting)
             if (start) this.recordOutcome(record, start, 'failed', 'REQUEST_NOT_ACTIVE')
             this.recordOutcome(record, record.operations.find(item => item.id === operation.id)!, 'accepted')
@@ -5821,7 +5819,7 @@ export class WatcherService implements WatcherControlHooks {
               const landed = this.workerStarts.get(waiting)?.landed
               this.options.swarms!.admission.leave(waiting); this.workerStarts.delete(waiting)
               if (landed) await this.releaseMove(landed)
-            } else this.options.swarms?.service()?.cancelQueued(operation.target.threadId)
+            }
             this.releaseChecks()
             return this.operationResult(name, this.view().operations.find(item => item.id === operation.id)!, input, true)
           }
@@ -5935,8 +5933,8 @@ export class WatcherService implements WatcherControlHooks {
             // swarms, and stoppedTurns untouched.
             this.guardOperation(operation.id)
             const targetThread = this.thread(operation.target)
-            if (isThreadClosed(targetThread)) throw new Error('This thread is settled or archived. There is no open work to stop.')
             if (capabilitiesForThread(this.options.control.watcherSnapshot(), targetThread).interrupt !== true) throw new Error('This connection cannot stop agent work.')
+            if (isThreadClosed(targetThread)) throw new Error('This thread is settled or archived. There is no open work to stop.')
             const request = record.requests.find(item => item.id === operation.requestId)!
             const parts = record.requests.flatMap(item => item.participants).filter(item => key(item.target) === key(operation.target) && item.state === 'participating')
             if (operation.confirmedStop) {
