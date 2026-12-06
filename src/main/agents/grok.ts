@@ -11,13 +11,13 @@ import type { ActivityChangesListener, ActivityChangesSubscription } from './thr
 import { NativeUsage, type NativeUsageContext } from './nativeUsage'
 import type { UsageQuotaRead, UsageTokenObservation } from '../../shared/usageDashboard'
 import { exhaustedQuotaReset, parseGrokQuota, unavailableProviderQuota } from './providerQuota'
-import { createHash } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
-import { attachmentReferences, agentAttachmentReferenceSchema, agentProjectSchema, type AgentHostSnapshot, type AgentThread, type AgentMessage, type AgentRuntimeMode, type ProviderId } from '../../shared/agents'
+import { attachmentReferences, agentAttachmentReferenceSchema, type AgentHostSnapshot, type AgentThread, type AgentMessage, type AgentRuntimeMode, type ProviderId } from '../../shared/agents'
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import { acpProjectListSchema, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
 import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ShortTextTarget, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
 import { watcherMayWrite } from './host'
 import { subagentRoleInstructions } from '../../shared/workerRoles'
@@ -54,7 +54,6 @@ import { ReadsBeforeSend } from './readsBeforeSend'
 import { sameSnapshot } from './sameSnapshot'
 import { markSendStage } from './sendStages'
 
-const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 // Grok 1.0.5 applies session _meta when a session starts or loads while not resident in its leader.
 // A resident session can gain always-approve from session/load but never loses it, so mode changes
 // close the session first. session/set_mode accepts any value, so it is not used as proof of a mode.
@@ -441,7 +440,7 @@ export class GrokAcpHost implements ProviderHost {
       }
     }
     this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'grok-threads.json'), parseGrokThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'grok-projects.json'), z.array(agentProjectSchema).parse, () => [])
+    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'grok-projects.json'), acpProjectListSchema.parse, () => [])
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs !== undefined ? { sweepEveryMs: options.reaperSweepMs } : {}),
       ...(options.sessionIdleMs !== undefined ? { idleAfterMs: options.sessionIdleMs } : {}),
@@ -816,11 +815,7 @@ export class GrokAcpHost implements ProviderHost {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      const current = await this.aliasStore.read()
-      if (!(id in current)) return
-      const next = { ...current }
-      delete next[id]
-      await this.aliasStore.write(next)
+      await forgetUnloadedAcpAlias(this.aliasStore, id)
       return
     }
     const alias = this.aliases[id]

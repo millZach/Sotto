@@ -1,11 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, agentAttachmentReferenceSchema, agentProjectSchema, type AgentHostSnapshot, type AgentMessage, type AgentProviderMode, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, agentAttachmentReferenceSchema, type AgentHostSnapshot, type AgentMessage, type AgentProviderMode, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities } from '../../shared/agentActivity'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
+import { acpProjectListSchema, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
 import { ProviderUnavailable } from './providerProblem'
 import type { ActivitySubscriptionOptions, ProviderHost, AgentHostCommand, AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadReadPurpose } from './host'
 import { ThreadMessageLog } from './threadMessageLog'
@@ -39,9 +40,6 @@ import { DEVIN_THINKING_OPTION, DevinThinkingLevels, readThinkingLevels, thinkin
 
 const MAX_TRANSCRIPT_BYTES = 16 * 1024 * 1024
 const MAX_TOOL_BYTES = 8 * 1024 * 1024
-const digest = (text: string): string => createHash('sha256').update(text).digest('hex')
-const record = (value: unknown): Record<string, unknown> | undefined =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 const originSchema = z.object({
   nativeMessageId: z.string().uuid(), messageId: z.string(), commandId: z.string(),
   digest: z.string(), createdAt: z.string(), confirmed: z.boolean().default(false),
@@ -342,7 +340,7 @@ export class DevinAcpHost implements ProviderHost {
   private checksStarted = 0
   constructor(private readonly userDataDirectory: string, private readonly options: DevinAcpOptions = {}) {
     this.aliasStore = new AtomicJsonStore(join(userDataDirectory, 'devin-threads.json'), parseDevinThreadStore, () => ({}))
-    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'devin-projects.json'), z.array(agentProjectSchema).parse, () => [])
+    this.projectStore = new AtomicJsonStore(join(userDataDirectory, 'devin-projects.json'), acpProjectListSchema.parse, () => [])
     this.levels = new DevinThinkingLevels(join(userDataDirectory, 'devin'))
     this.reaper = new SessionReaper({
       ...(options.reaperSweepMs === undefined ? {} : { sweepEveryMs: options.reaperSweepMs }),
@@ -378,11 +376,7 @@ export class DevinAcpHost implements ProviderHost {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      const current = await this.aliasStore.read()
-      if (!(id in current)) return
-      const next = { ...current }
-      delete next[id]
-      await this.aliasStore.write(next)
+      await forgetUnloadedAcpAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return

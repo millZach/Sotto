@@ -11,28 +11,10 @@
       "reason": "Built once when the credential store is constructed at start."
     }
   },
-  "src/main/agents/cursor.ts": {
-    "CursorAcpHost.constructor": {
-      "count": 1,
-      "reason": "Built once when the adapter is constructed at start, for its stores' parsers."
-    }
-  },
   "src/main/agents/cursorSignInIpc.ts": {
     "registerCursorSignInIpc": {
       "count": 1,
       "reason": "Built once when the channels are registered at start, not in a handler."
-    }
-  },
-  "src/main/agents/deepseek.ts": {
-    "DeepSeekAcpHost.constructor": {
-      "count": 1,
-      "reason": "Built once when the adapter is constructed at start, for its stores' parsers."
-    }
-  },
-  "src/main/agents/devin.ts": {
-    "DevinAcpHost.constructor": {
-      "count": 1,
-      "reason": "Built once when the adapter is constructed at start, for its stores' parsers."
     }
   },
   "src/main/agents/git/githubBabysitReads.ts": {
@@ -51,10 +33,6 @@
     "GrokAcpHost.confirmLoad": {
       "count": 1,
       "reason": "Checks the answer against this thread's own session ID with z.literal; runs once per session load, not per frame."
-    },
-    "GrokAcpHost.constructor": {
-      "count": 1,
-      "reason": "Built once when the adapter is constructed at start, for its stores' parsers."
     },
     "GrokAcpHost.executeNative.(anonymous)": {
       "count": 4,
