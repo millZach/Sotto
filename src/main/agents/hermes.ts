@@ -10,7 +10,7 @@ import type { MediaCapture } from './threadMedia'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpTurnPlaces, asRecord as record, DigestAcpThreadIndex, forgetUnloadedAcpAlias, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpTurnPlaces, asRecord as record, DigestAcpThreadIndex, forgetUnloadedAcpAlias, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -784,14 +784,14 @@ export class HermesAcpHost implements ProviderHost {
       const key = `hermes-user-${index}-${digest(words).slice(0, 16)}`
       this.log.add(id, { id: key, role: 'user', text: words, createdAt: new Date().toISOString() })
       // A turn still running keeps its place, so its prompt's answer still ends it.
-      if (!turn || turn.ended) this.turns.set(id, { places: new AcpTurnPlaces('hermes', key), origin: undefined, taken: true, ended: true, wake: undefined })
+      if (!turn || turn.ended) this.turns.set(id, settledAcpTurn('hermes', key))
       this.emit()
       return
     }
     this.taken(id)
     let turn = this.turns.get(id)
     if (!turn) {
-      turn = { places: new AcpTurnPlaces('hermes', this.log.lastUserMessageId(id) ?? 'hermes-history'), origin: undefined, taken: true, ended: true, wake: undefined }
+      turn = settledAcpTurn('hermes', this.log.lastUserMessageId(id) ?? 'hermes-history')
       this.turns.set(id, turn)
     }
     const thread = this.thread(id)

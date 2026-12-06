@@ -92,13 +92,14 @@ export class AcpThreadIndex<Origin extends AcpOriginLike, Alias extends AcpAlias
   private readonly byMessage = new Map<string, Origin>()
   private readonly answered: Set<string>
 
-  constructor(readonly alias: Alias, private readonly maxOrigins?: number) {
+  constructor(readonly alias: Alias, private readonly maxOrigins?: number, onIndex?: (origin: Origin) => void) {
     if (maxOrigins !== undefined && alias.origins.length > maxOrigins) {
       alias.origins = alias.origins.slice(-maxOrigins)
     }
     for (const origin of alias.origins) {
       this.byCommand.set(origin.commandId, origin)
       this.byMessage.set(origin.messageId, origin)
+      onIndex?.(origin)
     }
     if (alias.answeredRequestIds.length > ACP_ANSWERED_KEPT) {
       alias.answeredRequestIds = alias.answeredRequestIds.slice(-ACP_ANSWERED_KEPT)
@@ -118,8 +119,8 @@ export class AcpThreadIndex<Origin extends AcpOriginLike, Alias extends AcpAlias
     if (this.maxOrigins !== undefined) {
       while (this.alias.origins.length > this.maxOrigins) {
         const gone = this.alias.origins.shift()!
-        if (this.byCommand.get(gone.commandId) === gone) this.byCommand.delete(gone.commandId)
-        if (this.byMessage.get(gone.messageId) === gone) this.byMessage.delete(gone.messageId)
+        this.byCommand.delete(gone.commandId)
+        this.byMessage.delete(gone.messageId)
       }
     }
   }
@@ -153,11 +154,12 @@ export class AcpThreadIndex<Origin extends AcpOriginLike, Alias extends AcpAlias
 
 /** Thread index with O(1) prompt-digest membership checks (Hermes). */
 export class DigestAcpThreadIndex<Origin extends AcpOriginLike, Alias extends AcpAliasLike<Origin>> extends AcpThreadIndex<Origin, Alias> {
-  private readonly byDigest = new Map<string, Origin>()
+  private readonly byDigest: Map<string, Origin>
 
   constructor(alias: Alias) {
-    super(alias)
-    for (const origin of alias.origins) this.byDigest.set(origin.digest, origin)
+    const byDigest = new Map<string, Origin>()
+    super(alias, undefined, origin => { byDigest.set(origin.digest, origin) })
+    this.byDigest = byDigest
   }
 
   containsDigest(value: string): boolean {
@@ -175,32 +177,50 @@ export class DigestAcpThreadIndex<Origin extends AcpOriginLike, Alias extends Ac
   }
 }
 
+function indexReplayOrigin<Origin extends AcpOriginLike>(
+  byTurn: Map<string, Origin>,
+  byDigest: Map<string, Origin[]>,
+  origin: Origin,
+): void {
+  const turnKey = `${origin.turn}:${origin.digest}`
+  if (!byTurn.has(turnKey)) byTurn.set(turnKey, origin)
+  const same = byDigest.get(origin.digest)
+  if (same) same.push(origin)
+  else byDigest.set(origin.digest, [origin])
+}
+
 /** Thread index with turn+digest and digest-list lookup for `session/load` replay matching (Cursor). */
 export class ReplayableAcpThreadIndex<Origin extends AcpOriginLike, Alias extends AcpAliasLike<Origin>> extends AcpThreadIndex<Origin, Alias> {
-  private readonly byTurn = new Map<string, Origin>()
-  private readonly byDigest = new Map<string, Origin[]>()
+  private readonly byTurn: Map<string, Origin>
+  private readonly byDigest: Map<string, Origin[]>
 
   constructor(alias: Alias) {
-    super(alias)
-    for (const origin of alias.origins) this.indexReplay(origin)
+    const byTurn = new Map<string, Origin>()
+    const byDigest = new Map<string, Origin[]>()
+    super(alias, undefined, origin => indexReplayOrigin(byTurn, byDigest, origin))
+    this.byTurn = byTurn
+    this.byDigest = byDigest
   }
 
-  private indexReplay(origin: Origin): void {
-    const turnKey = `${origin.turn}:${origin.digest}`
-    if (!this.byTurn.has(turnKey)) this.byTurn.set(turnKey, origin)
-    const same = this.byDigest.get(origin.digest)
-    if (same) same.push(origin)
-    else this.byDigest.set(origin.digest, [origin])
-  }
-
-  /** The origin of a replayed user message: the one sent at that turn with that digest, else the first with that digest not yet placed. */
-  replayed(turn: number, hash: string, placed: { has(messageId: string): boolean }): Origin | undefined {
-    return this.byTurn.get(`${turn}:${hash}`) ?? this.byDigest.get(hash)?.find(origin => !placed.has(origin.messageId))
+  /**
+   * The origin of a replayed user message: the one sent at that turn with that digest, else the first with that digest
+   * not yet placed. An optional per-replay `cursor` advances past already-placed entries so repeated identical prompts
+   * at shifted turn indices stay linear in replay length.
+   */
+  replayed(turn: number, hash: string, placed: { has(messageId: string): boolean }, cursor?: Map<string, number>): Origin | undefined {
+    const exact = this.byTurn.get(`${turn}:${hash}`)
+    if (exact) return exact
+    const list = this.byDigest.get(hash)
+    if (!list) return undefined
+    let index = cursor?.get(hash) ?? 0
+    while (index < list.length && placed.has(list[index]!.messageId)) index++
+    cursor?.set(hash, index)
+    return list[index]
   }
 
   override add(origin: Origin): void {
     super.add(origin)
-    this.indexReplay(origin)
+    indexReplayOrigin(this.byTurn, this.byDigest, origin)
   }
 
   override remove(origin: Origin): void {
@@ -262,6 +282,11 @@ export interface AcpLiveTurn<Origin = AcpOrigin, Places extends AcpTurnPlaces = 
   taken: boolean
   ended: boolean
   wake: (() => void) | undefined
+}
+
+/** A turn already settled when first observed (external user input or live work without an active Sotto prompt). */
+export function settledAcpTurn<Origin = AcpOrigin>(replyPrefix: string, key: string): AcpLiveTurn<Origin> {
+  return { places: new AcpTurnPlaces(replyPrefix, key), origin: undefined, taken: true, ended: true, wake: undefined }
 }
 
 /** Removes a thread alias directly from disk when `forgetThread` runs before `connect()` has loaded the alias store (ADR-0140). */

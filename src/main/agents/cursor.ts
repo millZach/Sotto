@@ -7,7 +7,7 @@ import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type A
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { BROWSER_MCP_SERVER, type BrowserAgentTools } from './browserAgentServer'
 import { cloneHostSnapshot } from './cloneHostSnapshot'
@@ -110,7 +110,7 @@ const WATCHER_WITHOUT_TOOLS = 'This Cursor client cannot give Watcher its Sotto 
  * A thread's conversation as `session/load` replays it, built before it is handed to the log. `byId` holds the same
  * messages by ID, so a reply's next chunk finds its message without scanning the conversation.
  */
-interface Replay { messages: AgentMessage[]; byId: Map<string, AgentMessage>; activities: AgentActivity[]; turns: number; turn: AcpTurnPlaces | undefined; createdAt: string; userCreatedAt: string }
+interface Replay { messages: AgentMessage[]; byId: Map<string, AgentMessage>; digestCursor: Map<string, number>; activities: AgentActivity[]; turns: number; turn: AcpTurnPlaces | undefined; createdAt: string; userCreatedAt: string }
 /** The turn a thread is on, as its own stream reports it. `taken` once Cursor showed it is working on a prompt Sotto sent. */
 interface LiveTurn extends AcpLiveTurn<Origin> {
   /** The process whose session this prompt gives Watcher's instructions: it holds them once Cursor shows it took the prompt. */
@@ -599,7 +599,7 @@ export class CursorAcpHost implements ProviderHost {
     try {
       const mcpServers = await this.toolServers(id, connection.watcher)
       this.assertGeneration(generation)
-      connection.replay = { messages: [], byId: new Map(), activities: [], turns: 0, turn: undefined, createdAt: alias.createdAt, userCreatedAt: alias.createdAt }
+      connection.replay = { messages: [], byId: new Map(), digestCursor: new Map(), activities: [], turns: 0, turn: undefined, createdAt: alias.createdAt, userCreatedAt: alias.createdAt }
       await connection.rpc.request('session/load', { sessionId: alias.cursorSessionId, cwd: alias.cwd, mcpServers }, value => { this.readSettings(connection, value) })
       if (generation !== this.generation || this.connections.get(id) !== connection) throw new CursorUncertain('Cursor’s connection changed while the thread was opening.')
       const replay = connection.replay
@@ -790,7 +790,7 @@ export class CursorAcpHost implements ProviderHost {
       const key = `cursor-user-${index}-${digest(words).slice(0, 16)}`
       this.log.add(id, { id: key, role: 'user', text: words, createdAt: new Date().toISOString() })
       // Sotto never sees that turn's prompt answered, so it holds nothing open: its work is placed under it as it comes.
-      this.turns.set(id, { places: new AcpTurnPlaces('cursor', key), origin: undefined, taken: true, ended: true, wake: undefined })
+      this.turns.set(id, settledAcpTurn('cursor', key))
       this.emit()
       return
     }
@@ -798,7 +798,7 @@ export class CursorAcpHost implements ProviderHost {
     let turn = this.turns.get(id)
     if (!turn) {
       // Work with no turn Sotto knows of belongs to the newest user message.
-      turn = { places: new AcpTurnPlaces('cursor', this.log.lastUserMessageId(id) ?? 'cursor-history'), origin: undefined, taken: true, ended: true, wake: undefined }
+      turn = settledAcpTurn('cursor', this.log.lastUserMessageId(id) ?? 'cursor-history')
       this.turns.set(id, turn)
     }
     const thread = this.thread(id)
@@ -850,7 +850,7 @@ export class CursorAcpHost implements ProviderHost {
       if (words === undefined) return
       const index = replay.turns++
       const hash = digest(words)
-      const origin = this.indexOf(id, alias).replayed(index, hash, replay.byId)
+      const origin = this.indexOf(id, alias).replayed(index, hash, replay.byId, replay.digestCursor)
       const key = origin?.messageId ?? `cursor-user-${index}-${hash.slice(0, 16)}`
       const createdAt = origin?.createdAt ?? replay.userCreatedAt
       replay.userCreatedAt = createdAt

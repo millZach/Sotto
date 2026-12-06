@@ -212,12 +212,6 @@ class TurnPlaces extends AcpTurnPlaces {
     }
   }
   toolTurn(nativeId: string): string { return this.toolTurns.get(nativeId) ?? this.key }
-  override tool(nativeId: string, opens: boolean): string {
-    const existed = this.toolKeys.has(nativeId)
-    const key = super.tool(nativeId, opens)
-    if (!existed) this.toolTurns.set(nativeId, this.key)
-    return key
-  }
 }
 /** The turn a thread is on. `taken` once `agy` showed it is working on a prompt Sotto sent; `prompts` the prompts it holds, steers included. */
 interface LiveTurn extends AcpLiveTurn<Origin, TurnPlaces> {

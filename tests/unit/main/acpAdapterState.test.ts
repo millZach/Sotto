@@ -18,6 +18,7 @@ import {
   acpSessionIdSchema,
   asRecord,
   forgetUnloadedAcpAlias,
+  settledAcpTurn,
   sha256Digest,
   type AcpOrigin,
 } from '../../../src/main/agents/acpAdapterState'
@@ -114,7 +115,7 @@ describe('acpAdapterState', () => {
     expect(alias.answeredRequestIds).not.toContain('r-new')
   })
 
-  it('enforces maxOrigins cap on construction and add in AcpThreadIndex', () => {
+  it('enforces maxOrigins cap on construction and add, preserving duplicate-ID eviction semantics', () => {
     const alias = {
       origins: [makeOrigin(0), makeOrigin(1), makeOrigin(2), makeOrigin(3)],
       answeredRequestIds: [],
@@ -128,6 +129,79 @@ describe('acpAdapterState', () => {
     expect(alias.origins.map(o => o.messageId)).toEqual(['msg-3', 'msg-4'])
     expect(index.sent('cmd-2', 'msg-2')).toBeUndefined()
     expect(index.sent('cmd-4', 'msg-4')?.turn).toBe(4)
+
+    // Duplicate commandId in a saved alias: evicting the older entry deletes its command/message index entries unconditionally.
+    const dupOlder = makeOrigin(10, { commandId: 'shared-cmd', messageId: 'msg-old' })
+    const dupNewer = makeOrigin(11, { commandId: 'shared-cmd', messageId: 'msg-new' })
+    const dupAlias = { origins: [dupOlder, dupNewer], answeredRequestIds: [] }
+    const dupIndex = new AcpThreadIndex(dupAlias, 2)
+    dupIndex.add(makeOrigin(12))
+    expect(dupIndex.sent('shared-cmd', 'fresh-msg')).toBeUndefined()
+    expect(dupIndex.sent('other-cmd', 'msg-new')).toBe(dupNewer)
+  })
+
+  it('indexes saved origins in a single pass for Hermes and Cursor subclasses', () => {
+    const origins = Array.from({ length: 200 }, (_, i) => makeOrigin(i))
+    let hermesReads = 0
+    const hermesProxy = new Proxy(origins, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) hermesReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const hermesIndex = new DigestAcpThreadIndex({ origins: hermesProxy, answeredRequestIds: [] })
+    expect(hermesReads).toBe(origins.length)
+    expect(hermesIndex.containsDigest('dig-199')).toBe(true)
+
+    let cursorReads = 0
+    const cursorProxy = new Proxy(origins, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) cursorReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const cursorIndex = new ReplayableAcpThreadIndex({ origins: cursorProxy, answeredRequestIds: [] })
+    expect(cursorReads).toBe(origins.length)
+    expect(cursorIndex.replayed(199, 'dig-199', new Set())?.messageId).toBe('msg-199')
+  })
+
+  it('keeps Cursor shifted-turn replay linear with a per-replay digest cursor', () => {
+    const count = 400
+    const origins = Array.from({ length: count }, (_, i) => makeOrigin(i, { digest: 'same', turn: i }))
+    const index = new ReplayableAcpThreadIndex({ origins, answeredRequestIds: [] })
+    const placedSet = new Set<string>()
+    let hasCalls = 0
+    const placed = {
+      has(id: string): boolean {
+        hasCalls++
+        return placedSet.has(id)
+      },
+    }
+    const cursor = new Map<string, number>()
+
+    // Every replayed turn index is shifted past all saved turns so exact byTurn misses and falls back to byDigest.
+    for (let i = 0; i < count; i++) {
+      const matched = index.replayed(count + i, 'same', placed, cursor)
+      expect(matched?.messageId).toBe(`msg-${i}`)
+      placedSet.add(matched!.messageId)
+    }
+    // Without cursor this would be O(n^2) (~80,000 has() checks); with cursor it is <= 2*n.
+    expect(hasCalls).toBeLessThanOrEqual(count * 2)
+
+    // Exact byTurn hit on a later entry must never cause the cursor to skip an unplaced earlier entry.
+    const outOfOrder = new ReplayableAcpThreadIndex({
+      origins: [makeOrigin(0, { digest: 'dup', turn: 0 }), makeOrigin(1, { digest: 'dup', turn: 1 })],
+      answeredRequestIds: [],
+    })
+    const oooPlaced = new Set<string>()
+    const oooCursor = new Map<string, number>()
+    const hitLater = outOfOrder.replayed(1, 'dup', oooPlaced, oooCursor)
+    expect(hitLater?.messageId).toBe('msg-1')
+    oooPlaced.add(hitLater!.messageId)
+    const fallbackEarlier = outOfOrder.replayed(99, 'dup', oooPlaced, oooCursor)
+    expect(fallbackEarlier?.messageId).toBe('msg-0')
+    oooPlaced.add(fallbackEarlier!.messageId)
+    expect(outOfOrder.replayed(100, 'dup', oooPlaced, oooCursor)).toBeUndefined()
   })
 
   it('tracks digests in DigestAcpThreadIndex across init, add, and remove', () => {
@@ -186,6 +260,22 @@ describe('acpAdapterState', () => {
     // `user()` breaks an open reply segment
     places.user()
     expect(places.reply()).toEqual({ id: 'cursor-reply-u1-3', opened: true })
+
+    // Streaming work-count proof: 1 open + 100 updates does exactly 101 toolKeys lookups (no extra has()).
+    const streamed = new AcpTurnPlaces('antigravity', 'u2')
+    const toolKeys = (streamed as unknown as { toolKeys: Map<string, string> }).toolKeys
+    let lookups = 0
+    const origGet = toolKeys.get.bind(toolKeys)
+    const origHas = toolKeys.has.bind(toolKeys)
+    toolKeys.get = (k: string) => { lookups++; return origGet(k) }
+    toolKeys.has = (k: string) => { lookups++; return origHas(k) }
+    streamed.tool('call-1', true)
+    for (let i = 0; i < 100; i++) streamed.tool('call-1', false)
+    expect(lookups).toBe(101)
+
+    const settled = settledAcpTurn('deepseek', 'u3')
+    expect(settled).toMatchObject({ origin: undefined, taken: true, ended: true, wake: undefined })
+    expect(settled.places.reply()).toEqual({ id: 'deepseek-reply-u3-0', opened: true })
   })
 
   it('removes an unloaded alias directly from disk without touching siblings', async () => {

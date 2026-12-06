@@ -9,7 +9,7 @@ import type { MediaCapture } from './threadMedia'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import { acpAliasBaseShape, acpInitializeSchema, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, forgetUnloadedAcpAlias, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -666,14 +666,14 @@ export class DeepSeekAcpHost implements ProviderHost {
       const key = `deepseek-user-${index}-${digest(words).slice(0, 16)}`
       this.log.add(id, { id: key, role: 'user', text: words, createdAt: new Date().toISOString() })
       // A turn still running keeps its place, so its prompt's answer still ends it.
-      if (!turn || turn.ended) this.turns.set(id, { places: new AcpTurnPlaces('deepseek', key), origin: undefined, taken: true, ended: true, wake: undefined })
+      if (!turn || turn.ended) this.turns.set(id, settledAcpTurn('deepseek', key))
       this.emit()
       return
     }
     this.taken(id)
     let turn = this.turns.get(id)
     if (!turn) {
-      turn = { places: new AcpTurnPlaces('deepseek', this.log.lastUserMessageId(id) ?? 'deepseek-history'), origin: undefined, taken: true, ended: true, wake: undefined }
+      turn = settledAcpTurn('deepseek', this.log.lastUserMessageId(id) ?? 'deepseek-history')
       this.turns.set(id, turn)
     }
     const thread = this.thread(id)
