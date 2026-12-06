@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Measures what the window re-renders when one agent state update arrives: the Threads page with one thread open, and
  * with two side by side, re-rendered ten times to warm up and twenty more that are timed, for three kinds of update

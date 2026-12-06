@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { createAgentControl } from '../fixtures/agentControlFixture'
 import { testCredentials } from '../fixtures/testCredentials'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'

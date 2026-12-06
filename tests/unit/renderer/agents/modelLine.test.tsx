@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * A 3D model in its thread (ADR-0141; the Meshy plan's ticket 4, Zach's variant A): the quiet line in each state, the
  * view it opens, its keyboard path, and nothing at all with the `plugins` Owl feature off. jsdom has no WebGL, so the

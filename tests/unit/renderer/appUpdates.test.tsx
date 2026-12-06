@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { OK, createBridge, openPage, renderApp } from '../../fixtures/renderer/appHarness'
 import { act, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'

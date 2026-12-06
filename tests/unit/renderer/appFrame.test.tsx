@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../fixtures/deferred'
 import { createBridge, shell, openPage, renderApp } from '../../fixtures/renderer/appHarness'
 import { screen, waitFor, within } from '@testing-library/react'

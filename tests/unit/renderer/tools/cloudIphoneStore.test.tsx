@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { cloudIphoneBridgeFixture, cloudStatus, cloudSession } from '../../../fixtures/renderer/cloudIphoneBridge'
 import React from 'react'
 import { act, cleanup, render, screen } from '@testing-library/react'

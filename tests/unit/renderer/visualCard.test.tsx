@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * A visual an agent drew, in the transcript (ADR-0056): the card's header, drawing and Read all explanation, its
  * fallback when the diagram cannot be drawn, its keyboard path, and its place in a turn: out of the fold, never the

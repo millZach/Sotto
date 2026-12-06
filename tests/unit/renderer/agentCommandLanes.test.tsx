@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../fixtures/deferred'
 import { createAgentControl } from '../../fixtures/agentControlFixture'
 import { testCredentials } from '../../fixtures/testCredentials'

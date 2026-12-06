@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { threadsStateFixture } from '../../fixtures/agentState'
 import React from 'react'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'

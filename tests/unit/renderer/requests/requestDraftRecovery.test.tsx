@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import type { SubmitOutcome } from '../../../../src/renderer/src/agents/requests/requestAnswers'
 import { deferred } from '../../../fixtures/deferred'
 import React from 'react'

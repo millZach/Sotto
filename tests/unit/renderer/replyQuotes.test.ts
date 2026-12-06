@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
 import {
   composeQuotedMessage, MAX_REPLY_QUOTES, quoteFromSelection, replyQuoteLabel, ReplyQuoteStore, replyQuoteText, trimBlankLines,

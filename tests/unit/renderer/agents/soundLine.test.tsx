@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * A sound in its thread (ADR-0205; the plugins plan's slice 12, part 3, Zach's pick on #2498, variant A): the quiet line
  * in each state, Play and Pause, the details and their keyboard path, a file that is gone, a failure and a charged one,

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #1312, fourth part (Zach's pick C): a machine's checks show on the machines line, in its panel and in Tools › Agents, and
 // nowhere while Work across machines is off.
 import React from 'react'

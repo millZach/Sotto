@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React, { useEffect } from 'react'
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'

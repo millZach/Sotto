@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // A secret request (ADR-0219): the agent asks for values it never sees. The card takes them from the keyboard, sends
 // them once on its own channel and keeps them nowhere else; it can always be declined. Fake values only.
 import React from 'react'

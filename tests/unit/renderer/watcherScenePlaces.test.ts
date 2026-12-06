@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { WATCHER_SCENES, type WatcherScene } from '../../../src/shared/watcherScene'

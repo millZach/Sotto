@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { reachesJumpBand } from '../../../src/renderer/src/agents/ThreadTranscript'

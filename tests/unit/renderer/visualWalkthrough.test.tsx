@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * A visual's walkthrough (#793): the stepper on its own (count, dots, Back, Next, Start over, arrow keys, the words
  * read out), and in the card, where each step lights its part of a real Mermaid drawing, Read all lights it all, Expand

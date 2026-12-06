@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { setPromptText, promptText } from '../helpers/promptEditor'
 import { deferred } from '../../../fixtures/deferred'
 import { connection, connectionStores, NOW, renderThreads, stateFixture } from '../../../fixtures/renderer/threadsViewHarness'

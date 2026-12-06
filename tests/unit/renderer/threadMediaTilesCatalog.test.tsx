@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * A tile's words come from the catalogs as a built app reads them (ADR-0123): compiled, with no message compiler loaded.
  * A message written with a `t` handed to a helper is never extracted, so a built app falls back to its English source

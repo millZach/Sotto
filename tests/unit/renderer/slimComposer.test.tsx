@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { setPromptText } from './helpers/promptEditor'
 import React from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'

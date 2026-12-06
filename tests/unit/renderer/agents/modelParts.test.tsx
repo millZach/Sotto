@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /** The still picture a 3D model's line, the page and Tools show (the Meshy plan's tickets 4 and 5). */
 import { renderHook, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'

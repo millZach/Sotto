@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../fixtures/deferred'
 import { promptText, setPromptText } from '../unit/renderer/helpers/promptEditor'
 import React from 'react'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../../fixtures/deferred'
 import { DEVICES, RUNNING, host, fixture, openAddHost, typeAHost, settings } from '../../../../fixtures/renderer/hostsSettingsHarness'
 import { act, cleanup, screen, waitFor, within } from '@testing-library/react'

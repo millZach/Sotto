@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Ultracode on the effort card (ADR-0148): the stop past Max on a Claude model, chosen and shown like any level, with the
 // level it runs at named on the card's line and what it costs said over its stop.
 import React from 'react'

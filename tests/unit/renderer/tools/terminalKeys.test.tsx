@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '../../../../src/shared/settings'
 import { setTerminalPreferences } from '../../../../src/renderer/src/tools/terminalPreferences'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../fixtures/deferred'
 import { i18n } from '@lingui/core'
 import { generateMessageId } from '@lingui/message-utils/generateMessageId'

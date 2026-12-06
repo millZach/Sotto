@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { baseProps, selectCategory, SOTTO_MODEL, ULTRA_MODEL } from '../../../../fixtures/renderer/settingsViewHarness'
 import React from 'react'
 import { fireEvent, render, screen, within } from '@testing-library/react'

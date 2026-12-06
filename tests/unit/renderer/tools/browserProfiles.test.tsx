@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Browser profiles in the empty pane (ADR-0221): which one new pages open in, Add with a copy of another browser's
 // sign-ins, and Remove, which asks first. The chip says which profile a page is open in.
 import React from 'react'

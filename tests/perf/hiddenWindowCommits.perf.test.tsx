@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What the window commits while it is hidden (#993). Sixty broadcasts, as many as main sends in four seconds while a
  * thread streams, are handed one after another to the real agent connection with the window hidden, and React's commits

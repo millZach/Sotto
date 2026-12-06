@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { createHash } from 'node:crypto'
 import { deferred } from '../../../fixtures/deferred'
 import { threadsStateFixture } from '../../../fixtures/agentState'

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import React from 'react'
 import { readFileSync } from 'node:fs'
 

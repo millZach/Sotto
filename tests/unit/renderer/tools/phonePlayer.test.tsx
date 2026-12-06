@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { browserBridgeFixture, browserTask } from '../../../fixtures/renderer/browserBridge'
 import React from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'

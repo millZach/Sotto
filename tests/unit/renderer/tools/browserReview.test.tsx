@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { deferred } from '../../../fixtures/deferred'
 import { browserBridgeFixture, browserPage, browserTask } from '../../../fixtures/renderer/browserBridge'
 import React from 'react'

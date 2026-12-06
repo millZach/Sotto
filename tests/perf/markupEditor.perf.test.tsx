@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What marking a picture up costs (ADR-0170, part 5). Mark up lives in the viewer and adds nothing to a thread until the
  * user opens it: the transcript's own costs are `inlineMediaTranscript.perf.test.tsx`'s. Counted here, always:

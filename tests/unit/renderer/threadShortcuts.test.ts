@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_SETTINGS, type AppSettings } from '../../../src/shared/settings'
 import { DEFAULT_THREAD_SHORTCUTS, THREAD_SHORTCUT_IDS } from '../../../src/shared/threadShortcuts'

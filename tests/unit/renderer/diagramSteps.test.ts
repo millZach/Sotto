@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * Lighting a visual's step (#793) on what Mermaid 11.17.2 really draws. The SVGs in tests/fixtures/mermaidSteps are
  * Mermaid's own output for one diagram of each kind (capture.mjs makes them again), passed through the same sanitizer

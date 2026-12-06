@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What the transcript and activity pipeline does on a streaming text chunk, an activity update, and a writing
  * transition, counted rather than timed in default CI, and timed with `SOTTO_PERF_BENCH=1`.

@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What the sidebar renders on a thread switch and on a streaming chunk, counted rather than timed in default CI,
  * and timed with `SOTTO_PERF_BENCH=1`.

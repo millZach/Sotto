@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // ADR-0191: the Settings card a Dynamic thread's limits live on. The allowed list is the privacy line, so a save never puts
 // back a provider the user just unticked, and a limit's change never makes the list the first-use question is there to ask about.
 import React from 'react'

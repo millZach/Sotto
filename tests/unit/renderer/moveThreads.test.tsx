@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #1178 part 2 (Zach's pick B, October 29, 2026): Move threads beside Stop all, its sheet, Continue on another machine…
 // from a thread's More menu, and each move's card in Watcher's conversation with its press.
 import React from 'react'

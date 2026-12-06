@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { createProductionDictationController, type AppController, type AppControllerFactoryBindings } from '../../../src/renderer/src/state/AppContext'

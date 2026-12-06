@@ -14,7 +14,7 @@ const jobs = JSON.parse(gh(`repos/millZach/Sotto/actions/runs/${run}/jobs?per_pa
 if (jobs.length !== 6) throw new Error(`Run ${run} has ${jobs.length} passing Windows shards, not 6`)
 const files = {}
 for (const job of jobs) {
-  for (const line of stripVTControlCharacters(gh(`repos/millZach/Sotto/actions/jobs/${job.id}/logs`)).split('\n')) {
+  for (const line of stripVTControlCharacters(gh('--allow-escape-sequences', `repos/millZach/Sotto/actions/jobs/${job.id}/logs`)).split('\n')) {
     const match = /^\S+\s+[✓×]\s+(tests\/\S+?\.(?:test|spec)\.\w+)\s.*?(\d+)ms\s*$/u.exec(line)
     if (match) files[match[1]] = (files[match[1]] ?? 0) + Number(match[2])
   }

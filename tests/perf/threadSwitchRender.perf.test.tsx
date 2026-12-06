@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 /**
  * What the window renders when the user picks another thread in the sidebar (#2733): the Threads page, sidebar and pane,
  * at the owner's scale, switching back and forth between two threads twenty times after ten to warm up. Each switch is
