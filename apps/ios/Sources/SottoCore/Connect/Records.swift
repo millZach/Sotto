@@ -176,6 +176,8 @@ func deflatedIfSmaller(_ chunk: Data) -> Data? {
 }
 
 /// Inflates one record's raw deflate body, refusing a body that is malformed, unfinished or would grow past a record.
+/// Bytes after the end of the deflate stream are ignored, as the desktop's `inflateRawSync` ignores them, so both ends
+/// take the same records.
 func inflated(_ body: Data) throws -> Data {
     guard !body.isEmpty else { throw RecordError.didNotInflate }
     let capacity = RecordLimits.maxBody + 1
@@ -184,16 +186,16 @@ func inflated(_ body: Data) throws -> Data {
     guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { throw RecordError.didNotInflate }
     defer { compression_stream_destroy(stream) }
     var out = Data(count: capacity)
-    let (status, produced, unread) = out.withUnsafeMutableBytes { destination in
-        body.withUnsafeBytes { source -> (compression_status, Int, Int) in
+    let (status, produced) = out.withUnsafeMutableBytes { destination in
+        body.withUnsafeBytes { source -> (compression_status, Int) in
             stream.pointee.src_ptr = source.bindMemory(to: UInt8.self).baseAddress!
             stream.pointee.src_size = body.count
             stream.pointee.dst_ptr = destination.bindMemory(to: UInt8.self).baseAddress!
             stream.pointee.dst_size = capacity
             let status = compression_stream_process(stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
-            return (status, capacity - stream.pointee.dst_size, stream.pointee.src_size)
+            return (status, capacity - stream.pointee.dst_size)
         }
     }
-    guard status == COMPRESSION_STATUS_END, unread == 0, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
+    guard status == COMPRESSION_STATUS_END, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
     return out.prefix(produced)
 }

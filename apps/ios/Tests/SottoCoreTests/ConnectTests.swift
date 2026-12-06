@@ -23,10 +23,15 @@ final class ConnectTests: XCTestCase {
 
     private struct Transcript: Decodable {
         struct Item: Decodable {
-            struct Part: Decodable { let text: String; let repeat: Int? }
+            struct Part: Decodable {
+                let text: String
+                let times: Int?
+                // `repeat` is a Swift keyword.
+                enum CodingKeys: String, CodingKey { case text, times = "repeat" }
+            }
             let from: String, stream: UInt32, call: String?, parts: [Part], records: [String]
             var end: ConnectEnd { from == "phone" ? .phone : .computer }
-            var message: Data { Data(parts.map { String(repeating: $0.text, count: $0.repeat ?? 1) }.joined().utf8) }
+            var message: Data { Data(parts.map { String(repeating: $0.text, count: $0.times ?? 1) }.joined().utf8) }
         }
         let prologue: String, phoneStatic: String, phoneEphemeral: String, computerStatic: String, computerEphemeral: String
         let handshake: [String]
@@ -144,6 +149,15 @@ final class ConnectTests: XCTestCase {
         XCTAssertThrowsError(try early.decrypt(again.encrypt(Data("x".utf8))))
     }
 
+    func testNoiseRekeysTheWayTheDesktopDoes() throws {
+        // The desktop's `new CipherState(Buffer.alloc(32, 7), 4)` sealing "r0" to "r4": the fifth is the first under the
+        // new key, so both ends' Rekey() must agree for it to match.
+        let desktop = ["45b48b828fdb258729b6bfed6398cdb3ce9a", "c862538301f9fdfcb8267957bb265d9636ce", "e5e7379b8a94207bac7843f23856a6f404ee",
+                       "ff0eeb6396ed96ca0ca2e773a491da637614", "bce4a45ad50969864d3812997e7aa5a4a68d"]
+        let cipher = try NoiseCipher(key: Data(repeating: 7, count: 32), rekeyEvery: 4)
+        XCTAssertEqual(try (0..<5).map { hexText(try cipher.encrypt(Data("r\($0)".utf8))) }, desktop)
+    }
+
     /* ---------- records ---------- */
 
     private func transcriptHandshake(_ transcript: Transcript) throws -> (one: Data, two: Data, phone: NoiseTransport, computer: NoiseTransport) {
@@ -190,18 +204,22 @@ final class ConnectTests: XCTestCase {
         let transcript = try fixture("records-transcript.json", as: Transcript.self)
         let ends = try transcriptHandshake(transcript)
         let writers: [ConnectEnd: RecordWriter] = [.phone: RecordWriter(send: ends.phone.send, from: .phone), .computer: RecordWriter(send: ends.computer.send, from: .computer)]
-        let ours = openers(try transcriptHandshake(transcript)), stored = openers(try transcriptHandshake(transcript))
+        // Separate copies of the same transport: one opens the stored records, one ours, and one reads ours back.
+        let stored = openers(try transcriptHandshake(transcript)), mine = openers(try transcriptHandshake(transcript)), ours = openers(try transcriptHandshake(transcript))
         let readers: [ConnectEnd: RecordReader] = [.phone: RecordReader(receive: ours[.phone]!, from: .phone), .computer: RecordReader(receive: ours[.computer]!, from: .computer)]
+        func flags(_ opener: NoiseReceiver, _ records: [Data]) throws -> [UInt8] { try records.map { try opener.decrypt($0).first! } }
         var deflatedRecords = 0
         for item in transcript.exchange {
             let written = try writers[item.end]!.write(stream: item.stream, message: item.message, call: item.call.flatMap(ControlCall.init(rawValue:)))
-            XCTAssertEqual(written.count, item.records.count)
-            let storedDeflated = try item.records.map { try stored[item.end]!.decrypt(hex($0))[0] & 0x02 != 0 }
+            let storedFlags = try flags(stored[item.end]!, item.records.map(hex))
+            // Each record ends its message and is deflated exactly where the desktop's was.
+            XCTAssertEqual(try flags(mine[item.end]!, written), storedFlags)
             for (index, record) in written.enumerated() {
                 // A deflated record's bytes depend on the deflate implementation; every other record matches byte for byte.
-                if storedDeflated[index] { deflatedRecords += 1 } else { XCTAssertEqual(hexText(record), item.records[index]) }
+                if storedFlags[index] & 0x02 != 0 { deflatedRecords += 1 } else { XCTAssertEqual(hexText(record), item.records[index]) }
             }
-            XCTAssertEqual(try readAll(readers[item.end]!, written), StreamMessage(stream: item.stream, message: item.message, deflated: storedDeflated.contains(true)))
+            let deflated = storedFlags.contains { $0 & 0x02 != 0 }
+            XCTAssertEqual(try readAll(readers[item.end]!, written), StreamMessage(stream: item.stream, message: item.message, deflated: deflated))
         }
         XCTAssertGreaterThan(deflatedRecords, 0)
     }
@@ -270,7 +288,38 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(read, StreamMessage(stream: 0, message: session, deflated: true))
     }
 
+    func testRecordsIgnoreBytesAfterTheDeflateStreamAsTheDesktopDoes() throws {
+        let (send, receive) = try sealedPair()
+        let message = Data(String(repeating: "x", count: 200).utf8)
+        let body = deflatedIfSmaller(message)! + Data("tail".utf8)
+        let read = try RecordReader(receive: receive, from: .computer).read(send.encrypt(byHand(0x03, stream: 1, body)))
+        XCTAssertEqual(read, StreamMessage(stream: 1, message: message, deflated: true))
+    }
+
     /* ---------- the Connect link ---------- */
+
+    func testConnectLinksTakeARelayAddressOnlyInTheDesktopsSpelling() {
+        // Each answer is the desktop's: whether `relayOrigin` gives the text back unchanged.
+        let answers: [(String, Bool)] = [
+            ("https://connect.saysotto.com", true), ("https://relay.example:0", true), ("https://relay.example:8443", true),
+            ("https://-relay.example", true), ("https://a..b", true), ("https://relay.example.", true), ("https://1.2.3.4", true),
+            ("https://[::1]", true), ("https://[1:0:0:2::3]", true), ("https://[::ffff:102:304]", true), ("https://a.0x1g", true),
+            ("https://127.1", false), ("https://0x7f.1", false), ("https://01.2.3.4", false), ("https://1.2.3.4.", false), ("https://a.09", false),
+            ("https://[0:0::1]", false), ("https://[1::2:0:0:0:3]", false), ("https://[::ffff:1.2.3.4]", false), ("https://[::FFFF:1:2]", false),
+            ("https://Relay.example", false), ("https://relay.example:443", false), ("https://relay.example:00", false),
+            ("https://relay.example:65536", false), ("https://relay.example:", false), ("https://relay.example/", false),
+            ("http://relay.example", false), ("https://a^b.example", false),
+        ]
+        for (address, desktop) in answers { XCTAssertEqual(ConnectLink.isRelayOrigin(address), desktop, address) }
+    }
+
+    func testConnectLinksRefuseALookalikeOfAPairingCodeLetter() throws {
+        let link = try fixture("link-vectors.json", as: LinkVectors.self).links[0]
+        // The Kelvin sign is canonically equivalent to K, so a `Character` comparison would take it.
+        let lookalike = link.text.replacingOccurrences(of: "code=\(link.code)", with: "code=\u{212A}\(link.code.dropFirst())")
+        XCTAssertFalse(lookalike.unicodeScalars.elementsEqual(link.text.unicodeScalars))
+        XCTAssertThrowsError(try ConnectLink(reading: lookalike)) { XCTAssertEqual($0 as? ConnectLinkError, ConnectLinkError(part: .pairingCode, reason: .damaged)) }
+    }
 
     func testConnectKeysGiveThePublishedHandshakeKey() throws {
         let key = try fixture("link-vectors.json", as: LinkVectors.self).key
