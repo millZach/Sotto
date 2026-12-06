@@ -1498,10 +1498,10 @@ export class DesktopHostRouter {
    * its top level. A publication may still be waiting behind the coordinator's publish window when a command answers, so
    * the answer is built afresh rather than taken from `lastPublished()`, which could miss the command's effect (#306).
    */
-  private reply(): AgentState { return this.numbered(this.commandShell()) }
-  /** Reuses `published` when every host's current view, selection and notice match what was published; otherwise builds afresh. */
+  private reply(answers?: ReadonlyMap<string, AgentState>): AgentState { return this.numbered(this.commandShell(answers)) }
+  /** Reuses `published` when every host's current view, selection and notice match what was published; otherwise builds afresh from those same host states. */
   private publishedOrReply(answers?: ReadonlyMap<string, AgentState>): AgentState {
-    return this.canReusePublished(answers) ? this.numbered({ ...this.published! }) : this.reply()
+    return this.canReusePublished(answers) ? this.numbered({ ...this.published! }) : this.reply(answers)
   }
   /** True when `this.published` already reflects every host's live view, the current selection and the current notice. */
   private canReusePublished(answers?: ReadonlyMap<string, AgentState>): boolean {
@@ -1535,7 +1535,9 @@ export class DesktopHostRouter {
     return scope ? hostEntityKey(scope, thread.projectId) : thread.projectId
   }
   /** The state a command's answer is made from, not yet numbered: an answer that remakes its `host` numbers what it sends. */
-  private commandShell(): AgentState { return this.build(connection => commandView(connection.service)) }
+  private commandShell(answers?: ReadonlyMap<string, AgentState>): AgentState {
+    return this.build(connection => answers?.get(connection.hostId) ?? commandView(connection.service))
+  }
   /**
    * Publishes every host's state as it is now and answers a command with that publication. It is built from each host's
    * live state in this same turn, so it holds the command's own effect, and the answer costs no second build (#1760).
