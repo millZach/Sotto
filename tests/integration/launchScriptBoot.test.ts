@@ -585,7 +585,7 @@ await import('./fake.mjs')
       expect(await descriptor(configuration)).toMatchObject({ startedBy: 'boot', entry: expect.stringContaining('1.0.0') })
     }, 60_000)
 
-    it('rewrites a legacy Rust-pinned boot script back to Node-only and clears use-rust-host on launch', async () => {
+    it('rewrites a legacy Rust-pinned boot script back to Node-only and clears use-rust-host without stopping the active unit', async () => {
       const configuration = await fixture({ linger: true })
       const firstLaunch = await run(configuration, { op: 'launch' })
       expect(firstLaunch.result, failureReason(firstLaunch.result)).toMatchObject({ type: 'ready', owned: true })
@@ -601,9 +601,11 @@ await import('./fake.mjs')
       await writeFile(markerPath, '1\n', 'utf8')
 
       const beforeLaunch = (await systemd!.calls()).length
+      const beforeDescriptor = await descriptor(configuration)
       const relaunch = await run(configuration, { op: 'launch' })
-      expect(relaunch.result, failureReason(relaunch.result)).toMatchObject({ type: 'ready', owned: true })
-      expect(await changes(beforeLaunch)).toEqual(['systemctl stop sotto-host', 'systemctl reset-failed sotto-host', 'systemctl start sotto-host'])
+      expect(relaunch.result, failureReason(relaunch.result)).toMatchObject({ type: 'ready', pid: beforeDescriptor.pid, owned: true })
+      expect(await changes(beforeLaunch)).toEqual([])
+      expect((await descriptor(configuration)).instance).toBe(beforeDescriptor.instance)
       expect(await readFile(bootScriptPath, 'utf8')).not.toContain("use_rust_host='1'")
       await expect(readFile(markerPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
     })

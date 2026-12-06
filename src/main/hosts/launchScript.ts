@@ -404,8 +404,11 @@ const unitRunning = properties => properties.ActiveState !== 'inactive' && prope
 const startByUnit = async (properties, fresh) => {
   await clearLegacyRustMarker();
   const script = await readBootScript(), elsewhere = pinnedElsewhere(script), hadRustBoot = pinned(script, 'use_rust_host') === '1';
-  if (properties.ActiveState === 'active' && !fresh && !elsewhere && !hadRustBoot) return awaitUnit();
-  if ((fresh || elsewhere || hadRustBoot) && unitRunning(properties)) await systemctl(['stop', UNIT], cfg.stopDrainMs + 30000);
+  if (properties.ActiveState === 'active' && !fresh && !elsewhere) {
+    if (hadRustBoot) await writeBootScript();
+    return awaitUnit();
+  }
+  if ((fresh || elsewhere) && unitRunning(properties)) await systemctl(['stop', UNIT], cfg.stopDrainMs + 30000);
   if (script !== bootScriptText()) await writeBootScript();
   const found = await running();
   if (found) return found;

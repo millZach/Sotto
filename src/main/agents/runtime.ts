@@ -1125,8 +1125,5 @@ export async function createAgentRuntime(options: AgentRuntimeOptions) {
     },
   } : undefined
   idleCompaction.start()
-  const useHostFactsAccelerator = (accelerator: Parameters<HostFactsSource['useAccelerator']>[0]): void => { facts.useAccelerator(accelerator) }
-  const useToolReadsAccelerator = (accelerator: Parameters<typeof toolReads.useAccelerator>[0]): void => { toolReads.useAccelerator(accelerator) }
-  const useUsageQueryAccelerator = (accelerator: Parameters<UsageService['useQueryAccelerator']>[0]): void => { usage?.useQueryAccelerator(accelerator) }
-  return { antigravityAccount, antigravitySwarm, agentHost, agentControl, threadRegistry, turns, hostService, heldSessions, usage, shortTextWriter, nextPrompts, worktreeCleanup, babysitter, mainCheckout, watcher, watcherTools, delegation, threadCoordination, dynamicRecord, delegationRelay, delegationRemote, continuation, threadMoves, workerRoles, opencodeSignIn, ownServersOpenCode, ownServersDeepSeek, ownServersHermes, cursorSignIn, providerSignIn, hermesAccountChanged, connectedHermes, branchMoves, branchBundles, checks, workerAdmission, detachedRuns, useHostFactsAccelerator, useToolReadsAccelerator, useUsageQueryAccelerator, prepareForShutdown, close }
+  return { antigravityAccount, antigravitySwarm, agentHost, agentControl, threadRegistry, turns, hostService, heldSessions, usage, shortTextWriter, nextPrompts, worktreeCleanup, babysitter, mainCheckout, watcher, watcherTools, delegation, threadCoordination, dynamicRecord, delegationRelay, delegationRemote, continuation, threadMoves, workerRoles, opencodeSignIn, ownServersOpenCode, ownServersDeepSeek, ownServersHermes, cursorSignIn, providerSignIn, hermesAccountChanged, connectedHermes, branchMoves, branchBundles, checks, workerAdmission, detachedRuns, prepareForShutdown, close }
 }
