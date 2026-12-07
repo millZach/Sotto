@@ -147,7 +147,7 @@ describe.skipIf(process.platform !== 'linux')('Linux shell resource lifecycle', 
     shell = new LinuxDictationShell(runtimeDirectory,
       new ShellWidgetMonitor('linux', runtime, suppressed),
       dispatch, () => 'top', stateFailure, exitSource)
-    const windows = { createWindows: vi.fn(async () => undefined), showMain: vi.fn(async () => undefined),
+    const windows = { createMainWindow: vi.fn(async () => undefined), createWidgetWindow: vi.fn(async () => undefined), showMain: vi.fn(async () => undefined),
       showWidget: vi.fn(async () => undefined), beginQuit: vi.fn(), dispose: vi.fn() }
     const log = vi.fn()
     const controller = new NativeRuntimeController({
@@ -160,8 +160,9 @@ describe.skipIf(process.platform !== 'linux')('Linux shell resource lifecycle', 
     const startSocket = vi.spyOn(DictationSocket.prototype, 'start')
     suppressed.mockClear()
     await expect(controller.start()).resolves.toBeUndefined()
-    expect(windows.createWindows).toHaveBeenCalledOnce()
+    expect(windows.createMainWindow).toHaveBeenCalledOnce()
     expect(windows.showMain).toHaveBeenCalledOnce()
+    expect(windows.createWidgetWindow).toHaveBeenCalledOnce()
     expect(log.mock.calls).toEqual([['native-dictation-command-start-failed']])
     expect(startSocket).not.toHaveBeenCalled()
     expect(dispatch).not.toHaveBeenCalled()

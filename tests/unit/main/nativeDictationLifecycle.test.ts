@@ -152,6 +152,21 @@ describe('NativeDictationLifecycle idle reporting', () => {
     lifecycle.rendererProcessGone('main')
     expect(lifecycle.isIdle()).toBe(true)
   })
+
+  it('skips idle seeding when dictation already became active while the widget was loading (#995)', async () => {
+    const { lifecycle, sendToWidget } = createHarness()
+    const idleSeed = snapshot({ status: 'idle' }) as Extract<WidgetSnapshot, { status: 'idle' }>
+
+    await expect(lifecycle.publishIdle(idleSeed)).resolves.toBe(true)
+    expect(sendToWidget).toHaveBeenCalledTimes(1)
+
+    await lifecycle.publish(listening())
+    expect(sendToWidget).toHaveBeenCalledTimes(2)
+
+    await expect(lifecycle.publishIdle(idleSeed)).resolves.toBe(false)
+    expect(sendToWidget).toHaveBeenCalledTimes(2)
+    expect(lifecycle.isIdle()).toBe(false)
+  })
 })
 
 describe('NativeDictationLifecycle theme presentation', () => {

@@ -279,8 +279,10 @@ export interface RuntimeController {
 }
 
 export interface NativeRuntimeWindowService {
-  /** `widget` false leaves the floating widget's window unmade until something shows it (dictation off, ADR-0107). */
-  createWindows(widget?: boolean): Promise<void>
+  /** Creates and loads the main window so launch can show it before making the floating widget (#995). */
+  createMainWindow(): Promise<unknown>
+  /** Creates and loads the floating widget window after the main window is shown (skipped when dictation is off, ADR-0107). */
+  createWidgetWindow(): Promise<unknown>
   showMain(): Promise<void>
   showMainFromActivation?(): Promise<void>
   showWidget(): Promise<void>
@@ -475,19 +477,24 @@ export class NativeRuntimeController implements RuntimeController {
       'native-ipc-cleanup-failed',
     )
     this.assertRunning()
-    await this.dependencies.windows.createWindows(this.dependencies.dictationOn?.() !== false)
+    const dictationEnabled = this.dependencies.dictationOn?.() !== false
+    await this.dependencies.windows.createMainWindow()
     this.assertRunning()
+    if (!settings.startMinimized) {
+      await this.dependencies.windows.showMain()
+      this.assertRunning()
+    }
+    if (dictationEnabled) {
+      await this.dependencies.windows.createWidgetWindow()
+      this.assertRunning()
+    }
     if (this.dependencies.dictationCommands !== undefined) {
       try { await this.dependencies.dictationCommands.start() } catch {
         this.dependencies.log('native-dictation-command-start-failed')
       }
       this.assertRunning()
     }
-    if (!settings.startMinimized) {
-      await this.dependencies.windows.showMain()
-      this.assertRunning()
-    }
-    if (settings.onboardingComplete && settings.showWidgetWhenIdle && this.dependencies.dictationOn?.() !== false) {
+    if (settings.onboardingComplete && settings.showWidgetWhenIdle && dictationEnabled) {
       // The dictation widget rests as a persistent sliver once setup is done,
       // unless the user turned the idle sliver off in Settings.
       await this.dependencies.windows.showWidget()

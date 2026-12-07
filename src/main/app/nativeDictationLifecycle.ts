@@ -64,6 +64,16 @@ export class NativeDictationLifecycle {
     return this.lastSnapshot === null || this.lastSnapshot.status === 'idle'
   }
 
+  /**
+   * Publishes an idle seed snapshot only while no active dictation is under way,
+   * so startup seeding after `showMain()` cannot overwrite a recording started
+   * while the widget was still loading (#995).
+   */
+  publishIdle(state: Extract<WidgetSnapshot, { status: 'idle' }>): Promise<boolean> {
+    if (!this.isIdle()) return Promise.resolve(false)
+    return this.publish(state)
+  }
+
   rendererProcessGone(kind: RendererRole): void {
     if (kind !== 'main') return
 

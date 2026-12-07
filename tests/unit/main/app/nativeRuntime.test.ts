@@ -34,8 +34,8 @@ describe('NativeRuntimeController', () => {
     }> | null = null
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => {
-          order.push('windows')
+        createMainWindow: vi.fn(async () => {
+          order.push('windows:main')
           const hotkey = await ipcHarness.ipc.invoke(HOTKEY_GET)
           const startup = (await ipcHarness.ipc.invoke(STARTUP_GET)) as {
             readonly enabled: boolean
@@ -46,6 +46,9 @@ describe('NativeRuntimeController', () => {
             autoPaste: trayAutoPaste,
             permissions: permissionsInstalled,
           }
+        }),
+        createWidgetWindow: vi.fn(async () => {
+          order.push('windows:widget')
         }),
         showMain: vi.fn(async () => {
           order.push('show')
@@ -137,8 +140,9 @@ describe('NativeRuntimeController', () => {
       'permissions',
       'protocols',
       'ipc',
-      'windows',
+      'windows:main',
       'show',
+      'windows:widget',
     ])
     runtime.dispose()
   })
@@ -150,7 +154,8 @@ describe('NativeRuntimeController', () => {
     ): NativeRuntimeController =>
       new NativeRuntimeController({
         windows: {
-          createWindows: vi.fn(async () => undefined),
+          createMainWindow: vi.fn(async () => undefined),
+          createWidgetWindow: vi.fn(async () => undefined),
           showMain: vi.fn(async () => undefined),
           showWidget,
           beginQuit: vi.fn(),
@@ -178,7 +183,8 @@ describe('NativeRuntimeController', () => {
     const showWidget = vi.fn(async () => undefined)
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget,
         beginQuit: vi.fn(),
@@ -205,11 +211,13 @@ describe('NativeRuntimeController', () => {
     runtime.dispose()
   })
 
-  it('keeps the widget hidden at startup while dictation is turned off', async () => {
+  it('keeps the widget uncreated and hidden at startup while dictation is turned off', async () => {
+    const createWidgetWindow = vi.fn(async () => undefined)
     const showWidget = vi.fn(async () => undefined)
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow,
         showMain: vi.fn(async () => undefined),
         showWidget,
         beginQuit: vi.fn(),
@@ -227,6 +235,7 @@ describe('NativeRuntimeController', () => {
 
     await runtime.start()
 
+    expect(createWidgetWindow).not.toHaveBeenCalled()
     expect(showWidget).not.toHaveBeenCalled()
     runtime.dispose()
   })
@@ -238,7 +247,8 @@ describe('NativeRuntimeController', () => {
     ): NativeRuntimeController =>
       new NativeRuntimeController({
         windows: {
-          createWindows: vi.fn(async () => undefined),
+          createMainWindow: vi.fn(async () => undefined),
+          createWidgetWindow: vi.fn(async () => undefined),
           showMain: vi.fn(async () => undefined),
           showWidget: vi.fn(async () => undefined),
           beginQuit: vi.fn(),
@@ -276,8 +286,11 @@ describe('NativeRuntimeController', () => {
   it('starts native services from validated settings and releases only owned resources once', async () => {
     const order: string[] = []
     const windows = {
-      createWindows: vi.fn(async () => {
-        order.push('windows:start')
+      createMainWindow: vi.fn(async () => {
+        order.push('windows:main')
+      }),
+      createWidgetWindow: vi.fn(async () => {
+        order.push('windows:widget')
       }),
       showMain: vi.fn(async () => {
         order.push('windows:show')
@@ -336,8 +349,9 @@ describe('NativeRuntimeController', () => {
     expect(tray.dispose).toHaveBeenCalledOnce()
     expect(windows.dispose).toHaveBeenCalledOnce()
     expect(order).toStrictEqual([
-      'windows:start',
+      'windows:main',
       'windows:show',
+      'windows:widget',
       'windows:quit',
       'ipc:dispose',
       'protocols:dispose',
@@ -351,7 +365,8 @@ describe('NativeRuntimeController', () => {
   it('halts startup when disposal wins while native windows are still loading', async () => {
     const windowLoad = createDeferred<void>()
     const windows = {
-      createWindows: vi.fn(() => windowLoad.promise),
+      createMainWindow: vi.fn(() => windowLoad.promise),
+      createWidgetWindow: vi.fn(async () => undefined),
       showMain: vi.fn(async () => undefined),
       showWidget: vi.fn(async () => undefined),
       beginQuit: vi.fn(),
@@ -376,7 +391,7 @@ describe('NativeRuntimeController', () => {
       log: vi.fn(),
     })
     const startupAttempt = runtime.start()
-    await vi.waitFor(() => expect(windows.createWindows).toHaveBeenCalledOnce())
+    await vi.waitFor(() => expect(windows.createMainWindow).toHaveBeenCalledOnce())
 
     runtime.dispose()
     windowLoad.resolve()
@@ -401,7 +416,8 @@ describe('NativeRuntimeController', () => {
     const permissionCleanup = vi.fn()
     const ipcCleanup = vi.fn()
     const windows = {
-      createWindows: vi.fn(async () => undefined),
+      createMainWindow: vi.fn(async () => undefined),
+      createWidgetWindow: vi.fn(async () => undefined),
       showMain: vi.fn(async () => undefined),
       showWidget: vi.fn(async () => undefined),
       beginQuit: vi.fn(),
@@ -436,7 +452,8 @@ describe('NativeRuntimeController', () => {
     expect(hotkeys.replace).not.toHaveBeenCalled()
     expect(startup.set).not.toHaveBeenCalled()
     expect(tray.update).not.toHaveBeenCalled()
-    expect(windows.createWindows).not.toHaveBeenCalled()
+    expect(windows.createMainWindow).not.toHaveBeenCalled()
+    expect(windows.createWidgetWindow).not.toHaveBeenCalled()
     expect(windows.showMain).not.toHaveBeenCalled()
   })
 
@@ -445,7 +462,8 @@ describe('NativeRuntimeController', () => {
     const registerIpc = vi.fn(() => vi.fn())
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget: vi.fn(async () => undefined),
         beginQuit: vi.fn(),
@@ -473,7 +491,8 @@ describe('NativeRuntimeController', () => {
     const ipcCleanup = vi.fn()
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget: vi.fn(async () => undefined),
         beginQuit: vi.fn(),
@@ -502,7 +521,8 @@ describe('NativeRuntimeController', () => {
     const registerIpc = vi.fn(() => vi.fn())
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget: vi.fn(async () => undefined),
         beginQuit: vi.fn(),
@@ -531,7 +551,8 @@ describe('NativeRuntimeController', () => {
     const permissionCleanup = vi.fn()
     const registerIpc = vi.fn(() => vi.fn())
     const windows = {
-      createWindows: vi.fn(async () => undefined),
+      createMainWindow: vi.fn(async () => undefined),
+      createWidgetWindow: vi.fn(async () => undefined),
       showMain: vi.fn(async () => undefined),
       showWidget: vi.fn(async () => undefined),
       beginQuit: vi.fn(),
@@ -554,13 +575,15 @@ describe('NativeRuntimeController', () => {
 
     expect(permissionCleanup).toHaveBeenCalledOnce()
     expect(registerIpc).not.toHaveBeenCalled()
-    expect(windows.createWindows).not.toHaveBeenCalled()
+    expect(windows.createMainWindow).not.toHaveBeenCalled()
+    expect(windows.createWidgetWindow).not.toHaveBeenCalled()
   })
 
   it('rejects a new start call after a completed runtime has been disposed', async () => {
     const runtime = new NativeRuntimeController({
       windows: {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget: vi.fn(async () => undefined),
         beginQuit: vi.fn(),
@@ -604,7 +627,8 @@ describe('NativeRuntimeController', () => {
       const protocolCleanup = throwing('protocol')
       const permissionCleanup = throwing('permission')
       const windows = {
-        createWindows: vi.fn(async () => undefined),
+        createMainWindow: vi.fn(async () => undefined),
+        createWidgetWindow: vi.fn(async () => undefined),
         showMain: vi.fn(async () => undefined),
         showWidget: vi.fn(async () => undefined),
         beginQuit: throwing('beginQuit'),
@@ -650,6 +674,136 @@ describe('NativeRuntimeController', () => {
       expect(windows.dispose).toHaveBeenCalledOnce()
     },
   )
+
+  it('shows the main window before creating the floating widget or starting dictation commands (#995)', async () => {
+    const order: string[] = []
+    const widgetLoad = createDeferred<void>()
+    const dictationCommands = {
+      start: vi.fn(async () => { order.push('dictation-commands') }),
+      dispose: vi.fn(),
+    }
+    const publishIdleWidgetState = vi.fn(async () => { order.push('publish-idle-widget') })
+    const windows = {
+      createMainWindow: vi.fn(async () => { order.push('create-main') }),
+      createWidgetWindow: vi.fn(async () => {
+        order.push('create-widget:start')
+        await widgetLoad.promise
+        order.push('create-widget:done')
+      }),
+      showMain: vi.fn(async () => { order.push('show-main') }),
+      showWidget: vi.fn(async () => { order.push('show-widget') }),
+      beginQuit: vi.fn(),
+      dispose: vi.fn(),
+    }
+    const runtime = new NativeRuntimeController({
+      windows,
+      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
+      tray: { update: vi.fn(), dispose: vi.fn() },
+      startup: { set: vi.fn() },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: false, onboardingComplete: true, showWidgetWhenIdle: true }) },
+      installPermissions: () => vi.fn(),
+      registerIpc: () => vi.fn(),
+      dictationCommands,
+      publishIdleWidgetState,
+      log: vi.fn(),
+    })
+
+    const starting = runtime.start()
+    await vi.waitFor(() => expect(windows.createWidgetWindow).toHaveBeenCalledOnce())
+    // Main is already visible while the widget page is still loading.
+    expect(windows.showMain).toHaveBeenCalledOnce()
+    expect(dictationCommands.start).not.toHaveBeenCalled()
+    expect(windows.showWidget).not.toHaveBeenCalled()
+    expect(publishIdleWidgetState).not.toHaveBeenCalled()
+    expect(order).toStrictEqual(['create-main', 'show-main', 'create-widget:start'])
+
+    widgetLoad.resolve()
+    await starting
+
+    expect(order).toStrictEqual([
+      'create-main',
+      'show-main',
+      'create-widget:start',
+      'create-widget:done',
+      'dictation-commands',
+      'show-widget',
+      'publish-idle-widget',
+    ])
+    runtime.dispose()
+  })
+
+  it('skips showMain when startMinimized is on while still creating and seeding the widget', async () => {
+    const order: string[] = []
+    const windows = {
+      createMainWindow: vi.fn(async () => { order.push('create-main') }),
+      createWidgetWindow: vi.fn(async () => { order.push('create-widget') }),
+      showMain: vi.fn(async () => { order.push('show-main') }),
+      showWidget: vi.fn(async () => { order.push('show-widget') }),
+      beginQuit: vi.fn(),
+      dispose: vi.fn(),
+    }
+    const publishIdleWidgetState = vi.fn(async () => { order.push('publish-idle-widget') })
+    const runtime = new NativeRuntimeController({
+      windows,
+      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
+      tray: { update: vi.fn(), dispose: vi.fn() },
+      startup: { set: vi.fn() },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: true, onboardingComplete: true, showWidgetWhenIdle: true }) },
+      installPermissions: () => vi.fn(),
+      registerIpc: () => vi.fn(),
+      publishIdleWidgetState,
+      log: vi.fn(),
+    })
+
+    await runtime.start()
+
+    expect(windows.showMain).not.toHaveBeenCalled()
+    expect(order).toStrictEqual(['create-main', 'create-widget', 'show-widget', 'publish-idle-widget'])
+    runtime.dispose()
+  })
+
+  it('halts startup when disposal wins while the floating widget is loading after main is shown', async () => {
+    const widgetLoad = createDeferred<void>()
+    const dictationCommands = { start: vi.fn(async () => undefined), dispose: vi.fn() }
+    const publishIdleWidgetState = vi.fn(async () => undefined)
+    const windows = {
+      createMainWindow: vi.fn(async () => undefined),
+      createWidgetWindow: vi.fn(() => widgetLoad.promise),
+      showMain: vi.fn(async () => undefined),
+      showWidget: vi.fn(async () => undefined),
+      beginQuit: vi.fn(),
+      dispose: vi.fn(),
+    }
+    const runtime = new NativeRuntimeController({
+      windows,
+      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
+      tray: { update: vi.fn(), dispose: vi.fn() },
+      startup: { set: vi.fn() },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: false, onboardingComplete: true, showWidgetWhenIdle: true }) },
+      installPermissions: () => vi.fn(),
+      registerIpc: () => vi.fn(),
+      dictationCommands,
+      publishIdleWidgetState,
+      log: vi.fn(),
+    })
+
+    const startupAttempt = runtime.start()
+    await vi.waitFor(() => expect(windows.createWidgetWindow).toHaveBeenCalledOnce())
+    expect(windows.showMain).toHaveBeenCalledOnce()
+
+    runtime.dispose()
+    widgetLoad.resolve()
+
+    await expect(startupAttempt).rejects.toMatchObject({
+      name: 'NativeRuntimeStoppedError',
+      code: 'NATIVE_RUNTIME_STOPPED',
+    })
+    expect(dictationCommands.start).not.toHaveBeenCalled()
+    expect(windows.showWidget).not.toHaveBeenCalled()
+    expect(publishIdleWidgetState).not.toHaveBeenCalled()
+    expect(dictationCommands.dispose).toHaveBeenCalledOnce()
+    expect(windows.dispose).toHaveBeenCalledOnce()
+  })
 })
 
 it('applies the saved extra and hold shortcuts leniently after the primary, and disposes them', async () => {
@@ -660,7 +814,8 @@ it('applies the saved extra and hold shortcuts leniently after the primary, and 
   }
   const runtime = new NativeRuntimeController({
     windows: {
-      createWindows: vi.fn(async () => undefined),
+      createMainWindow: vi.fn(async () => undefined),
+      createWidgetWindow: vi.fn(async () => undefined),
       showMain: vi.fn(async () => undefined),
       showWidget: vi.fn(async () => undefined),
       beginQuit: vi.fn(),

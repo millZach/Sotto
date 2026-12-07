@@ -35,7 +35,7 @@ describe('startup marks', () => {
     const { STARTUP_MARKS } = await freshMarks()
     expect(STARTUP_MARKS).toEqual([
       'main-bundle-evaluated', 'app-ready', 'runtime-created', 'main-window-created', 'main-window-loaded',
-      'widget-created', 'widget-loaded', 'main-window-shown', 'launch-finished',
+      'main-window-shown', 'widget-created', 'widget-loaded', 'launch-finished',
     ])
   })
 
@@ -95,8 +95,53 @@ describe('startup marks', () => {
     expect(readers).toEqual(['src/main/e2e/startupMarks.ts'])
     expect([...marked.keys()].sort()).toEqual([
       'main-bundle-evaluated', 'app-ready', 'runtime-created', 'main-window-created', 'main-window-loaded',
-      'widget-created', 'widget-loaded', 'main-window-shown', 'launch-finished',
+      'main-window-shown', 'widget-created', 'widget-loaded', 'launch-finished',
     ].sort())
     expect([...marked.values()].every(count => count === 1)).toBe(true)
+  })
+
+  it('shows the main window before constructing the floating widget and records marks in that order (#995)', async () => {
+    const { startupMarks } = await freshMarks(true)
+    const { NativeRuntimeController } = await import('../../../src/main/app/bootstrap')
+    const { DEFAULT_SETTINGS } = await import('../../../src/shared/settings')
+    const { createHarness } = await import('../../fixtures/windowManager')
+
+    let windowsWhenMainShown = -1
+    const { manager, windows } = createHarness()
+    const createMainWindow = manager.createMainWindow.bind(manager)
+    vi.spyOn(manager, 'createMainWindow').mockImplementation(async () => {
+      const main = await createMainWindow()
+      const show = main.show.bind(main)
+      main.show = vi.fn(() => {
+        windowsWhenMainShown = windows.length
+        show()
+      })
+      return main
+    })
+
+    const runtime = new NativeRuntimeController({
+      windows: manager,
+      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
+      tray: { update: vi.fn(), dispose: vi.fn() },
+      startup: { set: vi.fn() },
+      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: false }) },
+      installPermissions: () => vi.fn(),
+      registerIpc: () => vi.fn(),
+      log: vi.fn(),
+    })
+
+    await runtime.start()
+
+    // Zero widget windows exist when main is shown; the widget is constructed only afterwards.
+    expect(windowsWhenMainShown).toBe(1)
+    expect(windows).toHaveLength(2)
+    expect(startupMarks().map(mark => mark.name)).toEqual([
+      'main-window-created',
+      'main-window-loaded',
+      'main-window-shown',
+      'widget-created',
+      'widget-loaded',
+    ])
+    runtime.dispose()
   })
 })

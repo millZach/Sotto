@@ -12,7 +12,7 @@
  * first statement, before anything else of main has run.
  */
 
-/** In the order launch reaches them. The main window is shown only after the widget has loaded (#995). */
+/** In the order launch reaches them. The main window is shown once its page loads, before the widget is made (#995). */
 export const STARTUP_MARKS = [
   /** The first line of `src/main/index.ts` runs: Electron has started and main's bundle has loaded and run. */
   'main-bundle-evaluated',
@@ -24,12 +24,12 @@ export const STARTUP_MARKS = [
   'main-window-created',
   /** The main window's page has finished loading. */
   'main-window-loaded',
+  /** The main window was first shown. Not reached at launch with Start minimized on. */
+  'main-window-shown',
   /** The widget's `BrowserWindow` exists. Not reached at launch while dictation is off (ADR-0107). */
   'widget-created',
   /** The widget's page has finished loading. */
   'widget-loaded',
-  /** The main window was first shown. Not reached at launch with Start minimized on. */
-  'main-window-shown',
   /** The runtime's start has returned, the resting widget's first state included. Nothing is kept after it. */
   'launch-finished',
 ] as const

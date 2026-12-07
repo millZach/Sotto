@@ -1834,7 +1834,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   }
   const publishIdleWidgetState = async (current: AppSettings): Promise<void> => {
     if (!dictationActive) return
-    await dictationLifecycle.publish({
+    await dictationLifecycle.publishIdle({
       status: 'idle',
       ...widgetPresentationFor(current, glassThemeEnabled),
       shortcut: startShortcut(current),
