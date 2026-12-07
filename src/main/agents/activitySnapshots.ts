@@ -1,17 +1,18 @@
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { AgentHostSnapshot, AgentModel } from '../../shared/agents'
 import type { ActivitySubscriptionOptions, AgentHost } from './host'
-import { cloneHostSnapshot, copyOver, copyUnshared } from './cloneHostSnapshot'
+import { cloneHostSnapshot, copyOver, copyUnshared, isFrozenPlainData } from './cloneHostSnapshot'
 
 /** Only objects copied and recursively frozen here may cross the internal activity subscription
  * without another copy. Object.isFrozen alone says nothing about a caller's nested objects. */
 const owned = new WeakSet<object>()
 
-const isOwned = (value: object): boolean => owned.has(value)
+/** Plain schema data deeply frozen by either this owner or `freezePlainData` can never be mutated in place. */
+const isShared = (value: object): boolean => owned.has(value) || isFrozenPlainData(value)
 const own = (value: object): void => { Object.freeze(value); owned.add(value) }
 
 function copy(value: unknown, immutable: boolean): unknown {
-  return copyUnshared(value, isOwned, immutable ? own : undefined)
+  return copyUnshared(value, isShared, immutable ? own : undefined)
 }
 
 /** Take ownership without freezing or retaining mutable aliases into the caller's data. The adapter
@@ -62,7 +63,7 @@ export function ownBuiltActivities(activities: AgentActivity[]): AgentActivity[]
  * first, with this.
  */
 export function ownBuiltRecord<T extends object>(record: T): T {
-  for (const child of Object.values(record)) if (child !== null && typeof child === 'object' && !owned.has(child)) return immutableRecord(record)
+  for (const child of Object.values(record)) if (child !== null && typeof child === 'object' && !isShared(child)) return immutableRecord(record)
   own(record)
   return record
 }
@@ -103,7 +104,7 @@ export function certifyActivityView(state: { models: AgentModel[] }, threads: It
  * publication shares a thread that has not changed since the last one (#1326).
  */
 export function immutableUpdates<T>(records: readonly T[], previous: readonly (T | undefined)[]): T[] {
-  return copyOver(records, previous, isOwned, own)
+  return copyOver(records, previous, isShared, own)
 }
 
 /**

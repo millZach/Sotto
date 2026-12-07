@@ -298,6 +298,8 @@ export class WatcherRecords {
   }
   /** Serialized text by immutable record identity. */
   private readonly replacedSectionText = new WeakMap<object, string>()
+  /** True when the current disk view differs from the newest queued write (or nothing has been queued yet). */
+  hasUnwritten(): boolean { return this.queuedWatcherWrite?.record !== this.forDisk() }
   /**
    * Writes Watcher's record to its own file unless it is the record of the newest write made, and gives the landing of the
    * write that carries it. The record is frozen and only ever replaced, so a save that left it as it was writes nothing.

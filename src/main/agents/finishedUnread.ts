@@ -1,3 +1,4 @@
+import { freezePlainData } from './cloneHostSnapshot'
 import { isThreadProviderConnected, type AgentHostSnapshot, type AgentThread } from '../../shared/agents'
 import { isThreadClosed, isWorkspaceThreadSettled } from '../../shared/threadActivity'
 
@@ -38,6 +39,7 @@ export class FinishedUnread {
   private shown: ReadonlySet<string> = new Set()
   /** Marked thread IDs, oldest first: a set keeps the order things were added in. */
   private readonly marks = new Set<string>()
+  private cachedSaved: string[] | undefined
 
   /**
    * `turns` hears each thread start and finish as this reads it, from the same pass over the threads (the next prompt,
@@ -51,6 +53,7 @@ export class FinishedUnread {
     for (const id of this.marks) this.onMoved?.(id)
     this.marks.clear()
     for (const id of saved) if (this.dormant?.(id) || !this.shown.has(id)) { this.marks.add(id); this.onMoved?.(id) }
+    this.cachedSaved = undefined
     this.trim()
   }
 
@@ -112,13 +115,14 @@ export class FinishedUnread {
     if (thread.status !== 'idle' || thread.requests.length > 0) return this.unmark(thread.id) ? MOVED : 0
     if (this.turns && wasWorking) this.turns.finished(thread)
     if (!wasWorking || this.shown.has(thread.id)) return 0
-    this.marks.delete(thread.id); this.marks.add(thread.id); this.onMoved?.(thread.id)
+    this.marks.delete(thread.id); this.marks.add(thread.id); this.cachedSaved = undefined; this.onMoved?.(thread.id)
     return MOVED
   }
 
   /** Takes a thread's mark away; true when it had one. */
   private unmark(threadId: string): boolean {
     if (!this.marks.delete(threadId)) return false
+    this.cachedSaved = undefined
     this.onMoved?.(threadId)
     return true
   }
@@ -133,8 +137,13 @@ export class FinishedUnread {
 
   has(threadId: string): boolean { return this.marks.has(threadId) }
 
-  /** The marks as the coordinator saves them. */
-  saved(): string[] { return [...this.marks] }
+  /** The marks as the coordinator saves them, cached and frozen until a mark changes. */
+  saved(): string[] {
+    if (this.cachedSaved !== undefined) return this.cachedSaved
+    const next = [...this.marks]
+    freezePlainData(next)
+    return this.cachedSaved = next
+  }
 
   /** Drops the oldest ordinary marks past the limit; dormant Watcher marks stay whole. */
   private trim(): void {
