@@ -39,10 +39,14 @@ import { SottoThreadHost, ThreadRegistry } from '../../../src/main/agents/thread
 import { UsageService } from '../../../src/main/agents/usageService'
 import { WorkspaceHost } from '../../../src/main/agents/workspace'
 import { startSocketServer } from '../../../src/host/socketServer'
+import { stateWithoutProviders } from '../../../src/host/providerPeers'
+import { stateWithoutDelegation } from '../../../src/shared/delegation'
+import { providersUnknownTo } from '../../../src/shared/hostProtocol'
 import { DesktopHostRouter } from '../../../src/main/hosts/desktopHostRouter'
 import { threadsReplacedSince } from '../../../src/shared/threadListPatches'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
 import { createAgentControl, type TestControlOptions } from '../../fixtures/agentControlFixture'
+import { drainWorkspace } from '../../fixtures/drainWorkspace'
 import { FakeProviderHost } from '../../fixtures/fakeProviderHost'
 import { rawPeer } from '../../fixtures/rawHostPeer'
 import { StreamingAdapter } from '../../fixtures/streamingAdapter'
@@ -63,7 +67,24 @@ const thread = (id: string, fields: Partial<AgentThread> = {}): AgentThread => (
   status: 'idle', messages: [], requests: [], ...fields })
 const record = (id: string, sequence: number, status: AgentActivity['status'] = 'completed'): AgentActivity =>
   ({ id, turnId: 'turn', sequence, kind: 'tool', status, title: 'Tool', output: `Output ${id}` })
-const quiet = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 60))
+/** Broadcast scheduler that delivers on the next tick and can be flushed synchronously when settling. */
+function broadcastScheduler() {
+  const pending = new Map<() => void, ReturnType<typeof setTimeout>>()
+  const schedule = (run: () => void): (() => void) => {
+    const timer = setTimeout(() => { pending.delete(run); run() }, 0)
+    timer.unref?.()
+    pending.set(run, timer)
+    return () => { clearTimeout(timer); pending.delete(run) }
+  }
+  const flush = (): void => {
+    while (pending.size) {
+      for (const [run, timer] of [...pending]) {
+        clearTimeout(timer); pending.delete(run); run()
+      }
+    }
+  }
+  return { schedule, flush }
+}
 const MODEL = { id: 'fake:model', provider: 'Fake', name: 'Synthetic model', ready: true }
 const OTHER_MODEL = { id: 'fake:other', provider: 'Fake', name: 'Other synthetic model', ready: true }
 
@@ -101,6 +122,7 @@ interface Downstream {
   readonly router: DesktopHostRouter
   /** The coordinator's prototype question timers, which the test runs when their time comes. */
   readonly timers: { run: () => void; due: number; done: boolean }[]
+  readonly broadcasts: ReturnType<typeof broadcastScheduler> | undefined
   readonly usage: UsageService
   broadcast: AgentState | undefined
   window: AgentState | undefined
@@ -143,7 +165,8 @@ async function stack(control: TestControlOptions = {}, threads = 6, projectEach 
     const directory = join(root, name)
     await mkdir(directory, { recursive: true })
     const timers: Downstream['timers'] = []
-    const coordinator = createAgentControl({ directory, host: workspace, credentials, ...control,
+    const broadcasts = control.schedule ? undefined : broadcastScheduler()
+    const coordinator = createAgentControl({ directory, host: workspace, credentials, ...(broadcasts ? { schedule: broadcasts.schedule } : {}), ...control,
       prototypeQuestionTimer: (run, ms) => { const timer = { run, due: Date.now() + ms, done: false }; timers.push(timer); return () => { timer.done = true } } })
     if (name === 'whole') (coordinator as unknown as { acceptsWhole: boolean }).acceptsWhole = true
     // Sotto's note to a thread about its prototype question is taken by the provider, as one that goes through is.
@@ -188,7 +211,7 @@ async function stack(control: TestControlOptions = {}, threads = 6, projectEach 
     const peer = await rawPeer(server.descriptor.port, pairing.signSession(paired.clientId))
     cleanup.push(() => peer.frames.close())
     await peer.call('hello', { op: 'hello' })
-    const seen: Downstream = { control: coordinator, requests, router, timers, usage, broadcast: undefined, window: undefined, details: new Map(),
+    const seen: Downstream = { control: coordinator, requests, router, timers, broadcasts, usage, broadcast: undefined, window: undefined, details: new Map(),
       targets: () => (coordinator as unknown as { detailTargets(): string[] }).detailTargets(),
       phone: () => peer.messages.filter(message => message.event === 'shell').at(-1) as Record<string, unknown> | undefined }
     coordinator.subscribe(state => { seen.broadcast = state })
@@ -206,7 +229,12 @@ async function stack(control: TestControlOptions = {}, threads = 6, projectEach 
   const at = (session: string) => adapter.state.threads.find(item => item.id === session)!
   /** Marks the sessions, as the adapter's own paths do, and publishes. */
   const publish = (...marked: string[]): void => { for (const session of marked) adapter.mark(session); adapter.publish(false) }
-  const settle = async (): Promise<void> => { await quiet(); await workspace.flush(); await quiet() }
+  const settle = async (): Promise<void> => {
+    await drainWorkspace([workspace])
+    await workspace.flush()
+    await drainWorkspace([workspace])
+    for (const seen of made) seen.broadcasts?.flush()
+  }
   /** The workspace takes a thread out of its state, as a discarded start does, and publishes. */
   const removeInWorkspace = (session: string): void => {
     const inside = workspace as unknown as { removeThread(id: string): void; publish(): void }
@@ -216,9 +244,21 @@ async function stack(control: TestControlOptions = {}, threads = 6, projectEach 
 }
 type Stack = Awaited<ReturnType<typeof stack>>
 
+/** Emits canonical JSON with sorted object keys while preserving array order and own `__proto__` keys (#3012). */
+function stringifyCanonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stringifyCanonical).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${stringifyCanonical(record[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
 /**
- * The JSON of `value` with each failure's name and each page's token, which each coordinator makes afresh at random,
- * named in the order it first appears: the same failures and pages, named the same way, read the same.
+ * The JSON of `value` with plain-object keys canonicalized (after native JSON serialization so `toJSON(key)` and
+ * undefined omission follow JSON semantics) and each failure's name and each page's token, which each coordinator
+ * makes afresh at random, named in the order it first appears: the same failures and pages, named the same way, read
+ * the same.
  */
 function text(value: unknown): string {
   const names = new Map<string, string>()
@@ -227,7 +267,9 @@ function text(value: unknown): string {
     if (!names.has(key)) names.set(key, `${kind}-${names.size}`)
     return names.get(key)!
   }
-  return JSON.stringify(value ?? null)
+  const serialized = JSON.stringify(value ?? null)
+  const canonical = serialized === undefined ? 'null' : stringifyCanonical(JSON.parse(serialized))
+  return canonical
     .replace(/"failureId":"([^"]+)"/gu, (_whole, id: string) => `"failureId":"${name('failure', id)}"`)
     .replace(/"token":"([^"]+)"/gu, (_whole, id: string) => `"token":"${name('token', id)}"`)
 }
@@ -274,6 +316,8 @@ async function differences({ changed, whole }: Stack): Promise<string[]> {
   const lingeringPages = (seen: Downstream) => [...pageBookkeeping(seen).lingering].sort()
   const gonePages = (seen: Downstream) => [...pageBookkeeping(seen).entries].filter(([, entry]) => entry.goneAt !== undefined).map(([key]) => key).sort()
   const targets = changed.targets()
+  const phoneHost = (seen: Downstream) => (seen.phone()?.state as { host?: unknown } | undefined)?.host
+  const expectedPhoneHost = (seen: Downstream) => stateWithoutDelegation(stateWithoutProviders(seen.control.broadcastShell(), providersUnknownTo(undefined))).host
   const aspects: [string, unknown, unknown][] = [
     ['the coordinator\'s host snapshot', changed.control.watcherSnapshot(), whole.control.watcherSnapshot()],
     ['the coordinator\'s last broadcast', changed.broadcast, whole.broadcast],
@@ -281,6 +325,9 @@ async function differences({ changed, whole }: Stack): Promise<string[]> {
     ['the window\'s state from the router', changed.window, whole.window],
     ['the threads a window looks at', targets, whole.targets()],
     ['each shown thread\'s history', held(changed, targets), held(whole, targets)],
+    // Ensure each phone has received its coordinator's latest wire-visible host state (threads, model catalog, projects, providers) before comparing the two phones' shells.
+    ['the changed phone\'s host state catching up to its coordinator', phoneHost(changed), expectedPhoneHost(changed)],
+    ['the whole phone\'s host state catching up to its coordinator', phoneHost(whole), expectedPhoneHost(whole)],
     ['the phone\'s shell over the host socket', changed.phone()?.state, whole.phone()?.state],
     ['the threads whose usage was read', usage(changed), usage(whole)],
     ['the usage records saved', changedUsage, wholeUsage],
@@ -294,7 +341,7 @@ async function differences({ changed, whole }: Stack): Promise<string[]> {
 /** The two coordinators agree once both have taken in what the operation set off. */
 async function agree(made: Stack, step: string): Promise<void> {
   await made.settle()
-  await expect.poll(() => differences(made), { timeout: 10_000, message: `after ${step}` }).toEqual([])
+  await expect.poll(() => differences(made), { timeout: 10_000, interval: 10, message: `after ${step}` }).toEqual([])
 }
 
 /**
@@ -760,12 +807,12 @@ describe('the coordinator taking a change in phases', () => {
 describe('the coordinator\'s thread changes', () => {
   it('shows, tracks and lists again only the thread a change names', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(AT) })
-    const { adapter, changed } = await stack()
+    const { adapter, changed, settle } = await stack()
     await changed.control.command({ type: 'connect' })
-    adapter.publish(false); await quiet()
+    adapter.publish(false); await settle()
     const shown = vi.spyOn(changed.control as unknown as { shownBeforePages(snapshot: AgentHostSnapshot, gone?: Set<string>): AgentHostSnapshot }, 'shownBeforePages')
     const before = changed.control.watcherSnapshot().threads
-    adapter.state.threads.find(item => item.id === 's2')!.status = 'running'; adapter.mark('s2'); adapter.publish(false); await quiet()
+    adapter.state.threads.find(item => item.id === 's2')!.status = 'running'; adapter.mark('s2'); adapter.publish(false); await settle()
     const partial = shown.mock.calls.filter(([, gone]) => gone !== undefined)
     expect(partial.length).toBeGreaterThan(0)
     expect(partial.every(([snapshot]) => snapshot.threads.length === 1)).toBe(true)
@@ -803,15 +850,15 @@ describe('the coordinator\'s thread changes', () => {
 
   it('takes the first change after anything else set the host snapshot in whole', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(AT) })
-    const { adapter, changed } = await stack()
+    const { adapter, changed, settle } = await stack()
     await changed.control.command({ type: 'connect' })
-    adapter.publish(false); await quiet()
+    adapter.publish(false); await settle()
     const whole = vi.spyOn(changed.control as unknown as { acceptSnapshot(snapshot: AgentHostSnapshot, fromChanges?: boolean): void }, 'acceptSnapshot')
     // A read the coordinator makes for a command is taken whole and may say what the publication has not.
     const inside = changed.control as unknown as { acceptSnapshot(snapshot: AgentHostSnapshot): void; state: { host: AgentHostSnapshot } }
     inside.acceptSnapshot({ ...inside.state.host })
     whole.mockClear()
-    adapter.state.threads.find(item => item.id === 's3')!.status = 'running'; adapter.mark('s3'); adapter.publish(false); await quiet()
+    adapter.state.threads.find(item => item.id === 's3')!.status = 'running'; adapter.mark('s3'); adapter.publish(false); await settle()
     expect(whole.mock.calls.some(([, fromChanges]) => fromChanges === true)).toBe(true)
   })
 
@@ -836,7 +883,7 @@ describe('the coordinator\'s thread changes', () => {
     inside.verifyChanges = map => { checked++; vi.setSystemTime(held.since + PROTOTYPE_HOLD_MAX_MS + 1); try { verify(map) } catch (error) { drift.push(error) } }
     vi.setSystemTime(held.since + PROTOTYPE_HOLD_MAX_MS - 1)
     at('s2').title = 'Renamed'; publish('s2')
-    await quiet()
+    await made.settle()
     expect(checked).toBeGreaterThan(0)
     expect(drift).toEqual([])
   })
@@ -895,7 +942,7 @@ describe('the coordinator\'s thread changes', () => {
     let heard = 0
     inside.prototypeReady.onEvicted = (threadId, by) => { if (++heard <= 64) told(threadId, by) }
     at(n).archivedAt = undefined; publish(n)
-    await quiet()
+    await made.settle()
     expect(heard).toBeGreaterThan(64)
     expect(drift.length, 'the check found the 65th thread still marked').toBeGreaterThan(0)
     expect(drift[0]).toBeInstanceOf(ThreadChangesDrift)
@@ -903,23 +950,23 @@ describe('the coordinator\'s thread changes', () => {
 
   it('takes the first change after anything else replaced its thread list in whole, though the host snapshot is the same', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(AT) })
-    const { adapter, changed } = await stack()
+    const { adapter, changed, settle } = await stack()
     await changed.control.command({ type: 'connect' })
-    adapter.publish(false); await quiet()
+    adapter.publish(false); await settle()
     const whole = vi.spyOn(changed.control as unknown as { acceptSnapshot(snapshot: AgentHostSnapshot, fromChanges?: boolean): void }, 'acceptSnapshot')
     // A list put in the coordinator's own host snapshot, with a record nobody published.
     const host = changed.control.watcherSnapshot()
     host.threads = host.threads.map((item, index) => index === 0 ? { ...item, title: 'Made up' } : item)
-    adapter.state.threads.find(item => item.id === 's3')!.status = 'running'; adapter.mark('s3'); adapter.publish(false); await quiet()
+    adapter.state.threads.find(item => item.id === 's3')!.status = 'running'; adapter.mark('s3'); adapter.publish(false); await settle()
     expect(whole.mock.calls.some(([, fromChanges]) => fromChanges === true)).toBe(true)
     expect(changed.control.watcherSnapshot().threads.some(item => item.title === 'Made up')).toBe(false)
   })
 
   it('finds, verifying, a thread shown from something that moved without anything naming it', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: new Date(AT) })
-    const { adapter, changed, sotto } = await stack()
+    const { adapter, changed, sotto, settle } = await stack()
     await changed.control.command({ type: 'connect' })
-    adapter.publish(false); await quiet()
+    adapter.publish(false); await settle()
     const inside = changed.control as unknown as { incoming: ThreadMap; verifyChanges(map: ThreadMap): void }
     expect(() => inside.verifyChanges(inside.incoming)).not.toThrow()
     // A request of Sotto's own put in without telling the coordinator, which every path that changes them does.

@@ -30,6 +30,13 @@ it('notes each kind, thread, whole part and changed field a phone is sent, and n
   const shown = (): AgentState['host']['threads'][number] | undefined => fixture.host.service.shell().host.threads.find(thread => thread.title === 'Workshop' && thread.status === 'running')
   await expect.poll(() => shown() !== undefined).toBe(true)
   const workshop = shown()!
+  // Wait for Workshop's running status shell to reach the phone before flipping back to idle, so the two transitions do not coalesce away.
+  await expect.poll(() => peer.messages.some(message => {
+    if (message.event !== 'shell') return false
+    const changed = (message.threads as { changed?: { id?: string; status?: string }[] } | undefined)?.changed ?? []
+    const listed = (message.state as { host?: { threads?: { id?: string; status?: string }[] } } | undefined)?.host?.threads ?? []
+    return [...changed, ...listed].some(thread => thread.id === workshop.id && thread.status === 'running')
+  })).toBe(true)
   await peer.call('observe', { op: 'observe', threadIds: [workshop.id] })
   await peer.call('detail', { op: 'detail', threadId: workshop.id })
   fixture.native.event({ type: 'stream', threadId: 'workshop', messageId: 'workshop-reply', text: 'Synthetic words nobody logs, and more', status: 'running' })

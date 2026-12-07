@@ -37,6 +37,7 @@ import { WATCHER_QUIET_MS } from '../../../src/shared/watcherOverview'
 import type { WatcherOperation, WatcherRecord, WatcherRequest, WatcherThreadTarget } from '../../../src/shared/watcher'
 import type { WatcherRemoteHosts } from '../../../src/shared/watcherHost'
 import { createAgentControl } from '../../fixtures/agentControlFixture'
+import { drainWorkspace } from '../../fixtures/drainWorkspace'
 import { FakeProviderHost } from '../../fixtures/fakeProviderHost'
 import { StreamingAdapter } from '../../fixtures/streamingAdapter'
 import { testCredentials } from '../../fixtures/testCredentials'
@@ -48,7 +49,26 @@ const AT = '2026-10-25T12:00:00.000Z'
 const REMOTE = '22222222-2222-4222-8222-222222222222'
 const MODEL = { id: 'fake:model', provider: 'Fake', name: 'Synthetic model', ready: true }
 const OTHER_MODEL = { id: 'fake:other', provider: 'Fake', name: 'Other synthetic model', ready: true }
-const quiet = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 40))
+const quiet = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 10))
+
+/** Broadcast scheduler that delivers on the next tick and can be flushed synchronously before fake time moves. */
+function broadcastScheduler() {
+  const pending = new Map<() => void, ReturnType<typeof setTimeout>>()
+  const schedule = (run: () => void): (() => void) => {
+    const timer = setTimeout(() => { pending.delete(run); run() }, 0)
+    timer.unref?.()
+    pending.set(run, timer)
+    return () => { clearTimeout(timer); pending.delete(run) }
+  }
+  const flush = (): void => {
+    while (pending.size) {
+      for (const [run, timer] of [...pending]) {
+        clearTimeout(timer); pending.delete(run); run()
+      }
+    }
+  }
+  return { schedule, flush, size: () => pending.size }
+}
 const thread = (id: string, fields: Partial<AgentThread> = {}): AgentThread => ({ id, projectId: 'project', title: `Thread ${id}`, modelId: 'fake:model',
   status: 'idle', messages: [], requests: [], ...fields })
 const uuid = (n: number): string => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
@@ -93,6 +113,7 @@ interface Side {
   readonly watcher: WatcherService
   readonly delegation: DelegationService
   readonly timers: Timers
+  readonly broadcasts: ReturnType<typeof broadcastScheduler>
   /** Every wake-up the coordinator was handed, in order: kept here rather than queued. */
   readonly delivered: unknown[]
 }
@@ -182,11 +203,12 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
     } }) as WorkspaceHost : workspace
-    const control = createAgentControl({ directory, host, credentials, historyEnabled: () => false })
+    const broadcasts = broadcastScheduler()
+    const control = createAgentControl({ directory, host, credentials, schedule: broadcasts.schedule, historyEnabled: () => false })
     if (name === 'whole') (control as unknown as { acceptsWhole: boolean }).acceptsWhole = true
     await control.start()
     cleanup.push(() => control.dispose())
-    sides.push({ name, control, watcher: undefined as never, delegation: undefined as never, timers: new Timers(), delivered: [] })
+    sides.push({ name, control, watcher: undefined as never, delegation: undefined as never, timers: new Timers(), broadcasts, delivered: [] })
   }
   if (observation === 'led') observeNow = () => {
     void sides[0]!.control.command({ type: 'observe-threads', threadIds: sides[0]!.control.watcherSnapshot().threads.map(item => item.id).filter(id => !unloaded.has(id)) })
@@ -226,7 +248,7 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
 }
 type Stack = Awaited<ReturnType<typeof stack>>
 
-async function settleWorkspace(workspace: WorkspaceHost): Promise<void> { await quiet(); await workspace.flush(); await quiet() }
+async function settleWorkspace(workspace: WorkspaceHost): Promise<void> { await drainWorkspace([workspace]); await workspace.flush(); await drainWorkspace([workspace]) }
 
 /** The JSON of `value` with each UUID named in the order it first appears. */
 function text(value: unknown): string {
@@ -317,6 +339,16 @@ async function settled(made: Stack, supply = true): Promise<void> {
   let last: unknown[] = [], waiting = 'what each side holds was still moving'
   for (let round = 0; round < 100; round++) {
     await settleWorkspace(made.workspace)
+    // Flush every coordinator broadcast and wait for Watcher's wake-up lane and settled-watch sweep before checking stability or moving the fake clock.
+    for (const side of made.sides) side.broadcasts.flush()
+    await Promise.all(made.sides.map(side => side.watcher.wakes.drained()))
+    for (const side of made.sides) side.broadcasts.flush()
+    const settlingWatches = made.sides.some(side => {
+      const inside = side.watcher as unknown as { settledTimer?: unknown; endingSettled?: boolean }
+      return inside.settledTimer !== undefined || inside.endingSettled === true
+    })
+    if (settlingWatches) { waiting = 'Watcher was still finishing its settled-watch sweep'; await new Promise(resolve => setTimeout(resolve, 5)); continue }
+    if (made.sides.some(side => side.broadcasts.size() > 0)) { waiting = 'a coordinator broadcast was still queued'; continue }
     const now = look(), still = now.length === last.length && now.every((item, at) => item === last[at])
     last = now
     if (!still) { waiting = 'what each side holds was still moving'; continue }
@@ -403,12 +435,6 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       await onBoth(made, record => { record.requests.push({ id, watcher: watcherTarget, rootUserMessageId: `root-${id}`, state: 'active', createdAt: new Date().toISOString(), closedAt: null, participants }) })
       await same(`a request with ${session} taking part`)
     },
-    'request-ends': async () => {
-      const request = activeRequests()[0]
-      if (!request) return
-      await onBoth(made, record => { const found = record.requests.find(item => item.id === request.id)!; found.state = 'closed'; found.closedAt = new Date().toISOString() })
-      await same('a request ending')
-    },
     // Watcher's starts and sends, in every delivery state, some with their brief already in the thread.
     'operation': async session => {
       const request = activeRequests().find(item => item.participants.some(part => part.target.threadId === sotto(session))) ?? activeRequests()[0]
@@ -434,14 +460,18 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       publish(session); await same(`a turn starting in ${session}`)
     },
     'turn-ends': async session => {
-      const failed = next(4) === 0
+      const failed = ran.has('turn-ends') && next(4) === 0
       at(session).status = failed ? 'error' : 'idle'
       at(session).lastTurn = { id: at(session).lastTurn?.id ?? `turn-${ids++}`, status: failed ? 'failed' : 'completed' }
-      at(session).backgroundWork = next(3) === 0 ? [{ id: `work-${ids++}`, type: 'shell' } as never] : undefined
+      at(session).backgroundWork = !ran.has('turn-ends') || next(3) === 0 ? [{ id: `work-${ids++}`, type: 'shell' } as never] : undefined
       say(session, 'assistant', 'Done')
       publish(session); await same(`a turn ${failed ? 'failing' : 'finishing'} in ${session}`)
     },
-    'work-settles': async session => { if (!at(session).backgroundWork) return; at(session).backgroundWork = undefined; publish(session); await same(`work settling in ${session}`) },
+    'work-settles': async session => {
+      const targetSession = at(session).backgroundWork ? session : sessions.find(item => at(item).backgroundWork)
+      if (!targetSession) return
+      at(targetSession).backgroundWork = undefined; publish(targetSession); await same(`work settling in ${targetSession}`)
+    },
     'user-message': async session => {
       // Often in a watched thread, which takes it over and holds its watch while the user's own work runs.
       const into = watched().length && next(2) ? pick(watched()) : session
@@ -466,6 +496,12 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       await onBoth(made, record => { const held = record.watches!.find(item => item.id === watch.id); if (held) held.pausedByUserMessageId = 'unobserved-user-turn' })
       publish(pick(sessions.filter(item => item !== into))); await same(`the watch of ${into} held, with work in its queue`)
     },
+    'request-ends': async () => {
+      const request = activeRequests()[0]
+      if (!request) return
+      await onBoth(made, record => { const found = record.requests.find(item => item.id === request.id)!; found.state = 'closed'; found.closedAt = new Date().toISOString() })
+      await same('a request ending')
+    },
     // A watched thread's window going and coming back: the workspace drops its messages to a summary, then reads them back
     // from the store, as when a window stops and starts showing it.
     'window': async () => {
@@ -479,7 +515,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       // Its messages go to a summary, or come back from the store, through the workspace's next publication, which reaches
       // the two coordinators a moment apart; both show it before anything else happens.
       const held = (side: Side) => side.control.watcherSnapshot().threads.find(item => item.id === id)?.messages.length ?? 0
-      for (let wait = 0; wait < 100 && !made.sides.every(side => going ? held(side) === 0 : held(side) > 0); wait++) await quiet()
+      for (let wait = 0; wait < 400 && !made.sides.every(side => going ? held(side) === 0 : held(side) > 0); wait++) await quiet()
       expect(made.sides.map(held).map(count => count > 0), `the window's thread's messages ${going ? 'going' : 'coming back'} on both sides`).toEqual([!going, !going])
       if (going) windows.going++; else windows.back++
       await same(`the window's thread's window ${going ? 'going' : 'coming back'}`)
@@ -535,7 +571,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       const url = `https://github.com/example/repo/pull/${(ids++ % 5) + 1}`
       at(session).pullRequests = [{ number: 1, url, state: 'open', draft: false } as never]
       publish(session)
-      await quiet()
+      await settleWorkspace(workspace)
       const read = { url, observedAt: new Date().toISOString(), head: `head-${ids++}`, state: pick(['open', 'merged'] as const), availability: 'available' as const,
         checks: pick(['passed', 'failed', 'pending'] as const), checkCount: 3, conflicting: next(2) === 0 }
       for (const side of sides) side.watcher.pullRequestObserved(read)
@@ -610,8 +646,9 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
   const ran = new Map<string, number>()
   const run = async (name: string) => {
     const session = pick(sessions.slice(0, -1))
-    ran.set(name, (ran.get(name) ?? 0) + 1)
+    const before = compared
     await families[name]!(session)
+    if (compared > before) ran.set(name, (ran.get(name) ?? 0) + 1)
   }
   for (const name of names) await run(name)
   for (let round = 0; round < rounds; round++) await run(pick(names))
