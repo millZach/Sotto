@@ -26,14 +26,13 @@ import { THREAD_MEDIA_SCHEME } from '../shared/threadVideoUrl'
 import { FIGTREE_FONT_FACES } from '../shared/figtreeFonts'
 import { VISUAL_PARTITION } from '../shared/visualPages'
 import { requireLocalHistoryCleanup } from './hosts/inactiveLocalHost'
-import { phonesCompressed } from './phones/phoneAccess'
+import { phonesCompressed } from './phones/phoneCompression'
 import { hostedTerminals } from './hosts/hostedTerminals'
 import { sshExecutable } from './hosts/sshProcess'
-import { createDesktopEngine } from './engine/createDesktopEngine'
 import { startOutOfProcessEngine } from './engine/remoteEngine'
 import { FilesBindingsMirror } from './engine/filesBindingsMirror'
 import type { DesktopEngine, DesktopEngineOptions, EngineShellBridge, GitChangesMethod } from './engine/types'
-import { chooseProjectDirectoryInElectron } from './agents/ipc'
+import { chooseProjectDirectoryInElectron } from './agents/projectDirectoryDialog'
 import { mediaThumbnailMaker } from './agents/mediaThumbnail'
 import { version as appVersion } from '../../package.json'
 import {
@@ -1001,10 +1000,11 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   const quitHandles: HostQuitHandles = {}
   registerHostQuitDrain(app, quitHandles, () => console.error('[Sotto] host-shutdown-failed'), () => logOperational('phone-access-close-failed'), platform, powerMonitor)
   // Behind `out-of-process-engine` (ADR-0210), run the desktop engine in its own child process so coordinator,
-  // Watcher, router and store bursts never stall Electron's main UI/input thread.
+  // Watcher, router and store bursts never stall Electron's main UI/input thread. Lazy-load the in-process engine
+  // module so Owl launches do not parse and evaluate the engine bundle twice in Electron main.
   const engine = desktopEngine = owlFeatures['out-of-process-engine']
     ? await startOutOfProcessEngine(engineOptions, engineShellBridge)
-    : await createDesktopEngine(engineOptions, engineShellBridge)
+    : await (await import('./engine/createDesktopEngine')).createDesktopEngine(engineOptions, engineShellBridge)
   quitHandles.localRuntime = {
     close: () => engine.close(),
     prepareForShutdown: () => { engine.prepareForShutdown(); return Promise.resolve() },

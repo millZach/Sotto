@@ -42,14 +42,7 @@ import { servePortOwner, TailscaleAccessDenied, type ServeConfig, type ServeResu
  * `SOTTO_HOST_COMPRESS_PHONES=0` (`phonesCompressed`).
  */
 
-/**
- * Whether a host started with `env` compresses what it sends phones: yes, unless `SOTTO_HOST_COMPRESS_PHONES` is exactly
- * `0`, which turns it off without a release should a phone misread compressed messages (#2394). A headless host and the
- * desktop each read it once, at start.
- */
-export function phonesCompressed(env: Readonly<Record<string, string | undefined>>): boolean {
-  return env.SOTTO_HOST_COMPRESS_PHONES !== '0'
-}
+export { phonesCompressed } from './phoneCompression'
 
 /** What phone access logs: stable event names only, never a name, a code or an address. */
 export type PhoneAccessEvent =
