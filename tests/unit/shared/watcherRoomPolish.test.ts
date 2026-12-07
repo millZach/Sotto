@@ -60,6 +60,7 @@ describe('a shown reply', () => {
     expect(isShownReply({ ...reply, text: 'NO_REPLY' })).toBe(false)
     expect(isShownReply({ ...reply, text: '  NO_REPLY\n ' })).toBe(false)
     expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.' })).toBe(false)
+    expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_' })).toBe(false)
     expect(isShownReply({ ...reply, text: 'NO_RE' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'NO_REPLY explanation' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'Watcher uses NO_REPLY when nothing needs doing.' })).toBe(true)
@@ -143,12 +144,16 @@ describe('a shown reply', () => {
     const replyWithBleed = 'PR #3035 merged cleanly.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n\n[Sotto saw changes in watched threads.]'
     expect(stripWatcherLeakedTurn(replyWithBleed)).toBe('PR #3035 merged cleanly.')
     expect(stripWatcherLeakedTurn('PR #3035 merged cleanly.\r\n\r\n<USER_REQUEST>\r\nSotto has news of watched threads.')).toBe('PR #3035 merged cleanly.')
+    expect(stripWatcherLeakedTurn('Done.\nthought\n<ADDITIONAL_METADATA>\nTime')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<USER_')).toBe('Done.')
     const fencedBackticks = 'Example of the bug:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nFixed now.'
     expect(stripWatcherLeakedTurn(fencedBackticks)).toBe(fencedBackticks)
     const fencedTildes = 'Example:\n~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nDone.'
     expect(stripWatcherLeakedTurn(fencedTildes)).toBe(fencedTildes)
     const nestedFenceInfo = 'Example:\n~~~markdown\n~~~js\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nTrailing prose stays.'
     expect(stripWatcherLeakedTurn(nestedFenceInfo)).toBe(nestedFenceInfo)
+    const listOpenedFence = '- ```\n  first\n  ```\n\n```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nTrailing prose stays.'
+    expect(stripWatcherLeakedTurn(listOpenedFence)).toBe(listOpenedFence)
     const indentedSpaces = 'Markdown indented example:\n\n    user\n    <USER_REQUEST>\n    Sotto has news of watched threads.\n\nThis paragraph must stay.'
     expect(stripWatcherLeakedTurn(indentedSpaces)).toBe(indentedSpaces)
     const indentedTab = 'Tab-indented example:\n\n\tuser\n\t<USER_REQUEST>\n\tSotto has news of watched threads.\n\nTrailing prose stays.'

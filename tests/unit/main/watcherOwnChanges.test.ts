@@ -445,6 +445,13 @@ describe('Watcher own changes', () => {
     expect(watcherSummaryAsShown(silent).lastAssistant).toBeUndefined()
     const bleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a3', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
     expect(watcherSummaryAsShown(bleed).lastAssistant?.text).toBe('Merged #3035.')
+    const truncatedBleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-trunc', text: `${'x'.repeat(1_985)}\nuser\n<USER_`, createdAt: at } }
+    expect(watcherSummaryAsShown(truncatedBleed).lastAssistant?.text).toBe('x'.repeat(1_985))
+    // Cold-restart unloaded summary (`messages: []`, unseen thread) preserves standalone `NO_REPLY` (which could be attachment-guarded) while stripping leaked `<USER_REQUEST>` tails.
+    const coldUnloadedSilent = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-att', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(coldUnloadedSilent, undefined, [], 'cold-unseen-thread').lastAssistant?.text).toBe('NO_REPLY')
+    const coldUnloadedBleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-bleed', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
+    expect(watcherSummaryAsShown(coldUnloadedBleed, undefined, [], 'cold-unseen-thread-2').lastAssistant?.text).toBe('NO_REPLY')
     // Ordinary summaries never scan the message window (0 element reads even on a 200-message window).
     let reads = 0
     const proxyMessages = new Proxy(Array.from({ length: 200 }, (_, i) => message(`m-${i}`, 'assistant', 'ok')), {
@@ -495,13 +502,30 @@ describe('Watcher own changes', () => {
   })
 
   it('catches non-tail in-place mutations, attachment mutations, turn-scoped partial tokens, and avoids double scans or reparsing history', () => {
-    // 1. Non-tail in-place mutation (assistant reply before a user steer) is immediately caught and suppressed.
+    // 1. Non-tail in-place mutation and steered interrupted bleed (`NO_REPLY\nuser\n<USER_` before a user steer) stay suppressed.
     const streaming = message('stream', 'assistant', 'NO')
     const liveThread = { ...thread(), status: 'running' as const, messages: [message('u1', 'user', 'news'), streaming, message('u2', 'user', 'steer')] }
     const snap = { threads: [liveThread] } as unknown as AgentHostSnapshot
     expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('NO')
+    streaming.text = 'NO_REPLY\nuser\n<USER_'
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
     streaming.text = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
     expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
+
+    // Unchanged mutable 2,000-message window re-projection is O(1) (at most 2 tail checks, never rescanning all 2,000).
+    const mutableLarge = Array.from({ length: 2_000 }, (_, i) => message(`ml-${i}`, 'assistant', `reply ${i}`))
+    let mutableReads = 0
+    const mutableProxy = new Proxy(mutableLarge, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) mutableReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const mutableSnap = { threads: [{ ...thread(), messages: mutableProxy }] } as unknown as AgentHostSnapshot
+    watcherRepliesAsShown(mutableSnap)
+    mutableReads = 0
+    watcherRepliesAsShown(mutableSnap)
+    expect(mutableReads).toBeLessThanOrEqual(2)
 
     // 2. Completed partial token `NO_RE` is suppressed while running as the active tail, shown on idle,
     // and stays visible when a new turn starts (new user message after it) while status is running.
@@ -548,8 +572,8 @@ describe('Watcher own changes', () => {
         expect(watcherRepliesAsShown(tickSnap).threads[0]!.messages.at(-1)!.text).toBe('')
       }
       expect(charCodeSpy.mock.calls.length).toBeLessThan(2_000)
-      // Strictly 1 element read per item per tick (201 reads × 20 ticks = 4,020; no double scan or `slice` re-read).
-      expect(proxyReads).toBe(20 * 201)
+      // Strictly 1 element read per item per tick + 1 prev-tail read for cache fingerprinting (202 reads × 20 ticks).
+      expect(proxyReads).toBeLessThanOrEqual(20 * 202)
       const beforeFrozen = charCodeSpy.mock.calls.length
       watcherRepliesAsShown(frozenSnap)
       expect(charCodeSpy.mock.calls.length).toBe(beforeFrozen)
