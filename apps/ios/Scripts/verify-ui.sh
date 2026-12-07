@@ -1,8 +1,10 @@
 #!/bin/sh
 # Creates only disposable simulators and keeps results/screenshots beside the native build.
-# Name a phone, small or large, to run only that one; CI gives each its own job. With no name, both run in turn.
+# Name a phone, small or large, to run only that one; CI gives each phone two shards. With no name, both run in turn.
+# Optional second argument: a shard spec such as 1/2 to run one duration-balanced slice of SottoUITests.
 set -eu
 phone=${1:-both}
+shard=${2:-}
 case "$phone" in
     small | large | both) ;;
     *)
@@ -13,6 +15,45 @@ esac
 cd "$(dirname "$0")/.."
 mkdir -p .build-ui
 run_dir=$(mktemp -d .build-ui/run-XXXXXX)
+
+# Resolve the shard filter before creating or booting any simulator so an invalid shard fails fast.
+test_args_file="$run_dir/test-args.txt"
+if [ -n "$shard" ]; then
+    python3 Scripts/ui-shard.py "$shard" --phone "$phone" > "$test_args_file"
+else
+    python3 Scripts/ui-shard.py --skip-args > "$test_args_file"
+fi
+
+# Build incrementally once for this Mac's simulator architecture before running test-without-building on each phone.
+# CI's shard jobs pass SOTTO_UI_PREBUILT=1 after unpacking ios-build's products so they skip recompilation cleanly
+# without letting a standalone local run silently reuse stale binaries or Duo capture products.
+arch=$(uname -m)
+find_xctestrun() {
+    for candidate in \
+        ".build-native/Build/Products"/Sotto_iphonesimulator*-"$arch".xctestrun \
+        ".build-native/Build/Products"/Sotto_iphonesimulator*.xctestrun
+    do
+        if [ -f "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+if [ "${SOTTO_UI_PREBUILT:-0}" = "1" ]; then
+    xctestrun=$(find_xctestrun || true)
+    if [ -z "$xctestrun" ]; then
+        echo "verify-ui.sh: SOTTO_UI_PREBUILT=1 was set, but no Sotto_iphonesimulator*.xctestrun was found under .build-native/Build/Products." >&2
+        exit 1
+    fi
+else
+    rm -f .build-native/Build/Products/Sotto_iphonesimulator*.xctestrun
+    xcodebuild -project Sotto.xcodeproj -scheme Sotto -configuration Debug -sdk iphonesimulator \
+        -destination 'generic/platform=iOS Simulator' -derivedDataPath .build-native \
+        ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO build-for-testing
+    xctestrun=$(find_xctestrun)
+fi
+
 xcrun simctl list runtimes --json > .build-ui/runtimes.json
 xcrun simctl list devicetypes --json > .build-ui/devicetypes.json
 xcrun simctl help ui > "$run_dir/simctl-ui-help.txt" 2>&1
@@ -68,9 +109,15 @@ while IFS="$(printf '\t')" read -r size device_type runtime; do
     fi
     result="$run_dir/$size.xcresult"
     status=0
-    xcodebuild -project Sotto.xcodeproj -scheme Sotto -configuration Debug -sdk iphonesimulator \
-        -destination "platform=iOS Simulator,id=$device_id" -derivedDataPath .build-native \
-        -resultBundlePath "$result" -parallel-testing-enabled NO -skip-testing:SottoUITests/PerformanceJourneyTests ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO test || status=$?
+    set --
+    while IFS= read -r arg; do
+        if [ -n "$arg" ]; then
+            set -- "$@" "$arg"
+        fi
+    done < "$test_args_file"
+    xcodebuild test-without-building -xctestrun "$xctestrun" \
+        -destination "platform=iOS Simulator,id=$device_id" \
+        -resultBundlePath "$result" -parallel-testing-enabled NO "$@" || status=$?
     if [ -d "$result" ]; then
         xcrun xcresulttool export attachments --path "$result" --output-path "$run_dir/$size-attachments"
         xcrun xcresulttool get test-results summary --path "$result" > "$run_dir/$size-summary.json"
