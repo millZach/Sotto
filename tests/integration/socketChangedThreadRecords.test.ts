@@ -175,18 +175,26 @@ describe('a command\'s answer (command-changed-thread-records)', () => {
     const workId = change()
     await answer(client, 'answer')
     await client.call('read', { op: 'shell' })
+    // A push that follows a shell read is measured from that read's revision (`reply-thread-records`); force one so
+    // every run checks that `held` is reseeded from the read, rather than only runs where a push happens to follow it (#3043).
+    const workAfterRead = change()
+    await client.pushed(workAfterRead)
     let shown: AgentThread[] | undefined
     for (const message of client.messages) {
       const push = message as unknown as ShellPush
+      const result = (message as unknown as { result?: Answer }).result
       if (message.event === 'shell') expect(held(push.threads)).toBeDefined()
-      if (message.id === 'answer') shown = held.peek((message as unknown as { result: Answer }).result.threadRecords)
+      if (message.id === 'answer') shown = held.peek(result!.threadRecords)
       if (message.id === 'read') {
-        const whole = (message as unknown as { result: Answer }).result.host.threads
+        const whole = result!.host.threads
         expect(shown).toEqual(whole)
         expect(shown!.some(thread => carriesWork(thread, workId))).toBe(true)
+        expect(result!.threadRecordsRevision).toEqual(expect.any(Number))
+        expect(held({ revision: result!.threadRecordsRevision!, base: null, changed: whole })).toBeDefined()
       }
     }
     expect(shown).toBeDefined()
+    expect(held.current()?.some(thread => carriesWork(thread, workAfterRead))).toBe(true)
   })
 
   it('lists every record to a client that accepted it without changed records, and to one that did not accept it', async () => {
