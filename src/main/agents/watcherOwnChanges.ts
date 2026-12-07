@@ -3,7 +3,7 @@ import { isVisualMessage, type AgentHostSnapshot, type AgentMessage, type AgentT
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { WatcherOwnChange } from '../../shared/watcherChanges'
 import { OVERSEER_REASON_PREFIX } from '../../shared/dynamicThreads'
-import { isWatcherSilentReply, mayContainWatcherLeakedTurn, stripWatcherLeakedTurn } from '../../shared/watcherRoom'
+import { isWatcherSilentReply, mayContainWatcherLeakedTurn, stripWatcherLeakedTurn, WATCHER_SILENT_REPLY } from '../../shared/watcherRoom'
 import { watcherWakeUpShown } from './watcherNews'
 
 const REASON_PREFIX = 'Watcher change reason:'
@@ -126,6 +126,14 @@ interface TailFingerprint {
   readonly attachments: AgentMessage['attachments']
   readonly attachmentItems: readonly unknown[] | undefined
 }
+/** Maximum recent earlier dirty slots tracked per mutable window so late attachment edits stay O(1). */
+const MAX_TRACKED_DIRTY_SLOTS = 4
+
+interface TrackedDirtySlot {
+  readonly index: number
+  readonly fp: TailFingerprint
+}
+
 interface WindowProjectionCacheEntry {
   readonly prefix: string
   readonly isWatcher: boolean
@@ -136,6 +144,7 @@ interface WindowProjectionCacheEntry {
   readonly tail1: TailFingerprint
   readonly tail2: TailFingerprint
   readonly lastAssistant: TailFingerprint
+  readonly dirtySlots: readonly TrackedDirtySlot[]
   readonly dirtyCount: number
   readonly projected: readonly AgentMessage[]
 }
@@ -185,17 +194,35 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
   let shown = message
   if (carriesReason(message, prefix) || (stripWatcherArtifacts && (isSilentWatcherReply(message, streaming) || mayContainWatcherLeakedTurn(message.text)))) {
     const text = watcherReplyAsShown(message, prefix, stripWatcherArtifacts, streaming)
-    if (text !== message.text) shown = { ...message, text }
+    if (text !== message.text) {
+      if (cached && cached.shown !== message && cached.shown.text === text
+        && cached.ownChange === ownChange && cached.reason === reason
+        && sameAttachmentRefs(cached, attachments)
+        && cached.shown.id === message.id && cached.shown.role === message.role
+        && cached.shown.createdAt === message.createdAt && cached.shown.commandId === message.commandId
+        && cached.shown.turnMessageId === message.turnMessageId) {
+        shown = cached.shown
+      } else {
+        shown = { ...message, text }
+      }
+    }
   }
   const attachmentItems = attachments === undefined ? undefined : attachments.slice()
   shownReplies.set(message, { text: message.text, ownChange, reason, attachments, attachmentItems, prefix, stripWatcherArtifacts, streaming, shown })
   return shown
 }
 
+function sameShownClone(left: AgentMessage, right: AgentMessage): boolean {
+  return left.id === right.id && left.role === right.role && left.text === right.text
+    && left.createdAt === right.createdAt && left.commandId === right.commandId
+    && left.turnMessageId === right.turnMessageId && left.watcherOwnChange === right.watcherOwnChange
+    && left.attachments === right.attachments
+}
+
 /**
- * Single-pass projection for one thread's messages: 0 element reads for frozen unchanged arrays, O(1) (at most 3 reads)
- * for unchanged or incrementally-mutated tail/active-assistant windows (including behind user steers and single appends),
- * and strictly 1 read per element on a brand-new window.
+ * Single-pass projection for one thread's messages: 0 element reads for frozen unchanged arrays, O(1) incremental
+ * updates for unchanged or mutated tail/active-assistant/recent-dirty windows (including behind user steers, late
+ * attachment additions to suppressed replies, and single appends), and 1 read per element on a brand-new window.
  */
 function projectThreadMessages(threadId: string, messages: readonly AgentMessage[], prefix: string, isWatcher: boolean, running: boolean): readonly AgentMessage[] {
   const len = messages.length
@@ -214,24 +241,40 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
       const tailSame = sameFingerprint(kept.tail1, tail)
       const prevSame = sameFingerprint(kept.tail2, prev)
       const lastAsstSame = !trackLastAsst || sameFingerprint(kept.lastAssistant, lastAsst)
-      if (tailSame && prevSame && lastAsstSame && kept.running === running) return kept.projected
+      let dirtyAllSame = true
+      const dirtyChanged: { readonly index: number; readonly message: AgentMessage; readonly prevRef: AgentMessage | undefined }[] = []
+      for (const slot of kept.dirtySlots) {
+        if (slot.index >= len - 2 || slot.index === lastAsstIndex) continue
+        const msg = messages[slot.index]
+        if (!sameFingerprint(slot.fp, msg)) {
+          dirtyAllSame = false
+          if (msg !== undefined) dirtyChanged.push({ index: slot.index, message: msg, prevRef: slot.fp.ref })
+        }
+      }
+      if (tailSame && prevSame && lastAsstSame && dirtyAllSame && kept.running === running) return kept.projected
       const roleChanged = isAssistantTextMessage(kept.tail1.ref) !== isAssistantTextMessage(tail)
         || isAssistantTextMessage(kept.tail2.ref) !== isAssistantTextMessage(prev)
         || (trackLastAsst && isAssistantTextMessage(kept.lastAssistant.ref) !== isAssistantTextMessage(lastAsst))
       if (!roleChanged) {
         const tailStreaming = running && isWatcher && isAssistantTextMessage(tail)
         let dirtyCount = kept.dirtyCount
+        const dirtyMap = new Map<number, TailFingerprint>(kept.dirtySlots.map(s => [s.index, s.fp]))
         const updates: { readonly index: number; readonly next: AgentMessage }[] = []
         const planSlot = (index: number, message: AgentMessage, prevRef: AgentMessage | undefined, streaming: boolean): void => {
-          const next = shownReply(message, prefix, isWatcher, streaming)
-          const wasDirty = kept.projected !== messages && kept.projected[index] !== prevRef
+          let next = shownReply(message, prefix, isWatcher, streaming)
+          const prevSlot = kept.projected === messages ? message : kept.projected[index]!
+          const wasDirty = kept.projected !== messages && prevSlot !== prevRef
           const isDirty = next !== message
+          if (isDirty && wasDirty && sameShownClone(prevSlot, next)) next = prevSlot
           if (wasDirty !== isDirty) dirtyCount += isDirty ? 1 : -1
+          if (isDirty) dirtyMap.set(index, fingerprintOf(message))
+          else dirtyMap.delete(index)
           updates.push({ index, next })
         }
         if (!tailSame || kept.running !== running) planSlot(tailIndex, tail, kept.tail1.ref, tailStreaming)
         if (prev !== undefined && !prevSame) planSlot(len - 2, prev, kept.tail2.ref, false)
         if (lastAsst !== undefined && !lastAsstSame) planSlot(lastAsstIndex, lastAsst, kept.lastAssistant.ref, false)
+        for (const item of dirtyChanged) planSlot(item.index, item.message, item.prevRef, false)
         let result: readonly AgentMessage[]
         if (dirtyCount === 0) {
           result = messages
@@ -247,10 +290,14 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
         }
         const effectiveLastAsst = lastAsstIndex === tailIndex ? tail : lastAsstIndex === len - 2 ? prev : lastAsst
         if (isWatcher && effectiveLastAsst !== undefined) rememberWatcherSummaryGuard(threadId, effectiveLastAsst)
+        const nextDirtySlots = [...dirtyMap.entries()]
+          .sort((a, b) => b[0] - a[0])
+          .slice(0, MAX_TRACKED_DIRTY_SLOTS)
+          .map(([index, fp]) => ({ index, fp }))
         windowProjectionCache.set(messages, {
           prefix, isWatcher, running, frozen: false, length: len, lastAssistantIndex: lastAsstIndex,
           tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(effectiveLastAsst),
-          dirtyCount, projected: result,
+          dirtySlots: nextDirtySlots, dirtyCount, projected: result,
         })
         return result
       }
@@ -263,23 +310,37 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
       const trackLastAsst = lastAsstIndex >= 0 && lastAsstIndex < len - 2
       const lastAsst = trackLastAsst ? messages[lastAsstIndex] : undefined
       const lastAsstSame = !trackLastAsst || sameFingerprint(kept.lastAssistant, lastAsst)
+      const dirtyChanged: { readonly index: number; readonly message: AgentMessage; readonly prevRef: AgentMessage | undefined }[] = []
+      for (const slot of kept.dirtySlots) {
+        if (slot.index >= len - 2 || slot.index === lastAsstIndex) continue
+        const msg = messages[slot.index]
+        if (!sameFingerprint(slot.fp, msg) && msg !== undefined) {
+          dirtyChanged.push({ index: slot.index, message: msg, prevRef: slot.fp.ref })
+        }
+      }
       const roleChanged = isAssistantTextMessage(kept.tail1.ref) !== isAssistantTextMessage(prev)
         || (trackLastAsst && isAssistantTextMessage(kept.lastAssistant.ref) !== isAssistantTextMessage(lastAsst))
       if (!roleChanged) {
         const tailStreaming = running && isWatcher && isAssistantTextMessage(tail)
         let dirtyCount = kept.dirtyCount
+        const dirtyMap = new Map<number, TailFingerprint>(kept.dirtySlots.map(s => [s.index, s.fp]))
         const prevUpdates: { readonly index: number; readonly next: AgentMessage }[] = []
         const planExisting = (index: number, message: AgentMessage, prevRef: AgentMessage | undefined): void => {
-          const next = shownReply(message, prefix, isWatcher, false)
-          const wasDirty = kept.projected !== messages && kept.projected[index] !== prevRef
+          let next = shownReply(message, prefix, isWatcher, false)
+          const prevSlot = kept.projected === messages ? message : kept.projected[index]!
+          const wasDirty = kept.projected !== messages && prevSlot !== prevRef
           const isDirty = next !== message
+          if (isDirty && wasDirty && sameShownClone(prevSlot, next)) next = prevSlot
           if (wasDirty !== isDirty) dirtyCount += isDirty ? 1 : -1
+          if (isDirty) dirtyMap.set(index, fingerprintOf(message))
+          else dirtyMap.delete(index)
           prevUpdates.push({ index, next })
         }
         if (!prevSame || kept.running) planExisting(len - 2, prev, kept.tail1.ref)
         if (lastAsst !== undefined && !lastAsstSame) planExisting(lastAsstIndex, lastAsst, kept.lastAssistant.ref)
+        for (const item of dirtyChanged) planExisting(item.index, item.message, item.prevRef)
         const tailNext = shownReply(tail, prefix, isWatcher, tailStreaming)
-        if (tailNext !== tail) dirtyCount++
+        if (tailNext !== tail) { dirtyCount++; dirtyMap.set(tailIndex, fingerprintOf(tail)) }
         let result: readonly AgentMessage[]
         if (dirtyCount === 0) {
           result = messages
@@ -292,10 +353,14 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
         const nextLastAsstIndex = isAssistantTextMessage(tail) ? tailIndex : lastAsstIndex
         const nextLastAsst = nextLastAsstIndex === tailIndex ? tail : nextLastAsstIndex === len - 2 ? prev : lastAsst
         if (isWatcher && nextLastAsst !== undefined) rememberWatcherSummaryGuard(threadId, nextLastAsst)
+        const nextDirtySlots = [...dirtyMap.entries()]
+          .sort((a, b) => b[0] - a[0])
+          .slice(0, MAX_TRACKED_DIRTY_SLOTS)
+          .map(([index, fp]) => ({ index, fp }))
         windowProjectionCache.set(messages, {
           prefix, isWatcher, running, frozen: false, length: len, lastAssistantIndex: nextLastAsstIndex,
           tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(nextLastAsst),
-          dirtyCount, projected: result,
+          dirtySlots: nextDirtySlots, dirtyCount, projected: result,
         })
         return result
       }
@@ -312,6 +377,7 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
   const trackLastAssistant = lastAssistant === undefined
   let allFrozen = isFrozen && Object.isFrozen(tail) && (tail.attachments === undefined || Object.isFrozen(tail.attachments))
   let dirtyCount = tailNext !== tail ? 1 : 0
+  const recentDirty: TrackedDirtySlot[] = []
   let out: AgentMessage[] | undefined = dirtyCount > 0 ? new Array<AgentMessage>(len) : undefined
   for (let i = 0; i < tailIndex; i++) {
     const message = messages[i]!
@@ -319,7 +385,11 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
     if (trackLastAssistant && isAssistantTextMessage(message)) { lastAssistantIndex = i; lastAssistant = message }
     if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
     const next = shownReply(message, prefix, isWatcher, false)
-    if (next !== message) dirtyCount++
+    if (next !== message) {
+      dirtyCount++
+      recentDirty.push({ index: i, fp: fingerprintOf(message) })
+      if (recentDirty.length > MAX_TRACKED_DIRTY_SLOTS) recentDirty.shift()
+    }
     if (out !== undefined) {
       out[i] = next
     } else if (next !== message) {
@@ -327,15 +397,50 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
       out.push(next)
     }
   }
+  if (tailNext !== tail) {
+    recentDirty.push({ index: tailIndex, fp: fingerprintOf(tail) })
+    if (recentDirty.length > MAX_TRACKED_DIRTY_SLOTS) recentDirty.shift()
+  }
   if (out !== undefined) out[tailIndex] = tailNext
   if (isWatcher && lastAssistant !== undefined) rememberWatcherSummaryGuard(threadId, lastAssistant)
   const result = out ?? messages
   windowProjectionCache.set(messages, {
     prefix, isWatcher, running, frozen: allFrozen, length: len, lastAssistantIndex,
     tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(lastAssistant),
-    dirtyCount, projected: result,
+    dirtySlots: recentDirty.reverse(), dirtyCount, projected: result,
   })
   return result
+}
+
+/**
+ * Cleans leaked simulated-turn continuations from a full Watcher assistant message BEFORE `summarizeThread` slices
+ * its excerpt to 2,000 characters, so summary cleanup never depends on where character 2,000 lands while keeping
+ * `lastMessageAt` and guarded replies intact.
+ */
+export function cleanWatcherAssistantForSummary(assistant: AgentMessage | undefined): AgentMessage | undefined {
+  if (!assistant || assistant.role !== 'assistant' || isVisualMessage(assistant)) return assistant
+  if (!mayContainWatcherLeakedTurn(assistant.text)) return assistant
+  const stripped = stripWatcherLeakedTurn(assistant.text)
+  if (stripped === assistant.text) return assistant
+  const guarded = Boolean(assistant.attachments?.length || assistant.watcherOwnChange)
+  if (stripped === '' && Boolean(assistant.watcherOwnChange)) return assistant
+  return { ...assistant, text: stripped === '' && !guarded ? WATCHER_SILENT_REPLY : stripped }
+}
+
+/** Records the Watcher summary guard and cleans the newest assistant message before `summarizeThread` truncates it. */
+export function cleanWatcherMessagesForSummary(threadId: string, messages: readonly AgentMessage[]): readonly AgentMessage[] {
+  let lastIndex = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isAssistantTextMessage(messages[i])) { lastIndex = i; break }
+  }
+  if (lastIndex < 0) return messages
+  const assistant = messages[lastIndex]!
+  rememberWatcherSummaryGuard(threadId, assistant)
+  const cleaned = cleanWatcherAssistantForSummary(assistant)
+  if (cleaned === assistant || cleaned === undefined) return messages
+  const next = messages.slice()
+  next[lastIndex] = cleaned
+  return next
 }
 
 /**

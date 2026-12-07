@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
-import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown, watcherSummaryAsShown, rememberWatcherSummaryGuard } from '../../../src/main/agents/watcherOwnChanges'
+import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown, watcherSummaryAsShown, rememberWatcherSummaryGuard, cleanWatcherAssistantForSummary } from '../../../src/main/agents/watcherOwnChanges'
 import { WATCHER_MARKDOWN_LINKS_PROMPT, WATCHER_PULL_REQUEST_NEWS_PROMPT, WATCHER_ROLES_PROMPT, WATCHER_SYSTEM_PROMPT, watcherSystemPrompt } from '../../../src/main/agents/watcherPrompt'
 import { questionInstructions } from '../../../src/main/agents/questionInstructions'
 import { CodexActivityProjection, codexItemSchema } from '../../../src/main/agents/providers/codex/codexActivity'
@@ -459,6 +459,16 @@ describe('Watcher own changes', () => {
     const coldGuardedMsg: AgentMessage = { ...message('cold-att', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-cold', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
     rememberWatcherSummaryGuard('cold-guarded-thread', coldGuardedMsg)
     expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-att', text: 'NO_REPLY', createdAt: at } }, undefined, [], 'cold-guarded-thread').lastAssistant?.text).toBe('NO_REPLY')
+    // Attachment-guarded `NO_REPLY\n<ADDITIONAL_METADATA>` strips the leaked metadata in both displayed replies and summaries.
+    const attMetaMsg: AgentMessage = { ...message('att-meta', 'assistant', 'NO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata'), attachments: [{ id: 'att-m', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
+    expect(watcherReplyAsShown(attMetaMsg)).toBe('NO_REPLY')
+    rememberWatcherSummaryGuard('att-meta-thread', attMetaMsg)
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'att-meta', text: attMetaMsg.text, createdAt: at } }, undefined, [], 'att-meta-thread').lastAssistant?.text).toBe('NO_REPLY')
+    // Cleaning full Watcher replies before 2,000-char truncation removes leaked turns whose boundary lands at char 2,000 while keeping genuine `<account>` text.
+    const preTruncLeaked = cleanWatcherAssistantForSummary(message('pre-trunc', 'assistant', `${'x'.repeat(1_995)}\nuser\n<USER_REQUEST>\nSotto has news.`))
+    expect(preTruncLeaked?.text).toBe('x'.repeat(1_995))
+    const preTruncGenuine = cleanWatcherAssistantForSummary(message('pre-gen', 'assistant', `${'x'.repeat(1_994)}\nuser\n<account>`))
+    expect(preTruncGenuine?.text).toBe(`${'x'.repeat(1_994)}\nuser\n<account>`)
     // Ordinary summaries never scan the message window (0 element reads even on a 200-message window).
     let reads = 0
     const proxyMessages = new Proxy(Array.from({ length: 200 }, (_, i) => message(`m-${i}`, 'assistant', 'ok')), {
@@ -543,6 +553,36 @@ describe('Watcher own changes', () => {
     mutableLarge.push(message('ml-2000', 'user', 'steer'))
     watcherRepliesAsShown(mutableSnap)
     expect(mutableReads).toBeLessThanOrEqual(3)
+
+    // Streaming chunks on an already-suppressed 2,000-message window reuse the projected array (zero copies, O(1) reads).
+    const suppressedLarge = [...Array.from({ length: 1_999 }, (_, i) => message(`sl-${i}`, 'assistant', `reply ${i}`)), message('sl-tail', 'assistant', 'NO_')]
+    let supReads = 0
+    const supProxy = new Proxy(suppressedLarge, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) supReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const supSnap = { threads: [{ ...thread(), status: 'running' as const, messages: supProxy }] } as unknown as AgentHostSnapshot
+    const firstSupProjected = watcherRepliesAsShown(supSnap).threads[0]!.messages
+    expect(firstSupProjected.at(-1)!.text).toBe('')
+    for (const chunk of ['NO_R', 'NO_RE', 'NO_REPLY', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news.']) {
+      supReads = 0
+      suppressedLarge[suppressedLarge.length - 1]!.text = chunk
+      const nextProjected = watcherRepliesAsShown(supSnap).threads[0]!.messages
+      expect(nextProjected).toBe(firstSupProjected)
+      expect(supReads).toBeLessThanOrEqual(2)
+    }
+
+    // Late attachment added to an earlier suppressed NO_REPLY after a newer assistant reply and user message exist is revealed immediately.
+    const earlierSilent = message('early-silent', 'assistant', 'NO_REPLY')
+    const lateAttThread = { ...thread(), messages: [message('lu0', 'user', 'news'), earlierSilent, message('la1', 'assistant', 'Later reply.'), message('lu1', 'user', 'Follow-up')] }
+    const lateAttSnap = { threads: [lateAttThread] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(lateAttSnap).threads[0]!.messages[1]!.text).toBe('')
+    earlierSilent.attachments = [{ id: 'late-att', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }]
+    const revealed = watcherRepliesAsShown(lateAttSnap).threads[0]!.messages[1]!
+    expect(revealed.text).toBe('NO_REPLY')
+    expect(revealed.attachments?.[0]?.id).toBe('late-att')
 
     // 2. Completed partial token `NO_RE` is suppressed while running as the active tail, shown on idle,
     // and stays visible when a new turn starts (new user message after it) while status is running.

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { isShownReply, isWatcherSilentReply, stopAllRunning, stripWatcherLeakedTurn, watcherTakeovers, type WatcherRoomState } from '../../../src/shared/watcherRoom'
 
 const HOST = '11111111-1111-4111-8111-111111111111'
@@ -101,6 +101,7 @@ describe('a shown reply', () => {
     expect(isWatcherSilentReply('NO_REPLY\nSotto has news of watched threads. It is in the note.')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\n<end_of_turn>\n<start_of_turn>user\n<USER_REQUEST>')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nus')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\nuser\n<U')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\nuser\n<')).toBe(true)
     // Mid-stream character-by-character prefixes (starting at split-token `NO_`) never flash visible while streaming.
@@ -151,6 +152,9 @@ describe('a shown reply', () => {
     expect(stripWatcherLeakedTurn('Done.\nuser\n<USE')).toBe('Done.')
     expect(stripWatcherLeakedTurn('Done.\nuser\n<US')).toBe('Done.')
     expect(stripWatcherLeakedTurn('Done.\nuser\n[Sotto')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('NO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata')).toBe('NO_REPLY')
+    // Single `<` at EOF (e.g. genuine `\nuser\n<account>` clipped at 2,000 chars) is preserved, not falsely stripped.
+    expect(stripWatcherLeakedTurn('Account summary:\nuser\n<')).toBe('Account summary:\nuser\n<')
     const fencedBackticks = 'Example of the bug:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nFixed now.'
     expect(stripWatcherLeakedTurn(fencedBackticks)).toBe(fencedBackticks)
     const fencedWithQuotedTicks = 'Example:\n```\n> ```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nConclusion stays.'
@@ -159,6 +163,17 @@ describe('a shown reply', () => {
     expect(stripWatcherLeakedTurn(fencedTildes)).toBe(fencedTildes)
     const fencedWithListTildes = 'Example:\n~~~\n- ~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nConclusion stays.'
     expect(stripWatcherLeakedTurn(fencedWithListTildes)).toBe(fencedWithListTildes)
+    const listFenceEndedByBlankAndTopLevelFence = '- ~~~\n  first\n\n~~~\nuser\n<USER_REQUEST>\n~~~\nKeep this paragraph.'
+    expect(stripWatcherLeakedTurn(listFenceEndedByBlankAndTopLevelFence)).toBe(listFenceEndedByBlankAndTopLevelFence)
+    // Precheck is O(1)-bounded on long single-line replies (never walks back 10,000 characters).
+    const longLine = 'a'.repeat(10_000)
+    const charCodeSpy = vi.spyOn(String.prototype, 'charCodeAt')
+    try {
+      expect(stripWatcherLeakedTurn(longLine)).toBe(longLine)
+      expect(charCodeSpy.mock.calls.length).toBeLessThan(80)
+    } finally {
+      charCodeSpy.mockRestore()
+    }
     const nestedFenceInfo = 'Example:\n~~~markdown\n~~~js\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nTrailing prose stays.'
     expect(stripWatcherLeakedTurn(nestedFenceInfo)).toBe(nestedFenceInfo)
     const listOpenedFence = '- ```\n  first\n  ```\n\n```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nTrailing prose stays.'

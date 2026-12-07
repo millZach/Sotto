@@ -348,20 +348,25 @@ const WATCHER_LEAKED_SOTTO_NOTES = [
   '[Sotto saw changes in watched threads',
   '[Sotto Watcher request:',
 ] as const
-/** Minimum unambiguous length for a truncated/mid-stream leaked payload prefix at EOF (e.g. `<USER_`, `[Sotto`). */
-const WATCHER_LEAKED_TRUNCATED_PREFIX_MIN = 3
+/** Minimum unambiguous length for a truncated/mid-stream leaked payload prefix at EOF: 2 for `<`/`[` tags (e.g. `<U`, `[S`), 3 for plain Sotto notes (`Sot`). */
+const WATCHER_LEAKED_TRUNCATED_TAG_MIN = 2
+const WATCHER_LEAKED_TRUNCATED_NOTE_MIN = 3
+/** Maximum length of any entry in `WATCHER_LEAKED_PAYLOAD_PREFIXES`, bounding the O(1) backward EOF scan. */
+const WATCHER_LEAKED_MAX_PREFIX_LEN = 40
 
 interface CodeFenceState {
   readonly character: string
   readonly length: number
   readonly blockquoteDepth: number
+  readonly listContentIndent: number
   readonly maxCloseIndent: number
 }
 
 /**
  * Advances CommonMark fenced-code-block state for `stripWatcherLeakedTurn`, including fences opened inside
  * list-item or blockquote container lines (e.g. `- \`\`\`` or `> \`\`\``) while ensuring literal lines like
- * `- ~~~` or `> \`\`\`` inside an open top-level fence never prematurely close it.
+ * `- ~~~` or `> \`\`\`` inside an open top-level fence never prematurely close it, and a non-blank line indented
+ * less than a list item's content column ends that list item's fence before being evaluated outside it.
  */
 function advanceLeakedTurnFence(
   line: string,
@@ -374,7 +379,15 @@ function advanceLeakedTurnFence(
       if (!bq) return advanceLeakedTurnFence(line, undefined)
       pos += bq[0].length
     }
-    const close = /^( *)(`{3,}|~{3,})[ \t]*$/u.exec(line.slice(pos))
+    const rest = line.slice(pos)
+    if (fence.listContentIndent > 0 && rest.trim().length > 0) {
+      let indent = 0
+      while (indent < rest.length && (rest.charCodeAt(indent) === 32 || rest.charCodeAt(indent) === 9)) {
+        indent += rest.charCodeAt(indent) === 9 ? 4 : 1
+      }
+      if (indent < fence.listContentIndent) return advanceLeakedTurnFence(line, undefined)
+    }
+    const close = /^( *)(`{3,}|~{3,})[ \t]*$/u.exec(rest)
     if (close && close[1]!.length <= fence.maxCloseIndent && close[2]![0] === fence.character && close[2]!.length >= fence.length) {
       return { fence: undefined, toggled: true }
     }
@@ -404,7 +417,7 @@ function advanceLeakedTurnFence(
   const marker = open[1]!, info = open[2]!
   if (marker[0] === '`' && info.includes('`')) return { fence: undefined, toggled: false }
   return {
-    fence: { character: marker[0]!, length: marker.length, blockquoteDepth, maxCloseIndent: listContentIndent + 3 },
+    fence: { character: marker[0]!, length: marker.length, blockquoteDepth, listContentIndent, maxCloseIndent: listContentIndent + 3 },
     toggled: true,
   }
 }
@@ -442,20 +455,20 @@ function matchesSilentPayload(rest: string): boolean {
   return false
 }
 
-function isLeakedTurnContinuation(rest: string, streaming: boolean): boolean {
+function isLeakedTurnContinuation(rest: string): boolean {
   if (matchesSilentPayload(rest)) return true
   let lineEnd = 0
   while (lineEnd < rest.length && !isLineBreakCode(rest.charCodeAt(lineEnd))) lineEnd++
   const hasNewline = lineEnd < rest.length
   const firstLine = rest.slice(0, lineEnd).trimEnd()
   let matchedRole = WATCHER_LEAKED_ROLE_SET.has(firstLine)
-  if (!matchedRole && !hasNewline && streaming) {
+  if (!matchedRole && !hasNewline && rest.length > 0) {
     for (const role of WATCHER_LEAKED_ROLE_LINES) {
       if (role.startsWith(rest)) { matchedRole = true; break }
     }
   }
   if (!matchedRole) return false
-  if (!hasNewline) return streaming || WATCHER_LEAKED_ROLE_SET.has(firstLine)
+  if (!hasNewline) return true
   let next = lineEnd
   while (next < rest.length && isAsciiOrUnicodeSpace(rest, next)) next++
   if (next === rest.length) return true
@@ -502,34 +515,40 @@ export function isWatcherSilentReply(text: string, options?: { readonly streamin
       if (rest.length === WATCHER_SILENT_REPLY.length || isAsciiOrUnicodeSpace(rest, WATCHER_SILENT_REPLY.length)) continue
     }
     if (streaming && WATCHER_SILENT_REPLY.startsWith(rest)) return true
-    return isLeakedTurnContinuation(rest, streaming)
+    return isLeakedTurnContinuation(rest)
   }
   return false
 }
 
-/** Whether `line` at EOF is an unambiguous truncated prefix of `prefix` (any `<`/`[` prefix, or 3+ chars of a Sotto note). */
+/** Whether `line` at EOF is an unambiguous truncated prefix of `prefix` (2+ chars for `<`/`[` tags, 3+ chars for plain Sotto notes). */
 function matchesTruncatedEofPrefix(line: string, prefix: string): boolean {
   if (line.length === 0 || !prefix.startsWith(line)) return false
   const first = prefix.charCodeAt(0)
-  return first === 60 || first === 91 || line.length >= WATCHER_LEAKED_TRUNCATED_PREFIX_MIN
+  return first === 60 || first === 91
+    ? line.length >= WATCHER_LEAKED_TRUNCATED_TAG_MIN
+    : line.length >= WATCHER_LEAKED_TRUNCATED_NOTE_MIN
 }
 
-/** Fast zero-allocation precheck for whether a Watcher reply could contain a leaked simulated turn boundary. */
+/** Fast O(1)-bounded zero-allocation precheck for whether a Watcher reply could contain a leaked simulated turn boundary. */
 export function mayContainWatcherLeakedTurn(text: string): boolean {
-  for (const marker of WATCHER_LEAKED_PAYLOAD_PREFIXES) {
+  for (const marker of WATCHER_LEAKED_SILENT_PREFIXES) {
     if (text.includes(marker)) return true
   }
-  // Catch mid-stream or 2,000-char excerpt-truncated leaked tails at EOF (e.g. `\nuser\n<U`, `\nuser\n<USE`, `\nuser\n[Sotto`).
+  // Catch mid-stream or excerpt-truncated leaked tails at EOF (e.g. `\nuser\n<U`, `\nuser\n<USE`, `\nuser\n[Sotto`) in O(1).
   let end = text.length
-  while (end > 0 && isAsciiOrUnicodeSpace(text, end - 1)) end--
+  const trimFloor = Math.max(0, end - WATCHER_LEAKED_MAX_PREFIX_LEN)
+  while (end > trimFloor && isAsciiOrUnicodeSpace(text, end - 1)) end--
   if (end > 0) {
+    const scanFloor = Math.max(0, end - WATCHER_LEAKED_MAX_PREFIX_LEN)
     let lineStart = end
-    while (lineStart > 0 && !isLineBreakCode(text.charCodeAt(lineStart - 1))) lineStart--
-    if (lineStart > 0 && !isAsciiOrUnicodeSpace(text, lineStart)) {
+    while (lineStart > scanFloor && !isLineBreakCode(text.charCodeAt(lineStart - 1))) lineStart--
+    if (lineStart > 0 && isLineBreakCode(text.charCodeAt(lineStart - 1)) && !isAsciiOrUnicodeSpace(text, lineStart)) {
+      const len = end - lineStart
       const first = text.charCodeAt(lineStart)
-      if (first === 60 || first === 91 || (first === 83 && end - lineStart >= WATCHER_LEAKED_TRUNCATED_PREFIX_MIN)) {
+      if (((first === 60 || first === 91) && len >= WATCHER_LEAKED_TRUNCATED_TAG_MIN)
+        || (first === 83 && len >= WATCHER_LEAKED_TRUNCATED_NOTE_MIN)) {
         const lastLine = text.slice(lineStart, end)
-        for (const prefix of WATCHER_LEAKED_PAYLOAD_PREFIXES) {
+        for (const prefix of WATCHER_LEAKED_SILENT_PREFIXES) {
           if (matchesTruncatedEofPrefix(lastLine, prefix)) return true
         }
       }
@@ -539,10 +558,10 @@ export function mayContainWatcherLeakedTurn(text: string): boolean {
 }
 
 /**
- * Strips an unambiguous unindented simulated next-turn bleed (e.g. `\nuser\n<USER_REQUEST>\nSotto has news...`, or an
- * interrupted/excerpt-truncated `\nuser\n<US` / `\nuser\n[Sotto` at EOF) outside fenced code blocks from a Watcher
- * assistant reply, leaving legitimate prose, fenced examples (including list/blockquote fences), and Markdown indented
- * code blocks intact.
+ * Strips an unambiguous unindented simulated next-turn bleed (e.g. `\nuser\n<USER_REQUEST>\nSotto has news...`,
+ * `NO_REPLY\n<ADDITIONAL_METADATA>\n...` on guarded replies, or an interrupted/excerpt-truncated `\nuser\n<US` /
+ * `\nuser\n[Sotto` at EOF) outside fenced code blocks from a Watcher assistant reply, leaving legitimate prose,
+ * fenced examples (including list/blockquote fences), and Markdown indented code blocks intact.
  */
 export function stripWatcherLeakedTurn(text: string): string {
   if (!mayContainWatcherLeakedTurn(text)) return text
@@ -559,17 +578,22 @@ export function stripWatcherLeakedTurn(text: string): string {
   lines.push({ start, text: text.slice(start) })
 
   let fence: CodeFenceState | undefined
+  let sawContent = false
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.text
     const nextFence = advanceLeakedTurnFence(line, fence)
     fence = nextFence.fence
-    if (nextFence.toggled || fence) continue
+    if (nextFence.toggled || fence) { sawContent = true; continue }
+    if (line.trim().length === 0) continue
+    const firstContent = !sawContent
+    sawContent = true
     // Require unindented column-0 boundaries so Markdown indented code blocks (4 spaces or tab) are never truncated.
-    if (line.length === 0 || isAsciiOrUnicodeSpace(line, 0)) continue
+    if (isAsciiOrUnicodeSpace(line, 0)) continue
     const trimmedEnd = line.trimEnd()
+    const isLeadingSilent = firstContent && trimmedEnd === WATCHER_SILENT_REPLY
     const isRoleLine = WATCHER_LEAKED_ROLE_SET.has(trimmedEnd)
     const isTagLine = trimmedEnd === '<USER_REQUEST>'
-    if (!isRoleLine && !isTagLine) continue
+    if (!isLeadingSilent && !isRoleLine && !isTagLine) continue
     let nextIndex = -1
     let nextLine = ''
     for (let j = i + 1; j < lines.length; j++) {
@@ -582,6 +606,10 @@ export function stripWatcherLeakedTurn(text: string): string {
       if (lines[k]!.text.trim().length > 0) { atEof = false; break }
     }
     const nextTrimmedEnd = atEof ? nextLine.trimEnd() : nextLine
+    if (isLeadingSilent && WATCHER_LEAKED_SILENT_PREFIXES.some(prefix =>
+      nextLine.startsWith(prefix) || (atEof && matchesTruncatedEofPrefix(nextTrimmedEnd, prefix)))) {
+      return text.slice(0, lines[nextIndex]!.start).trimEnd()
+    }
     if (isRoleLine && WATCHER_LEAKED_PAYLOAD_PREFIXES.some(prefix =>
       nextLine.startsWith(prefix) || (atEof && matchesTruncatedEofPrefix(nextTrimmedEnd, prefix)))) {
       return text.slice(0, lines[i]!.start).trimEnd()
