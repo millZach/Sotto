@@ -171,7 +171,7 @@ it('ends a download when the desktop that asked for it goes, and refuses a secon
   const staying = await connect(host.data, host.paired.token)
   leaving.frames.send({ v: 1, id: 'held', session: leaving.session, op: 'host-update', action: 'fetch', version: NEW })
   await vi.waitFor(() => expect(host.page.requests).toContain(`/v${NEW}/${FILE}`))
-  expect(leaving.steps()).toEqual(['download'])
+  await vi.waitFor(() => expect(leaving.steps()).toEqual(['download']))
   expect(await staying.update({ action: 'fetch', version: NEW })).toEqual({ type: 'error', reason: 'update-busy' })
   // The download holds the installation folder's update lock, so a download or an install over SSH waits its turn too.
   expect(await host.script({ op: 'update-fetch', version: NEW, releasesUrl: host.page.url })).toEqual({ type: 'error', reason: 'update-busy' })
@@ -189,11 +189,21 @@ it('finishes an install whose desktop went partway', async () => {
   const desktop = await connect(host.data, host.paired.token)
   const fetched = await desktop.update({ action: 'fetch', version: NEW })
   desktop.frames.send({ v: 1, id: 'install', session: desktop.session, op: 'host-update', action: 'install', version: NEW, file: fetched.file, sha256: fetched.sha256 })
+  await vi.waitFor(() => expect(desktop.steps()).toContain('install'), { timeout: 10_000, interval: 20 })
   desktop.frames.close()
   await vi.waitFor(async () => expect(JSON.parse(await readFile(join(host.install, 'versions', NEW, 'package.json'), 'utf8'))).toMatchObject({ version: NEW }), { timeout: 30_000, interval: 40 })
-  await vi.waitFor(async () => expect(await readdir(join(host.install, 'versions'))).toEqual(expect.not.arrayContaining(['.update-lock', `${NEW}.partial`])))
-  // The host is free for the next step, and still runs the old version until it is restarted.
+  await vi.waitFor(async () => {
+    const entries = await readdir(join(host.install, 'versions'))
+    expect(entries).not.toContain('.update-lock')
+    expect(entries).not.toContain(`${NEW}.partial`)
+  })
+  // The host is free for the next step once the install child closes, and still runs the old version until it is restarted.
   const again = await connect(host.data, host.paired.token)
-  expect(await again.update({ action: 'install', version: NEW, file: fetched.file, sha256: fetched.sha256 })).toMatchObject({ type: 'error', reason: 'update-missing' })
+  let retry: Record<string, unknown> | undefined
+  await vi.waitFor(async () => {
+    retry = await again.update({ action: 'install', version: NEW, file: fetched.file, sha256: fetched.sha256 })
+    expect(retry).not.toEqual({ type: 'error', reason: 'update-busy' })
+  }, { timeout: 20_000, interval: 50 })
+  expect(retry).toMatchObject({ type: 'error', reason: 'update-missing' })
   expect(alive(host.ready.pid as number)).toBe(true)
 })
