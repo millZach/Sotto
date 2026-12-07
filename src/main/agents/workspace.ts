@@ -2,7 +2,7 @@ import { assertCouncilJudgeDirectory } from '../council/councilJudge'
 import { OWLETS_HELD, owletInstructions, type AgentOwlet } from '../../shared/owlets'
 import { assertOwletModel } from './owlets'
 import { supportsClimbJudging } from '../../shared/councilClimb'
-import { annotateWatcherOwnChanges } from './watcherOwnChanges'
+import { annotateWatcherOwnChanges, cleanWatcherAssistantForSummary, cleanWatcherMessagesForSummary, rememberWatcherSummaryGuard } from './watcherOwnChanges'
 import { whyNotRouted } from '../../shared/modelRouter'
 import { dynamicNoteText, dynamicSessionAfterCompaction, isDynamicThread, overseerInstructions, overseerNoteFor, overseerSend, whyNotDynamic, type DynamicSession, type OverseerUserNote } from '../../shared/dynamicThreads'
 import { compactionPending } from '../../shared/compaction'
@@ -3680,7 +3680,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
   /** The sidebar's facts as the thread's history and records give them, before its status has its say. */
   private historySummary(thread: AgentThread, messages?: readonly AgentMessage[]): AgentThreadSummary {
     const beside = this.withStoredCount(thread, summarizeThread({ messages: [], activities: thread.activities }))
-    if (messages !== undefined) return this.withStoredCount(thread, summarizeThread({ messages: [...messages], activities: thread.activities }))
+    if (messages !== undefined) {
+      const forSummary = thread.kind === 'watcher' || thread.kind === 'watcher-history'
+        ? cleanWatcherMessagesForSummary(thread.id, messages)
+        : messages
+      return this.withStoredCount(thread, summarizeThread({ messages: forSummary, activities: thread.activities }))
+    }
     if (this.storeUnavailable) return beside
     this.writeEvents()
     try {
@@ -3689,7 +3694,12 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
       const stored = this.threadStore.reading(() => {
         const messages = this.threadStore.summaryMessages(thread.id)
         const events = this.heldEvents(thread.id, true)
-        return summaryOf(events.length === 0 ? messages : applyEventsToSummary(messages, events))
+        const effective = events.length === 0 ? messages : applyEventsToSummary(messages, events)
+        if (thread.kind === 'watcher' || thread.kind === 'watcher-history') {
+          rememberWatcherSummaryGuard(thread.id, effective.assistant, true)
+          return summaryOf({ ...effective, assistant: cleanWatcherAssistantForSummary(effective.assistant) })
+        }
+        return summaryOf(effective)
       })
       return { ...stored, activityCount: beside.activityCount, ...(beside.runningTurnStartedAt === undefined ? {} : { runningTurnStartedAt: beside.runningTurnStartedAt }) }
     } catch { return beside }
@@ -4298,7 +4308,10 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     else delete thread.earlierAvailable
     if (window.earlierAvailable && preloaded?.summary !== undefined) {
       const beside = this.withStoredCount(thread, summarizeThread({ messages: [], activities: thread.activities }))
-      const stored = summaryOf(preloaded.summary)
+      const stored = thread.kind === 'watcher' || thread.kind === 'watcher-history'
+        ? (rememberWatcherSummaryGuard(thread.id, preloaded.summary.assistant, true),
+           summaryOf({ ...preloaded.summary, assistant: cleanWatcherAssistantForSummary(preloaded.summary.assistant) }))
+        : summaryOf(preloaded.summary)
       thread.summary = withRunningTurn({
         ...stored,
         activityCount: beside.activityCount,

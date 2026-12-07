@@ -52,11 +52,23 @@ describe('a handover as every copy shows it', () => {
 })
 
 describe('an earlier conversation, handed over as its pane showed it', () => {
-  it('carries a reply without the reason line its own-change line shows, and drops silent NO_REPLY turns', () => {
+  it('carries a reply without the reason line its own-change line shows, and drops silent NO_REPLY turns including leaked continuation bleed', () => {
     const reply: AgentMessage = { id: 'reply', role: 'assistant', text: 'Fixed the footer.\nWatcher change reason: A typo is smaller than a brief.', createdAt: at,
       watcherOwnChange: { replyMessageId: 'reply', turnId: 'turn', files: ['README.md'], fileCount: 1, reason: 'A typo is smaller than a brief.', source: 'provider-file-change' } }
     expect(watcherMessageAsShown(HOST, 'watcher-new', reply, [])!.text).toBe('Fixed the footer.')
     expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'silent', role: 'assistant', text: 'NO_REPLY', createdAt: at }, [])).toBeNull()
+    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'leaked', role: 'assistant', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n\n[Sotto saw changes in watched threads.]', createdAt: at }, [])).toBeNull()
+    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'completed-partial', role: 'assistant', text: 'NO_RE', createdAt: at }, [])!.text).toBe('NO_RE')
+    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'real-bleed', role: 'assistant', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at }, [])!.text).toBe('Merged #3035.')
+    // Genuine prose mentioning NO_REPLY or fenced examples stay intact, as do attachment/own-change replies.
+    const prose = 'I sent NO_REPLY earlier when <USER_REQUEST> had nothing actionable.'
+    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'prose', role: 'assistant', text: prose, createdAt: at }, [])!.text).toBe(prose)
+    const attached = watcherMessageAsShown(HOST, 'watcher-new', { id: 'att', role: 'assistant', text: 'NO_REPLY', createdAt: at,
+      attachments: [{ id: 'a1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }, [])
+    expect(attached?.text).toBe('NO_REPLY')
+    const ownChange = watcherMessageAsShown(HOST, 'watcher-new', { id: 'own', role: 'assistant', text: 'NO_REPLY', createdAt: at,
+      watcherOwnChange: { replyMessageId: 'own', turnId: 'turn', files: ['README.md'], fileCount: 1, reason: null, source: 'provider-file-change' } }, [])
+    expect(ownChange?.text).toBe('NO_REPLY')
   })
 
   it('carries the user’s words alone: no handover it began with, and no line Sotto put after them', () => {

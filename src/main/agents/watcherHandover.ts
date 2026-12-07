@@ -3,10 +3,9 @@ import type { AgentHostSnapshot, AgentMessage, AgentThread, HandoverCounts, Prov
 import type { WatcherHandoverProvenance, WatcherIdentity, WatcherRequest } from '../../shared/watcher'
 import type { HandoverSummary } from './handover'
 import { projectWatcherMessages } from './watcherMessageDisplay'
-import { watcherReplyAsShown } from './watcherOwnChanges'
+import { watcherReplyDisplay } from './watcherOwnChanges'
 import { watcherMessageRequests, watcherTextAsTyped } from './watcherRequestNote'
 import { watcherWakeUpShown } from './watcherNews'
-import { isWatcherSilentReply } from '../../shared/watcherRoom'
 
 /**
  * Watcher's handover after a provider change (ADR-0073). When the user chooses to continue, the new Watcher's first
@@ -115,8 +114,8 @@ export function watcherHandoversShown(snapshot: AgentHostSnapshot, requests: rea
  */
 export function watcherMessageAsShown(hostId: string, threadId: string, message: AgentMessage, requests: readonly WatcherRequest[]): AgentMessage | null {
   if (message.role === 'assistant') {
-    const text = watcherReplyAsShown(message)
-    if (text === '' && !message.attachments?.length && isWatcherSilentReply(message.text)) return null
+    const { text, hidden } = watcherReplyDisplay(message)
+    if (hidden) return null
     return text === message.text ? message : { ...message, text }
   }
   if (message.role !== 'user') return message

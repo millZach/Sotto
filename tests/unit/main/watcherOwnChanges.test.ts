@@ -1,6 +1,6 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
-import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown } from '../../../src/main/agents/watcherOwnChanges'
+import { describe, expect, it, vi } from 'vitest'
+import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown, watcherSummaryAsShown, rememberWatcherSummaryGuard, cleanWatcherAssistantForSummary } from '../../../src/main/agents/watcherOwnChanges'
 import { WATCHER_MARKDOWN_LINKS_PROMPT, WATCHER_PULL_REQUEST_NEWS_PROMPT, WATCHER_ROLES_PROMPT, WATCHER_SYSTEM_PROMPT, watcherSystemPrompt } from '../../../src/main/agents/watcherPrompt'
 import { questionInstructions } from '../../../src/main/agents/questionInstructions'
 import { CodexActivityProjection, codexItemSchema } from '../../../src/main/agents/providers/codex/codexActivity'
@@ -395,15 +395,262 @@ describe('Watcher own changes', () => {
     expect(t.messages[1]!.text).toBe('I fixed it.\nWatcher change reason: Needed.')
   })
 
-  it('hides NO_REPLY silent no-op acks on Watcher conversations alone', () => {
-    const w = { ...thread(), messages: [message('user', 'user', 'news'), message('reply', 'assistant', 'NO_REPLY')] }
+  it('hides NO_REPLY silent no-op acks and leaked simulated-turn bleed on Watcher conversations alone', () => {
+    const leaked = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads. It is in the note that comes with this message.\n\n[Sotto saw changes in watched threads.]'
+    const midStream = 'NO_REPLY\nuser\n<USER_'
+    const realWithBleed = 'CI passed on #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
+    const prose = 'Watcher uses NO_REPLY when news needs nothing, even when prompts contain <USER_REQUEST>.'
+    const fenced = 'Repro:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```'
+    const withAttachment: AgentMessage = { ...message('att', 'assistant', leaked), attachments: [{ id: 'a1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 12 }] }
+    const withOwnChange: AgentMessage = { ...message('own', 'assistant', 'I fixed it.\nWatcher change reason: Needed.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'),
+      watcherOwnChange: { replyMessageId: 'own', turnId: 'turn-1', files: ['/project/src/a.ts'], fileCount: 1, reason: 'Needed.', source: 'provider-file-change' } }
+    const w = { ...thread(), status: 'running' as const, messages: [
+      message('user', 'user', 'news'),
+      message('reply', 'assistant', 'NO_REPLY'),
+      message('leaked', 'assistant', leaked),
+      message('real', 'assistant', realWithBleed),
+      message('prose', 'assistant', prose),
+      message('fenced', 'assistant', fenced),
+      withAttachment,
+      withOwnChange,
+      message('mid', 'assistant', midStream),
+    ] }
+    const history: AgentThread = { ...w, id: 'watcher-hist', kind: 'watcher-history' }
     const ordinary: AgentThread = { ...w, id: 'worker', kind: 'project' }
     const dynamic: AgentThread = { ...w, id: 'dynamic', kind: 'project', dynamic: true }
     expect(watcherReplyAsShown(w.messages[1]!)).toBe('')
-    const shown = watcherRepliesAsShown({ threads: [w, ordinary, dynamic] } as unknown as AgentHostSnapshot, true)
-    expect(shown.threads[0]!.messages[1]!.text).toBe('')
-    expect(shown.threads[1]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(watcherReplyAsShown(w.messages[2]!)).toBe('')
+    expect(watcherReplyAsShown(w.messages[8]!, undefined, true, true)).toBe('')
+    expect(watcherReplyAsShown(w.messages[3]!)).toBe('CI passed on #3035.')
+    expect(watcherReplyAsShown(w.messages[4]!)).toBe(prose)
+    expect(watcherReplyAsShown(w.messages[5]!)).toBe(fenced)
+    expect(watcherReplyAsShown(withAttachment)).toBe('NO_REPLY')
+    expect(watcherReplyAsShown(withOwnChange)).toBe('I fixed it.')
+    const shown = watcherRepliesAsShown({ threads: [w, history, ordinary, dynamic] } as unknown as AgentHostSnapshot, true)
+    expect(shown.threads[0]!.messages.map(item => item.text)).toEqual(['news', '', '', 'CI passed on #3035.', prose, fenced, 'NO_REPLY', 'I fixed it.', ''])
+    expect(shown.threads[1]!.messages.map(item => item.text)).toEqual(['news', '', '', 'CI passed on #3035.', prose, fenced, 'NO_REPLY', 'I fixed it.', ''])
+    // Non-Watcher threads (ordinary and Dynamic) keep NO_REPLY and <USER_REQUEST> untouched.
     expect(shown.threads[2]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(shown.threads[2]!.messages[2]!.text).toBe(leaked)
+    expect(shown.threads[2]!.messages[3]!.text).toBe(realWithBleed)
+    expect(shown.threads[3]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(shown.threads[3]!.messages[2]!.text).toBe(leaked)
+    expect(shown.threads[3]!.messages[3]!.text).toBe(realWithBleed)
+  })
+
+  it('cleans silent NO_REPLY bleed and leaked turns from Watcher thread summaries while preserving guarded replies and O(1) ordinary cost', () => {
+    const clean = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a1', text: 'Watcher uses NO_REPLY when idle.', createdAt: at } }
+    expect(watcherSummaryAsShown(clean)).toBe(clean)
+    const silent = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a2', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
+    expect(watcherSummaryAsShown(silent).lastAssistant).toBeUndefined()
+    const bleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a3', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
+    expect(watcherSummaryAsShown(bleed).lastAssistant?.text).toBe('Merged #3035.')
+    const truncatedBleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-trunc', text: `${'x'.repeat(1_985)}\nuser\n<USER_`, createdAt: at } }
+    expect(watcherSummaryAsShown(truncatedBleed).lastAssistant?.text).toBe('x'.repeat(1_985))
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-trunc-use', text: `${'x'.repeat(1_989)}\nuser\n<USE`, createdAt: at } }).lastAssistant?.text).toBe('x'.repeat(1_989))
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-trunc-us', text: `${'x'.repeat(1_990)}\nuser\n<US`, createdAt: at } }).lastAssistant?.text).toBe('x'.repeat(1_990))
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-trunc-sotto', text: `${'x'.repeat(1_987)}\nuser\n[Sotto`, createdAt: at } }).lastAssistant?.text).toBe('x'.repeat(1_987))
+    // Cold-restart unloaded summaries suppress unguarded `NO_REPLY` and `NO_REPLY\n<ADDITIONAL_METADATA>` while keeping
+    // attachment/ownChange-guarded replies whose guard `workspace.ts` recorded from `ThreadStore`.
+    const coldUnloadedSilent = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-silent', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(coldUnloadedSilent, undefined, [], 'cold-unseen-thread').lastAssistant).toBeUndefined()
+    const coldUnloadedMeta = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-meta', text: 'NO_REPLY\n<ADDITIONAL_METADATA>\nwake-up metadata', createdAt: at } }
+    expect(watcherSummaryAsShown(coldUnloadedMeta, undefined, [], 'cold-unseen-thread-2').lastAssistant).toBeUndefined()
+    const coldGuardedMsg: AgentMessage = { ...message('cold-att', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-cold', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
+    rememberWatcherSummaryGuard('cold-guarded-thread', coldGuardedMsg)
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'cold-att', text: 'NO_REPLY', createdAt: at } }, undefined, [], 'cold-guarded-thread').lastAssistant?.text).toBe('NO_REPLY')
+    // Attachment-guarded `NO_REPLY\n<ADDITIONAL_METADATA>` strips the leaked metadata in both displayed replies and summaries.
+    const attMetaMsg: AgentMessage = { ...message('att-meta', 'assistant', 'NO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata'), attachments: [{ id: 'att-m', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
+    expect(watcherReplyAsShown(attMetaMsg)).toBe('NO_REPLY')
+    rememberWatcherSummaryGuard('att-meta-thread', attMetaMsg)
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'att-meta', text: attMetaMsg.text, createdAt: at } }, undefined, [], 'att-meta-thread').lastAssistant?.text).toBe('NO_REPLY')
+    // Cleaning full Watcher replies before 2,000-char truncation removes leaked turns whose boundary lands at char 2,000 while keeping genuine `<account>` text.
+    const preTruncLeaked = cleanWatcherAssistantForSummary(message('pre-trunc', 'assistant', `${'x'.repeat(1_995)}\nuser\n<USER_REQUEST>\nSotto has news.`))
+    expect(preTruncLeaked?.text).toBe('x'.repeat(1_995))
+    const preTruncGenuine = cleanWatcherAssistantForSummary(message('pre-gen', 'assistant', `${'x'.repeat(1_994)}\nuser\n<account>`))
+    expect(preTruncGenuine?.text).toBe(`${'x'.repeat(1_994)}\nuser\n<account>`)
+    // Pre-cleaned summaries do not re-strip genuine `<USER_ACCOUNT>` excerpts clipped at `<U`.
+    const genuineUrlMsg = message('pre-gen-u', 'assistant', `${'x'.repeat(1_993)}\nuser\n<USER_ACCOUNT>`)
+    rememberWatcherSummaryGuard('pre-gen-u-thread', genuineUrlMsg, true)
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'pre-gen-u', text: `${'x'.repeat(1_993)}\nuser\n<U`, createdAt: at } }, undefined, [], 'pre-gen-u-thread').lastAssistant?.text).toBe(`${'x'.repeat(1_993)}\nuser\n<U`)
+    // Ordinary summaries never scan the message window (0 element reads even on a 200-message window).
+    let reads = 0
+    const proxyMessages = new Proxy(Array.from({ length: 200 }, (_, i) => message(`m-${i}`, 'assistant', 'ok')), {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) reads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Completed.', createdAt: at } }, undefined, proxyMessages).lastAssistant?.text).toBe('Completed.')
+    expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Docs say <USER_REQUEST> here.', createdAt: at } }, undefined, proxyMessages, 'w-prose', true).lastAssistant?.text).toBe('Docs say <USER_REQUEST> here.')
+    expect(reads).toBe(0)
+    // Running summaries hide active streaming split-tokens (`NO_RE`), show them once idle, and keep turn 1's completed `NO_RE` when turn 2's user message is newer (even after unload).
+    const streamingPartialSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-run-part', text: 'NO_RE', createdAt: at } }
+    expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', true).lastAssistant).toBeUndefined()
+    expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', false).lastAssistant?.text).toBe('NO_RE')
+    const unloadedTurnTwoSummary = { messageCount: 3, activityCount: 0, lastUser: { id: 'u-turn2', text: 'Next turn', createdAt: '2026-10-15T12:01:00.000Z' }, lastAssistant: { id: 'a-run-part', text: 'NO_RE', createdAt: at } }
+    expect(watcherSummaryAsShown(unloadedTurnTwoSummary, undefined, [], 'w-sum', true).lastAssistant?.text).toBe('NO_RE')
+    // Attachment and watcherOwnChange guards keep lastAssistant visible both while loaded and after unloadWindow clears messages,
+    // surviving visuals, user-only partial windows, and 300 other guarded threads, while clearing immediately on attachment removal.
+    const withAttMsg: AgentMessage = { ...message('a-att-guard', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
+    const withAttSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-att-guard', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    // Appending a visual message or projecting a user-only partial window must not clear the guard.
+    watcherRepliesAsShown({ threads: [{ ...thread(), id: 'w-att', messages: [withAttMsg, { id: 'visual:1', role: 'assistant', text: '', createdAt: at, visual: { kind: 'diagram' } as never }] }] } as unknown as AgentHostSnapshot)
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    watcherRepliesAsShown({ threads: [{ ...thread(), id: 'w-att', messages: [message('u-only', 'user', 'follow-up')] }] } as unknown as AgentHostSnapshot)
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    for (let i = 0; i < 300; i++) {
+      const otherAtt: AgentMessage = { ...message(`other-${i}`, 'assistant', 'NO_REPLY'), attachments: [{ id: `oa-${i}`, name: 's.png', mimeType: 'image/png', sizeBytes: 1 }] }
+      watcherRepliesAsShown({ threads: [{ ...thread(), id: `other-thread-${i}`, messages: [otherAtt] }] } as unknown as AgentHostSnapshot)
+    }
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    withAttMsg.attachments!.length = 0
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg], 'w-att').lastAssistant).toBeUndefined()
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant).toBeUndefined()
+    const withOwnMsg: AgentMessage = { ...message('a-own-guard', 'assistant', 'NO_REPLY'),
+      watcherOwnChange: { replyMessageId: 'a-own-guard', turnId: 't1', files: ['/project/src/a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } }
+    const withOwnSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-own-guard', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(withOwnSummary, undefined, [withOwnMsg], 'w-own').lastAssistant?.text).toBe('NO_REPLY')
+    expect(watcherSummaryAsShown(withOwnSummary, undefined, [], 'w-own').lastAssistant?.text).toBe('NO_REPLY')
+  })
+
+  it('preserves a marked watcherOwnChange reply even if its text was purely leaked simulated-turn bleed', () => {
+    const leakedOnly = 'user\n<USER_REQUEST>\nSotto has news of watched threads.'
+    const marked: AgentMessage = { ...message('own-leaked', 'assistant', leakedOnly),
+      watcherOwnChange: { replyMessageId: 'own-leaked', turnId: 't1', files: ['/project/src/a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } }
+    expect(watcherReplyAsShown(marked)).toBe(leakedOnly)
+  })
+
+  it('catches non-tail in-place mutations, attachment mutations, turn-scoped partial tokens, and avoids double scans or reparsing history', () => {
+    // 1. Non-tail in-place mutation behind 1 or 2 user steers and steered interrupted bleed (`NO_REPLY\nuser\n<U`) stay suppressed.
+    const streaming = message('stream', 'assistant', 'NO')
+    const liveThread = { ...thread(), status: 'running' as const, messages: [message('u1', 'user', 'news'), streaming, message('u2', 'user', 'steer-1'), message('u3', 'user', 'steer-2')] }
+    const snap = { threads: [liveThread] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('NO')
+    streaming.text = 'NO_REPLY'
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
+    streaming.text = 'NO_REPLY\nuser\n<U'
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
+    streaming.text = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
+
+    // Unchanged and tail-streaming mutable 2,000-message window re-projections stay O(1) (never scaling with history length).
+    const mutableLarge = Array.from({ length: 2_000 }, (_, i) => message(`ml-${i}`, 'assistant', `reply ${i}`))
+    let mutableReads = 0
+    const mutableProxy = new Proxy(mutableLarge, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) mutableReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const mutableSnap = { threads: [{ ...thread(), status: 'running' as const, messages: mutableProxy }] } as unknown as AgentHostSnapshot
+    watcherRepliesAsShown(mutableSnap)
+    mutableReads = 0
+    watcherRepliesAsShown(mutableSnap)
+    expect(mutableReads).toBeLessThanOrEqual(2)
+    mutableReads = 0
+    mutableLarge[mutableLarge.length - 1]!.text = 'reply 1999 streaming chunk'
+    watcherRepliesAsShown(mutableSnap)
+    expect(mutableReads).toBeLessThanOrEqual(2)
+    mutableReads = 0
+    mutableLarge.push(message('ml-2000', 'user', 'steer'))
+    watcherRepliesAsShown(mutableSnap)
+    expect(mutableReads).toBeLessThanOrEqual(3)
+
+    // Streaming chunks on an already-suppressed 2,000-message window reuse the projected array (zero copies, O(1) reads).
+    const suppressedLarge = [...Array.from({ length: 1_999 }, (_, i) => message(`sl-${i}`, 'assistant', `reply ${i}`)), message('sl-tail', 'assistant', 'NO_')]
+    let supReads = 0
+    const supProxy = new Proxy(suppressedLarge, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) supReads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const supSnap = { threads: [{ ...thread(), status: 'running' as const, messages: supProxy }] } as unknown as AgentHostSnapshot
+    const firstSupProjected = watcherRepliesAsShown(supSnap).threads[0]!.messages
+    expect(firstSupProjected.at(-1)!.text).toBe('')
+    for (const chunk of ['NO_R', 'NO_RE', 'NO_REPLY', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news.']) {
+      supReads = 0
+      suppressedLarge[suppressedLarge.length - 1]!.text = chunk
+      const nextProjected = watcherRepliesAsShown(supSnap).threads[0]!.messages
+      expect(nextProjected).toBe(firstSupProjected)
+      expect(supReads).toBeLessThanOrEqual(2)
+    }
+
+    // Late attachment added to an earlier suppressed NO_REPLY after a newer assistant reply and user message exist is revealed immediately.
+    const earlierSilent = message('early-silent', 'assistant', 'NO_REPLY')
+    const lateAttThread = { ...thread(), messages: [message('lu0', 'user', 'news'), earlierSilent, message('la1', 'assistant', 'Later reply.'), message('lu1', 'user', 'Follow-up')] }
+    const lateAttSnap = { threads: [lateAttThread] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(lateAttSnap).threads[0]!.messages[1]!.text).toBe('')
+    earlierSilent.attachments = [{ id: 'late-att', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }]
+    const revealed = watcherRepliesAsShown(lateAttSnap).threads[0]!.messages[1]!
+    expect(revealed.text).toBe('NO_REPLY')
+    expect(revealed.attachments?.[0]?.id).toBe('late-att')
+
+    // Clone reuse never drops metadata like `providerError: true` when a cleaned reply is updated with it.
+    const errReply = message('err-bleed', 'assistant', 'Limit hit.\nuser\n<USER_REQUEST>\nSotto has news.')
+    const errMsgs = [message('eu0', 'user', 'go'), errReply]
+    const errSnap = { threads: [{ ...thread(), messages: errMsgs }] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(errSnap).threads[0]!.messages[1]!.providerError).toBeUndefined()
+    errMsgs[1] = { ...errReply, providerError: true }
+    const withProviderError = watcherRepliesAsShown(errSnap).threads[0]!.messages[1]!
+    expect(withProviderError.text).toBe('Limit hit.')
+    expect(withProviderError.providerError).toBe(true)
+
+    // 2. Completed partial token `NO_RE` is suppressed while running as the active tail, shown on idle,
+    // and stays visible when a new turn starts (new user message after it) while status is running.
+    const partialThread = { ...thread(), status: 'running' as const, messages: [message('u1', 'user', 'q'), message('a-part', 'assistant', 'NO_RE')] }
+    expect(watcherRepliesAsShown({ threads: [partialThread] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('')
+    expect(watcherRepliesAsShown({ threads: [{ ...partialThread, status: 'idle' as const }] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('NO_RE')
+    const turnTwoRunning = { ...partialThread, status: 'running' as const, messages: [...partialThread.messages, message('u2', 'user', 'next turn')] }
+    expect(watcherRepliesAsShown({ threads: [turnTwoRunning] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('NO_RE')
+
+    // 3. In-place attachment replacement and removal are never served stale from shownReplies cache.
+    const att1 = { id: 'att-1', name: 'old.png', mimeType: 'image/png', sizeBytes: 10 }
+    const att2 = { id: 'att-2', name: 'new.png', mimeType: 'image/png', sizeBytes: 20 }
+    const attMsg: AgentMessage = { ...message('a-att-mut', 'assistant', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'), attachments: [att1] }
+    const attSnap = { threads: [{ ...thread(), messages: [attMsg] }] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(attSnap).threads[0]!.messages[0]!.attachments?.[0]?.id).toBe('att-1')
+    attMsg.attachments![0] = att2
+    expect(watcherRepliesAsShown(attSnap).threads[0]!.messages[0]!.attachments?.[0]?.id).toBe('att-2')
+    attMsg.attachments!.length = 0
+    expect(watcherRepliesAsShown(attSnap).threads[0]!.messages[0]!.text).toBe('')
+
+    // 4. Streaming work budget: strictly 1 read per element (no `slice` re-read) and zero reparsing of 200 unchanged historical messages.
+    const history = Array.from({ length: 200 }, (_, i) =>
+      Object.freeze(message(`h-${i}`, 'assistant', `Discussing <USER_REQUEST> in prose #${i}. `.repeat(20))))
+    const silentTail = message('s-tail', 'assistant', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.')
+    const firstSnap = { threads: [{ ...thread(), status: 'running' as const, messages: [...history, silentTail] }] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(firstSnap).threads[0]!.messages.at(-1)!.text).toBe('')
+
+    const frozenMessages = Object.freeze([...history, Object.freeze(silentTail)])
+    const frozenSnap = { threads: [{ ...thread(), status: 'running' as const, messages: frozenMessages as unknown as AgentMessage[] }] } as unknown as AgentHostSnapshot
+    watcherRepliesAsShown(frozenSnap)
+    const charCodeSpy = vi.spyOn(String.prototype, 'charCodeAt')
+    try {
+      let proxyReads = 0
+      for (let tick = 0; tick < 20; tick++) {
+        const nextTail = message('s-tail', 'assistant', `NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news ${tick}`)
+        const arr = [...history, nextTail]
+        const proxied = new Proxy(arr, {
+          get(target, prop, receiver) {
+            if (typeof prop === 'string' && /^\d+$/u.test(prop)) proxyReads++
+            return Reflect.get(target, prop, receiver)
+          },
+        })
+        const tickSnap = { threads: [{ ...thread(), status: 'running' as const, messages: proxied }] } as unknown as AgentHostSnapshot
+        expect(watcherRepliesAsShown(tickSnap).threads[0]!.messages.at(-1)!.text).toBe('')
+      }
+      expect(charCodeSpy.mock.calls.length).toBeLessThan(2_000)
+      // Strictly 1 element read per item per tick + 1 prev-tail read for cache fingerprinting (202 reads × 20 ticks).
+      expect(proxyReads).toBeLessThanOrEqual(20 * 202)
+      const beforeFrozen = charCodeSpy.mock.calls.length
+      watcherRepliesAsShown(frozenSnap)
+      expect(charCodeSpy.mock.calls.length).toBe(beforeFrozen)
+    } finally {
+      charCodeSpy.mockRestore()
+    }
   })
 
   it('describes the reason line exactly as Sotto reads it', () => {

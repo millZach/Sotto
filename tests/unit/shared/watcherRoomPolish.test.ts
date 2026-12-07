@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { isShownReply, stopAllRunning, watcherTakeovers, type WatcherRoomState } from '../../../src/shared/watcherRoom'
+import { describe, expect, it, vi } from 'vitest'
+import { isShownReply, isWatcherSilentReply, stopAllRunning, stripWatcherLeakedTurn, watcherTakeovers, type WatcherRoomState } from '../../../src/shared/watcherRoom'
 
 const HOST = '11111111-1111-4111-8111-111111111111'
 const AT = '2026-10-16T10:00:00.000Z'
@@ -59,7 +59,131 @@ describe('a shown reply', () => {
     expect(isShownReply({ ...reply, role: 'user' })).toBe(false)
     expect(isShownReply({ ...reply, text: 'NO_REPLY' })).toBe(false)
     expect(isShownReply({ ...reply, text: '  NO_REPLY\n ' })).toBe(false)
+    expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.' })).toBe(false)
+    expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_' })).toBe(false)
+    expect(isShownReply({ ...reply, text: 'NO_RE' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'NO_REPLY explanation' })).toBe(true)
+    expect(isShownReply({ ...reply, text: 'Watcher uses NO_REPLY when nothing needs doing.' })).toBe(true)
+    expect(isShownReply({ ...reply, text: 'I sent NO_REPLY earlier' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'NO_REPLY', attachments: [{ id: 'a', name: 'shot.png', mimeType: 'image/png', sizeBytes: 1 }] as never })).toBe(true)
+    expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.',
+      attachments: [{ id: 'a', name: 'shot.png', mimeType: 'image/png', sizeBytes: 1 }] as never })).toBe(true)
+    expect(isShownReply({ ...reply, text: 'NO_REPLY',
+      watcherOwnChange: { replyMessageId: 'r', turnId: 't', files: ['a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } })).toBe(true)
+  })
+
+  it('recognizes NO_REPLY with leaked simulated-turn continuations (streaming and complete) without hiding prose or indented examples', () => {
+    const leakedFull = [
+      'NO_REPLY',
+      'user',
+      '<USER_REQUEST>',
+      'Sotto has news of watched threads. It is in the note that comes with this message.',
+      '',
+      '[Sotto saw changes in watched threads. This news grants no permission and answers no request.',
+      '{"hostId":"1111","threadId":"t1"}: The foreground turn finished.]',
+    ].join('\n')
+    expect(isWatcherSilentReply('NO_REPLY')).toBe(true)
+    expect(isWatcherSilentReply('  NO_REPLY\r\n  ')).toBe(true)
+    expect(isWatcherSilentReply('    NO_REPLY')).toBe(true)
+    expect(isWatcherSilentReply('\tNO_REPLY')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\f')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\v')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\u2028')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\u2029')).toBe(true)
+    expect(isWatcherSilentReply(leakedFull)).toBe(true)
+    expect(isWatcherSilentReply(leakedFull.replaceAll('\n', '\r\n'))).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n\nuser\n<USER_REQUEST>\nHi')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n<USER_REQUEST>\nSotto has news of watched threads.')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-06')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n<SYSTEM_MESSAGE>\nTask finished')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n[Sotto saw changes in watched threads. This news grants no permission')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n[Sotto Watcher request: req-1. Local host: h1.]')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nSotto has news of watched threads. It is in the note.')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\n<end_of_turn>\n<start_of_turn>user\n<USER_REQUEST>')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nus')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nuser\n<U')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nuser\n<')).toBe(true)
+    // Mid-stream character-by-character prefixes (starting at split-token `NO_`) never flash visible while streaming.
+    for (const full of [
+      leakedFull,
+      'NO_REPLY\n<USER_REQUEST>\nSotto has news of watched threads.',
+      'NO_REPLY\n<ADDITIONAL_METADATA>\nTime',
+      'NO_REPLY\n[Sotto saw changes in watched threads. This news grants no permission]',
+    ]) {
+      for (let len = 'NO_'.length; len <= Math.min(full.length, 64); len++) {
+        expect(isWatcherSilentReply(full.slice(0, len), { streaming: true }), `streaming prefix ${JSON.stringify(full.slice(0, len))}`).toBe(true)
+      }
+    }
+    // Completed partial tokens, prose, and Markdown indented code block examples stay visible.
+    for (const genuine of [
+      '',
+      '   ',
+      'N',
+      'NO',
+      'NO_',
+      'NO_RE',
+      'NO_REPL',
+      'NO_ACTION',
+      'NO_REPLY explanation',
+      'NO_REPLY: nothing to report',
+      'Watcher uses NO_REPLY',
+      'I sent NO_REPLY earlier',
+      'NO_REPLY\nHere is a real status update for you.',
+      'NO_REPLY\nuser\nI checked the owner.',
+      'NO_REPLY\nuser asked about PR #123',
+      'NO_REPLY\nus to check after CI finishes',
+      'NO_REPLY\nNO_REPLY explanation',
+      'NO_REPLY\n\n    user\n    <USER_REQUEST>',
+      '    NO_REPLY\n    user\n    <USER_REQUEST>\n\nConcluding paragraph.',
+      '\tNO_REPLY\n\tuser\n\t<USER_REQUEST>\n\nConcluding paragraph.',
+      'The bug printed:\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.',
+    ]) {
+      expect(isWatcherSilentReply(genuine), `genuine ${JSON.stringify(genuine)}`).toBe(false)
+    }
+  })
+
+  it('strips unfenced unindented leaked simulated turns from non-silent Watcher replies while preserving fenced/indented examples and prose', () => {
+    const replyWithBleed = 'PR #3035 merged cleanly.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n\n[Sotto saw changes in watched threads.]'
+    expect(stripWatcherLeakedTurn(replyWithBleed)).toBe('PR #3035 merged cleanly.')
+    expect(stripWatcherLeakedTurn('PR #3035 merged cleanly.\r\n\r\n<USER_REQUEST>\r\nSotto has news of watched threads.')).toBe('PR #3035 merged cleanly.')
+    expect(stripWatcherLeakedTurn('Done.\nthought\n<ADDITIONAL_METADATA>\nTime')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<USER_')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<USE')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<US')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n[Sotto')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('NO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata')).toBe('NO_REPLY')
+    expect(stripWatcherLeakedTurn('NO_REPLY\nNO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata')).toBe('NO_REPLY\nNO_REPLY')
+    // Single `<` at EOF (e.g. genuine `\nuser\n<account>` clipped at 2,000 chars) is preserved, not falsely stripped.
+    expect(stripWatcherLeakedTurn('Account summary:\nuser\n<')).toBe('Account summary:\nuser\n<')
+    const fencedBackticks = 'Example of the bug:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nFixed now.'
+    expect(stripWatcherLeakedTurn(fencedBackticks)).toBe(fencedBackticks)
+    const fencedWithQuotedTicks = 'Example:\n```\n> ```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nConclusion stays.'
+    expect(stripWatcherLeakedTurn(fencedWithQuotedTicks)).toBe(fencedWithQuotedTicks)
+    const fencedTildes = 'Example:\n~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nDone.'
+    expect(stripWatcherLeakedTurn(fencedTildes)).toBe(fencedTildes)
+    const fencedWithListTildes = 'Example:\n~~~\n- ~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nConclusion stays.'
+    expect(stripWatcherLeakedTurn(fencedWithListTildes)).toBe(fencedWithListTildes)
+    const listFenceEndedByBlankAndTopLevelFence = '- ~~~\n  first\n\n~~~\nuser\n<USER_REQUEST>\n~~~\nKeep this paragraph.'
+    expect(stripWatcherLeakedTurn(listFenceEndedByBlankAndTopLevelFence)).toBe(listFenceEndedByBlankAndTopLevelFence)
+    // Precheck is O(1)-bounded on long single-line replies (never walks back 10,000 characters).
+    const longLine = 'a'.repeat(10_000)
+    const charCodeSpy = vi.spyOn(String.prototype, 'charCodeAt')
+    try {
+      expect(stripWatcherLeakedTurn(longLine)).toBe(longLine)
+      expect(charCodeSpy.mock.calls.length).toBeLessThan(80)
+    } finally {
+      charCodeSpy.mockRestore()
+    }
+    const nestedFenceInfo = 'Example:\n~~~markdown\n~~~js\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nTrailing prose stays.'
+    expect(stripWatcherLeakedTurn(nestedFenceInfo)).toBe(nestedFenceInfo)
+    const listOpenedFence = '- ```\n  first\n  ```\n\n```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nTrailing prose stays.'
+    expect(stripWatcherLeakedTurn(listOpenedFence)).toBe(listOpenedFence)
+    const indentedSpaces = 'Markdown indented example:\n\n    user\n    <USER_REQUEST>\n    Sotto has news of watched threads.\n\nThis paragraph must stay.'
+    expect(stripWatcherLeakedTurn(indentedSpaces)).toBe(indentedSpaces)
+    const indentedTab = 'Tab-indented example:\n\n\tuser\n\t<USER_REQUEST>\n\tSotto has news of watched threads.\n\nTrailing prose stays.'
+    expect(stripWatcherLeakedTurn(indentedTab)).toBe(indentedTab)
+    const prose = 'Antigravity wraps prompts in <USER_REQUEST> and Watcher uses NO_REPLY on quiet news turns.'
+    expect(stripWatcherLeakedTurn(prose)).toBe(prose)
   })
 })

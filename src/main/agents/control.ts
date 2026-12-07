@@ -35,7 +35,7 @@ import { queuedWakeUpText, isAnyRestartNews, isCoordinationNews, isCoordinationO
 import { HostThreadIndex, PositionQueue, type HostThreadsChange, type HostThreadsView } from './hostThreadIndex'
 export type { HostThreadsChange, HostThreadsView } from './hostThreadIndex'
 import type { CoordinationCommand, CoordinationControlHooks } from './threadCoordination'
-import { watcherWakeUpShown, watcherWakeUpsAsShown } from './watcherNews'
+import { watcherWakeUpsAsShown } from './watcherNews'
 import { HiddenWakeUpSettlements, hiddenEvents, hiddenWakeUpStep, type HiddenWakeUpOutcome } from './hiddenWakeUp'
 import { samePlainValue, withoutHiddenWakeUps } from './hiddenWakeUpDisplay'
 import type { UsagePromptRecorder } from './usageService'
@@ -86,7 +86,7 @@ import { THREAD_SCOPED_COMMAND_TYPES } from '../../shared/threadLanes'
 import type { FilesBinding } from '../files/service'
 import { isSottoRequest, withSottoRequests, type SottoThreadRequests } from './sottoRequests'
 import { QuestionPages, type QuestionPageTarget } from './questionPages'
-import { watcherRepliesAsShown } from './watcherOwnChanges'
+import { watcherRepliesAsShown, watcherSummaryAsShown } from './watcherOwnChanges'
 import { watcherMessageRequests, watcherMessagesAsTyped } from './watcherRequestNote'
 import { watcherHandoversShown } from './watcherHandover'
 import { startHandoverSend, startHandoversShown } from './startHandover'
@@ -2168,13 +2168,7 @@ export class AgentControl {
       return rest
     }
     if (!thread.summary) return summarizeThread({ messages: this.presentedMessages(thread), activities: thread.activities })
-    const last = thread.summary.lastUser
-    if (!last || !thread.wakeUpMessageIds?.includes(last.id)) return thread.summary
-    const shown = watcherWakeUpShown({ ...last, role: 'user', wakeUp: true })
-    if (shown?.text === last.text) return thread.summary
-    const rest = { ...thread.summary }
-    delete rest.lastUser
-    return shown ? { ...rest, lastUser: { ...last, text: shown.text } } : rest
+    return watcherSummaryAsShown(thread.summary, thread.wakeUpMessageIds, thread.messages, thread.id, thread.status === 'running')
   }
   /** How a continued thread's first message is shown (ADR-0089); set only while the Owl list turns continuing on. */
   private continuationDisplay: ((thread: AgentThread) => readonly AgentMessage[]) | undefined
