@@ -27,7 +27,7 @@ export class SecureSettings implements NativeSettingsRepository {
       }
     }
   }
-  private redact(value: AppSettings): AppSettings {
+  redact(value: AppSettings): AppSettings {
     return { ...value, llmApiKey: this.credentials.has('formatting') ? STORED_KEY : '' }
   }
   async get(): Promise<AppSettings> { await this.mutation; return this.redact(await this.repository.get()) }

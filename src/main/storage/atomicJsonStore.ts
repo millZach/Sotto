@@ -13,9 +13,14 @@ export function hasErrorCode(error: unknown, code: string): boolean {
 }
 
 type ReadResult<T> =
-  | { status: 'valid'; value: T }
+  | { status: 'valid'; value: T; raw: string }
   | { status: 'missing' }
   | { status: 'invalid' }
+
+export type AtomicJsonReadResult<T> =
+  | { readonly status: 'valid'; readonly value: T; readonly raw: string }
+  | { readonly status: 'missing'; readonly value: T }
+  | { readonly status: 'recovered'; readonly value: T }
 
 export interface AtomicJsonRecoveryEvent {
   readonly kind: 'corrupt-json-recovered'
@@ -81,11 +86,15 @@ export class AtomicJsonStore<T> {
   }
 
   read(): Promise<T> {
-    return this.enqueueOperation(() => this.readInternal(true))
+    return this.enqueueOperation(async () => (await this.readInternalWithRaw(true)).value)
+  }
+
+  readWithRaw(): Promise<AtomicJsonReadResult<T>> {
+    return this.enqueueOperation(() => this.readInternalWithRaw(true))
   }
 
   peek(): Promise<T> {
-    return this.enqueueOperation(() => this.readInternal(false))
+    return this.enqueueOperation(async () => (await this.readInternalWithRaw(false)).value)
   }
 
   /**
@@ -137,12 +146,12 @@ export class AtomicJsonStore<T> {
     return this.enqueueOperation(() => this.pathExists(this.filePath))
   }
 
-  private async readInternal(recover: boolean): Promise<T> {
+  private async readInternalWithRaw(recover: boolean): Promise<AtomicJsonReadResult<T>> {
     const result = await this.readValue()
 
     if (result.status === 'valid') {
       if (recover) await this.setAsideUnreadableEntries(result.value)
-      return result.value
+      return { status: 'valid', value: result.value, raw: result.raw }
     }
     if (result.status === 'invalid' && recover) {
       await this.backUpCorruptFile()
@@ -151,9 +160,10 @@ export class AtomicJsonStore<T> {
       } catch {
         // A presentation-only notice cannot make durable recovery fail.
       }
+      return { status: 'recovered', value: this.createDefault() }
     }
 
-    return this.createDefault()
+    return { status: 'missing', value: this.createDefault() }
   }
 
   private async readValue(): Promise<ReadResult<T>> {
@@ -170,7 +180,7 @@ export class AtomicJsonStore<T> {
     }
 
     try {
-      return { status: 'valid', value: this.parse(JSON.parse(contents) as unknown) }
+      return { status: 'valid', value: this.parse(JSON.parse(contents) as unknown), raw: contents }
     } catch {
       return { status: 'invalid' }
     }

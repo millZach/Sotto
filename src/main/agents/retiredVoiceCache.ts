@@ -39,24 +39,25 @@ export async function removeRetiredVoiceCache(directory: string): Promise<{ remo
   const boundary = resolve(directory)
   const models = join(boundary, 'models')
   const parent = join(models, 'onnx-community')
-  let names: string[]
+  let candidates: string[]
   let wakeDirectories: string[]
   try {
     await safeDirectory(boundary)
+    await safeDirectory(models)
+    await safeDirectory(parent)
+    candidates = (await readdir(parent)).filter(name => name === CACHE || temporaryName.test(name))
+    if (candidates.length === 0) return result
     const saved = JSON.parse(await readFile(join(boundary, 'agents.json'), 'utf8')) as { configuration?: Record<string, unknown> }
     const configuration = saved.configuration
     if (!configuration || !('wakeModelDirectory' in configuration || 'wakeRuntimeDirectory' in configuration)) return result
     wakeDirectories = [configuration.wakeModelDirectory, configuration.wakeRuntimeDirectory]
       .filter((path): path is string => typeof path === 'string' && isAbsolute(path)).map(path => resolve(path))
     wakeDirectories.push(...await Promise.all(wakeDirectories.map(path => realpath(path).catch(() => path))))
-    await safeDirectory(models)
-    await safeDirectory(parent)
-    names = await readdir(parent)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { result.failed++; console.warn('retired-voice-cache-cleanup-failed') }
     return result
   }
-  for (const name of names.filter(name => name === CACHE || temporaryName.test(name))) {
+  for (const name of candidates) {
     const root = resolve(parent, name)
     if (relative(parent, root) !== name || !root.startsWith(`${boundary}${sep}`)) { result.retained++; continue }
     const pathKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path

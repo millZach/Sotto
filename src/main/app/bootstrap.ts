@@ -310,6 +310,8 @@ export interface NativeRuntimeDependencies {
   readonly tray: NativeRuntimeTrayService
   readonly startup: NativeRuntimeStartupService
   readonly settings: { get(): Promise<AppSettings> }
+  /** Settings already loaded during `createRuntime()`, avoiding a redundant startup disk read. */
+  readonly initialSettings?: AppSettings
   readonly installPermissions: () => () => void
   readonly installProtocols?: () => () => void
   readonly registerIpc: () => () => void
@@ -445,7 +447,7 @@ export class NativeRuntimeController implements RuntimeController {
   }
 
   private async startOnce(): Promise<void> {
-    const settings = await this.dependencies.settings.get()
+    const settings = this.dependencies.initialSettings ?? await this.dependencies.settings.get()
     this.assertRunning()
     const hotkeyResult = this.dependencies.hotkeys.replace(settings.hotkey)
     this.assertRunning()

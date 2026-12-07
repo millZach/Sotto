@@ -684,13 +684,9 @@ function parseOrigin(url: string | undefined): string | undefined {
 async function createRuntime(): Promise<NativeRuntimeController> {
   blockSpellcheckDictionaryDownloads(session.defaultSession)
   const resourceRoot = app.isPackaged ? process.resourcesPath : join(__dirname, '../../resources')
-  // Dock and Finder launch with the system PATH. Provider CLIs live in the user's login PATH.
-  await installGuiPath()
   const userDataPath = app.getPath('userData')
   const dictationTiming = process.env.SOTTO_DICTATION_TIMING === '1' || process.argv.includes('--dictation-timing')
     ? createDictationTiming(userDataPath) : undefined
-  await removeRetiredVoiceCache(userDataPath)
-  await removeLegacyTelemetryFiles(userDataPath)
   // Packaged builds get the brand icon stamped onto the executable by
   // electron-builder; an unpackaged run has to name the repository icon itself.
   const unpackagedIconPath = app.isPackaged
@@ -765,17 +761,27 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     logOperational,
     { workerRolesEnabled, dynamicThreadsEnabled: owlFeatures['dynamic-threads'], modelRouterEnabled: owlFeatures['model-router'], workerSwarmsEnabled: owlFeatures['worker-swarms'], dictationHoldShortcutsEnabled: owlFeatures['dictation-hold-shortcuts'], interfaceLanguageEnabled, ...(platform === 'linux' ? { omarchyTheme: () => omarchyTheme.get(), shellPillInUse: () => shellPillInUse } : {}) },
   )
-  await initializeOmarchySelection(platform, omarchyTheme.get(), plainSettings)
-  await history.initialize()
   const credentials = new AgentCredentials(userDataPath, safeStorage, notice => recoveryNotices.publish(notice))
-  await credentials.load()
   const cloudIphoneLedger = new CloudUsageLedger(userDataPath)
-  await cloudIphoneLedger.load()
   const settings = new SecureSettings(plainSettings, credentials, () => recoveryNotices.publish({ code: 'OPENROUTER_KEY_UNREADABLE' }))
-  await migrateDesktopKey(settings, recoveryNotices, logOperational)
-  await plainSettings.save(await plainSettings.get()).catch(() => console.warn('retired-voice-settings-save-failed'))
-  await plainSettings.migrateProjectWorkingCopyDefaults(await loadHostIdentity(userDataPath))
-  const startupSettings = await settings.get()
+  // Run independent engine-prerequisite startup I/O in parallel before starting the engine:
+  // Dock and Finder launch with the system PATH while provider CLIs live in the user's login PATH.
+  const [, , , , localHostId] = await Promise.all([
+    installGuiPath(),
+    removeRetiredVoiceCache(userDataPath),
+    removeLegacyTelemetryFiles(userDataPath),
+    credentials.load(),
+    loadHostIdentity(userDataPath),
+    initializeOmarchySelection(platform, omarchyTheme.get(), plainSettings),
+  ])
+  const initialPlain = await plainSettings.migrateStartup(localHostId, () => console.warn('retired-voice-settings-save-failed'))
+  let startupSettings: AppSettings
+  if (initialPlain.llmApiKey) {
+    await migrateDesktopKey(settings, recoveryNotices, logOperational)
+    startupSettings = await settings.get()
+  } else {
+    startupSettings = settings.redact(initialPlain)
+  }
   // Keep main up to date (ADR-0142): this computer's projects only, so only where the local host runs, and never in a
   // design capture, whose fixture folders must look the same on every run.
   const keepMainCurrentEnabled = owlFeatures['keep-main-current'] && startupSettings.localHostEnabled && process.env['SOTTO_DESIGN_CAPTURE'] !== '1'
@@ -792,8 +798,6 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   // A catalog that cannot be read leaves Sotto in English, which every window can show.
   const applyInterfaceLanguage = (current: AppSettings): Promise<boolean> =>
     interfaceLanguage.apply(current).catch(() => { logOperational('interface-language-load-failed'); return false })
-  await applyInterfaceLanguage(startupSettings)
-  const omarchyResources = platform === 'linux' ? await findOmarchyResources(e2eConfiguration ? userDataPath : process.resourcesPath, join(__dirname, '../..')) : null
   let agentHistoryEnabled = startupSettings.historyEnabled
   let workingCopySettings = startupSettings
   let e2eOpenAtLogin = false
@@ -806,33 +810,14 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   const widgetPlacementStore = new WidgetPlacementRepository(
     join(userDataPath, 'widget-placement.json'),
   )
-  let widgetPlacement: StoredWidgetPlacement | null = await widgetPlacementStore.get()
+  let widgetPlacement: StoredWidgetPlacement | null = null
   let linuxDictationShell: LinuxDictationShell | null = null
-  let showWidgetWhenIdle = (await settings.get()).showWidgetWhenIdle
+  let showWidgetWhenIdle = startupSettings.showWidgetWhenIdle
   // Main owns the widget's presentation: every snapshot is stamped with the
   // current theme halves, so a theme change repaints the widget mid-session.
-  let widgetPresentation = widgetPresentationFor(await settings.get(), glassThemeEnabled)
-  // The Dock icon wears the saved theme's mark, as the main window's mark does, repainted when the theme or the
-  // system's scheme changes. Without its coverage file the Dock keeps the bundle's icon, and a failed paint gives
-  // the bundle's icon back rather than leaving an earlier theme's.
-  const dockCoverage = platform === 'darwin' && app.dock !== undefined
-    ? await readFile(join(resourceRoot, 'dock', 'mark-coverage.bin')).then(readDockCoverage, () => null)
-    : null
-  if (platform === 'darwin' && dockCoverage === null) logOperational('dock-icon-unavailable')
-  let dockSettings = await settings.get()
-  const paintDockFor = dockCoverage === null ? undefined : dockPainter(dockCoverage, {
-    setIcon: png => {
-      const image = nativeImage.createFromBuffer(png)
-      if (image.isEmpty()) throw new Error('Unreadable Dock icon')
-      app.dock?.setIcon(image)
-    },
-    // Electron hands macOS an empty image for null, which restores the bundle's icon; its types leave null out.
-    restoreBundleIcon: () => app.dock?.setIcon(null as unknown as Electron.NativeImage),
-    log: logOperational,
-  })
-  const paintDock = (): void => paintDockFor?.({ ...dockSettings, glass: glassThemeEnabled }, nativeTheme.shouldUseDarkColors)
-  paintDock()
-  if (dockCoverage !== null) nativeTheme.on('updated', paintDock)
+  let widgetPresentation = widgetPresentationFor(startupSettings, glassThemeEnabled)
+  let dockSettings = startupSettings
+  let paintDock: () => void = () => undefined
   let handleRendererProcessGone: (kind: 'main' | 'widget') => void = () => undefined
   const releaseTrack = getReleaseTrack(appRunningVersion)
   // What this build calls itself in words: the main window's title and the tray's tooltip, "Sotto Owl" on that track.
@@ -841,20 +826,22 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   const inAppUpdates = updatesInApp(profile, releaseTrack)
   const terminalFocus = new WeakSet<Electron.WebContents>()
   const glassMaterial = glassMaterialFor(profile.platform, osRelease())
-  // Windows' Transparency effects switch, which Electron does not expose: read before the window is made, so a window
-  // made while it is off starts solid with Glass's own backdrop (ADR-0150).
+  // Windows' Transparency effects switch, which Electron does not expose: read before the window is made when Glass
+  // paints at start so a window made while it is off starts solid with Glass's own backdrop (ADR-0150), and deferred
+  // until after the window shows otherwise so non-Glass startups never block on spawning `reg.exe`.
   const readWindowsTransparency = glassThemeEnabled && glassMaterial === 'acrylic' ? readTransparencyEffects : null
-  const transparencyAtStart = readWindowsTransparency === null ? true : await readWindowsTransparency()
+  const seeThroughAtStart = (): boolean => {
+    const dark = dockSettings.appearance === 'dark' || (dockSettings.appearance === 'system' && nativeTheme.shouldUseDarkColors)
+    return (dark ? dockSettings.darkTheme : dockSettings.lightTheme) === GLASS_THEME_ID && !nativeTheme.prefersReducedTransparency
+  }
+  let windowsTransparencyChecked = false
   const windows = new WindowManager({
     title: buildName,
     ...(glassThemeEnabled ? { glassWindow: {
       material: glassMaterial,
       // The half the saved look paints now, as the renderer resolves it; a system asking for less transparency keeps
       // the window solid, and the renderer paints Glass's own backdrop instead.
-      seeThroughAtStart: () => {
-        const dark = dockSettings.appearance === 'dark' || (dockSettings.appearance === 'system' && nativeTheme.shouldUseDarkColors)
-        return (dark ? dockSettings.darkTheme : dockSettings.lightTheme) === GLASS_THEME_ID && !nativeTheme.prefersReducedTransparency
-      },
+      seeThroughAtStart,
       onSeeThroughChanged: seeThrough => windows.sendToMain(GLASS_WINDOW_CHANGED, seeThrough),
     } } : {}),
     createWindow: options => {
@@ -917,10 +904,14 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     const shown = popup?.window.trustedRenderers() ?? []
     return shown.length === 0 ? own : [...own, ...shown]
   }
-  if (readWindowsTransparency !== null) {
-    windows.setGlassMaterialAvailable(transparencyAtStart)
-    // Windows announces a change to its colour settings, Transparency effects among them, as a theme update.
-    nativeTheme.on('updated', () => { void readWindowsTransparency().then(on => windows.setGlassMaterialAvailable(on)) })
+  let windowsTransparencyReadId = 0
+  const refreshWindowsTransparency = (): void => {
+    if (readWindowsTransparency === null) return
+    windowsTransparencyChecked = true
+    const readId = ++windowsTransparencyReadId
+    void readWindowsTransparency().then(on => {
+      if (readId === windowsTransparencyReadId) windows.setGlassMaterialAvailable(on)
+    })
   }
   let openedThreadFolder: string | null = null
   let openedExternalLink: string | null = null
@@ -1001,13 +992,58 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   registerHostQuitDrain(app, quitHandles, () => console.error('[Sotto] host-shutdown-failed'), () => logOperational('phone-access-close-failed'), platform, powerMonitor)
   // Behind `out-of-process-engine` (ADR-0210), run the desktop engine in its own child process so coordinator,
   // Watcher, router and store bursts never stall Electron's main UI/input thread. Lazy-load the in-process engine
-  // module so Owl launches do not parse and evaluate the engine bundle twice in Electron main.
-  const engine = desktopEngine = owlFeatures['out-of-process-engine']
-    ? await startOutOfProcessEngine(engineOptions, engineShellBridge)
-    : await (await import('./engine/createDesktopEngine')).createDesktopEngine(engineOptions, engineShellBridge)
-  quitHandles.localRuntime = {
-    close: () => engine.close(),
-    prepareForShutdown: () => { engine.prepareForShutdown(); return Promise.resolve() },
+  // module so Owl launches do not parse and evaluate the engine bundle twice in Electron main. Overlap shell-only
+  // startup I/O (dictation history, cloud usage ledger, widget placement, Dock coverage, Omarchy resources,
+  // interface language catalog, and Glass transparency when active at start) with engine startup.
+  const checkWindowsTransparencyAtStart = readWindowsTransparency !== null && seeThroughAtStart()
+  if (checkWindowsTransparencyAtStart) windowsTransparencyChecked = true
+  const startEngine = async (): Promise<DesktopEngine> => {
+    const started = owlFeatures['out-of-process-engine']
+      ? await startOutOfProcessEngine(engineOptions, engineShellBridge)
+      : await (await import('./engine/createDesktopEngine')).createDesktopEngine(engineOptions, engineShellBridge)
+    desktopEngine = started
+    quitHandles.localRuntime = {
+      close: () => started.close(),
+      prepareForShutdown: () => { started.prepareForShutdown(); return Promise.resolve() },
+    }
+    return started
+  }
+  const [engine, , , initialWidgetPlacement, dockCoverage, omarchyResources, , transparencyAtStart] = await Promise.all([
+    startEngine(),
+    history.initialize(),
+    cloudIphoneLedger.load(),
+    widgetPlacementStore.get(),
+    // The Dock icon wears the saved theme's mark, as the main window's mark does, repainted when the theme or the
+    // system's scheme changes. Without its coverage file the Dock keeps the bundle's icon, and a failed paint gives
+    // the bundle's icon back rather than leaving an earlier theme's.
+    platform === 'darwin' && app.dock !== undefined
+      ? readFile(join(resourceRoot, 'dock', 'mark-coverage.bin')).then(readDockCoverage, () => null)
+      : Promise.resolve(null),
+    platform === 'linux'
+      ? findOmarchyResources(e2eConfiguration ? userDataPath : process.resourcesPath, join(__dirname, '../..'))
+      : Promise.resolve(null),
+    applyInterfaceLanguage(startupSettings),
+    checkWindowsTransparencyAtStart ? readWindowsTransparency!() : Promise.resolve(true),
+  ])
+  widgetPlacement = initialWidgetPlacement
+  if (platform === 'darwin' && dockCoverage === null) logOperational('dock-icon-unavailable')
+  const paintDockFor = dockCoverage === null ? undefined : dockPainter(dockCoverage, {
+    setIcon: png => {
+      const image = nativeImage.createFromBuffer(png)
+      if (image.isEmpty()) throw new Error('Unreadable Dock icon')
+      app.dock?.setIcon(image)
+    },
+    // Electron hands macOS an empty image for null, which restores the bundle's icon; its types leave null out.
+    restoreBundleIcon: () => app.dock?.setIcon(null as unknown as Electron.NativeImage),
+    log: logOperational,
+  })
+  paintDock = () => paintDockFor?.({ ...dockSettings, glass: glassThemeEnabled }, nativeTheme.shouldUseDarkColors)
+  paintDock()
+  if (dockCoverage !== null) nativeTheme.on('updated', paintDock)
+  if (readWindowsTransparency !== null) {
+    if (checkWindowsTransparencyAtStart) windows.setGlassMaterialAvailable(transparencyAtStart)
+    // Windows announces a change to its colour settings, Transparency effects among them, as a theme update.
+    nativeTheme.on('updated', refreshWindowsTransparency)
   }
 
   // The window's panes show their threads only while it has the focus (ADR-0046), and T3's background Git reads
@@ -1940,8 +1976,12 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     tray,
     startup,
     settings,
+    initialSettings: startupSettings,
     publishIdleWidgetState,
-    onMainWindowReady: () => { mainWindowReady = true },
+    onMainWindowReady: () => {
+      mainWindowReady = true
+      if (!windowsTransparencyChecked) refreshWindowsTransparency()
+    },
     dictationOn: () => dictationActive,
     installPermissions: () =>
       installSessionPermissionPolicy(
@@ -1979,7 +2019,10 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
         event => { const sender = BrowserWindow.getAllWindows().find(window => window.webContents === event.sender)?.webContents; return sender ? windowProfiler(sender.debugger) : null },
         threadSwitchTimings(userDataPath))
       // The see-through window (ADR-0150): only while Glass's Owl feature is on, so stable registers nothing.
-      const cleanupGlassWindow = registerGlassWindowIpc(ipcMain, glassThemeEnabled ? on => windows.setMainWindowSeeThrough(on) : null, () => windows.getTrustedRenderers())
+      const cleanupGlassWindow = registerGlassWindowIpc(ipcMain, glassThemeEnabled ? on => {
+        if (on && !windowsTransparencyChecked) refreshWindowsTransparency()
+        return windows.setMainWindowSeeThrough(on)
+      } : null, () => windows.getTrustedRenderers())
       browserService = new BrowserService({ files: shellFiles,
         getWindow: () => BrowserWindow.getAllWindows().find(window => window.webContents === windows.getMainWebContents()) ?? null,
         emit: event => { windows.sendToMain(BROWSER_EVENT, event) },
