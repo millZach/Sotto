@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
-import type { AgentConfiguration, AgentState } from '../../shared/agents'
-import { freezePlainData } from './cloneHostSnapshot'
+import type { AgentState } from '../../shared/agents'
+import { freezePlainData, isFrozenPlainData } from './cloneHostSnapshot'
+import { samePlainValue } from './hiddenWakeUpDisplay'
 
 /**
  * The sections of `agents.json` that are only ever replaced, never edited in place: the receipt ledgers, deliveries,
@@ -129,6 +130,27 @@ export function sameDraftPersistence(left: readonly DraftPersistenceList[number]
   return true
 }
 
+/** True when `held` contains the exact same project IDs as the cached snapshot `heldIds`. */
+export function sameHeldProjectIds(held: ReadonlySet<string> | undefined, heldIds: readonly string[] | undefined): boolean {
+  if (heldIds === undefined) return held === undefined || held.size === 0
+  return held !== undefined && held.size === heldIds.length && heldIds.every(id => held.has(id))
+}
+
+/** True when `saved` differs from `queued` only by settings entries confirmed inside their own dispatch. */
+export function onlySettledOutboxSettings<T extends { readonly id: string }>(
+  settledSettings: ReadonlySet<string>,
+  saved: Record<string, unknown>,
+  outbox: readonly T[],
+  queuedOutbox: readonly T[],
+  queuedText: SavedText,
+  serialize: (next: Record<string, unknown>) => SavedText,
+): boolean {
+  if (!settledSettings.size) return false
+  const kept = queuedOutbox.filter(item => !settledSettings.has(item.id))
+  if (kept.length === queuedOutbox.length || JSON.stringify(kept) !== JSON.stringify(outbox)) return false
+  return sameSavedText(serialize({ ...saved, outbox: queuedOutbox }), queuedText)
+}
+
 /** Exact structural comparison of draft receipt lists (`obsoleteDrafts`), short-circuiting on frozen shared arrays. */
 export function sameReceipts(left: readonly ReceiptList[number][], right: readonly ReceiptList[number][]): boolean {
   if (left === right) return true
@@ -140,10 +162,65 @@ export function sameReceipts(left: readonly ReceiptList[number][], right: readon
   return true
 }
 
-/** Live-state references captured with a queued write so steady streaming snapshots skip no-op `persist()` calls in O(1). */
+/** Map that tracks a monotonic version bumped on every structural mutation. */
+export class VersionedMap<K, V> extends Map<K, V> {
+  version = 0
+  override set(key: K, value: V): this { super.set(key, value); this.version++; return this }
+  override delete(key: K): boolean { const removed = super.delete(key); if (removed) this.version++; return removed }
+  override clear(): void { if (this.size) { super.clear(); this.version++ } }
+}
+
+/** Set that tracks a monotonic version bumped on every structural mutation. */
+export class VersionedSet<T> extends Set<T> {
+  version = 0
+  override add(value: T): this { const before = this.size; super.add(value); if (this.size !== before) this.version++; return this }
+  override delete(value: T): boolean { const removed = super.delete(value); if (removed) this.version++; return removed }
+  override clear(): void { if (this.size) { super.clear(); this.version++ } }
+}
+
+/**
+ * Deterministic 64-bit (two 32-bit lanes) structural hash for small mutable plain-data containers
+ * (`configuration`, `draftAttachments`), detecting in-place edits without cloning or `JSON.stringify`.
+ */
+export function plainValueDigest(value: unknown): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x9e3779b1
+  const mix = (n: number): void => {
+    h1 = Math.imul(h1 ^ n, 0x01000193)
+    h2 = Math.imul(h2 ^ (n + 0x517cc1b7), 0x85ebca6b)
+  }
+  const mixStr = (text: string): void => {
+    mix(text.length)
+    for (let index = 0; index < text.length; index++) mix(text.charCodeAt(index))
+  }
+  const walk = (item: unknown): void => {
+    if (item === null) { mix(1); return }
+    if (item === undefined) { mix(2); return }
+    if (typeof item === 'boolean') { mix(item ? 3 : 4); return }
+    if (typeof item === 'number') { mix(5); mixStr(String(item)); return }
+    if (typeof item === 'string') { mix(6); mixStr(item); return }
+    if (Array.isArray(item)) {
+      mix(7); mix(item.length)
+      for (let index = 0; index < item.length; index++) walk(item[index])
+      return
+    }
+    if (typeof item === 'object') {
+      mix(8)
+      const record = item as Record<string, unknown>
+      for (const key in record) {
+        if (!Object.hasOwn(record, key)) continue
+        mix(9); mixStr(key); walk(record[key])
+      }
+      mix(10)
+    }
+  }
+  walk(value)
+  return `${h1 >>> 0}:${h2 >>> 0}`
+}
+
+/** Live-state references and value digests captured with a queued write so steady streaming snapshots skip no-op `persist()` calls safely. */
 export interface PersistedRefs {
-  readonly configuration: AgentConfiguration
-  readonly defaultModelId: string
+  readonly configurationDigest: string
   readonly providerUpgrade: unknown
   readonly savedDormant: unknown
   readonly activeThreadId: string | null
@@ -151,7 +228,7 @@ export interface PersistedRefs {
   readonly draft: string
   readonly draftThreadId: string | null
   readonly draftRequestId: string | null
-  readonly draftAttachments: AgentState['draftAttachments']
+  readonly draftAttachmentsDigest: string
   readonly dormantLegacyDraft: unknown
   readonly dormantThreadDraftsSize: number
   readonly composing: boolean
@@ -172,21 +249,24 @@ export interface PersistedRefs {
   readonly historyOff: boolean
 }
 
-export function samePersistedRefs(a: PersistedRefs, b: PersistedRefs): boolean {
-  return a.configuration === b.configuration && a.defaultModelId === b.defaultModelId
-    && a.providerUpgrade === b.providerUpgrade && a.savedDormant === b.savedDormant
-    && a.activeThreadId === b.activeThreadId && a.activeProjectId === b.activeProjectId
-    && a.draft === b.draft && a.draftThreadId === b.draftThreadId && a.draftRequestId === b.draftRequestId
-    && a.draftAttachments === b.draftAttachments && a.dormantLegacyDraft === b.dormantLegacyDraft
-    && a.dormantThreadDraftsSize === b.dormantThreadDraftsSize && a.composing === b.composing
-    && a.outbox === b.outbox && a.manualDraftId === b.manualDraftId
-    && a.deliveredDrafts === b.deliveredDrafts && a.obsoleteDrafts === b.obsoleteDrafts
-    && a.finishedUnread === b.finishedUnread && a.threadSnoozes === b.threadSnoozes
-    && a.prototypeRevision === b.prototypeRevision && a.failuresSeen === b.failuresSeen
-    && a.moveFencesVersion === b.moveFencesVersion && a.deliveredPromptDigests === b.deliveredPromptDigests
-    && a.answeredRequests === b.answeredRequests && a.threadDrafts === b.threadDrafts
-    && a.deliveries === b.deliveries && a.pendingSetAsideSize === 0 && b.pendingSetAsideSize === 0
-    && a.historyOff === b.historyOff
+export function samePersistedRefs(live: PersistedRefs, queued: PersistedRefs): boolean {
+  // Mutable arrays (`threadDrafts`, `deliveries`) may only be matched by reference once deeply frozen by `SavedTextCache`.
+  if (live.threadDrafts && live.threadDrafts.length > 0 && !isFrozenPlainData(live.threadDrafts)) return false
+  if (live.deliveries && live.deliveries.length > 0 && !isFrozenPlainData(live.deliveries)) return false
+  if (live.configurationDigest !== queued.configurationDigest || live.draftAttachmentsDigest !== queued.draftAttachmentsDigest
+    || live.providerUpgrade !== queued.providerUpgrade || live.savedDormant !== queued.savedDormant
+    || live.activeThreadId !== queued.activeThreadId || live.activeProjectId !== queued.activeProjectId
+    || live.draft !== queued.draft || live.draftThreadId !== queued.draftThreadId || live.draftRequestId !== queued.draftRequestId
+    || live.dormantLegacyDraft !== queued.dormantLegacyDraft || live.dormantThreadDraftsSize !== queued.dormantThreadDraftsSize
+    || live.composing !== queued.composing || live.manualDraftId !== queued.manualDraftId
+    || live.deliveredDrafts !== queued.deliveredDrafts || live.obsoleteDrafts !== queued.obsoleteDrafts
+    || live.finishedUnread !== queued.finishedUnread || live.threadSnoozes !== queued.threadSnoozes
+    || live.prototypeRevision !== queued.prototypeRevision || live.failuresSeen !== queued.failuresSeen
+    || live.moveFencesVersion !== queued.moveFencesVersion || live.deliveredPromptDigests !== queued.deliveredPromptDigests
+    || live.answeredRequests !== queued.answeredRequests || live.threadDrafts !== queued.threadDrafts
+    || live.deliveries !== queued.deliveries || live.pendingSetAsideSize !== 0 || queued.pendingSetAsideSize !== 0
+    || live.historyOff !== queued.historyOff) return false
+  return live.outbox.length === queued.outbox.length && (live.outbox.length === 0 || samePlainValue(live.outbox, queued.outbox))
 }
 
 export interface SignedDraftLike {
@@ -214,13 +294,16 @@ export class DraftPersistenceCache {
     readonly value: DraftPersistenceList
   } | undefined
 
-  /** A draft's signature, worked out once per draft object (saved drafts are replaced, never edited in place). */
+  /** A draft's signature, cached only for deeply frozen draft objects so unfrozen in-place edits always re-hash. */
   signature(draft: SignedDraftLike): string {
-    const cached = this.signatureCache.get(draft)
-    if (cached !== undefined) return cached
+    const frozen = isFrozenPlainData(draft)
+    if (frozen) {
+      const cached = this.signatureCache.get(draft)
+      if (cached !== undefined) return cached
+    }
     const { draftId, text, attachments, skills, files, requestId } = draft
     const sig = createHash('sha256').update(JSON.stringify({ draftId, text, attachments, skills, files, requestId })).digest('hex')
-    this.signatureCache.set(draft, sig)
+    if (frozen) this.signatureCache.set(draft, sig)
     return sig
   }
 
@@ -230,18 +313,16 @@ export class DraftPersistenceCache {
 
   compute(
     drafts: AgentState['threadDrafts'],
-    emptyRevisions: ReadonlyMap<string, { readonly draftId: string }>,
-    emptyVersion: number,
+    emptyRevisions: VersionedMap<string, { readonly draftId: string }>,
     persisted: Map<string, string>,
-    pending: ReadonlySet<Map<string, string>>,
-    pendingVersion: number,
+    pending: VersionedSet<Map<string, string>>,
     frozen: boolean,
   ): DraftPersistenceList {
     const list = drafts ?? []
     const cacheable = list.length === 0 || frozen
     const hit = this.cached
     if (cacheable && hit && hit.drafts === drafts && hit.draftsLength === list.length
-      && hit.emptyVersion === emptyVersion && hit.persisted === persisted && hit.pendingVersion === pendingVersion) {
+      && hit.emptyVersion === emptyRevisions.version && hit.persisted === persisted && hit.pendingVersion === pending.version) {
       return hit.value
     }
     const current = this.signatures(list)
@@ -258,7 +339,7 @@ export class DraftPersistenceCache {
     }
     if (cacheable) {
       freezePlainData(result)
-      this.cached = { drafts, draftsLength: list.length, emptyVersion, persisted, pendingVersion, value: result }
+      this.cached = { drafts, draftsLength: list.length, emptyVersion: emptyRevisions.version, persisted, pendingVersion: pending.version, value: result }
     }
     return result
   }

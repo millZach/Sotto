@@ -7,7 +7,7 @@ import { OWLET_REFUSALS, OWLETS_HELD, type AgentOwlet } from '../../shared/owlet
 import { catalogWithoutHeld, heldProviderChosenBy } from './heldProviderGate'
 import { heldProviderRefusal, heldProvidersOption, type HeldProviders } from '../../shared/heldProviders'
 import { clonePlainData, freezePlainData, isFrozenPlainData } from './cloneHostSnapshot'
-import { DraftPersistenceCache, joinSavedText, sameDraftPersistence, samePersistedRefs, sameReceipts, sameSavedText, SavedTextCache, type PersistedRefs, type SavedText } from './savedAgentsText'
+import { DraftPersistenceCache, joinSavedText, onlySettledOutboxSettings, plainValueDigest, sameDraftPersistence, sameHeldProjectIds, samePersistedRefs, sameReceipts, sameSavedText, SavedTextCache, VersionedMap, VersionedSet, type PersistedRefs, type SavedText } from './savedAgentsText'
 import { CheckoutHeldRefusal, CheckoutSendRefusal, type CheckoutPendingWork } from './checkoutMutations'
 import type { ShortTextPurpose, ShortTextFailureReason } from '../llm/shortTextWriter'
 import type { AgentSkillReference } from '../../shared/agentSkills'
@@ -118,6 +118,7 @@ import { migrateWatcherRecord, WatcherRecords } from './watcherRecords'
 
 /** One shared empty array stands in for every shell thread's history; the clone that follows copies nothing. */
 const EMPTY_MESSAGES: AgentMessage[] = []
+const EMPTY_OUTBOX: readonly unknown[] = Object.freeze([])
 
 /** Tracks late answer completion and keeps socket uncertainty in the calling client’s receipt. */
 class AnswerDeliveryUnconfirmed extends Error {
@@ -536,18 +537,17 @@ export class AgentControl {
    * move's own record decides; this only refuses the user's, Watcher's and delegation's sends, wake-ups and the queue's
    * pump for them while it holds. Read once per command and per pump, never copied.
    */
-  private readonly moveFences = new Map<string, string>()
+  private readonly moveFences = new VersionedMap<string, string>()
   /** The record has been read at start, so a fence set or lifted from now on is saved; one set before joins what it kept. */
   private moveFencesRead = false
   /** Fences the thread at once, and resolves once the fence is in the coordinator's own record; rejects when that write fails. */
   async fenceForMove(threadId: string, words: string): Promise<void> {
-    this.moveFences.set(threadId, words); this.moveFencesVersion++
+    this.moveFences.set(threadId, words)
     if (this.moveFencesRead && !this.disposed) await this.persist()
   }
   /** The move was given back or finished: the thread takes sends again, and its queue goes on. */
   async liftMoveFence(threadId: string): Promise<void> {
     if (!this.moveFences.delete(threadId)) return
-    this.moveFencesVersion++
     this.pumpFollowups()
     if (this.moveFencesRead && !this.disposed) await this.persist()
   }
@@ -836,11 +836,8 @@ export class AgentControl {
   private persistedDrafts = new Map<string, string>()
   /** Clients may retire their recovery copy only after this exact obsolete-ID snapshot reaches disk. */
   private persistedObsoleteDrafts: NonNullable<AgentState['obsoleteDrafts']> = []
-  private readonly pendingDraftWrites = new Set<Map<string, string>>()
-  private readonly emptyDraftRevisions = new Map<string, { draftId: string; requestId?: string | null }>()
-  private emptyDraftRevisionsVersion = 0
-  private pendingDraftWritesVersion = 0
-  private moveFencesVersion = 0
+  private readonly pendingDraftWrites = new VersionedSet<Map<string, string>>()
+  private readonly emptyDraftRevisions = new VersionedMap<string, { draftId: string; requestId?: string | null }>()
   private readonly draftPersistenceCache = new DraftPersistenceCache()
   private nextDraftAdmission = 0
   private readonly draftWriteOrders = new Map<string, number>()
@@ -1193,13 +1190,13 @@ export class AgentControl {
     // their images inline, which are staged here before anything reads them (ADR-0031).
     await this.attachments.load()
     const images = await this.adoptSavedImages(saved)
-    this.persistedDrafts = this.draftSignatures(images.threadDrafts)
+    this.persistedDrafts = this.draftPersistenceCache.signatures(images.threadDrafts)
     this.persistedObsoleteDrafts = saved.obsoleteDrafts
     await this.attachmentPreviews.load(this.stageInline)
     const { outbox, manualDraftId, deliveredPromptDigests, answeredRequests, finishedUnread, threadSnoozes, failuresSeen, prototypesCleared, prototypesSince, prototypesMarked, moveFences, watcher: _watcher, dormantLegacyDraft: _dormantLegacyDraft, dormantMuseConfiguration: _dormantMuseConfiguration, dormantProviderConfigurations: _dormantProviderConfigurations, ...restored } = saved
     void _watcher; void _dormantLegacyDraft; void _dormantMuseConfiguration; void _dormantProviderConfigurations
     // Fences set before the record was read (the move's own record is read first) stand beside those it kept.
-    for (const fence of moveFences ?? []) if (!this.moveFences.has(fence.threadId)) { this.moveFences.set(fence.threadId, fence.words); this.moveFencesVersion++ }
+    for (const fence of moveFences ?? []) if (!this.moveFences.has(fence.threadId)) this.moveFences.set(fence.threadId, fence.words)
     this.moveFencesRead = true
     this.threadSnoozes.restore(threadSnoozes)
     this.finishedUnread.restore(finishedUnread)
@@ -1232,12 +1229,13 @@ export class AgentControl {
     this.privacyCleanupPending ||= historyDisabled
     // Before independent providers, every durable pending action belonged to the restored native provider.
     this.outbox = outbox.map(item => this.threadAvailable(item.threadId) ? { ...item, provider: item.provider ?? saved.configuration.provider } : item)
-    for (const delivery of this.state.deliveries ?? []) {
-      if (!this.threadAvailable(delivery.threadId)) continue
-      if (delivery.status === 'queued' || delivery.status === 'submitting') {
-        delivery.status = this.outbox.some(item => item.threadId === delivery.threadId && item.draftId === delivery.draftId) ? 'uncertain' : 'failed'
-        delivery.updatedAt = new Date().toISOString()
-      }
+    // An expired snooze timer can persist and freeze `deliveries` while startup awaits above, so replace instead of mutating in place.
+    if (this.state.deliveries?.some(delivery => this.threadAvailable(delivery.threadId) && (delivery.status === 'queued' || delivery.status === 'submitting'))) {
+      const updatedAt = new Date().toISOString()
+      this.state.deliveries = this.state.deliveries.map(delivery => {
+        if (!this.threadAvailable(delivery.threadId) || (delivery.status !== 'queued' && delivery.status !== 'submitting')) return delivery
+        return { ...delivery, status: this.outbox.some(item => item.threadId === delivery.threadId && item.draftId === delivery.draftId) ? 'uncertain' : 'failed', updatedAt }
+      })
     }
     for (const item of this.outbox) {
       if (!this.threadAvailable(item.threadId)) continue
@@ -1615,7 +1613,7 @@ export class AgentControl {
     this.state.obsoleteDrafts = kept(this.state.obsoleteDrafts)
     if (this.state.followupReceipts) { this.state.followupReceipts = kept(this.state.followupReceipts); freezePlainData(this.state.followupReceipts) }
     this.deliveredPromptDigests = this.deliveredPromptDigests.filter(item => !gone.has(item.threadId))
-    for (const threadId of threadIds) { if (this.emptyDraftRevisions.delete(threadId)) this.emptyDraftRevisionsVersion++; this.titles.forget(threadId) }
+    for (const threadId of threadIds) { this.emptyDraftRevisions.delete(threadId); this.titles.forget(threadId) }
     this.routedSends.forget(...threadIds)
     if (this.state.draftThreadId && gone.has(this.state.draftThreadId)) this.clearDraft()
     if (this.state.activeThreadId && gone.has(this.state.activeThreadId)) this.state.activeThreadId = null
@@ -1879,13 +1877,14 @@ export class AgentControl {
   private watcherFolder: string | undefined
   private owletsFolder: string | undefined
   private readonly resolvedProjectPaths = new Map<string, string>()
-  private hiddenProjectsCache: { readonly projects: readonly AgentProject[]; readonly held: ReadonlySet<string> | undefined; readonly shown: AgentProject[] } | undefined
+  private hiddenProjectsCache: { readonly projects: readonly AgentProject[]; readonly heldIds: readonly string[] | undefined; readonly shown: AgentProject[] } | undefined
   private hideWatcher(state: AgentState): void {
     const folder = this.watcherFolder ??= resolve(join(this.dependencies.directory, 'watcher', 'workspace'))
     const owlets = this.owletsFolder ??= owletsRoot(this.dependencies.directory), held = this.dependencies.host.owletProjectIds?.()
     const projects = state.host.projects
-    if (this.hiddenProjectsCache?.projects === projects && this.hiddenProjectsCache.held === held) {
-      state.host.projects = this.hiddenProjectsCache.shown
+    const cache = this.hiddenProjectsCache
+    if (cache && cache.projects === projects && sameHeldProjectIds(held, cache.heldIds)) {
+      state.host.projects = cache.shown
     } else {
       const resolved = (path: string): string => {
         let known = this.resolvedProjectPaths.get(path)
@@ -1899,7 +1898,7 @@ export class AgentControl {
       const shown = projects.every(keepProject) ? projects : projects.filter(keepProject)
       if (isImmutableRecord(projects) || isFrozenPlainData(projects)) {
         if (shown !== projects) Object.freeze(shown)
-        this.hiddenProjectsCache = { projects, held, shown }
+        this.hiddenProjectsCache = { projects, heldIds: held && held.size > 0 ? [...held] : undefined, shown }
       }
       state.host.projects = shown
     }
@@ -1968,7 +1967,7 @@ export class AgentControl {
       // that reads without making anything, where a copy on every broadcast made every object again. The copy is frozen,
       // so the broadcasts that share it are read and never written into, as their thread records already are.
       const broadcast = mode === 'broadcast'
-      const [base] = immutableUpdates([bare], [this.broadcastBase])
+      const [base] = immutableUpdates([bare], [this.broadcastBase], true)
       if (broadcast) this.broadcastBase = base
       const previous = this.broadcastLast
       const { shown, replaced } = this.broadcastThreads(threads, broadcast)
@@ -2401,8 +2400,8 @@ export class AgentControl {
     return structuredClone(this.state.configuration)
   }
   private draftPersistence(): NonNullable<AgentState['threadDraftPersistence']> {
-    return this.draftPersistenceCache.compute(this.state.threadDrafts, this.emptyDraftRevisions, this.emptyDraftRevisionsVersion,
-      this.persistedDrafts, this.pendingDraftWrites, this.pendingDraftWritesVersion, isFrozenPlainData(this.state.threadDrafts))
+    return this.draftPersistenceCache.compute(this.state.threadDrafts, this.emptyDraftRevisions,
+      this.persistedDrafts, this.pendingDraftWrites, isFrozenPlainData(this.state.threadDrafts))
   }
   subscribe(listener: (state: AgentState) => void): () => void {
     this.listeners.add(listener)
@@ -2522,19 +2521,21 @@ export class AgentControl {
   /** Text of each replaced section, by the object it was serialized from. */
   private readonly savedTextCache = new SavedTextCache()
   private savedText(saved: SavedRest): SavedText { return this.savedTextCache.serialize(saved) }
-  private currentPersistedRefs(): PersistedRefs {
+  private currentPersistedRefs(outbox: readonly unknown[] = this.outbox): PersistedRefs {
+    const draftAttachments = this.dormantLegacyDraft?.draftThreadId === this.state.draftThreadId
+      ? this.dormantLegacyDraft.draftAttachments : (this.state.draftAttachments ?? [])
     return {
-      configuration: this.state.configuration, defaultModelId: this.state.configuration.defaultModelId,
+      configurationDigest: plainValueDigest(this.state.configuration),
       providerUpgrade: this.state.providerUpgrade ?? null, savedDormant: this.savedDormant,
       activeThreadId: this.state.activeThreadId, activeProjectId: this.state.activeProjectId,
       draft: this.state.draft, draftThreadId: this.state.draftThreadId, draftRequestId: this.state.draftRequestId,
-      draftAttachments: this.state.draftAttachments, dormantLegacyDraft: this.dormantLegacyDraft,
-      dormantThreadDraftsSize: this.dormantThreadDrafts.size, composing: this.state.composing,
-      outbox: this.outbox, manualDraftId: this.manualDraftId,
+      draftAttachmentsDigest: draftAttachments.length ? plainValueDigest(draftAttachments) : 'empty',
+      dormantLegacyDraft: this.dormantLegacyDraft, dormantThreadDraftsSize: this.dormantThreadDrafts.size,
+      composing: this.state.composing, outbox, manualDraftId: this.manualDraftId,
       deliveredDrafts: this.state.deliveredDrafts, obsoleteDrafts: this.state.obsoleteDrafts,
       finishedUnread: this.finishedUnread.saved(), threadSnoozes: this.threadSnoozes.saved(),
       prototypeRevision: this.prototypeReady.savedRevision, failuresSeen: this.failuresSeen.saved(),
-      moveFencesVersion: this.moveFencesVersion, deliveredPromptDigests: this.deliveredPromptDigests,
+      moveFencesVersion: this.moveFences.version, deliveredPromptDigests: this.deliveredPromptDigests,
       answeredRequests: this.answeredRequests, threadDrafts: this.state.threadDrafts,
       deliveries: this.state.deliveries, pendingSetAsideSize: this.pendingSetAsideDeliveries.size,
       historyOff: this.dependencies.historyEnabled?.() === false,
@@ -2592,14 +2593,16 @@ export class AgentControl {
     const text = this.savedText(saved)
     const queued = this.queuedWrite
     if (queued && (sameSavedText(text, queued.text) || (!closing && this.onlySettledSettings(saved, saved.outbox, queued)))) {
-      queued.refs = this.currentPersistedRefs()
+      if (this.outbox.length === 0 || samePlainValue(this.outbox, queued.refs.outbox)) {
+        queued.refs = this.currentPersistedRefs(this.outbox.length === 0 ? EMPTY_OUTBOX : queued.refs.outbox)
+      }
       // The newest queued write already carries this state, so it is durable when that write lands. A write
       // still in flight is waited for rather than repeated, and its failure is this call's failure.
       await Promise.all([watcherWritten, queued.written])
     } else {
       const outbox = structuredClone(saved.outbox)
-      const drafts = this.draftSignatures(saved.threadDrafts)
-      this.pendingDraftWrites.add(drafts); this.pendingDraftWritesVersion++
+      const drafts = this.draftPersistenceCache.signatures(saved.threadDrafts)
+      this.pendingDraftWrites.add(drafts)
       // `agents.json` is handed to its store in the order the saves were made, each once the write of Watcher's file it
       // follows has landed, so a crash between the two leaves Watcher's record ahead of the rest and never behind it. A
       // write of Watcher's file that fails leaves `agents.json` as it was.
@@ -2607,7 +2610,7 @@ export class AgentControl {
       const turn = Promise.all([this.agentsHanded, watcherWritten])
       const written = turn.then(() => this.store.write(saved as Saved, serialized))
       this.agentsHanded = turn.then(() => undefined, () => undefined)
-      const current: QueuedWrite = { text, outbox, written, refs: this.currentPersistedRefs() }
+      const current: QueuedWrite = { text, outbox, written, refs: this.currentPersistedRefs(outbox) }
       this.queuedWrite = current
       try {
         await written
@@ -2623,7 +2626,7 @@ export class AgentControl {
         if (this.queuedWrite === current) this.queuedWrite = undefined
         throw error
       } finally {
-        this.pendingDraftWrites.delete(drafts); this.pendingDraftWritesVersion++
+        this.pendingDraftWrites.delete(drafts)
       }
     }
     // Some full-state writes are fire-and-forget; a fresh renderer still needs
@@ -2637,13 +2640,7 @@ export class AgentControl {
    * dispatch. The entry's add was the write that mattered; its removal rides on the next write.
    */
   private onlySettledSettings(saved: SavedRest, outbox: Saved['outbox'], queued: QueuedWrite): boolean {
-    if (!this.settledSettings.size) return false
-    const kept = queued.outbox.filter(item => !this.settledSettings.has(item.id))
-    if (kept.length === queued.outbox.length || JSON.stringify(kept) !== JSON.stringify(outbox)) return false
-    return sameSavedText(this.savedText({ ...saved, outbox: queued.outbox }), queued.text)
-  }
-  private draftSignatures(drafts: readonly Saved['threadDrafts'][number][]): Map<string, string> {
-    return this.draftPersistenceCache.signatures(drafts)
+    return onlySettledOutboxSettings(this.settledSettings, saved, outbox, queued.outbox, queued.text, next => this.savedTextCache.serialize(next))
   }
   /**
    * Records this moment's feedback evidence, then asks for a broadcast. A provider emits dozens of
@@ -3080,9 +3077,9 @@ export class AgentControl {
     if (previousId && previousId !== draft.draftId) this.obsoleteDraft(draft.threadId, previousId)
     this.state.threadDrafts = (this.state.threadDrafts ?? []).filter(item => item.threadId !== draft.threadId)
     if (draft.text.length || draft.attachments.length) {
-      if (this.emptyDraftRevisions.delete(draft.threadId)) this.emptyDraftRevisionsVersion++
+      this.emptyDraftRevisions.delete(draft.threadId)
       this.state.threadDrafts.push(structuredClone(draft))
-    } else { this.emptyDraftRevisions.set(draft.threadId, { draftId: draft.draftId, requestId: draft.requestId }); this.emptyDraftRevisionsVersion++ }
+    } else this.emptyDraftRevisions.set(draft.threadId, { draftId: draft.draftId, requestId: draft.requestId })
   }
   private syncLegacyDraft(): void {
     if (!this.state.draftThreadId || !this.threadAvailable(this.state.draftThreadId)) return

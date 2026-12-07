@@ -8,23 +8,27 @@
  *   sh:          SOTTO_PERF_BENCH=1 npx vitest run tests/perf/controlPersistAndShell.perf.test.ts --maxWorkers=1 --disable-console-intercept
  */
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cloneActivitySnapshot, immutableActivities, immutableRecord, isImmutableRecord } from '../../src/main/agents/activitySnapshots'
 import { AgentControl } from '../../src/main/agents/control'
 import { freezePlainData } from '../../src/main/agents/cloneHostSnapshot'
+import { owletsRoot } from '../../src/main/agents/owlets'
 import { joinSavedText, REPLACED_SECTIONS, SavedTextCache } from '../../src/main/agents/savedAgentsText'
 import { WATCHER_RECORD_FILE } from '../../src/main/agents/watcherRecordFile'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
+import { AtomicJsonStore } from '../../src/main/storage/atomicJsonStore'
 import type { AgentDelivery, AgentHostSnapshot, AgentState, AgentThread, AgentThreadDraft } from '../../src/shared/agents'
-import { MAX_DELIVERED_DRAFTS } from '../../src/shared/agents'
+import { defaultAgentConfiguration, EMPTY_AGENT_HOST, MAX_DELIVERED_DRAFTS } from '../../src/shared/agents'
 import { createAgentControl } from '../fixtures/agentControlFixture'
 import { hostScaleFollowupReceipts, hostScaleLedgers } from '../fixtures/ownerScale'
 import { median, PERF_BENCH, round } from '../fixtures/perfBench'
 import { immediatePublishScheduler } from '../fixtures/publishScheduler'
 import { testCredentials } from '../fixtures/testCredentials'
+import { watcherRecordFixture } from '../fixtures/watcher'
 
 const AT = '2026-12-06T12:00:00.000Z'
 
@@ -167,9 +171,11 @@ async function createOwnerScaleControl(options: {
       since: 1_700_000_000_000 + index,
     })),
   )
+  const snoozeCount = Math.max(1, Math.round(5 * ledgerScale))
+  const snoozeStart = Math.min(120, Math.max(1, threadIds.length - snoozeCount))
   inside.threadSnoozes.restore(
     Object.fromEntries(
-      threadIds.slice(120, 120 + Math.max(1, Math.round(5 * ledgerScale))).map(id => [id, '2027-01-01T00:00:00.000Z']),
+      threadIds.slice(snoozeStart, snoozeStart + snoozeCount).map(id => [id, '2027-01-01T00:00:00.000Z']),
     ),
   )
   inside.prototypeReady.restore(
@@ -329,12 +335,29 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
       expect(afterFailure.failuresSeen.some(item => item.threadId === 'thread-0' && item.turn === 'turn-failed-1')).toBe(true)
     })
 
-    // 3. Prior persist failed (queuedWrite cleared) -> next snapshot persists cleanly.
-    inside.queuedWrite = undefined
+    // 3. Real write failure on a persisted change leaves disk behind and clears queuedWrite;
+    // the next snapshot retries and recovers the new bytes to disk.
+    const realWrite = AtomicJsonStore.prototype.write
+    let failedOnce = false
+    const writeSpy = vi.spyOn(AtomicJsonStore.prototype, 'write').mockImplementation(function (this: AtomicJsonStore<unknown>, value: unknown, serialized?: string) {
+      if (!failedOnce && String((this as unknown as { filePath?: string }).filePath).endsWith('agents.json')) {
+        failedOnce = true
+        return Promise.reject(new Error('transient disk error'))
+      }
+      return realWrite.call(this, value as never, serialized)
+    })
+    inside.state.activeThreadId = 'thread-3'
+    await expect(inside.persist()).rejects.toThrow('transient disk error')
+    const diskWhileFailed = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { activeThreadId: string | null }
+    expect(diskWhileFailed.activeThreadId).not.toBe('thread-3')
     const persistSpy = vi.spyOn(inside, 'persist')
     inside.acceptSnapshot({ ...snapshot, threads: failedThreads })
-    await flushMicrotasks()
+    await vi.waitFor(async () => {
+      const recovered = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { activeThreadId: string | null }
+      expect(recovered.activeThreadId).toBe('thread-3')
+    })
     expect(persistSpy).toHaveBeenCalledTimes(1)
+    writeSpy.mockRestore()
 
     // 4. publish(feedback) updates localFeedbackMs on a delivery without throwing on frozen arrays.
     const targetDelivery = inside.state.deliveries![0] as AgentDelivery
@@ -346,7 +369,10 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
     expect(control.broadcastShell()).toStrictEqual(control.shell())
 
     // 5. Snooze wakes when a request arrives on a snoozed thread -> removal persists to disk.
-    const snoozedId = Object.keys(inside.threadSnoozes.saved())[0]!
+    const snoozedId = Object.keys(inside.threadSnoozes.saved())[0]
+    expect(snoozedId).toBeDefined()
+    const beforeWake = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { threadSnoozes: Record<string, string> }
+    expect(beforeWake.threadSnoozes[snoozedId!]).toBeDefined()
     const snoozeWakeThreads = failedThreads.map(thread => thread.id === snoozedId
       ? { ...thread, requests: [{ id: 'req-wake', kind: 'permission' as const, text: 'Approve', options: [] }] }
       : thread)
@@ -355,7 +381,7 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
       const afterWake = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as {
         threadSnoozes: Record<string, string>
       }
-      expect(afterWake.threadSnoozes[snoozedId]).toBeUndefined()
+      expect(afterWake.threadSnoozes[snoozedId!]).toBeUndefined()
     })
 
     // 6. Active thread disappears while connected -> activeThreadId fallback persists to disk.
@@ -400,6 +426,20 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
     await control.closed()
     const afterClose = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { outbox: unknown[] }
     expect(afterClose.outbox).toEqual([])
+    // 9. In-place edits to configuration or outbox are detected by persistedMatchesQueued() so connected snapshots persist them.
+    inside.state.configuration.enabled = !inside.state.configuration.enabled
+    const expectedEnabled = inside.state.configuration.enabled
+    inside.acceptSnapshot({ ...snapshot, threads: streamThreads })
+    await vi.waitFor(async () => {
+      const afterConfig = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { configuration: { enabled: boolean } }
+      expect(afterConfig.configuration.enabled).toBe(expectedEnabled)
+    })
+    inside.outbox.push({ id: 'in-place-outbox', type: 'send', threadId: 'thread-1', messageId: 'unseen-msg-id' } as never)
+    inside.acceptSnapshot({ ...snapshot, threads: streamThreads })
+    await vi.waitFor(async () => {
+      const afterOutbox = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { outbox: Array<{ id: string }> }
+      expect(afterOutbox.outbox.some(item => item.id === 'in-place-outbox')).toBe(true)
+    })
   })
 
   it('keeps broadcastShell() and replyShell() free of JSON.stringify and flat with ledger size', async () => {
@@ -457,6 +497,23 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
     large.inside.state.configuration.enabledProviders = ['claude']
     expect(large.control.broadcastShell()).toStrictEqual(large.control.shell())
     expect(large.control.broadcastShell().threadDraftPersistence?.some(item => item.threadId === 'thread-4')).toBe(true)
+
+    // In-place edit to an unfrozen draft's text invalidates its signature and flips persistence status from saved to unsaved.
+    const mutableDraft: AgentThreadDraft = {
+      threadId: 'thread-5',
+      draftId: randomUUID(),
+      text: 'Original mutable draft',
+      attachments: [],
+      requestId: null,
+      updatedAt: AT,
+    }
+    large.inside.state.threadDrafts = [mutableDraft]
+    const initialPersisted = (large.inside as unknown as { draftPersistenceCache: { signatures(d: readonly AgentThreadDraft[]): Map<string, string> } }).draftPersistenceCache.signatures([mutableDraft])
+    ;(large.inside as unknown as { persistedDrafts: Map<string, string> }).persistedDrafts = initialPersisted
+    expect(large.control.broadcastShell().threadDraftPersistence?.find(item => item.threadId === 'thread-5')?.status).toBe('saved')
+    mutableDraft.text = 'Edited mutable draft in place'
+    expect(large.control.broadcastShell().threadDraftPersistence?.find(item => item.threadId === 'thread-5')?.status).toBe('unsaved')
+    expect(large.control.shell().threadDraftPersistence?.find(item => item.threadId === 'thread-5')?.status).toBe('unsaved')
   })
 
   it('keeps SavedTextCache byte-for-byte identical to JSON.stringify across all 11 replaced sections and sentinel fallback', () => {
@@ -484,9 +541,119 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
     expect(joinSavedText(warm)).toBe(JSON.stringify({ ...base, activeThreadId: 'thread-2' }))
     expect(warm.sections).toEqual(cold.sections)
 
-    // User draft containing the internal stand-in sentinel falls back to whole serialization cleanly.
-    const hostile = { ...base, draft: '\u0000sotto-saved-section\u0000deliveries', activeThreadId: 'thread-3' }
+    // Nested object serializing the exact stand-in key+value token exercises `onlyPlace === undefined` -> `whole()` fallback.
+    const hostile = { ...base, configuration: { provider: 'codex', nested: { deliveries: '\u0000sotto-saved-section\u0000deliveries' } }, activeThreadId: 'thread-3' }
     const fallback = cache.serialize(hostile)
+    expect(fallback.sections).toEqual([])
+    expect(fallback.parts).toHaveLength(1)
     expect(joinSavedText(fallback)).toBe(JSON.stringify(hostile))
+  })
+
+  it('recovers submitting deliveries on restart even when an expired snooze persists during startup', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-snooze-restart-'))
+    roots.push(root)
+    const credentials = await testCredentials(root, { mode: 'unavailable' })
+    const draftId = randomUUID()
+    await writeFile(join(root, 'agents.json'), JSON.stringify({
+      configuration: defaultAgentConfiguration(),
+      activeThreadId: null,
+      activeProjectId: null,
+      draft: '',
+      draftThreadId: null,
+      draftRequestId: null,
+      draftAttachments: [],
+      composing: false,
+      outbox: [],
+      manualDraftId: null,
+      deliveredDrafts: [],
+      obsoleteDrafts: [],
+      finishedUnread: [],
+      threadSnoozes: { workshop: '2020-01-01T00:00:00.000Z' },
+      prototypesCleared: [],
+      prototypesMarked: [],
+      failuresSeen: [],
+      deliveredPromptDigests: [],
+      answeredRequests: [],
+      threadDrafts: [],
+      deliveries: [{ threadId: 'workshop', draftId, status: 'submitting', createdAt: AT, updatedAt: AT }],
+    }), 'utf8')
+    const host = new E2EAgentHost()
+    ;(host as unknown as { initialize(): Promise<void> }).initialize = async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 25))
+    }
+    const control = createAgentControl({
+      directory: root,
+      host,
+      credentials,
+      reasoner: e2eAgentReasoner,
+      schedule: immediatePublishScheduler,
+      threadSnoozeEnabled: true,
+    })
+    controls.push(control)
+    await expect(control.start()).resolves.toBeUndefined()
+    const recovered = control.shell().deliveries?.find(item => item.draftId === draftId)
+    expect(recovered?.status).toBe('failed')
+  })
+
+  it('invalidates hiddenProjectsCache on in-place owletProjectIds Set mutation, keeps activity snapshot semantics, and checks WatcherRecords.hasUnwritten() in O(1)', async () => {
+    // 1. In-place mutation of host.owletProjectIds() Set keeps broadcastShell() and shell() strictly equal.
+    const root = await mkdtemp(join(tmpdir(), 'sotto-owlet-cache-'))
+    roots.push(root)
+    const credentials = await testCredentials(root, { mode: 'unavailable' })
+    const heldOwlets = new Set<string>()
+    const host = new E2EAgentHost()
+    ;(host as unknown as { owletProjectIds(): ReadonlySet<string> }).owletProjectIds = () => heldOwlets
+    const control = createAgentControl({
+      directory: root,
+      host,
+      credentials,
+      reasoner: e2eAgentReasoner,
+      schedule: immediatePublishScheduler,
+      owletsEnabled: true,
+    })
+    controls.push(control)
+    await control.start()
+    const inside = control as unknown as ControlInternals
+    const owletPath = join(owletsRoot(root), 'owlet-1')
+    const frozenProjects = Object.freeze([{ id: 'owlet-1', title: 'Owlet', path: owletPath }]) as unknown as AgentState['host']['projects']
+    freezePlainData(frozenProjects)
+    inside.state.host = { ...inside.state.host, projects: frozenProjects }
+    expect(control.broadcastShell().host.projects).toEqual([])
+    expect(control.broadcastShell()).toStrictEqual(control.shell())
+    heldOwlets.add('owlet-1')
+    expect(control.broadcastShell().host.projects).toHaveLength(1)
+    expect(control.broadcastShell()).toStrictEqual(control.shell())
+
+    // 2. cloneActivitySnapshot() keeps freezePlainData-frozen fields writable; immutableRecord() certifies frozen threads.
+    const frozenRequests: AgentThread['requests'] = [{ id: 'r1', kind: 'permission', text: 'Run?', options: [] }]
+    freezePlainData(frozenRequests)
+    const thread: AgentThread = {
+      id: 't1', projectId: 'p1', title: 'T', modelId: 'm', status: 'idle',
+      messages: [], requests: frozenRequests, activities: immutableActivities([]),
+    }
+    const cloned = cloneActivitySnapshot({ ...EMPTY_AGENT_HOST, connected: true, projects: [], threads: [thread], models: [] })
+    expect(() => cloned.threads[0]!.requests.push({ id: 'r2', kind: 'permission', text: 'Next?', options: [] })).not.toThrow()
+    const frozenThread: AgentThread = { ...thread, requests: [] }
+    freezePlainData(frozenThread)
+    expect(isImmutableRecord(immutableRecord(frozenThread))).toBe(true)
+
+    // 3. WatcherRecords.hasUnwritten() never calls forDisk() synchronously when a changed record has > 8 reservations.
+    const forDiskSpy = vi.spyOn(control.watcherRecords, 'forDisk')
+    control.watcherRecords.mutate(record => {
+      const base = watcherRecordFixture()
+      const op = base.operations[0]!
+      const res = base.reservations[0]!
+      record.requests = base.requests
+      record.operations = Array.from({ length: 12 }, (_, index) => ({
+        ...op,
+        id: randomUUID(),
+        retryKey: randomUUID(),
+        target: { ...op.target, threadId: `thread-${index}` },
+      }))
+      record.reservations = record.operations.map(item => ({ ...res, operationId: item.id, target: item.target }))
+    })
+    forDiskSpy.mockClear()
+    expect(control.watcherRecords.hasUnwritten()).toBe(true)
+    expect(forDiskSpy).not.toHaveBeenCalled()
   })
 })
