@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isThreadProviderConnected, type AgentHostSnapshot, type AgentThread } from '../../shared/agents'
 import { failedTurnReason, failedWithoutRequest, lastTurnRecord } from '../../shared/threadFailures'
+import { freezePlainData } from './cloneHostSnapshot'
 import { settledIn } from './finishedUnread'
 
 /**
@@ -46,6 +47,7 @@ export class FailuresSeen {
   private present: Set<string> | undefined
   /** Each thread in error and the failure it stands in, oldest first: a map keeps the order things were added in. */
   private readonly failures = new Map<string, Failure>()
+  private cachedSaved: SavedFailureSeen[] | undefined
 
   constructor(saved: readonly SavedFailureSeen[] = [], private readonly dormant?: (threadId: string) => boolean,
     private readonly newId: () => string = randomUUID, private readonly now: () => number = Date.now) { this.restore(saved) }
@@ -58,6 +60,7 @@ export class FailuresSeen {
       this.failures.delete(threadId); this.failures.set(threadId, { id: failure, turn, seen: true, ...(since === undefined ? {} : { since }) })
       this.onMoved?.(threadId)
     }
+    this.cachedSaved = undefined
   }
 
   /**
@@ -120,7 +123,11 @@ export class FailuresSeen {
 
   /** Forgets a thread's failure. */
   private drop(threadId: string): void {
-    if (this.failures.delete(threadId)) this.onMoved?.(threadId)
+    const failure = this.failures.get(threadId)
+    if (!failure) return
+    this.failures.delete(threadId)
+    if (failure.seen) this.cachedSaved = undefined
+    this.onMoved?.(threadId)
   }
 
   /** The threads some client shows now, out of `threads`: each that has failed is seen. True when a mark was made. */
@@ -146,10 +153,13 @@ export class FailuresSeen {
   /** The failed turn's reason as the record kept it, while the thread stands in a failure (#2234). */
   reasonOf(threadId: string): string | undefined { return this.failures.get(threadId)?.reason }
 
-  /** The marks as the coordinator saves them. */
+  /** The marks as the coordinator saves them, cached and frozen until a seen failure changes. */
   saved(): SavedFailureSeen[] {
-    return [...this.failures].flatMap(([threadId, { id, turn, seen, since }]) => seen
+    if (this.cachedSaved !== undefined) return this.cachedSaved
+    const next = [...this.failures].flatMap(([threadId, { id, turn, seen, since }]) => seen
       ? [{ threadId, failure: id, ...(turn === undefined ? {} : { turn }), ...(since === undefined ? {} : { since }) }] : [])
+    freezePlainData(next)
+    return this.cachedSaved = next
   }
 
   /**
@@ -203,10 +213,12 @@ export class FailuresSeen {
     if (known !== undefined && !later && (turn === undefined || known.turn === undefined || known.turn === turn)) {
       if (turn === undefined || known.turn !== undefined) return false
       known.turn = turn
+      if (known.seen) this.cachedSaved = undefined
       return known.seen
     }
     this.failures.delete(thread.id)
     this.failures.set(thread.id, { id: this.newId(), turn, seen: false, since: this.now() })
+    if (known?.seen) this.cachedSaved = undefined
     this.onMoved?.(thread.id)
     return known?.seen === true
   }
@@ -221,6 +233,7 @@ export class FailuresSeen {
     const failure = this.failures.get(thread.id)
     if (failure === undefined || failure.seen || !failedWithoutRequest(thread)) return false
     failure.seen = true
+    this.cachedSaved = undefined
     this.onMoved?.(thread.id)
     return true
   }

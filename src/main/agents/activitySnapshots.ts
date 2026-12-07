@@ -1,13 +1,15 @@
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { AgentHostSnapshot, AgentModel } from '../../shared/agents'
 import type { ActivitySubscriptionOptions, AgentHost } from './host'
-import { cloneHostSnapshot, copyOver, copyUnshared } from './cloneHostSnapshot'
+import { cloneHostSnapshot, copyOver, copyUnshared, isFrozenPlainData } from './cloneHostSnapshot'
 
 /** Only objects copied and recursively frozen here may cross the internal activity subscription
  * without another copy. Object.isFrozen alone says nothing about a caller's nested objects. */
 const owned = new WeakSet<object>()
 
 const isOwned = (value: object): boolean => owned.has(value)
+/** Plain schema data deeply frozen by either this owner or `freezePlainData` can never be mutated in place. */
+const isShared = (value: object): boolean => owned.has(value) || isFrozenPlainData(value)
 const own = (value: object): void => { Object.freeze(value); owned.add(value) }
 
 function copy(value: unknown, immutable: boolean): unknown {
@@ -102,8 +104,12 @@ export function certifyActivityView(state: { models: AgentModel[] }, threads: It
  * Each record is copied on its own, so two places that hold one object hold two equal copies. That is how the workspace's
  * publication shares a thread that has not changed since the last one (#1326).
  */
-export function immutableUpdates<T>(records: readonly T[], previous: readonly (T | undefined)[]): T[] {
-  return copyOver(records, previous, isOwned, own)
+/**
+ * When `shareFrozen` is true (used only by the coordinator's shell builder, never by `ThreadMap` publications),
+ * deeply frozen plain-data trees (`freezePlainData`) are shared in place without recursing into them.
+ */
+export function immutableUpdates<T>(records: readonly T[], previous: readonly (T | undefined)[], shareFrozen = false): T[] {
+  return copyOver(records, previous, shareFrozen ? isShared : isOwned, own)
 }
 
 /**

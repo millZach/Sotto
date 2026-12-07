@@ -6,16 +6,17 @@ import { atomicDraftDigest } from './draftDigest'
 import { OWLET_REFUSALS, OWLETS_HELD, type AgentOwlet } from '../../shared/owlets'
 import { catalogWithoutHeld, heldProviderChosenBy } from './heldProviderGate'
 import { heldProviderRefusal, heldProvidersOption, type HeldProviders } from '../../shared/heldProviders'
-import { clonePlainData, freezePlainData } from './cloneHostSnapshot'
+import { clonePlainData, freezePlainData, isFrozenPlainData } from './cloneHostSnapshot'
+import { DraftPersistenceCache, joinSavedText, onlySettledOutboxSettings, plainValueDigest, sameDraftPersistence, sameHeldProjectIds, samePersistedRefs, sameReceipts, sameSavedText, SavedTextCache, VersionedMap, VersionedSet, type PersistedRefs, type SavedText } from './savedAgentsText'
 import { CheckoutHeldRefusal, CheckoutSendRefusal, type CheckoutPendingWork } from './checkoutMutations'
 import type { ShortTextPurpose, ShortTextFailureReason } from '../llm/shortTextWriter'
 import type { AgentSkillReference } from '../../shared/agentSkills'
 import type { AgentFileReference } from '../../shared/agentFiles'
 import { AGENT_VIDEO_PART_BYTES, type AgentActivity, type AgentActivityMedia, type AgentVideoMimeType } from '../../shared/agentActivity'
 import { readVideo } from './shownMedia'
-import { immutableUpdates, isImmutableModels, subscribeActivitySnapshots } from './activitySnapshots'
+import { immutableUpdates, isImmutableModels, isImmutableRecord, subscribeActivitySnapshots } from './activitySnapshots'
 import { FollowupStore, followupDigest, isWaitingWakeUp, UNKNOWN_TURN, WATCHER_STOP_PAUSE, type MovedPrompt, type QueuedFollowup } from './followups'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
 import { makeProjectFolder, projectFolderKey } from './projectFolders'
@@ -239,49 +240,8 @@ type SavedRest = Omit<Saved, 'watcher'>
 function setAsideUpdatesHeld(item: Pick<AgentDelivery, 'setAside' | 'updatesResumed'>): boolean {
   return item.setAside === true && item.updatesResumed !== true
 }
-/**
- * The sections of `agents.json` that are only ever replaced, never edited: the receipt ledgers (`trimReceipts`). Each is
- * serialized once per object and its text kept with it (#1332), as Watcher's record is in its own file. An object is
- * frozen as its text is kept, so the text is always what that object serializes to: a write into it throws rather than
- * reaching the file late.
- */
-const REPLACED_SECTIONS: ReadonlySet<string> = new Set<keyof SavedRest>(['deliveredDrafts', 'obsoleteDrafts', 'deliveredPromptDigests', 'answeredRequests'])
-/**
- * How a replaced section reads while the state is serialized around it. One already kept is replaced by a stand-in
- * string, read as `token` (`"key":` and the stand-in's own JSON); one not kept yet is serialized in place between two
- * marker keys, read as `open` and `close`, so its text can be cut out of the same serialization. Each is looked for and
- * must be found exactly once: anything else is the user's own words matching it, and the state is serialized whole.
- */
-const SECTION_MARKS = new Map([...REPLACED_SECTIONS].map(key => {
-  const name = JSON.stringify(key), standIn = `\u0000sotto-saved-section\u0000${key}`, value = JSON.stringify(standIn)
-  const before = `\u0000sotto-saved-section-before\u0000${key}`, after = `\u0000sotto-saved-section-after\u0000${key}`
-  return [key, { name, standIn, value, token: `${name}:${value}`, before, after, open: `${JSON.stringify(before)}:0,${name}:`, close: `,${JSON.stringify(after)}:0` }]
-}))
-type SectionMark = NonNullable<ReturnType<typeof SECTION_MARKS.get>>
-/**
- * `agents.json` as the text between its replaced sections and the sections' texts: the file is `parts[0]`, then
- * `sections[0]`, then `parts[1]`, and so on. The split follows the file's own keys, so two of these are the same file
- * exactly when their parts and sections are the same. A section kept since the last save is the very string that save
- * held, so comparing it costs nothing. A file serialized whole is one part and no sections.
- */
-type SavedText = { readonly parts: readonly string[]; readonly sections: readonly string[] }
-function joinSavedText({ parts, sections }: SavedText): string {
-  let text = parts[0]!
-  for (const [index, section] of sections.entries()) text += section + parts[index + 1]!
-  return text
-}
-function sameSavedText(one: SavedText, other: SavedText): boolean {
-  if (one.sections.length !== other.sections.length) return joinSavedText(one) === joinSavedText(other)
-  return one.sections.every((section, index) => section === other.sections[index])
-    && one.parts.every((part, index) => part === other.parts[index])
-}
-/** Where `text` is in `whole`, when it is there exactly once. */
-function onlyPlace(whole: string, text: string): number | undefined {
-  const at = whole.indexOf(text)
-  return at >= 0 && whole.indexOf(text, at + 1) < 0 ? at : undefined
-}
 /** A write handed to the store: the state it carries, as its text and by outbox, and its landing. */
-type QueuedWrite = { text: SavedText; outbox: Saved['outbox']; written: Promise<void> }
+type QueuedWrite = { text: SavedText; outbox: Saved['outbox']; written: Promise<void>; refs: PersistedRefs }
 /** What a moving thread refuses (#1178): every command that would start, steer or answer a turn there. */
 const MOVE_FENCED_COMMANDS: ReadonlySet<AgentCommand['type']> = new Set(['send', 'manual-send', 'steer', 'steer-followup', 'queue-followup', 'answer', 'compact-thread', 'start-thread-session'])
 /** How long a delegation's hidden news waits after a send that surely did not go before it is tried again (ADR-0081). */
@@ -576,7 +536,7 @@ export class AgentControl {
    * move's own record decides; this only refuses the user's, Watcher's and delegation's sends, wake-ups and the queue's
    * pump for them while it holds. Read once per command and per pump, never copied.
    */
-  private readonly moveFences = new Map<string, string>()
+  private readonly moveFences = new VersionedMap<string, string>()
   /** The record has been read at start, so a fence set or lifted from now on is saved; one set before joins what it kept. */
   private moveFencesRead = false
   /** Fences the thread at once, and resolves once the fence is in the coordinator's own record; rejects when that write fails. */
@@ -875,11 +835,15 @@ export class AgentControl {
   private persistedDrafts = new Map<string, string>()
   /** Clients may retire their recovery copy only after this exact obsolete-ID snapshot reaches disk. */
   private persistedObsoleteDrafts: NonNullable<AgentState['obsoleteDrafts']> = []
-  private readonly pendingDraftWrites = new Set<Map<string, string>>()
-  private readonly emptyDraftRevisions = new Map<string, { draftId: string; requestId?: string | null }>()
+  private readonly pendingDraftWrites = new VersionedSet<Map<string, string>>()
+  private readonly emptyDraftRevisions = new VersionedMap<string, { draftId: string; requestId?: string | null }>()
+  private readonly draftPersistenceCache = new DraftPersistenceCache()
   private nextDraftAdmission = 0
   private readonly draftWriteOrders = new Map<string, number>()
-  private publishedDraftPersistence = ''
+  private publishedDraftPersistence: {
+    readonly persistence: NonNullable<AgentState['threadDraftPersistence']>
+    readonly obsolete: NonNullable<AgentState['obsoleteDrafts']>
+  } | undefined
   /**
    * The newest write handed to the store, finished or not. The store writes in order, so this is what the disk
    * holds once every queued write lands. State that matches it waits for that write instead of writing again; it
@@ -1225,7 +1189,7 @@ export class AgentControl {
     // their images inline, which are staged here before anything reads them (ADR-0031).
     await this.attachments.load()
     const images = await this.adoptSavedImages(saved)
-    this.persistedDrafts = this.draftSignatures(images.threadDrafts)
+    this.persistedDrafts = this.draftPersistenceCache.signatures(images.threadDrafts)
     this.persistedObsoleteDrafts = saved.obsoleteDrafts
     await this.attachmentPreviews.load(this.stageInline)
     const { outbox, manualDraftId, deliveredPromptDigests, answeredRequests, finishedUnread, threadSnoozes, failuresSeen, prototypesCleared, prototypesSince, prototypesMarked, moveFences, watcher: _watcher, dormantLegacyDraft: _dormantLegacyDraft, dormantMuseConfiguration: _dormantMuseConfiguration, dormantProviderConfigurations: _dormantProviderConfigurations, ...restored } = saved
@@ -1264,20 +1228,22 @@ export class AgentControl {
     this.privacyCleanupPending ||= historyDisabled
     // Before independent providers, every durable pending action belonged to the restored native provider.
     this.outbox = outbox.map(item => this.threadAvailable(item.threadId) ? { ...item, provider: item.provider ?? saved.configuration.provider } : item)
-    for (const delivery of this.state.deliveries ?? []) {
-      if (!this.threadAvailable(delivery.threadId)) continue
-      if (delivery.status === 'queued' || delivery.status === 'submitting') {
-        delivery.status = this.outbox.some(item => item.threadId === delivery.threadId && item.draftId === delivery.draftId) ? 'uncertain' : 'failed'
-        delivery.updatedAt = new Date().toISOString()
-      }
+    // An expired snooze timer can persist and freeze `deliveries` while startup awaits above, so replace instead of mutating in place.
+    if (this.state.deliveries?.some(delivery => this.threadAvailable(delivery.threadId) && (delivery.status === 'queued' || delivery.status === 'submitting'))) {
+      const updatedAt = new Date().toISOString()
+      this.state.deliveries = this.state.deliveries.map(delivery => {
+        if (!this.threadAvailable(delivery.threadId) || (delivery.status !== 'queued' && delivery.status !== 'submitting')) return delivery
+        return { ...delivery, status: this.outbox.some(item => item.threadId === delivery.threadId && item.draftId === delivery.draftId) ? 'uncertain' : 'failed', updatedAt }
+      })
     }
-    for (const item of this.outbox) {
-      if (!this.threadAvailable(item.threadId)) continue
-      if ((item.type !== 'send' && item.type !== 'steer') || !item.threadId || item.wakeUp) continue
-      item.draftId ??= this.state.threadDrafts?.find(draft => draft.threadId === item.threadId && (item.draftDigest
+    this.outbox = this.outbox.map(item => {
+      if (!this.threadAvailable(item.threadId)) return item
+      if ((item.type !== 'send' && item.type !== 'steer') || !item.threadId || item.wakeUp) return item
+      const draftId = item.draftId ?? this.state.threadDrafts?.find(draft => draft.threadId === item.threadId && (item.draftDigest
         ? item.draftDigest === followupDigest(draft) : draft.requestId === null))?.draftId ?? randomUUID()
-      this.setDelivery(item.threadId, item.draftId, 'uncertain', { commandId: item.id, messageId: item.messageId, ...(item.setAside ? { setAside: true, updatesResumed: item.updatesResumed } : {}) })
-    }
+      this.setDelivery(item.threadId, draftId, 'uncertain', { commandId: item.id, messageId: item.messageId, ...(item.setAside ? { setAside: true, updatesResumed: item.updatesResumed } : {}) })
+      return item.draftId === draftId ? item : { ...item, draftId }
+    })
     // A headless host connects every provider that is installed and signed in, except the ones the user turned off
     // (ADR-0036). Trying one is how Sotto learns whether it is installed and signed in: a provider that is not
     // ends in its own error and is not retried, and the host stays up for the ones that are.
@@ -1645,7 +1611,7 @@ export class AgentControl {
     this.state.deliveries = kept(this.state.deliveries)
     this.state.deliveredDrafts = kept(this.state.deliveredDrafts)
     this.state.obsoleteDrafts = kept(this.state.obsoleteDrafts)
-    if (this.state.followupReceipts) this.state.followupReceipts = kept(this.state.followupReceipts)
+    if (this.state.followupReceipts) { this.state.followupReceipts = kept(this.state.followupReceipts); freezePlainData(this.state.followupReceipts) }
     this.deliveredPromptDigests = this.deliveredPromptDigests.filter(item => !gone.has(item.threadId))
     for (const threadId of threadIds) { this.emptyDraftRevisions.delete(threadId); this.titles.forget(threadId) }
     this.routedSends.forget(...threadIds)
@@ -1856,7 +1822,7 @@ export class AgentControl {
         : { ...thread, messages: [...presented], ...(summary ? { summary } : {}) })))
     })
     state.hostId = state.host.hostId
-    state.threadDraftPersistence = this.draftPersistence()
+    state.threadDraftPersistence = this.draftPersistence().map(item => ({ ...item }))
     state.historyEnabled = this.dependencies.historyEnabled?.() !== false
     if (this.busyThreads.size) state.busyThreadIds = [...this.busyThreads.keys()]
     const unconfirmedSettings = this.unconfirmedSettings()
@@ -1911,34 +1877,49 @@ export class AgentControl {
   private watcherFolder: string | undefined
   private owletsFolder: string | undefined
   private readonly resolvedProjectPaths = new Map<string, string>()
+  private hiddenProjectsCache: { readonly projects: readonly AgentProject[]; readonly heldIds: readonly string[] | undefined; readonly shown: AgentProject[] } | undefined
   private hideWatcher(state: AgentState): void {
     const folder = this.watcherFolder ??= resolve(join(this.dependencies.directory, 'watcher', 'workspace'))
-    const resolved = (path: string): string => {
-      let known = this.resolvedProjectPaths.get(path)
-      if (known === undefined) {
-        if (this.resolvedProjectPaths.size >= 1_000) this.resolvedProjectPaths.clear()
-        this.resolvedProjectPaths.set(path, known = resolve(path))
-      }
-      return known
-    }
-    // A list that loses nothing is kept as it is, so a broadcast shares the part of the last one that has not changed.
-    const kept = <T>(list: readonly T[], keep: (item: T) => boolean): T[] => (list.every(keep) ? list : list.filter(keep)) as T[]
     const owlets = this.owletsFolder ??= owletsRoot(this.dependencies.directory), held = this.dependencies.host.owletProjectIds?.()
-    state.host.projects = kept(state.host.projects, project => resolved(project.path) !== folder && !strayOwletFolder(owlets, resolved(project.path), project.id, held))
-    if (!this.threadAvailable(state.activeThreadId)) { state.activeThreadId = null; state.activeProjectId = null }
-    if (!this.threadAvailable(state.draftThreadId)) {
-      state.draft = ''; state.draftThreadId = null; state.draftRequestId = null; state.draftAttachments = []; state.composing = false
+    const projects = state.host.projects
+    const cache = this.hiddenProjectsCache
+    if (cache && cache.projects === projects && sameHeldProjectIds(held, cache.heldIds)) {
+      state.host.projects = cache.shown
+    } else {
+      const resolved = (path: string): string => {
+        let known = this.resolvedProjectPaths.get(path)
+        if (known === undefined) {
+          if (this.resolvedProjectPaths.size >= 1_000) this.resolvedProjectPaths.clear()
+          this.resolvedProjectPaths.set(path, known = resolve(path))
+        }
+        return known
+      }
+      const keepProject = (project: AgentProject): boolean => resolved(project.path) !== folder && !strayOwletFolder(owlets, resolved(project.path), project.id, held)
+      const shown = projects.every(keepProject) ? projects : projects.filter(keepProject)
+      if (isImmutableRecord(projects) || isFrozenPlainData(projects)) {
+        if (shown !== projects) Object.freeze(shown)
+        this.hiddenProjectsCache = { projects, heldIds: held && held.size > 0 ? [...held] : undefined, shown }
+      }
+      state.host.projects = shown
     }
-    for (const key of ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence', 'nextTurnSettings', 'routerPicks'] as const) {
-      const records = state[key]
-      if (records) (state as Record<string, unknown>)[key] = kept<{ threadId: string }>(records, item => this.threadAvailable(item.threadId))
+    if (this.dormantThreadIds.size || this.dormantOwletIds.size) {
+      // A list that loses nothing is kept as it is, so a broadcast shares the part of the last one that has not changed.
+      const kept = <T>(list: readonly T[], keep: (item: T) => boolean): T[] => (list.every(keep) ? list : list.filter(keep)) as T[]
+      if (!this.threadAvailable(state.activeThreadId)) { state.activeThreadId = null; state.activeProjectId = null }
+      if (!this.threadAvailable(state.draftThreadId)) {
+        state.draft = ''; state.draftThreadId = null; state.draftRequestId = null; state.draftAttachments = []; state.composing = false
+      }
+      for (const key of ['threadDrafts', 'deliveries', 'deliveredDrafts', 'obsoleteDrafts', 'followups', 'followupReceipts', 'threadDraftPersistence', 'nextTurnSettings', 'routerPicks'] as const) {
+        const records = state[key]
+        if (records) (state as Record<string, unknown>)[key] = kept<{ threadId: string }>(records, item => this.threadAvailable(item.threadId))
+      }
+      if (state.unconfirmedSettings) state.unconfirmedSettings = state.unconfirmedSettings.filter(item => this.threadAvailable(item.threadId))
     }
     // Stable can retain dormant receipts beside a full ordinary ledger. Public shells keep their usual bound on either track.
     for (const key of ['deliveredDrafts', 'obsoleteDrafts', 'followupReceipts'] as const) {
       const records = state[key]
       if (records && records.length > MAX_DELIVERED_DRAFTS) state[key] = records.slice(-MAX_DELIVERED_DRAFTS)
     }
-    if (state.unconfirmedSettings) state.unconfirmedSettings = state.unconfirmedSettings.filter(item => this.threadAvailable(item.threadId))
   }
   shell(): AgentState { return this.shellOf('copy') }
   /**
@@ -1986,7 +1967,7 @@ export class AgentControl {
       // that reads without making anything, where a copy on every broadcast made every object again. The copy is frozen,
       // so the broadcasts that share it are read and never written into, as their thread records already are.
       const broadcast = mode === 'broadcast'
-      const [base] = immutableUpdates([bare], [this.broadcastBase])
+      const [base] = immutableUpdates([bare], [this.broadcastBase], true)
       if (broadcast) this.broadcastBase = base
       const previous = this.broadcastLast
       const { shown, replaced } = this.broadcastThreads(threads, broadcast)
@@ -2001,7 +1982,8 @@ export class AgentControl {
       if (shared) state.host.models = models
     }
     state.hostId = state.host.hostId
-    state.threadDraftPersistence = this.draftPersistence()
+    const draftPersistence = this.draftPersistence()
+    state.threadDraftPersistence = shareThreads ? draftPersistence : draftPersistence.map(item => ({ ...item }))
     state.historyEnabled = this.dependencies.historyEnabled?.() !== false
     if (this.busyThreads.size) state.busyThreadIds = [...this.busyThreads.keys()]
     const unconfirmedSettings = this.unconfirmedSettings()
@@ -2353,7 +2335,7 @@ export class AgentControl {
     }
     const parked = saved.dormantLegacyDraft
     if (parked) {
-      if (!this.threadAvailable(parked.draftThreadId)) this.dormantLegacyDraft = structuredClone(parked)
+      if (!this.threadAvailable(parked.draftThreadId)) { this.dormantLegacyDraft = structuredClone(parked); freezePlainData(this.dormantLegacyDraft) }
       else {
         const previous = threadDrafts.find(draft => draft.threadId === parked.draftThreadId)
         const draftId = parked.manualDraftId ?? randomUUID()
@@ -2373,6 +2355,7 @@ export class AgentControl {
     if (saved.draftThreadId && !this.threadAvailable(saved.draftThreadId)) {
       this.dormantLegacyDraft = structuredClone({ draft: saved.draft, draftThreadId: saved.draftThreadId, draftRequestId: saved.draftRequestId,
         draftAttachments: saved.draftAttachments, manualDraftId: saved.manualDraftId, composing: saved.composing })
+      freezePlainData(this.dormantLegacyDraft)
     }
     return { draftAttachments: await adopt(saved.draftAttachments, saved.draftThreadId), threadDrafts }
   }
@@ -2418,15 +2401,8 @@ export class AgentControl {
     return structuredClone(this.state.configuration)
   }
   private draftPersistence(): NonNullable<AgentState['threadDraftPersistence']> {
-    const drafts = this.state.threadDrafts ?? []
-    const current = this.draftSignatures(drafts)
-    const revisions = new Map([...this.emptyDraftRevisions].map(([threadId, revision]) => [threadId, revision.draftId]))
-    for (const draft of drafts) revisions.set(draft.threadId, draft.draftId)
-    return [...revisions].map(([threadId, draftId]) => {
-      const signature = current.get(threadId)
-      return { threadId, draftId, status: this.persistedDrafts.get(threadId) === signature ? 'saved'
-        : [...this.pendingDraftWrites].some(write => write.get(threadId) === signature) ? 'saving' : 'unsaved' }
-    })
+    return this.draftPersistenceCache.compute(this.state.threadDrafts, this.emptyDraftRevisions,
+      this.persistedDrafts, this.pendingDraftWrites, isFrozenPlainData(this.state.threadDrafts))
   }
   subscribe(listener: (state: AgentState) => void): () => void {
     this.listeners.add(listener)
@@ -2470,7 +2446,7 @@ export class AgentControl {
       ...(this.moveFences.size ? { moveFences: [...this.moveFences].map(([threadId, words]) => ({ threadId, words })) } : {}),
       deliveredPromptDigests: this.deliveredPromptDigests,
       answeredRequests: this.answeredRequests,
-      threadDrafts: (this.state.threadDrafts ?? []).map(item => this.dormantThreadDrafts.get(item.threadId) ?? item), deliveries: this.savedDeliveries() }
+      threadDrafts: this.dormantThreadDrafts.size ? (this.state.threadDrafts ?? []).map(item => this.dormantThreadDrafts.get(item.threadId) ?? item) : (this.state.threadDrafts ?? []), deliveries: this.savedDeliveries() }
     if (this.dependencies.watcherEnabled === true && this.dependencies.historyEnabled?.() === false) {
       const privateIds = new Set([this.watcher.current, this.watcher.creation?.identity, ...this.watcher.history].flatMap(item => item ? [item.target.threadId] : []))
       const machineDrafts = new Set(this.watcher.operations.flatMap(item => item.draftId ? [item.draftId] : []))
@@ -2544,59 +2520,38 @@ export class AgentControl {
     return saved
   }
   /** Text of each replaced section, by the object it was serialized from. */
-  private readonly replacedSectionText = new WeakMap<object, string>()
-  /**
-   * The saved state's text, joining to exactly `JSON.stringify(saved)`, from one serialization of the state as before:
-   * the same keys in the same order, each replaced section already kept stood in for, and each not kept yet serialized
-   * in place and kept as it is cut out (`SECTION_MARKS`).
-   */
-  private savedText(saved: SavedRest): SavedText {
-    const rest: Record<string, unknown> = {}
-    const replaced: { mark: SectionMark; section: object; kept: string | undefined }[] = []
-    for (const key of Object.keys(saved)) {
-      const value: unknown = saved[key as keyof SavedRest]
-      const mark = SECTION_MARKS.get(key)
-      if (!mark || value === null || typeof value !== 'object') { rest[key] = value; continue }
-      const kept = this.replacedSectionText.get(value)
-      if (kept !== undefined) rest[key] = mark.standIn
-      else { rest[mark.before] = 0; rest[key] = value; rest[mark.after] = 0 }
-      replaced.push({ mark, section: value, kept })
+  private readonly savedTextCache = new SavedTextCache()
+  private savedText(saved: SavedRest): SavedText { return this.savedTextCache.serialize(saved) }
+  private currentPersistedRefs(): PersistedRefs {
+    const dormantAttachments = this.dormantLegacyDraft?.draftThreadId === this.state.draftThreadId && isFrozenPlainData(this.dormantLegacyDraft)
+    const draftAttachments = dormantAttachments ? undefined
+      : this.dormantLegacyDraft?.draftThreadId === this.state.draftThreadId ? this.dormantLegacyDraft.draftAttachments : (this.state.draftAttachments ?? [])
+    return {
+      configurationDigest: plainValueDigest(this.state.configuration),
+      providerUpgrade: this.state.providerUpgrade ?? null, savedDormant: this.savedDormant,
+      activeThreadId: this.state.activeThreadId, activeProjectId: this.state.activeProjectId,
+      draft: this.state.draft, draftThreadId: this.state.draftThreadId, draftRequestId: this.state.draftRequestId,
+      draftAttachmentsDigest: dormantAttachments ? 'dormant' : draftAttachments!.length ? plainValueDigest(draftAttachments) : 'empty',
+      dormantLegacyDraft: this.dormantLegacyDraft, dormantThreadDraftsSize: this.dormantThreadDrafts.size,
+      composing: this.state.composing, outbox: this.outbox, manualDraftId: this.manualDraftId,
+      deliveredDrafts: this.state.deliveredDrafts, obsoleteDrafts: this.state.obsoleteDrafts,
+      finishedUnread: this.finishedUnread.saved(), threadSnoozes: this.threadSnoozes.saved(),
+      prototypeRevision: this.prototypeReady.savedRevision, failuresSeen: this.failuresSeen.saved(),
+      moveFencesVersion: this.moveFences.version, deliveredPromptDigests: this.deliveredPromptDigests,
+      answeredRequests: this.answeredRequests, threadDrafts: this.state.threadDrafts,
+      deliveries: this.state.deliveries, pendingSetAsideSize: this.pendingSetAsideDeliveries.size,
+      historyOff: this.dependencies.historyEnabled?.() === false,
     }
-    const whole = JSON.stringify(rest)
-    // Each section's span in `whole`: where the text before it ends, what of the span that text still needs (the key, when
-    // markers came before it), where the text after it starts, and the section's text.
-    const spans: { start: number; cut: number; key: string; end: number; text: string; section: object; kept: boolean }[] = []
-    for (const { mark, section, kept } of replaced) {
-      if (kept !== undefined) {
-        const at = onlyPlace(whole, mark.token)
-        if (at === undefined) return this.savedWhole(saved)
-        spans.push({ start: at, cut: at + mark.name.length + 1, key: '', end: at + mark.token.length, text: kept, section, kept: true })
-      } else {
-        const open = onlyPlace(whole, mark.open), close = onlyPlace(whole, mark.close)
-        if (open === undefined || close === undefined || close < open + mark.open.length) return this.savedWhole(saved)
-        spans.push({ start: open, cut: open, key: `${mark.name}:`, end: close + mark.close.length, text: whole.slice(open + mark.open.length, close), section, kept: false })
-      }
-    }
-    spans.sort((one, other) => one.start - other.start)
-    const parts: string[] = []
-    let from = 0
-    for (const { start, cut, key, end } of spans) {
-      if (start < from) return this.savedWhole(saved)
-      parts.push(key ? whole.slice(from, cut) + key : whole.slice(from, cut))
-      from = end
-    }
-    parts.push(whole.slice(from))
-    for (const { section, text, kept } of spans) if (!kept) this.keepSectionText(section, text)
-    return { parts, sections: spans.map(span => span.text) }
   }
-  /** The state serialized whole, for a state whose own words match a section's stand-in or markers. */
-  private savedWhole(saved: SavedRest): SavedText {
-    return { parts: [JSON.stringify(saved)], sections: [] }
+  private draftPersistenceNeedsPublish(): boolean {
+    const published = this.publishedDraftPersistence
+    return !published || !sameDraftPersistence(this.draftPersistence(), published.persistence)
+      || !sameReceipts(this.persistedObsoleteDrafts, published.obsolete)
   }
-  /** Keeps a replaced section's text with it, and freezes it, so the text stays what it serializes to. */
-  private keepSectionText(section: object, text: string): void {
-    freezePlainData(section)
-    this.replacedSectionText.set(section, text)
+  private persistedMatchesQueued(): boolean {
+    const queued = this.queuedWrite
+    return queued !== undefined && !this.watcherRecords.hasUnwritten()
+      && samePersistedRefs(this.currentPersistedRefs(), queued.refs)
   }
   async privacyChanged(): Promise<void> {
     const revision = ++this.privacyRevision
@@ -2638,14 +2593,19 @@ export class AgentControl {
     // Watcher's record goes to its own file, and only when it changed (ADR-0073, October 30, 2026 amendment).
     const watcherWritten = this.watcherRecords.write(watcher)
     const text = this.savedText(saved)
+    // Freeze live `outbox` and `threadDrafts` (even when `saved.threadDrafts` was mapped/filtered for dormant drafts or history-off)
+    // so steady streaming checks match them by O(1) reference identity without walking elements.
+    freezePlainData(this.outbox)
+    if (this.state.threadDrafts && saved.threadDrafts !== this.state.threadDrafts) freezePlainData(this.state.threadDrafts)
     const queued = this.queuedWrite
     if (queued && (sameSavedText(text, queued.text) || (!closing && this.onlySettledSettings(saved, saved.outbox, queued)))) {
+      queued.refs = this.currentPersistedRefs()
       // The newest queued write already carries this state, so it is durable when that write lands. A write
       // still in flight is waited for rather than repeated, and its failure is this call's failure.
       await Promise.all([watcherWritten, queued.written])
     } else {
       const outbox = structuredClone(saved.outbox)
-      const drafts = this.draftSignatures(saved.threadDrafts)
+      const drafts = this.draftPersistenceCache.signatures(saved.threadDrafts)
       this.pendingDraftWrites.add(drafts)
       // `agents.json` is handed to its store in the order the saves were made, each once the write of Watcher's file it
       // follows has landed, so a crash between the two leaves Watcher's record ahead of the rest and never behind it. A
@@ -2654,7 +2614,7 @@ export class AgentControl {
       const turn = Promise.all([this.agentsHanded, watcherWritten])
       const written = turn.then(() => this.store.write(saved as Saved, serialized))
       this.agentsHanded = turn.then(() => undefined, () => undefined)
-      const current: QueuedWrite = { text, outbox, written }
+      const current: QueuedWrite = { text, outbox, written, refs: this.currentPersistedRefs() }
       this.queuedWrite = current
       try {
         await written
@@ -2677,34 +2637,14 @@ export class AgentControl {
     // their completion evidence, even when no command response reaches it.
     // Most writes follow host snapshots and change no evidence; republishing
     // every thread's history for them backs up the main process.
-    if (JSON.stringify([this.draftPersistence(), this.persistedObsoleteDrafts]) !== this.publishedDraftPersistence) this.publish()
+    if (this.draftPersistenceNeedsPublish()) this.publish()
   }
   /**
    * True when the state differs from the newest queued write only by settings entries confirmed inside their own
    * dispatch. The entry's add was the write that mattered; its removal rides on the next write.
    */
   private onlySettledSettings(saved: SavedRest, outbox: Saved['outbox'], queued: QueuedWrite): boolean {
-    if (!this.settledSettings.size) return false
-    const kept = queued.outbox.filter(item => !this.settledSettings.has(item.id))
-    if (kept.length === queued.outbox.length || JSON.stringify(kept) !== JSON.stringify(outbox)) return false
-    return sameSavedText(this.savedText({ ...saved, outbox: queued.outbox }), queued.text)
-  }
-  private draftSignatures(drafts: readonly Saved['threadDrafts'][number][]): Map<string, string> {
-    return new Map(drafts.map(draft => [draft.threadId, this.draftSignature(draft)]))
-  }
-  /**
-   * A draft's signature, worked out once per draft object. A saved draft is never changed in place, only replaced
-   * (`putThreadDraft` keeps a copy), so the same object always has the same signature, and the check every persist
-   * makes for draft evidence hashes nothing that has not changed.
-   */
-  private readonly draftSignatureCache = new WeakMap<object, string>()
-  private draftSignature(draft: Saved['threadDrafts'][number]): string {
-    const cached = this.draftSignatureCache.get(draft)
-    if (cached !== undefined) return cached
-    const { draftId, text, attachments, skills, files, requestId } = draft
-    const signature = createHash('sha256').update(JSON.stringify({ draftId, text, attachments, skills, files, requestId })).digest('hex')
-    this.draftSignatureCache.set(draft, signature)
-    return signature
+    return onlySettledOutboxSettings(this.settledSettings, saved, outbox, queued.outbox, queued.text, next => this.savedTextCache.serialize(next))
   }
   /**
    * Records this moment's feedback evidence, then asks for a broadcast. A provider emits dozens of
@@ -2719,8 +2659,12 @@ export class AgentControl {
     // recording it on this.state now means the copy the broadcast makes later already holds it.
     if (feedback) {
       const localFeedbackMs = performance.now() - feedback.receivedAt
-      const delivery = this.state.deliveries?.find(item => item.threadId === feedback.threadId && item.draftId === feedback.draftId)
-      if (delivery) delivery.localFeedbackMs = localFeedbackMs
+      const index = this.state.deliveries?.findIndex(item => item.threadId === feedback.threadId && item.draftId === feedback.draftId) ?? -1
+      if (index >= 0) {
+        const next = this.state.deliveries!.slice()
+        next[index] = { ...next[index]!, localFeedbackMs }
+        this.state.deliveries = next
+      }
     }
     // The first publish of a burst is never held back; anything during the window rides the trailing run.
     // So is a thread a window is looking at starting a message or an activity record: the first words of a
@@ -2733,7 +2677,7 @@ export class AgentControl {
     if (this.disposed) return
     this.broadcastPending = false
     const value = this.broadcastShell()
-    this.publishedDraftPersistence = JSON.stringify([value.threadDraftPersistence, value.obsoleteDrafts])
+    this.publishedDraftPersistence = { persistence: value.threadDraftPersistence ?? [], obsolete: value.obsoleteDrafts ?? [] }
     for (const listener of this.listeners) listener(value)
     this.broadcastDetail()
     // Keep the window open after every broadcast: a burst that continues must keep coalescing.
@@ -3144,7 +3088,9 @@ export class AgentControl {
   private syncLegacyDraft(): void {
     if (!this.state.draftThreadId || !this.threadAvailable(this.state.draftThreadId)) return
     if (!this.state.draft.length && !this.state.draftAttachments?.length) {
-      this.state.threadDrafts = (this.state.threadDrafts ?? []).filter(item => item.threadId !== this.state.draftThreadId)
+      if (this.state.threadDrafts?.some(item => item.threadId === this.state.draftThreadId)) {
+        this.state.threadDrafts = this.state.threadDrafts.filter(item => item.threadId !== this.state.draftThreadId)
+      }
       return
     }
     const previous = this.state.threadDrafts?.find(item => item.threadId === this.state.draftThreadId)
@@ -4010,7 +3956,10 @@ export class AgentControl {
     const { items, receipts } = this.followupStore.get()
     // A wake-up holding only Watcher's news, or only a delegation's, is Sotto's background action: no queue, transcript or
     // phone shows it (ADR-0073, ADR-0081).
-    this.state.followups = items.filter(item => !isHiddenWakeUp(item)).map(withoutNews); this.state.followupReceipts = receipts.map(({ threadId, draftId }) => ({ threadId, draftId }))
+    this.state.followups = items.filter(item => !isHiddenWakeUp(item)).map(withoutNews)
+    freezePlainData(this.state.followups)
+    this.state.followupReceipts = receipts.map(({ threadId, draftId }) => ({ threadId, draftId }))
+    freezePlainData(this.state.followupReceipts)
     // A crash between the two stores leaves both copies. Durable queue ownership wins
     // only for the submitted revision; newer draft revisions are never touched.
     const owned = [...receipts, ...items]
@@ -5460,7 +5409,7 @@ export class AgentControl {
     const startHandover = command.type === 'send' && this.startHandoverDue(command) ? await this.startHandoverFor(command) : undefined
     if (startHandover && command.type === 'send') command = { ...command, text: startHandover.prefix + command.text }
     const startAborted = (): void => { if (startHandover) void this.dependencies.host.markStartHandover?.(threadId!, null).catch(() => undefined) }
-    this.outbox.push({ id: command.commandId, type: command.type, ...(provider ? { provider } : {}), ...(threadId ? { threadId } : {}),
+    this.outbox = [...this.outbox, { id: command.commandId, type: command.type, ...(provider ? { provider } : {}), ...(threadId ? { threadId } : {}),
       ...('messageId' in command ? { messageId: command.messageId } : {}),
       ...('requestId' in command ? { requestId: command.requestId } : {}),
       ...(answerQuestions.length ? { questionsDigest: requestQuestionsDigest(answerQuestions) } : {}),
@@ -5472,7 +5421,7 @@ export class AgentControl {
       ...(prompt ? { draftDigest: followupDigest(prompt), ...(draftId ? { draftId } : {}),
         ...(prompt.attachments?.length ? { attachmentDigests: prompt.attachments.map(image => image.digest) } : {}) } : {}),
       ...(command.type === 'create-project' ? { entityId: command.projectId } : command.type === 'create-thread' ? { entityId: command.threadId } : {}),
-    })
+    }]
     const answerIntent = command.type === 'answer' ? this.outbox.find(item => item.id === command.commandId) : undefined
     if (command.type === 'configure-thread') this.settingsDispatching.add(command.commandId)
     if ((prompt || atomicDigest) && draftId && threadId) {
@@ -6199,7 +6148,7 @@ export class AgentControl {
     }
     // Saved with the persist below. A disconnected snapshot changes no finished mark, but it can see a failure: a thread
     // shown as it fails, or a failure that moves to a later turn, so its early return saves the failures it changed.
-    if (changed) this.finishedUnread.trackChanged(snapshot, changed.threads, changed.gone); else this.finishedUnread.track(snapshot)
+    const finishedChanged = changed ? this.finishedUnread.trackChanged(snapshot, changed.threads, changed.gone) : this.finishedUnread.track(snapshot)
     const failuresChanged = changed ? this.failuresSeen.trackChanged(snapshot, changed.threads, changed.gone) : this.failuresSeen.track(snapshot)
     const snoozesChanged = this.threadSnoozes.track(changed?.threads ?? snapshot.threads, id => this.threadById(id), settledIn(snapshot), thread => this.failuresSeen.publish(thread))
     // A turn stopped at a usage limit is recorded for its restart, from the threads the change named (ADR-0144).
@@ -6220,6 +6169,7 @@ export class AgentControl {
     }
     if (this.reconnect) clearTimeout(this.reconnect)
     this.reconnect = null
+    let outboxSettled = false
     for (const item of [...this.outbox]) {
       if (!this.threadAvailable(item.threadId)) continue
       const thread = item.threadId ? shownThread(item.threadId) : undefined
@@ -6227,7 +6177,7 @@ export class AgentControl {
       if (thread && !isThreadProviderConnected(snapshot, thread)) continue
       const message = thread?.messages.find(m => m.role === 'user' && m.id === item.messageId)
       // A steer the provider admitted but whose turn ended first was not sent (#1408): settled as not sent, never resent.
-      if (item.type === 'steer' && !message && item.messageId && thread?.notTakenMessageIds?.includes(item.messageId)) { this.settleSteerNotTaken(item); continue }
+      if (item.type === 'steer' && !message && item.messageId && thread?.notTakenMessageIds?.includes(item.messageId)) { outboxSettled = true; this.settleSteerNotTaken(item); continue }
       const confirmed = (item.type === 'send' || item.type === 'steer') ? Boolean(message) : item.type === 'create-project'
         ? snapshot.projects.some(p => p.id === (this.dependencies.host.resolveProjectId?.(item.entityId ?? '') ?? item.entityId)) : item.type === 'create-thread'
           ? item.entityId !== undefined && shownThread(item.entityId) !== undefined : item.type === 'compact-thread'
@@ -6238,6 +6188,7 @@ export class AgentControl {
             ? thread !== undefined && isThreadProviderConnected(snapshot, thread) && thread.historyStatus !== 'loading' && thread.historyStatus !== 'error'
               && !thread.requests.some(r => r.id === item.requestId) : thread?.status === 'idle'
       if (!confirmed) continue
+      outboxSettled = true
       const usageProvider = item.provider ?? thread?.providerId
       if (message && item.threadId && item.messageId && (usageProvider === undefined || isUsageProviderId(usageProvider))) {
         try { this.dependencies.usage?.acceptPrompt(item.threadId, item.messageId) }
@@ -6271,7 +6222,7 @@ export class AgentControl {
     }
     this.pumpFollowups()
     this.titles.generate()
-    this.persistAfterSnapshots()
+    if (finishedChanged || failuresChanged || snoozesChanged || outboxSettled || !this.persistedMatchesQueued()) this.persistAfterSnapshots()
     this.publish()
   }
   /**

@@ -1,4 +1,5 @@
 import { isVisualMessage, type AgentHostSnapshot, type AgentMessage, type AgentThread, type PrototypeReady as PrototypeReadyMark, type QuestionPage } from '../../shared/agents'
+import { freezePlainData } from './cloneHostSnapshot'
 import { settledIn } from './finishedUnread'
 import type { QuestionPages, ReplyToSearch } from './questionPages'
 import { replySource, requestSource } from './prototypeSources'
@@ -82,6 +83,12 @@ export class PrototypeReady {
   private readonly kept = new Map<string, Kept>()
   /** Per thread, the newest reply while one of its questions waited, so the user answering the question clears that reply. Ephemeral. */
   private readonly asked = new Map<string, string>()
+  private cachedSaved: ClearedPrototype[] | undefined
+  private cachedMarked: MarkedPrototype[] | undefined
+  private revision = 0
+
+  /** Monotonic version incremented whenever any persisted field (`cleared`, `kept`, `began`) changes. */
+  get savedRevision(): number { return this.revision }
 
   /**
    * When marks began, in milliseconds: a reply written before then earns none, so the first start with marks does not mark
@@ -106,12 +113,15 @@ export class PrototypeReady {
    * records as it found them (the coordinator's verifying mode, #925).
    */
   checkpoint(): () => void {
-    const cleared = [...this.cleared], asked = [...this.asked]
+    const cleared = [...this.cleared], asked = [...this.asked], revision = this.revision
     const kept = [...this.kept].map(([threadId, item]) => [threadId, { ...item, ...(item.scan ? { scan: { ...item.scan } } : {}) }] as const)
     return () => {
       this.cleared.clear(); for (const [key, item] of cleared) this.cleared.set(key, item)
       this.asked.clear(); for (const [threadId, reply] of asked) this.asked.set(threadId, reply)
       this.kept.clear(); for (const [threadId, item] of kept) this.kept.set(threadId, item)
+      this.revision = revision
+      this.cachedSaved = undefined
+      this.cachedMarked = undefined
     }
   }
 
@@ -123,19 +133,29 @@ export class PrototypeReady {
    * replies, keeping any thread's newer one.
    */
   restore(saved: readonly ClearedPrototype[], began?: number, marked: readonly MarkedPrototype[] = []): void {
-    if (began !== undefined) this.began = began
+    if (began !== undefined && began !== this.began) { this.began = began; this.revision++ }
     const since = [...this.cleared.values()]
     this.cleared.clear()
+    this.cachedSaved = undefined
+    this.revision++
     for (const item of [...saved, ...since]) this.add(item.threadId, item.source)
     for (const item of marked) if (!this.kept.has(item.threadId)) this.keep(item.threadId, item.messageId, item.createdAt)
   }
 
-  /** The cleared sources as the coordinator saves them. */
-  saved(): ClearedPrototype[] { return [...this.cleared.values()] }
+  /** The cleared sources as the coordinator saves them, cached and frozen until a source is added or restored. */
+  saved(): ClearedPrototype[] {
+    if (this.cachedSaved !== undefined) return this.cachedSaved
+    const next = [...this.cleared.values()]
+    freezePlainData(next)
+    return this.cachedSaved = next
+  }
 
-  /** The kept replies as the coordinator saves them. */
+  /** The kept replies as the coordinator saves them, cached and frozen until a kept reply changes. */
   marked(): MarkedPrototype[] {
-    return Array.from(this.kept, ([threadId, kept]) => ({ threadId, messageId: kept.messageId, createdAt: kept.createdAt }))
+    if (this.cachedMarked !== undefined) return this.cachedMarked
+    const next = Array.from(this.kept, ([threadId, kept]) => ({ threadId, messageId: kept.messageId, createdAt: kept.createdAt }))
+    freezePlainData(next)
+    return this.cachedMarked = next
   }
 
   /**
@@ -149,7 +169,7 @@ export class PrototypeReady {
     // A question's pages are mostly the reply's before it, under tokens of their own: opening one reviews the prototype
     // the reply keeping the mark offered too, so the mark does not fall back to it.
     const kept = this.kept.get(found.threadId)
-    if (kept) { changed = this.add(found.threadId, replySource(kept.messageId)) || changed; this.kept.delete(found.threadId) }
+    if (kept) { changed = this.add(found.threadId, replySource(kept.messageId)) || changed; this.dropKept(found.threadId) }
     return changed
   }
 
@@ -178,7 +198,7 @@ export class PrototypeReady {
     const before = this.asked.get(threadId), kept = this.kept.get(threadId)
     let changed = false
     if (before !== undefined) changed = this.add(threadId, replySource(before)) || changed
-    if (kept) { changed = this.add(threadId, replySource(kept.messageId)) || changed; this.kept.delete(threadId) }
+    if (kept) { changed = this.add(threadId, replySource(kept.messageId)) || changed; this.dropKept(threadId) }
     return changed
   }
 
@@ -220,7 +240,7 @@ export class PrototypeReady {
   }
 
   /** A thread that cannot be marked: settled, or Watcher's. Its question and its kept reply go. */
-  private forget(threadId: string): undefined { this.asked.delete(threadId); this.kept.delete(threadId); return undefined }
+  private forget(threadId: string): undefined { this.asked.delete(threadId); this.dropKept(threadId); return undefined }
 
   private markOf(thread: AgentThread): PrototypeReadyMark | undefined {
     let mark: PrototypeReadyMark | undefined, waits = false
@@ -249,7 +269,7 @@ export class PrototypeReady {
     }
     const kept = this.kept.get(thread.id)
     if (!kept) return mark
-    if (this.cleared.has(keyOf(thread.id, replySource(kept.messageId))) || this.repliedAfterKept(thread, kept)) { this.kept.delete(thread.id); return mark }
+    if (this.cleared.has(keyOf(thread.id, replySource(kept.messageId))) || this.repliedAfterKept(thread, kept)) { this.dropKept(thread.id); return mark }
     if (mark) return mark
     const working = this.pages.searched(thread.id, replySource(kept.messageId))?.working
     return working?.length ? { source: replySource(kept.messageId), pages: working as QuestionPage[] } : undefined
@@ -299,10 +319,18 @@ export class PrototypeReady {
     return scan.index < 0 && summaryRepliedAfter(thread, kept.createdAt)
   }
 
+  private dropKept(threadId: string): void {
+    if (!this.kept.delete(threadId)) return
+    this.cachedMarked = undefined
+    this.revision++
+  }
+
   /** Keeps a reply as its thread's mark, newest last. */
   private keep(threadId: string, messageId: string, createdAt: string): void {
     this.kept.delete(threadId)
     this.kept.set(threadId, { messageId, createdAt })
+    this.cachedMarked = undefined
+    this.revision++
     while (this.kept.size > PROTOTYPES_MARKED_MAX) {
       const oldest = this.kept.keys().next().value!
       this.kept.delete(oldest)
@@ -328,6 +356,8 @@ export class PrototypeReady {
     const key = keyOf(threadId, source)
     if (this.cleared.has(key)) return false
     this.cleared.set(key, { threadId, source })
+    this.cachedSaved = undefined
+    this.revision++
     while (this.cleared.size > PROTOTYPES_CLEARED_MAX) {
       const oldest = this.cleared.keys().next().value!
       const evicted = this.cleared.get(oldest)!

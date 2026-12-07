@@ -63,8 +63,13 @@ function updateValue(value: unknown, previous: unknown, shared: (value: object) 
   const hint = prior && !Array.isArray(prior) ? prior as Readonly<Record<string, unknown>> : undefined
   let before = hint
   if (before) {
-    const priorKeys = Object.keys(before)
-    if (priorKeys.length !== keys.length || priorKeys.some((key, index) => key !== keys[index])) before = undefined
+    let index = 0
+    for (const key in before) {
+      if (!Object.hasOwn(before, key)) continue
+      if (index >= keys.length || keys[index] !== key) { before = undefined; break }
+      index++
+    }
+    if (index !== keys.length) before = undefined
   }
   let result: Record<string, unknown> | undefined = before ? undefined : { ...fields }
   for (let index = 0; index < keys.length; index++) {

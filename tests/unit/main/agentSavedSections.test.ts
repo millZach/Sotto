@@ -23,7 +23,7 @@ type Inside = {
   savedOverLiveState(): Record<string, unknown>
   store: { write(value: unknown, compact?: string): Promise<void> }
   persist(closing?: boolean): Promise<void>
-  savedWhole(saved: unknown): unknown
+  savedTextCache: { whole(saved: unknown): unknown }
   watcherRecords: { watcher: WatcherRecord; mutate(update: (record: WatcherRecord) => void): void; store: { writeSerialized(serialized: string): Promise<void> } }
 }
 
@@ -145,7 +145,7 @@ describe('agents.json sections', () => {
   it('serializes the state whole when a stand-in for a section turns up in what the user wrote', async () => {
     const { inside, file, stringified } = await fixture()
     await inside.persist()
-    const whole = vi.spyOn(inside, 'savedWhole')
+    const whole = vi.spyOn(inside.savedTextCache, 'whole')
     // A key named like a section, holding a stand-in's exact words, ahead of the section itself.
     Object.assign(inside.state.configuration, { deliveredDrafts: '\u0000sotto-saved-section\u0000deliveredDrafts' })
     const write = vi.spyOn(inside.store, 'write')
@@ -161,7 +161,7 @@ describe('agents.json sections', () => {
   it('serializes the state whole when the markers around a section not kept yet turn up in what the user wrote', async () => {
     const { inside, file, stringified } = await fixture()
     await inside.persist()
-    const whole = vi.spyOn(inside, 'savedWhole')
+    const whole = vi.spyOn(inside.savedTextCache, 'whole')
     // The opening marker of a section not kept yet, followed by that section's own name, exactly as the serialization
     // writes it, ahead of the section itself: the marker is then found twice.
     Object.assign(inside.state.configuration, { '\u0000sotto-saved-section-before\u0000deliveredDrafts': 0, deliveredDrafts: [] })

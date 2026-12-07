@@ -1,19 +1,28 @@
 import type { AgentThread } from '../../shared/agents'
 import { failureUnseen } from '../../shared/threadFailures'
+import { freezePlainData } from './cloneHostSnapshot'
 
 /** Host-owned snoozes (ADR-0175). Clients read one answer; requests wake the whole delegation permanently. */
 export class ThreadSnoozes {
   private readonly until = new Map<string, string>()
+  private cachedSaved: Record<string, string> | undefined
   private timer: ReturnType<typeof setTimeout> | undefined
   constructor(readonly enabled: boolean, private readonly moved: (id: string) => void, private readonly expired: () => void) {}
 
   restore(saved: Readonly<Record<string, string>>): void {
     for (const [id, until] of Object.entries(saved)) this.until.set(id, until)
+    this.cachedSaved = undefined
     if (this.enabled) this.schedule()
   }
-  saved(): Record<string, string> { return Object.fromEntries(this.until) }
+  saved(): Record<string, string> {
+    if (this.cachedSaved !== undefined) return this.cachedSaved
+    const next = Object.fromEntries(this.until)
+    freezePlainData(next)
+    return this.cachedSaved = next
+  }
   set(id: string, until: string | null): void {
     if (until === null) this.until.delete(id); else this.until.set(id, until)
+    this.cachedSaved = undefined
     this.moved(id)
     this.schedule()
   }
@@ -28,7 +37,7 @@ export class ThreadSnoozes {
       const seen = new Set<string>()
       while (current && !seen.has(current.id)) {
         seen.add(current.id)
-        if (this.until.delete(current.id)) { this.moved(current.id); changed = true }
+        if (this.until.delete(current.id)) { this.cachedSaved = undefined; this.moved(current.id); changed = true }
         if (!needs || settled(current)) break
         current = current.delegatedBy ? find(current.delegatedBy) : undefined
       }
@@ -51,7 +60,7 @@ export class ThreadSnoozes {
     this.timer = setTimeout(() => {
       let changed = false
       for (const [id, until] of this.until) if (Date.parse(until) <= Date.now()) {
-        this.until.delete(id); this.moved(id); changed = true
+        this.until.delete(id); this.cachedSaved = undefined; this.moved(id); changed = true
       }
       this.schedule()
       if (changed) this.expired()
