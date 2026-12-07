@@ -48,7 +48,7 @@ import { scopedThreadServers } from './threadToolServer'
 import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
-import { validateWatcherProfile, WatcherProfileRefusal } from './watcherProfile'
+import { WatcherProfileRefusal } from './watcherProfile'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { watcherRequestLine } from './watcherRequestNote'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
@@ -292,7 +292,6 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
   private readonly reactiveTurnCounts = new Map<string, number>()
   private readonly readingMedia = new Set<string>()
   private readonly pendingReads = new Map<string, AntigravityReadCallInfo>()
-  private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
   private facts = new Map<string, AntigravityModelFacts>()
   private commands: AgentSkillCatalog['skills'] | undefined
   private executable: string | undefined
@@ -374,55 +373,9 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
 
   // ---- Watcher -------------------------------------------------------------------------------------------------------
 
-  /** Watcher's launch profile for this thread, or undefined for every other thread (ADR-0073). */
-  private async launchProfile(id: string, rpc?: AntigravityRpc): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, resolver = this.launchProfiles, connection = this.connections.get(id)
-    const current = (): boolean => generation === this.generation && resolver === this.launchProfiles && (!rpc || this.connections.get(id)?.rpc === rpc)
-    try {
-      const profile = await resolver?.profileFor(id)
-      if (!current()) throw new AntigravityUncertain('Antigravity’s connection changed while the thread’s profile was checked.')
-      if (profile) { validateWatcherProfile(profile); this.knownLaunchProfiles.set(id, profile) }
-      else if (this.knownLaunchProfiles.has(id)) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Its session was stopped. Reopen Watcher to recover.')
-      return profile
-    } catch (error) {
-      if (!current()) throw new AntigravityUncertain('Antigravity’s connection changed while the thread’s profile was checked.')
-      const refusal = error instanceof WatcherProfileRefusal ? error : new WatcherProfileRefusal('Watcher’s saved profile could not be verified. Its session was stopped. Reopen Watcher to recover.')
-      if (this.connections.get(id) === connection) {
-        try { this.revokeProfile(id, this.knownLaunchProfiles.get(id), refusal.message) } catch { /* A broken server cleanup never keeps the process alive. */ }
-      }
-      throw refusal
-    }
-  }
-  private async checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, connection = this.connections.get(id)
-    const profile = await this.launchProfile(id)
-    this.assertGeneration(generation)
-    if (profile && connection && !connection.watcher) {
-      const reason = 'This Antigravity process started without Watcher’s tools. Nothing was sent. Reopen Watcher.'
-      this.revokeProfile(id, profile, reason)
-      throw new WatcherProfileRefusal(reason)
-    }
-    return profile
-  }
-  private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed', undefined, false)
-    const connection = this.connections.get(id)
-    this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
-    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
-      this.pending.delete(requestId)
-      if (!pending.answering) void pending.connection.rpc.reply(pending.wireId, antigravityDecline(pending)).catch(() => undefined)
-    }
-    const thread = this.threads.get(id)
-    if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; this.changed(id) }
-    if (connection) this.close(connection)
-    try { profile?.revoke(reason) } finally { this.emit() }
-  }
-  profileRefusalHandler(id: string) {
-    const generation = this.generation, connection = this.connections.get(id)
-    if (!connection) return undefined
-    return (reason: string): void => {
-      if (generation === this.generation && this.connections.get(id) === connection) this.revokeProfile(id, this.knownLaunchProfiles.get(id), reason)
-    }
+  protected override get supportsWatcherProfile(): boolean { return true }
+  protected override profileCheckChanged(): Error {
+    return new AntigravityUncertain('Antigravity’s connection changed while the thread’s profile was checked.')
   }
   /**
    * Sotto's tool servers for this thread, each with the thread's bearer token, then the user's own from their `agy` setup.
