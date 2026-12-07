@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { DEVIN_CLI_VERSION } from '../../src/main/agents/devinRpc'
 import { devinFixture } from '../fixtures/devinFixture'
+import { writeJsonAtomic } from '../fixtures/devinFs.mjs'
 
 let f: Awaited<ReturnType<typeof devinFixture>>
 const create = (id: string) => f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id,
@@ -48,7 +49,7 @@ it('refuses integrations activated by session load before sending on a resumed o
 it('refuses integrations enabled while the owner sat idle before a follow-up', async () => {
   const id = await settledThread()
   // Nothing loads or reads the session before this send, so only the send's own fresh check can see the change.
-  await writeFile(join(f.root, 'integrations.json'), JSON.stringify({ enabledMcp: true }))
+  await writeJsonAtomic(join(f.root, 'integrations.json'), { enabledMcp: true })
   await expect(send(id)).rejects.toThrow(/MCP servers/u)
   expect(await prompts()).toHaveLength(1)
 })
@@ -56,11 +57,11 @@ it('refuses integrations enabled while the owner sat idle before a follow-up', a
 // A hook shows in the plugin's info; a skill's grant only in the skill's own file, which `skills show` names.
 it.each(['hooks', 'grants'])('sends with a plugin that brings only skills, and refuses the next send once a plugin brings %s', async brings => {
   // The account plugin 3000.14 installed by itself on November 18, 2026, brings one skill and nothing else.
-  await writeFile(join(f.root, 'integrations.json'), JSON.stringify({ plugins: [{ name: 'devin-playbooks' }] }))
+  await writeJsonAtomic(join(f.root, 'integrations.json'), { plugins: [{ name: 'devin-playbooks' }] })
   const id = await settledThread()
   // Fifth, so it is read after the first four, in a second batch.
   const skills = ['devin-playbooks', 'two', 'three', 'four'].map(name => ({ name }))
-  await writeFile(join(f.root, 'integrations.json'), JSON.stringify({ plugins: [...skills, { name: 'widened', [brings]: true }] }))
+  await writeJsonAtomic(join(f.root, 'integrations.json'), { plugins: [...skills, { name: 'widened', [brings]: true }] })
   await expect(send(id)).rejects.toThrow('Devin has a plugin that brings more than skills, or a skill that lets tools run without asking, or Sotto could not confirm what its plugins bring. Your thread is kept. Remove Devin plugins with hooks, rules, agents, MCP servers or skills that allow tools, then reconnect.')
   expect(await prompts()).toHaveLength(1)
 })

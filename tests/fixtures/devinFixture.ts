@@ -1,10 +1,11 @@
 import { parseProviderRecords } from './providerRecords'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DevinAcpHost, type DevinAcpOptions } from '../../src/main/agents/devin'
 import type { AdapterContractSkips, AdapterSessionOptions, RecordedRpc } from './adapterFixture'
+import { isNotFoundError, pidAlive, readOptionalLog, readTextWithRetry, writeDevinControl, writeJsonAtomic } from './devinFs.mjs'
 
 export const devinFixtureSkips: AdapterContractSkips = {
   backgroundWork: 'The fixture has no background-work driver.',
@@ -47,35 +48,40 @@ export async function devinFixture(root?: string, requestTimeoutMs = 15_000, pol
     nativeConfigDirectory: join(root, 'native-config'), args: [resolve('tests/fixtures/fakeDevinAgent.mjs'), root], requestTimeoutMs, ...(pace.productionPace ? {} : { pollIntervalMs }),
     acceptanceGraceMs: pace.acceptanceGraceMs ?? 0, ...session, ...extra }
   const adapter = new DevinAcpHost(root, options)
+  let live = true
+  let monitorError: unknown
+  let monitorTask: Promise<void> | undefined
   const checkViolations = async (): Promise<void> => {
-    const text = await readFile(join(root, 'violations.jsonl'), 'utf8').catch(() => '')
+    if (monitorError !== undefined) throw monitorError
+    const text = await readOptionalLog(join(root, 'violations.jsonl'))
     if (text) throw new Error(`Invalid Devin fixture traffic: ${text}`)
   }
-  const recorded = async (): Promise<RecordedRpc[]> => parseProviderRecords(await readFile(join(root, 'requests.jsonl'), 'utf8').catch(() => ''))
+  const recorded = async (): Promise<RecordedRpc[]> => parseProviderRecords(await readOptionalLog(join(root, 'requests.jsonl')))
   const requests = async (): Promise<RecordedRpc[]> => {
     await checkViolations()
     return recorded()
   }
-  let live = true
   // Prompts the fake has received; a record still being written counts once it is whole.
-  const promptsReceived = (): Promise<number> => recorded().then(records => records.filter(record => record.method === 'session/prompt').length, () => -1)
+  const promptsReceived = async (): Promise<number> => (await recorded()).filter(record => record.method === 'session/prompt').length
   const realId = async (id: string): Promise<string> => {
     const native = JSON.parse(await readFile(join(root, 'devin-threads.json'), 'utf8'))[id].devinSessionId as string
     const known = knownSessions.get(id) ?? new Set<string>()
     known.add(native); knownSessions.set(id, known)
     return native
   }
-  const script = (value: unknown): Promise<void> => writeFile(join(root, 'script.json'), JSON.stringify(value))
+  const script = (value: unknown): Promise<void> => writeJsonAtomic(join(root, 'script.json'), value)
   const action = async (id: string, value: Record<string, unknown>): Promise<void> => {
-    const native = await realId(id)
-    await writeFile(join(root, `control-${native}.json`), JSON.stringify({ id: randomUUID(), ...value }))
+    await writeDevinControl(root, await realId(id), value)
+  }
+  const shutdown = async (): Promise<void> => {
+    live = false; await monitorTask; adapter.disconnect(); await adapter.closed()
   }
   const typeInProvider = async (id: string, text: string): Promise<void> => {
     const native = await realId(id)
     const file = join(root, `native-${native}.json`)
-    const history = JSON.parse(await readFile(file, 'utf8'))
+    const history = JSON.parse(await readTextWithRetry(file))
     history.messages.push({ id: randomUUID(), role: 'user', text, timestamp: new Date().toISOString() })
-    await writeFile(file, JSON.stringify(history))
+    await writeJsonAtomic(file, history)
   }
   return { host: adapter, adapter, root, providerId: 'devin' as const, projectId: 'project', modelId: 'fixture-model', realId, script, action, skips: devinFixtureSkips,
     restartStatus: 'idle' as const,
@@ -93,9 +99,12 @@ export async function devinFixture(root?: string, requestTimeoutMs = 15_000, pol
       },
       stopped: async (id: string): Promise<boolean> => {
         const native = await realId(id)
-        const pid = JSON.parse(await readFile(join(root, `owner-${native}.json`), 'utf8').catch(() => 'null')) as number | null
-        if (!pid) return true
-        try { process.kill(pid, 0); return false } catch { return true }
+        const raw = await readTextWithRetry(join(root, `owner-${native}.json`)).catch((error: unknown) => {
+          if (isNotFoundError(error)) return 'null'
+          throw error
+        })
+        const pid = JSON.parse(raw) as number | null
+        return !pid || !pidAlive(pid)
       },
     },
     driver: { typeInProvider, completeTurn: (id: string, text: string) => action(id, { type: 'complete', text }),
@@ -108,19 +117,26 @@ export async function devinFixture(root?: string, requestTimeoutMs = 15_000, pol
         // process started after the prompt wait the generous one; one the send starts before its prompt waits the
         // short one. The replay hides the prompt until a second after the short deadline, which starts before Devin
         // receives the prompt.
-        let before = await promptsReceived()
-        while (before < 0) before = await promptsReceived()
+        const before = await promptsReceived()
         options.requestTimeoutMs = Math.min(requestTimeoutMs, LOST_PROMPT_DEADLINE_MS)
         await script({ delayPrompt: options.requestTimeoutMs + 1000 })
-        void (async () => {
-          while (live && (await promptsReceived()) <= before) await new Promise(resolve => setTimeout(resolve, 20))
-          options.requestTimeoutMs = requestTimeoutMs
+        monitorTask = (async () => {
+          try {
+            while (live) {
+              if ((await promptsReceived()) > before) { options.requestTimeoutMs = requestTimeoutMs; return }
+              await new Promise(resolve => setTimeout(resolve, 20))
+            }
+          } catch (error) { monitorError ??= error }
         })()
       }, requests,
-      restart: async () => { live = false; adapter.disconnect(); await adapter.closed(); return devinFixture(root, requestTimeoutMs, pollIntervalMs, session, knownSessions, pace, extra) },
+      restart: async () => {
+        await shutdown()
+        if (monitorError !== undefined) throw monitorError
+        return devinFixture(root, requestTimeoutMs, pollIntervalMs, session, knownSessions, pace, extra)
+      },
     },
     cleanup: async (): Promise<void> => {
-      live = false; adapter.disconnect(); await adapter.closed()
+      await shutdown()
       if (dirname(resolve(root)) !== resolve(tmpdir()) || !root.includes('sotto-devin-thread-')) throw new Error('Unexpected temporary directory')
       try { await checkViolations() } finally { await rm(root, { recursive: true, force: true }) }
     },

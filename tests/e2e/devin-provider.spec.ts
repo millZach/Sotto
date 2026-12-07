@@ -1,11 +1,11 @@
 import { expectPromptText, fillPrompt, promptField } from './support/prompt'
 import { ownedE2EProfile, removeOwnedE2EProfile } from './support/e2eProfile'
-import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { expect, test, type Locator } from '@playwright/test'
 import { closeSotto, launchSotto, openThreads, resizeWindow, type LaunchedSotto } from './support/sottoLaunch'
 import { evidenceDirectory } from '../fixtures/evidence'
+import { readOptionalLog, writeDevinControl } from '../fixtures/devinFs.mjs'
 
 const evidence = evidenceDirectory('artifacts/devin-local-provider')
 
@@ -121,7 +121,7 @@ test('uses Devin through the native adapter and preserves explicit thread decisi
     await expect.poll(async () => (await state()).status).toBe('running')
     const aliases = JSON.parse(await readFile(join(profile, 'devin-threads.json'), 'utf8')) as Record<string, { title: string; devinSessionId: string }>
     const nativeId = Object.values(aliases).find(alias => alias.title === 'Devin UI check')!.devinSessionId
-    const action = (type: string, text: string) => writeFile(join(root, `control-${nativeId}.json`), JSON.stringify({ id: randomUUID(), type, text }))
+    const action = (type: string, text: string) => writeDevinControl(root, nativeId, { type, text })
     await action('permission', 'Run synthetic check?')
     await expect(page.getByRole('button', { name: 'Deny', exact: true })).toBeVisible()
     for (const [width, height] of [[1600, 1000], [1280, 800], [820, 560]] as const) {
@@ -174,7 +174,7 @@ test('uses Devin through the native adapter and preserves explicit thread decisi
     const restored = JSON.parse(await readFile(join(profile, 'devin-threads.json'), 'utf8')) as Record<string, { devinSessionId: string }>
     expect(Object.values(restored).some(alias => alias.devinSessionId === nativeId)).toBe(true)
     expect(await page.evaluate(async () => window.sotto!.getSettings())).not.toHaveProperty('voiceCoordinatorEnabled')
-    expect(await readFile(join(root, 'violations.jsonl'), 'utf8').catch(() => '')).toBe('')
+    expect(await readOptionalLog(join(root, 'violations.jsonl'))).toBe('')
     await writeFile(join(evidence, 'contrast.json'), JSON.stringify(contrasts, null, 2))
   } finally {
     if (launched) await closeSotto(launched)
