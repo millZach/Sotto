@@ -1,4 +1,4 @@
-import type { AgentMessage, AgentThread, AgentThreadDetail } from '../../shared/agents'
+import { isVisualMessage, type AgentMessage, type AgentThread, type AgentThreadDetail } from '../../shared/agents'
 import { isWatcherSilentReply } from '../../shared/watcherRoom'
 
 const PHONE_VISIBLE_MESSAGES_MAX = 200
@@ -126,6 +126,23 @@ function tailEntriesMatch(entries: readonly PhoneTailEntry[], presented: readonl
 }
 
 /**
+ * Index in `presented` of the actively streaming assistant message, or -1 when idle or when the thread's latest raw
+ * message is not a non-visual assistant reply (so a hidden Watcher news wake-up starting turn 2 never makes turn 1's
+ * completed reply look like the active streaming tail).
+ */
+function streamingIndexOf(thread: AgentThread, presented: readonly AgentMessage[], running: boolean): number {
+  if (!running || presented.length === 0) return -1
+  const tailIndex = presented.length - 1
+  const presentedTail = presented[tailIndex]!
+  if (presentedTail.role !== 'assistant' || isVisualMessage(presentedTail)) return -1
+  if (thread.messages.length > 0) {
+    const rawTail = thread.messages[thread.messages.length - 1]!
+    if (rawTail.role !== 'assistant' || isVisualMessage(rawTail) || rawTail.id !== presentedTail.id) return -1
+  }
+  return tailIndex
+}
+
+/**
  * Bounded 200-visible-message phone detail cache owned by `DetailSends`.
  * Never walks messages before the phone's 200-message visible window, reuses decorated messages (including earlier
  * attachments) across Watcher token streaming, catches in-place mutations on unfrozen inputs, and releases cached
@@ -184,7 +201,7 @@ export class PhoneDetailCache {
       if (Object.isFrozen(presented) && cached.allTailFrozen && cached.running === running) {
         return { detail: cached.detail, retained, lastMessageOnlyUpdated: false, previousDetail: cached.detail }
       }
-      const streamingIndex = running && presentedLength > 0 && presented[presentedLength - 1]!.role === 'assistant' ? presentedLength - 1 : -1
+      const streamingIndex = streamingIndexOf(thread, presented, running)
       const witnessOk = cached.earlierWitnessIndex < 0
         || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessageAt(presented[cached.earlierWitnessIndex]!, cached.earlierWitnessIndex === streamingIndex))
       if (witnessOk && tailEntriesMatch(cached.tailEntries, presented, cached.tailEntries.length, streamingIndex)) {
@@ -192,8 +209,7 @@ export class PhoneDetailCache {
       }
     }
 
-    // Only an assistant message at the very end of a running turn is actively streaming; a newer user message starts a new turn.
-    const streamingIndex = running && presentedLength > 0 && presented[presentedLength - 1]!.role === 'assistant' ? presentedLength - 1 : -1
+    const streamingIndex = streamingIndexOf(thread, presented, running)
 
     // Path 2: single-message streaming fast path — only the last visible message changed within the bounded phone window.
     if (cached && cached.threadId === threadId && cached.previewStamp === previewStamp

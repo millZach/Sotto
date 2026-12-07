@@ -161,21 +161,22 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
   const tailIndex = len - 1
   const tail = messages[tailIndex]!
   // Only an assistant message at the very end of a running turn is actively streaming; a newer user message starts a new turn.
-  const tailStreaming = running && isWatcher && tail.role === 'assistant'
+  const tailStreaming = running && isWatcher && tail.role === 'assistant' && !isVisualMessage(tail)
   const tailNext = shownReply(tail, prefix, isWatcher, tailStreaming)
-  let lastAssistant: AgentMessage | undefined = tail.role === 'assistant' ? tail : undefined
+  let lastAssistant: AgentMessage | undefined = tail.role === 'assistant' && !isVisualMessage(tail) ? tail : undefined
   const recordLastAssistant = (): void => {
-    if (!isWatcher) return
-    if (lastAssistant && (lastAssistant.attachments?.length || lastAssistant.watcherOwnChange)) guardedLastAssistantByThread.set(threadId, lastAssistant.id)
+    if (!isWatcher || lastAssistant === undefined) return
+    if (lastAssistant.attachments?.length || lastAssistant.watcherOwnChange) guardedLastAssistantByThread.set(threadId, lastAssistant.id)
     else guardedLastAssistantByThread.delete(threadId)
   }
   let allFrozen = isFrozen && Object.isFrozen(tail) && (tail.attachments === undefined || Object.isFrozen(tail.attachments))
+  const trackLastAssistant = lastAssistant === undefined
   if (tailNext !== tail) {
     // Tail changed: allocate once and populate in a single pass (zero `slice` re-read).
     const out = new Array<AgentMessage>(len)
     for (let i = 0; i < tailIndex; i++) {
       const message = messages[i]!
-      if (tail.role !== 'assistant' && message.role === 'assistant') lastAssistant = message
+      if (trackLastAssistant && message.role === 'assistant' && !isVisualMessage(message)) lastAssistant = message
       if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
       out[i] = shownReply(message, prefix, isWatcher, false)
     }
@@ -187,7 +188,7 @@ function projectThreadMessages(threadId: string, messages: readonly AgentMessage
   let projected: AgentMessage[] | undefined
   for (let i = 0; i < tailIndex; i++) {
     const message = messages[i]!
-    if (tail.role !== 'assistant' && message.role === 'assistant') lastAssistant = message
+    if (trackLastAssistant && message.role === 'assistant' && !isVisualMessage(message)) lastAssistant = message
     if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
     const next = shownReply(message, prefix, isWatcher, false)
     if (next !== message) {
@@ -225,9 +226,15 @@ export function watcherSummaryAsShown(
   let assistantSilent = false
   let assistantCleaned: string | undefined
   if (lastAssistant !== undefined) {
-    const activeStreaming = running && (messages === undefined || messages.length === 0
-      || (messages[messages.length - 1]!.role === 'assistant' && messages[messages.length - 1]!.id === lastAssistant.id))
-    const silentCandidate = isWatcherSilentReply(lastAssistant.text, activeStreaming ? { streaming: true } : undefined)
+    let silentCandidate = isWatcherSilentReply(lastAssistant.text)
+    if (!silentCandidate && running && isWatcherSilentReply(lastAssistant.text, { streaming: true })) {
+      // Only treat a partial token as actively streaming when it is the live trailing non-visual assistant message
+      // (or, when unloaded, strictly newer than the last user message so a new turn never hides turn 1's completed reply).
+      const activeStreaming = messages && messages.length > 0
+        ? (messages[messages.length - 1]!.role === 'assistant' && !isVisualMessage(messages[messages.length - 1]!) && messages[messages.length - 1]!.id === lastAssistant.id)
+        : (summary.lastUser === undefined || Date.parse(lastAssistant.createdAt) > Date.parse(summary.lastUser.createdAt))
+      if (activeStreaming) silentCandidate = true
+    }
     const stripped = !silentCandidate ? stripWatcherLeakedTurn(lastAssistant.text) : lastAssistant.text
     const leakStripped = !silentCandidate && stripped !== lastAssistant.text
     // Ordinary summaries and prose mentioning `<USER_REQUEST>` take neither branch and never walk `messages`.

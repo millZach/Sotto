@@ -154,6 +154,21 @@ describe('PhoneDetailCache silent NO_REPLY bleed suppression', () => {
       decorateMessages: () => undefined,
     })
     expect(turnTwo.detail.messages.map(m => m.text)).toEqual(['NO_RE', 'Next question'])
+
+    // Even when a hidden Watcher news wake-up is filtered out of `presented`, `thread.messages` still holds it at the tail
+    // so turn 1's completed `NO_RE` is not mistakenly treated as the active streaming reply.
+    const rawWithHiddenWakeUp: AgentMessage[] = [...presented, { id: 'w-news', role: 'user', text: 'Sotto has news of watched threads.', wakeUp: true, createdAt: AT }]
+    const wakeUpTurn = cache.read({
+      thread: { ...threadWith(rawWithHiddenWakeUp), status: 'running' },
+      revision: 3,
+      presented,
+      retained: true,
+      canCache: true,
+      previewStamp: '',
+      forceDecorate: false,
+      decorateMessages: () => undefined,
+    })
+    expect(wakeUpTurn.detail.messages.map(m => m.text)).toEqual(['NO_RE'])
   })
 
   it('does zero element reads on a frozen cache hit even with 2,000 user messages while running', () => {

@@ -454,17 +454,24 @@ describe('Watcher own changes', () => {
       },
     })
     expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Completed.', createdAt: at } }, undefined, proxyMessages).lastAssistant?.text).toBe('Completed.')
-    expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Docs say <USER_REQUEST> here.', createdAt: at } }, undefined, proxyMessages).lastAssistant?.text).toBe('Docs say <USER_REQUEST> here.')
+    expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Docs say <USER_REQUEST> here.', createdAt: at } }, undefined, proxyMessages, 'w-prose', true).lastAssistant?.text).toBe('Docs say <USER_REQUEST> here.')
     expect(reads).toBe(0)
-    // Running summaries hide active streaming split-tokens (`NO_RE`) and show them once idle.
+    // Running summaries hide active streaming split-tokens (`NO_RE`), show them once idle, and keep turn 1's completed `NO_RE` when turn 2's user message is newer (even after unload).
     const streamingPartialSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-run-part', text: 'NO_RE', createdAt: at } }
     expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', true).lastAssistant).toBeUndefined()
     expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', false).lastAssistant?.text).toBe('NO_RE')
+    const unloadedTurnTwoSummary = { messageCount: 3, activityCount: 0, lastUser: { id: 'u-turn2', text: 'Next turn', createdAt: '2026-10-15T12:01:00.000Z' }, lastAssistant: { id: 'a-run-part', text: 'NO_RE', createdAt: at } }
+    expect(watcherSummaryAsShown(unloadedTurnTwoSummary, undefined, [], 'w-sum', true).lastAssistant?.text).toBe('NO_RE')
     // Attachment and watcherOwnChange guards keep lastAssistant visible both while loaded and after unloadWindow clears messages,
-    // without evicting across 300 earlier guarded replies and without leaving stale state once an attachment is removed.
+    // surviving visuals, user-only partial windows, and 300 other guarded threads, while clearing immediately on attachment removal.
     const withAttMsg: AgentMessage = { ...message('a-att-guard', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
     const withAttSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-att-guard', text: 'NO_REPLY', createdAt: at } }
     expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    // Appending a visual message or projecting a user-only partial window must not clear the guard.
+    watcherRepliesAsShown({ threads: [{ ...thread(), id: 'w-att', messages: [withAttMsg, { id: 'visual:1', role: 'assistant', text: '', createdAt: at, visual: { kind: 'diagram' } as never }] }] } as unknown as AgentHostSnapshot)
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    watcherRepliesAsShown({ threads: [{ ...thread(), id: 'w-att', messages: [message('u-only', 'user', 'follow-up')] }] } as unknown as AgentHostSnapshot)
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
     for (let i = 0; i < 300; i++) {
       const otherAtt: AgentMessage = { ...message(`other-${i}`, 'assistant', 'NO_REPLY'), attachments: [{ id: `oa-${i}`, name: 's.png', mimeType: 'image/png', sizeBytes: 1 }] }
       watcherRepliesAsShown({ threads: [{ ...thread(), id: `other-thread-${i}`, messages: [otherAtt] }] } as unknown as AgentHostSnapshot)
