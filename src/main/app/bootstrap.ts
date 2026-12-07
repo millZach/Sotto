@@ -279,8 +279,10 @@ export interface RuntimeController {
 }
 
 export interface NativeRuntimeWindowService {
-  /** `widget` false leaves the floating widget's window unmade until something shows it (dictation off, ADR-0107). */
-  createWindows(widget?: boolean): Promise<void>
+  /** Creates and loads the main window so launch can show it before making the floating widget (#995). */
+  createMainWindow(): Promise<unknown>
+  /** Creates and loads the floating widget window after the main window is shown (skipped when dictation is off, ADR-0107). */
+  createWidgetWindow(): Promise<unknown>
   showMain(): Promise<void>
   showMainFromActivation?(): Promise<void>
   showWidget(): Promise<void>
@@ -312,6 +314,8 @@ export interface NativeRuntimeDependencies {
   readonly installProtocols?: () => () => void
   readonly registerIpc: () => () => void
   readonly publishIdleWidgetState?: (settings: AppSettings) => Promise<void>
+  /** Runs once the main window has loaded (and shown unless `startMinimized`), right before widget startup (#995). */
+  readonly onMainWindowReady?: () => void
   readonly dictationCommands?: { start(): Promise<void>; dispose(): void }
   /** Extra press and hold shortcuts; startup applies them leniently, skipping any that fail. */
   readonly dictationShortcuts?: {
@@ -475,9 +479,12 @@ export class NativeRuntimeController implements RuntimeController {
       'native-ipc-cleanup-failed',
     )
     this.assertRunning()
-    await this.dependencies.windows.createWindows(this.dependencies.dictationOn?.() !== false)
+    const isDictationOn = (): boolean => this.dependencies.dictationOn?.() !== false
+    await this.dependencies.windows.createMainWindow()
     this.assertRunning()
     if (this.dependencies.dictationCommands !== undefined) {
+      // Open the Linux compositor command socket before showing the window so a
+      // dictation shortcut pressed on the starting screen still reaches Sotto (ADR-0086).
       try { await this.dependencies.dictationCommands.start() } catch {
         this.dependencies.log('native-dictation-command-start-failed')
       }
@@ -487,7 +494,12 @@ export class NativeRuntimeController implements RuntimeController {
       await this.dependencies.windows.showMain()
       this.assertRunning()
     }
-    if (settings.onboardingComplete && settings.showWidgetWhenIdle && this.dependencies.dictationOn?.() !== false) {
+    this.dependencies.onMainWindowReady?.()
+    if (isDictationOn()) {
+      await this.dependencies.windows.createWidgetWindow()
+      this.assertRunning()
+    }
+    if (settings.onboardingComplete && settings.showWidgetWhenIdle && isDictationOn()) {
       // The dictation widget rests as a persistent sliver once setup is done,
       // unless the user turned the idle sliver off in Settings.
       await this.dependencies.windows.showWidget()

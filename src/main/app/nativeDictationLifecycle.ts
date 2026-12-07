@@ -13,6 +13,12 @@ export interface NativeDictationLifecycleDependencies {
   readonly syncEscape: (state: NativeWidgetState) => boolean
   readonly showWidgetWhenIdle: () => boolean
   /**
+   * While true (during launch before `showMain()` finishes), idle snapshots do not
+   * trigger floating-widget creation ahead of the main window (#995). Active dictation
+   * snapshots are never deferred so a startup hotkey still reaches the widget immediately.
+   */
+  readonly deferIdleDelivery?: () => boolean
+  /**
    * The widget's presentation from main's current settings. When given it
    * replaces the presentation a renderer publication carries, so a theme saved
    * mid-session cannot be undone by a publication built from older settings.
@@ -64,6 +70,16 @@ export class NativeDictationLifecycle {
     return this.lastSnapshot === null || this.lastSnapshot.status === 'idle'
   }
 
+  /**
+   * Publishes an idle seed snapshot only while no active dictation is under way,
+   * so startup seeding after `showMain()` cannot overwrite a recording started
+   * while the widget was still loading (#995).
+   */
+  publishIdle(state: Extract<WidgetSnapshot, { status: 'idle' }>): Promise<boolean> {
+    if (!this.isIdle()) return Promise.resolve(false)
+    return this.publish(state)
+  }
+
   rendererProcessGone(kind: RendererRole): void {
     if (kind !== 'main') return
 
@@ -105,6 +121,7 @@ export class NativeDictationLifecycle {
 
   private async deliver(state: WidgetSnapshot): Promise<boolean> {
     const idle = state.status === 'idle'
+    if (idle && this.dependencies.deferIdleDelivery?.() === true) return true
     // Active states always reveal the capsule; the idle resting sliver is
     // revealed only while the idle-visibility setting is on.
     const reveal = !idle || this.dependencies.showWidgetWhenIdle()
