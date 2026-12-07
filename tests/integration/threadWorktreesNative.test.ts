@@ -1,9 +1,9 @@
 // @vitest-environment node
-import { initializeGitRepository } from '../fixtures/gitRepository'
+import { allSettledOrThrow, captureSeedSnapshot, copyVerifiedSeedRepository, gitRepositorySeed, ownedGitRepository, type SeedRepositorySnapshot } from '../fixtures/gitRepository'
 import { deferred } from '../fixtures/deferred'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { ConfiguredProviderHost } from '../../src/main/agents/providerSwitch'
 import { SottoThreadHost, ThreadRegistry } from '../../src/main/agents/threads'
 import { WorkspaceHost } from '../../src/main/agents/workspace'
@@ -14,21 +14,41 @@ import { grokFixture } from '../fixtures/fakeGrokThreadFixture'
 import { devinFixture } from '../fixtures/devinFixture'
 import { FakeProviderHost } from '../fixtures/fakeProviderHost'
 
+let baseSeed: Awaited<ReturnType<typeof gitRepositorySeed>>
+let nestedSeed: SeedRepositorySnapshot & { dispose: () => Promise<void> }
+beforeAll(async () => {
+  baseSeed = await gitRepositorySeed({ files: { 'tracked.txt': 'baseline' } })
+  const nested = await ownedGitRepository({ files: { 'tracked.txt': 'baseline' } })
+  try {
+    const app = join(nested.repo, 'packages', 'app')
+    await mkdir(app, { recursive: true })
+    await writeFile(join(app, 'tracked.txt'), 'nested project baseline')
+    nested.git('add', '.')
+    nested.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Nested project')
+    nestedSeed = { ...(await captureSeedSnapshot(nested.repo)), dispose: nested.dispose }
+  } catch (error) {
+    await nested.dispose()
+    throw error
+  }
+})
+afterAll(async () => {
+  await allSettledOrThrow([baseSeed?.dispose(), nestedSeed?.dispose()].filter((pending): pending is Promise<void> => pending !== undefined))
+})
 const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close() })
 // Functional working-copy checks use the adapter's normal acknowledgement budget.
 const factories = { codex: (requestTimeoutMs = 15_000) => codexFixture(undefined, false, requestTimeoutMs), claude: () => claudeFixture(), grok: () => grokFixture(), devin: () => devinFixture() }
 async function fixture(provider: keyof typeof factories, committed = true, nested = false, requestTimeoutMs?: number) {
   const f = await factories[provider](requestTimeoutMs)
-  let project = join(f.root, 'project'); await mkdir(project)
-  if (committed) await initializeGitRepository(project, { files: { 'tracked.txt': 'baseline' } })
-  else await git(project, ['init']) // This scenario deliberately has no initial commit.
-  if (nested) {
-    const app = join(project, 'packages', 'app'); await mkdir(app, { recursive: true })
-    await writeFile(join(app, 'tracked.txt'), 'nested project baseline')
-    await git(project, ['add', '.'])
-    await git(project, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Nested project'])
-    project = app
+  let project = join(f.root, 'project')
+  if (committed && nested) {
+    await copyVerifiedSeedRepository(nestedSeed, project)
+    project = join(project, 'packages', 'app')
+  } else if (committed) {
+    await baseSeed.copyInto(project)
+  } else {
+    await mkdir(project)
+    await git(project, ['init']) // This scenario deliberately has no initial commit.
   }
   const registry = new ThreadRegistry(f.root)
   const native = new ConfiguredProviderHost({ directory: f.root, provider: () => provider,

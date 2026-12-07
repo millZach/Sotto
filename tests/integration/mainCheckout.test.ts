@@ -4,20 +4,23 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { GitActions } from '../../src/main/agents/git/gitActions'
 import { GitStatusReader } from '../../src/main/agents/git/gitStatus'
 import { MainCheckoutKeeper, type MainCheckoutHost } from '../../src/main/agents/mainCheckout'
-import { ownedGitRepository, runFixtureGit } from '../fixtures/gitRepository'
+import { gitRepositorySeed, runFixtureGit } from '../fixtures/gitRepository'
 
-type Repository = Awaited<ReturnType<typeof ownedGitRepository>>
+type Repository = Awaited<ReturnType<Awaited<ReturnType<typeof gitRepositorySeed>>['copy']>>
+let seed: Awaited<ReturnType<typeof gitRepositorySeed>>
+beforeAll(async () => { seed = await gitRepositorySeed() })
+afterAll(async () => { await seed?.dispose() })
 const owned: Array<() => Promise<void>> = []
 afterEach(async () => { while (owned.length) await owned.pop()!() })
 
 /** A project checkout behind its remote: `other` pushes `commits` commits the project has not fetched. */
 async function behind(commits: ReadonlyArray<Readonly<Record<string, string>>> = [{ 'incoming.txt': 'incoming' }]): Promise<Repository> {
-  const repository = await ownedGitRepository({ secondClone: true })
+  const repository = await seed.copy({ secondClone: true })
   owned.push(repository.dispose)
   commits.forEach((files, index) => push(repository, files, `Incoming ${index + 1}`))
   return repository

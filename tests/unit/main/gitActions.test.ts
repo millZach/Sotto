@@ -13,7 +13,8 @@ import { deferred } from '../../fixtures/deferred'
 import { ownedGitRepository, gitRepositorySeed, initializeBareGitRepository } from '../../fixtures/gitRepository'
 
 let seed: Awaited<ReturnType<typeof gitRepositorySeed>>
-beforeAll(async () => { seed = await gitRepositorySeed({ files: { 'work.txt': 'first\n' }, message: 'First' }) })
+// These cases install deliberate hooks in .githooks after repository setup.
+beforeAll(async () => { seed = await gitRepositorySeed({ files: { 'work.txt': 'first\n' }, message: 'First', hooksPath: '.githooks' }) })
 afterAll(async () => { await seed?.dispose() })
 const repositories: Array<Awaited<ReturnType<typeof ownedGitRepository>>> = []
 afterEach(async () => { for (const repository of repositories.splice(0)) await repository.dispose() })
@@ -27,9 +28,6 @@ async function fixture(options: { remote?: boolean; gh?: GhFixture; commitMessag
   const repository = await seed.copy({ remote: options.remote !== false, secondClone: options.remote !== false })
   repositories.push(repository)
   const { root, repo, remote, other } = repository
-  // These cases install deliberate hooks in .githooks after repository setup.
-  git(repo, 'config', 'core.hooksPath', '.githooks')
-  if (options.remote !== false) git(other, 'config', 'core.hooksPath', '.githooks')
   const calls: string[][] = []
   const run: RunGitCommand = async (cwd, command, args, runOptions) => {
     calls.push([command, ...args])

@@ -1,16 +1,36 @@
 // @vitest-environment node
 
-import { initializeGitRepository } from '../fixtures/gitRepository'
+import { allSettledOrThrow, captureSeedSnapshot, copyVerifiedSeedRepository, gitRepositorySeed, initializeGitRepository, ownedGitRepository, type SeedRepositorySnapshot } from '../fixtures/gitRepository'
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fetchHeadSource, runWorktreeGit as git, ThreadWorktrees } from '../../src/main/agents/threadWorktrees'
 
 import { fixture, submoduleHistoryFixture } from '../fixtures/threadWorktreeFixture'
 
 const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid']
+let fetchedByHashOriginSeed: SeedRepositorySnapshot & { published: string; dispose: () => Promise<void> }
+let moduleSeed: Awaited<ReturnType<typeof gitRepositorySeed>>
+
+beforeAll(async () => {
+  const origin = await ownedGitRepository({ files: { 'module.txt': 'published baseline' }, message: 'Module baseline', identity: { name: 'Fixture', email: 'fixture@example.invalid' } })
+  try {
+    const tree = origin.git('rev-parse', 'HEAD^{tree}').trim()
+    const published = (await git(origin.repo, [...identity, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Published on no branch'])).trim()
+    await git(origin.repo, ['update-ref', 'refs/pull/1/head', published])
+    fetchedByHashOriginSeed = { ...(await captureSeedSnapshot(origin.repo)), published, dispose: origin.dispose }
+  } catch (error) {
+    await origin.dispose()
+    throw error
+  }
+  moduleSeed = await gitRepositorySeed({ files: { 'module.txt': 'committed' }, message: 'Module', identity: { name: 'Fixture', email: 'fixture@example.invalid' } })
+})
+
+afterAll(async () => {
+  await allSettledOrThrow([fetchedByHashOriginSeed?.dispose(), moduleSeed?.dispose()].filter((pending): pending is Promise<void> => pending !== undefined))
+})
 
 describe("independent working-copy allocation", () => {
   it.each(['branch', 'tag', 'no-remote'] as const)('requires acknowledgement of clean submodule history outside HEAD (%s)', async reference => {
@@ -140,12 +160,9 @@ describe("independent working-copy allocation", () => {
    */
   async function fetchedByHashFixture() {
     const f = await fixture()
-    const origin = join(f.root, 'module-origin'); await mkdir(origin)
-    await writeFile(join(origin, 'module.txt'), 'published baseline')
-    await initializeGitRepository(origin, { files: {}, message: 'Module baseline', identity: { name: 'Fixture', email: 'fixture@example.invalid' } })
-    const tree = (await git(origin, ['rev-parse', 'HEAD^{tree}'])).trim()
-    const published = (await git(origin, [...identity, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Published on no branch'])).trim()
-    await git(origin, ['update-ref', 'refs/pull/1/head', published])
+    const origin = join(f.root, 'module-origin')
+    const published = fetchedByHashOriginSeed.published
+    await copyVerifiedSeedRepository(fetchedByHashOriginSeed, origin, [['refs/pull/1/head', published]])
     await git(f.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', origin, 'module'])
     await git(join(f.project, 'module'), ['-c', 'protocol.file.allow=always', 'fetch', 'origin', published])
     await git(join(f.project, 'module'), ['checkout', '--detach', published])
@@ -215,9 +232,8 @@ describe("independent working-copy allocation", () => {
   it.each(['clean', 'recursive', 'dirty-hidden'])('reclaims initialized submodules safely (%s)', async mode => {
     const recursive = mode === 'recursive'
     const f = await fixture()
-    const module = join(f.root, 'module'); await mkdir(module)
-    await writeFile(join(module, 'module.txt'), 'committed')
-    await initializeGitRepository(module, { files: {}, message: "Module", identity: { name: "Fixture", email: "fixture@example.invalid" } })
+    const module = join(f.root, 'module')
+    await moduleSeed.copyInto(module)
     if (recursive) {
       const childModule = join(f.root, 'child-module'); await mkdir(childModule)
       await writeFile(join(childModule, 'child.txt'), 'committed child')
