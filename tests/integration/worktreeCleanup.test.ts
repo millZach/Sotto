@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto'
-import { initializeGitRepository } from '../fixtures/gitRepository'
+import { gitRepositorySeed } from '../fixtures/gitRepository'
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { runWorktreeGit as git, ThreadWorktrees, type RunGit } from '../../src/main/agents/threadWorktrees'
 import { WorktreeCleanup } from '../../src/main/agents/worktreeCleanup'
 import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentThread, type AgentWorktree } from '../../src/shared/agents'
@@ -13,6 +13,9 @@ import type { GitPullRequestLink } from '../../src/shared/gitPullRequests'
 import type { PullRequestObservation } from '../../src/main/agents/watcherEvidence'
 import type { MergedSettleExpectation, PullRequestState } from '../../src/main/agents/worktreeCleanup'
 
+let seed: Awaited<ReturnType<typeof gitRepositorySeed>>
+beforeAll(async () => { seed = await gitRepositorySeed({ files: { 'tracked.txt': 'baseline', '.gitignore': 'node_modules/\n' } }) })
+afterAll(async () => { await seed?.dispose() })
 const roots: string[] = []
 afterEach(async () => {
   for (const root of roots.splice(0)) {
@@ -24,8 +27,8 @@ const commit = (cwd: string, message: string) => git(cwd, ['-c', 'user.name=Fixt
 
 async function repository(run?: RunGit) {
   const root = await mkdtemp(join(tmpdir(), 'sotto-cleanup-test-')); roots.push(root)
-  const project = join(root, 'project'); await mkdir(project)
-  await initializeGitRepository(project, { files: { 'tracked.txt': 'baseline', '.gitignore': 'node_modules/\n' } })
+  const project = join(root, 'project')
+  await seed.copyInto(project)
   const worktrees = new ThreadWorktrees(root, run)
   const checkout = async () => worktrees.inspect(await worktrees.ensure(await worktrees.allocate(project, 'independent')))
   return { root, project, worktrees, checkout }

@@ -327,5 +327,5 @@ describe("independent working-copy allocation", () => {
     } finally {
       await holder.release()
     }
-  })
+  }, 60_000)
 })

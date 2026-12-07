@@ -1,6 +1,6 @@
-import { ownedGitRepository, initializeBareGitRepository } from '../../fixtures/gitRepository'
+import { gitRepositorySeed, initializeBareGitRepository } from '../../fixtures/gitRepository'
 // @vitest-environment node
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { mkdir, writeFile, rm, rename, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -11,6 +11,12 @@ import type { GitReview } from '../../../src/shared/gitChanges'
 import type { ToolsResult } from '../../../src/shared/tools'
 
 const unwrap = <T>(result: ToolsResult<T>): T => { if (!result.ok) throw new Error(JSON.stringify(result)); return result.value }
+let seed: Awaited<ReturnType<typeof gitRepositorySeed>>
+beforeAll(async () => {
+  seed = await gitRepositorySeed({ files: { 'changed.txt': 'before\n', 'deleted.txt': 'delete me\n' },
+    identity: { name: 'Sotto owned test', email: 'test@example.invalid' }, message: 'fixture' })
+})
+afterAll(async () => { await seed?.dispose() })
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose() })
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8' })
@@ -18,8 +24,7 @@ const commit = (cwd: string, message: string) => { git(cwd, 'add', '-A'); git(cw
 const file = (review: GitReview, path: string) => review.files.find(item => item.path === path)
 const patchOf = (review: GitReview, path: string): string => { const content = file(review, path)?.content; return content?.kind === 'text' ? content.patch : '' }
 async function fixture() {
-  const repository = await ownedGitRepository({ files: { 'changed.txt': 'before\n', 'deleted.txt': 'delete me\n' },
-    identity: { name: 'Sotto owned test', email: 'test@example.invalid' }, message: 'fixture' })
+  const repository = await seed.copy()
   const { root, repo } = repository
   // dispose() kills an in-flight Git poll, but Windows releases its cwd handle after process exit.
   cleanup.push(repository.dispose)

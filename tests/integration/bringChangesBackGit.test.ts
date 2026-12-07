@@ -2,16 +2,19 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { BringBackRefusal, GitActions } from '../../src/main/agents/git/gitActions'
 import { GitStatusReader, runGitStatusCommand, type RunGitCommand } from '../../src/main/agents/git/gitStatus'
-import { initializeGitRepository, runFixtureGit } from '../fixtures/gitRepository'
+import { gitRepositorySeed, runFixtureGit } from '../fixtures/gitRepository'
 
 /**
  * Bring changes to <branch> (#1030) as Git does it, over real repositories in a temporary folder: a project folder on
  * `main`, which is where a parent thread on the shared checkout works, and a child's worktree on its own branch made
  * from `main`. Each refusal leaves every branch and folder as it was.
  */
+let seed: Awaited<ReturnType<typeof gitRepositorySeed>>
+beforeAll(async () => { seed = await gitRepositorySeed({ files: { 'work.txt': 'one\ntwo\nthree\n' }, message: 'Baseline' }) })
+afterAll(async () => { await seed?.dispose() })
 const roots: string[] = []
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) })
 const git = (cwd: string, ...args: string[]): string => runFixtureGit(cwd, ...args).trim()
@@ -27,7 +30,7 @@ async function repository() {
   const root = await mkdtemp(join(tmpdir(), 'sotto-bring-back-'))
   roots.push(root)
   const project = join(root, 'project'), child = join(root, 'child')
-  await initializeGitRepository(project, { files: { 'work.txt': 'one\ntwo\nthree\n' }, message: 'Baseline' })
+  await seed.copyInto(project)
   git(project, 'worktree', 'add', '-q', '-b', 'sotto/child', child, 'main')
   const status = new GitStatusReader({ fetchIntervalMs: () => 0 })
   const actions = new GitActions({ status, writeCommitMessage: async () => null, writePullRequestText: async () => null })
