@@ -294,6 +294,8 @@ export class WatcherEvidenceStore {
     }
     return true
   }
+  /** Whether the `working-copy` evidence slot is currently present for `key` (not evicted by the 300-slot cap). */
+  hasWorkingCopySlot(key: string): boolean { return this.entries.get(key)?.has('working-copy') === true }
   private notePassing(key: string, slot: string, item: WatcherEvidence, previous: WatcherEvidence | undefined): void {
     const passing = this.passing.get(key) ?? new Map<string, { head: string | undefined; since: string }>()
     const kept = passing.get(slot)

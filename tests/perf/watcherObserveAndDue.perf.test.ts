@@ -115,7 +115,9 @@ async function createObserveRig(options: { extraFailedWithMessageCount?: number 
         createdAt: iso(j),
       }
       if (j < messagesPerThread - 4) {
+        const msgId = j === messagesPerThread - 2 ? head : `m-${i}-${j}`
         Object.defineProperty(msg, 'role', { enumerable: true, get: () => { messageReads++; return j % 2 === 0 ? 'user' : 'assistant' } })
+        Object.defineProperty(msg, 'id', { enumerable: true, get: () => { messageReads++; return msgId } })
       }
       return msg
     })
@@ -263,11 +265,35 @@ async function createObserveRig(options: { extraFailedWithMessageCount?: number 
     watcher.observe(currentSnap, emptyKnown, change)
   }
 
+  const stepStreamingFailedWorker = () => {
+    const prevSnap = currentSnap
+    const idx = 2 // worker-1 (standing watch carrying historical failed operations with messageId)
+    const prevThread = prevSnap.threads[idx]!
+    const nextThread: AgentThread = {
+      ...prevThread,
+      messages: [
+        ...prevThread.messages.slice(0, -1),
+        { ...prevThread.messages.at(-1)!, text: `Assistant chunk ${++stepSeq}` },
+      ],
+    }
+    const nextThreads = prevSnap.threads.slice()
+    nextThreads[idx] = nextThread
+    currentSnap = { ...prevSnap, threads: nextThreads }
+    patchLocalIndex(currentView, nextThreads, nextThread, prevThread)
+    const change: HostThreadsChange = {
+      from: prevSnap,
+      threads: [nextThread],
+      previous: new Map([[prevThread.id, prevThread]]),
+    }
+    watcher.observe(currentSnap, emptyKnown, change)
+  }
+
   return {
     watcher,
     control: f.control,
     record,
     stepStreamingUnwatched,
+    stepStreamingFailedWorker,
     messageReads: () => messageReads,
     resetMessageReads: () => { messageReads = 0 },
     async close() {
@@ -505,10 +531,12 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(failedOps.filter(op => op.messageId === undefined)).toHaveLength(15)
       expect(failedOps.filter(op => op.messageId !== undefined)).toHaveLength(525)
 
-      // Prime steady state, then run 50 streaming updates on an unwatched thread: zero older message reads even above 500 failures.
+      // Prime steady state, then run 50 streaming updates on an unwatched thread AND 20 assistant-tail streaming updates
+      // on worker-1 (which carries historical failed ops with messageId): zero older message role/id reads.
       obs.stepStreamingUnwatched()
       obs.resetMessageReads()
       for (let i = 0; i < 50; i++) obs.stepStreamingUnwatched()
+      for (let i = 0; i < 20; i++) obs.stepStreamingFailedWorker()
       expect(obs.messageReads()).toBe(0)
     } finally {
       await obs.close()
@@ -600,17 +628,21 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       expect(wake.wakes.evidence.threadVersion(key10)).toBeGreaterThan(versionBeforeTick)
       expect(putSpy).not.toHaveBeenCalled()
 
-      // 4b. If the native-turn slot is evicted at the 300-entry cache limit, observe() restores it on the next pass.
+      // 4b. If the native-turn and working-copy slots are evicted at the 300-entry cache limit, observe() restores both on the next pass.
       for (let slot = 0; slot < 305; slot++) {
         wake.wakes.evidence.put(`synthetic:evict:${slot}`, {
           target: target10, source: 'checkpoint', observedAt: iso(10 + slot), freshness: 'fresh', availability: 'available',
           fact: 'files-changed', checkpointId: `cp-${slot}`,
         })
       }
-      expect(wake.wakes.evidence.read(target10, true, BASE_MS + 60_000).some(item => item.source === 'native-turn')).toBe(false)
+      const afterEvict = wake.wakes.evidence.read(target10, true, BASE_MS + 60_000)
+      expect(afterEvict.some(item => item.source === 'native-turn')).toBe(false)
+      expect(afterEvict.some(item => item.source === 'working-copy')).toBe(false)
       wake.advance(1_000)
       wake.wakes.observe()
-      expect(wake.wakes.evidence.read(target10, true, BASE_MS + 61_000).some(item => item.source === 'native-turn')).toBe(true)
+      const afterRestore = wake.wakes.evidence.read(target10, true, BASE_MS + 61_000)
+      expect(afterRestore.some(item => item.source === 'native-turn')).toBe(true)
+      expect(afterRestore.some(item => item.source === 'working-copy')).toBe(true)
 
       // 5. Merge-train mutations (noteReady / endReady) bump threadVersion().
       const trainTarget = { hostId: centerHostId, threadId: 'watched-10' }

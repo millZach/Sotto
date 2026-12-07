@@ -635,6 +635,9 @@ export class WatcherService implements WatcherControlHooks {
   private readonly outcomeUnchanged = new Map<string, { readonly thread: AgentThread; readonly connected: boolean; readonly swarmMessageId: string | undefined; readonly swarmOutcome: string | undefined; readonly swarmPending: boolean | undefined }>()
   /** Record for which all `failedWithMessageLocal` operations already proved `deliveryChange().changes === false` on unchanged threads. */
   private failedDeliveriesVerifiedRecord: Readonly<WatcherRecord> | undefined
+  /** Cached `humanTurnRunning` results for unchanged running standing-watched threads, cleared when record or delegation briefs move. */
+  private humanTurnCacheKey: { readonly record: Readonly<WatcherRecord>; readonly briefs: number } | undefined
+  private readonly humanTurnCache = new Map<string, { readonly thread: AgentThread; readonly result: boolean }>()
   /** The room's target keys, for the record they were built from (`roomKeys`). */
   private roomKeyed: RoomKeys | undefined
   /** Every recorded operation's request and retry key, for the record they were read from (`recorded`). */
@@ -4947,7 +4950,22 @@ export class WatcherService implements WatcherControlHooks {
         const observed = read(), observedIndex = draft ? this.recordIndex(observed) : index
         const live = draft ? observed.watches!.find(item => item.id === watch.id)! : watch
         let paused = live.pausedByUserMessageId
-        if (this.humanTurnRunning(thread, observed, head, observedIndex)) paused = head ?? 'unobserved-user-turn'
+        const briefs = this.options.control.delegationBriefsRevision()
+        let humanRunning: boolean
+        if (unchanged && !draft && this.humanTurnCacheKey?.record === observed && this.humanTurnCacheKey.briefs === briefs
+          && this.humanTurnCache.get(thread.id)?.thread === thread) {
+          humanRunning = this.humanTurnCache.get(thread.id)!.result
+        } else {
+          humanRunning = this.humanTurnRunning(thread, observed, head, observedIndex)
+          if (!draft) {
+            if (this.humanTurnCacheKey?.record !== observed || this.humanTurnCacheKey.briefs !== briefs) {
+              this.humanTurnCache.clear()
+              this.humanTurnCacheKey = { record: observed, briefs }
+            }
+            this.humanTurnCache.set(thread.id, { thread, result: humanRunning })
+          }
+        }
+        if (humanRunning) paused = head ?? 'unobserved-user-turn'
         // A send the user set aside with Continue with a new message no longer holds the watch (#1222).
         else if (paused !== null && (!this.options.control.hasPendingThreadWork(thread.id, { setAsideIgnored: true })
           || machineHead() && !this.userWorkPending(thread.id, observed) && (paused === 'unobserved-user-turn' || paused === head))) paused = null
@@ -5002,7 +5020,7 @@ export class WatcherService implements WatcherControlHooks {
     const passHost = this.options.control.hostId()
     // A record loaded with prompt turns nothing reads lets go of them on its first pass, as every pass once did.
     if (!changes.length && !draft && !this.options.control.watcherRecords.needsPruning()
-      && this.recordSettled(this.view(), snapshot, threadOf, delivery, deliveries, failedDrafts, passHost, aside, changedIds)) { this.observed(); this.pruneRemoteGuards(); return }
+      && this.recordSettled(this.view(), snapshot, threadOf, delivery, deliveries, failedDrafts, passHost, aside, changedIds, incremental ? changed!.previous : undefined)) { this.observed(); this.pruneRemoteGuards(); return }
     this.options.control.watcherRecords.mutate(next => {
       for (const change of changes) change(next)
       for (const operation of next.operations.filter(item => item.target.hostId === localId)) {
@@ -5083,14 +5101,16 @@ export class WatcherService implements WatcherControlHooks {
    * accepted, a start that never began failed, then the delivery it is now seen to have. `changes` says whether doing so
    * would change the operation; `recordSettled` asks only that, and the end of the pass does the rest.
    */
-  private deliveryChange(operation: Readonly<WatcherOperation>, thread: AgentThread | undefined, sent: Readonly<AgentDelivery> | undefined, failedDrafts: ReadonlySet<string | undefined>) {
+  private deliveryChange(operation: Readonly<WatcherOperation>, thread: AgentThread | undefined, sent: Readonly<AgentDelivery> | undefined, failedDrafts: ReadonlySet<string | undefined>, seenUserMessageIds?: ReadonlySet<string>) {
     const stopAccepted = operation.action === 'stop' && operation.deliveryState === 'uncertain' && Boolean(operation.commandId && !this.active.has(operation.id)
       && !this.options.control.watcherCommandOutstanding(operation.commandId) && thread && this.connected(thread) && thread.status === 'idle')
     const creationFailed = Boolean(operation.creationUncertain && thread && this.connected(thread) && this.options.host.watcherCreationPhase(thread.id) !== 'starting')
     // Already-accepted operations only care about `seen()` when creation uncertainty is clearing or an uncertain
     // delivery / failed draft could supersede it; otherwise `then` cannot change the operation, avoiding an O(messages) scan.
     const needsSeen = operation.deliveryState !== 'accepted' || creationFailed || sent?.status === 'uncertain' || failedDrafts.has(operation.draftId)
-    const seen = () => Boolean(needsSeen && operation.messageId && thread?.messages.some(item => item.role === 'user' && item.id === operation.messageId))
+    const seen = () => Boolean(needsSeen && operation.messageId && (seenUserMessageIds !== undefined
+      ? seenUserMessageIds.has(operation.messageId)
+      : thread?.messages.some(item => item.role === 'user' && item.id === operation.messageId)))
     const then = sent?.status === 'accepted' || seen() ? 'accepted' as const : sent?.status === 'uncertain' && !this.active.has(operation.id) ? 'uncertain' as const
       : failedDrafts.has(operation.draftId) ? 'queue-failure' as const : undefined
     const changes = stopAccepted || creationFailed || then === 'accepted' && operation.deliveryState !== 'accepted'
@@ -5115,23 +5135,33 @@ export class WatcherService implements WatcherControlHooks {
   private recordSettled(record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, threads: ThreadLookup,
     delivery: (operation: Readonly<WatcherOperation>) => Readonly<AgentDelivery> | undefined,
     deliveries: ReadonlyMap<string, Readonly<AgentDelivery>>, failedDrafts: ReadonlySet<string | undefined>, passHost: string | undefined,
-    aside: ReadonlySet<string>, changedIds?: ReadonlySet<string>): boolean {
+    aside: ReadonlySet<string>, changedIds?: ReadonlySet<string>, previousThreads?: ReadonlyMap<string, AgentThread>): boolean {
     const index = this.recordIndex(record)
     if (this.outcomeUnchangedRecord !== record) { this.outcomeUnchanged.clear(); this.failedDeliveriesVerifiedRecord = undefined; this.outcomeUnchangedRecord = record }
     if (index.hostId === passHost) {
       for (const operation of index.openLocalDeliveries) {
         if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
       }
-      // Failed operations carrying a `messageId` can only flip via `seen()` when their own thread changes, or via
-      // `deliveries`/`failedDrafts` (checked below). Verify all once per record (and on non-incremental passes), then only touched threads.
+      // Failed operations carrying a `messageId` can only flip via `seen()` when their own thread gains a user message,
+      // or via `deliveries`/`failedDrafts` (checked below). Verify all once per record, then only changed threads whose
+      // user messages could have changed (assistant-only tail streaming skips in O(1) without reading older message fields).
       if (index.failedWithMessageLocal.length > 0) {
         if (changedIds !== undefined && this.failedDeliveriesVerifiedRecord === record) {
           for (const threadId of changedIds) {
             const ops = index.failedWithMessageByThread.get(threadId)
             if (!ops) continue
-            const thread = threads(threadId)
+            const thread = threads(threadId), prev = previousThreads?.get(threadId)
+            if (prev && thread && prev.messages.length === thread.messages.length && prev.messages.length > 0) {
+              const last = prev.messages.length - 1
+              if (prev.messages[last]!.role === 'assistant' && thread.messages[last]!.role === 'assistant') {
+                let samePrefix = true
+                for (let i = 0; i < last; i++) if (prev.messages[i] !== thread.messages[i]) { samePrefix = false; break }
+                if (samePrefix) continue
+              }
+            }
+            const userIds = thread && ops.length > 1 ? new Set(thread.messages.flatMap(item => item.role === 'user' ? [item.id] : [])) : undefined
             for (const operation of ops) {
-              if (this.deliveryChange(operation, thread, delivery(operation), failedDrafts).changes) return false
+              if (this.deliveryChange(operation, thread, delivery(operation), failedDrafts, userIds).changes) return false
             }
           }
         } else {

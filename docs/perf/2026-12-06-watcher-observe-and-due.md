@@ -36,7 +36,7 @@ Measured on December 6, 2026 on Windows 11 (`Node v24.14.1`; CI pins `.node-vers
 | `WatcherService.observe()` (100 calls, 100 threads × 80 msgs, 500 ops incl. 30 failed) | 132.94 ms (1.3294 ms/call) | 8.77 ms (0.0877 ms/call) | **15.2× faster (-93.4%)** |
 | Older thread message reads during bench (510 calls; 1-time warmup prime, `0` steady-state) | 19,573,800 (38,380/call) | 1,520 warmup / 0 steady-state | **-99.99% (0 steady-state)** |
 | `WatcherWakeUp.news()` (`due()`, 100 calls × 100 due events) | 38.27 ms (0.3827 ms/call) | 5.44 ms (0.0544 ms/call) | **7.0× faster (-85.8%)** |
-| `WatcherWakeUp.observeSoon()` (100 calls, unwatched streaming at 20 Hz + 20 `watcher-history`) | 4.54 ms (0.0454 ms/call) | 1.94 ms (0.0194 ms/call) | **2.34× faster (-57.3%)** |
+| `WatcherWakeUp.observeSoon()` (100 calls inside one 250 ms wait window, fixed clock + 20 `watcher-history`) | 4.54 ms (0.0454 ms/call) | 1.94 ms (0.0194 ms/call) | **2.34× faster (-57.3%)** |
 | `WatcherWakeUp.observe()` (`observePass()`, 100 calls, 1 watched streaming + 39 idle) | 268.30 ms (2.6830 ms/call) | 22.04 ms (0.2204 ms/call) | **12.2× faster (-91.8%)** |
 
 ### `tests/perf/watcherWakeUpPass.perf.test.ts` (legacy unfrozen-record benchmark)
