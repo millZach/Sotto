@@ -7,6 +7,7 @@
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
 import { write as writePng } from 'pngjs/lib/png-sync'
 import { FilesBindingsMirror, FilesBindingsTracker } from '../../../../src/main/engine/filesBindingsMirror'
@@ -54,21 +55,69 @@ function makeThread(overrides: Partial<AgentThread> & { id: string; projectId: s
   } as unknown as AgentThread
 }
 
-function staticValueImportSpecifiers(source: string): string[] {
+function staticValueImportSpecifiers(filePath: string, source: string): string[] {
+  const parsed = ts.createSourceFile(filePath, source, ts.ScriptTarget.Latest, true)
   const specifiers: string[] = []
-  // Match top-level static `import` and `export ... from` statements, skipping `import type` / `export type`.
-  const statementPattern = /^(?:import|export)\s+(?!type\b)[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/gmu
-  for (const match of source.matchAll(statementPattern)) {
-    const clause = match[0]
-    // Skip `import { type Foo, type Bar } from '...'` where every imported binding is type-only.
-    const named = /\{([^}]+)\}/u.exec(clause)
-    if (named && !/^(?:import|export)\s+[A-Za-z0-9_$*]/u.test(clause)) {
-      const bindings = named[1]!.split(',').map(part => part.trim()).filter(Boolean)
-      if (bindings.length > 0 && bindings.every(binding => /^type\s+/u.test(binding))) continue
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause
+      if (!clause) {
+        // Side-effect import (`import './mod'`) always evaluates the target at load time.
+        specifiers.push(node.moduleSpecifier.text)
+      } else if (!clause.isTypeOnly) {
+        const hasValueBinding = Boolean(clause.name)
+          || !clause.namedBindings
+          || ts.isNamespaceImport(clause.namedBindings)
+          || clause.namedBindings.elements.some(element => !element.isTypeOnly)
+        if (hasValueBinding) specifiers.push(node.moduleSpecifier.text)
+      }
+    } else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      const hasValueBinding = !node.exportClause
+        || ts.isNamespaceExport(node.exportClause)
+        || node.exportClause.elements.some(element => !element.isTypeOnly)
+      if (hasValueBinding) specifiers.push(node.moduleSpecifier.text)
+    } else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'require') {
+      const arg = node.arguments[0]
+      if (arg && ts.isStringLiteral(arg)) specifiers.push(arg.text)
     }
-    specifiers.push(match[1]!)
+    ts.forEachChild(node, visit)
   }
+  visit(parsed)
   return specifiers
+}
+
+function isOutOfProcessEngineFlag(expr: ts.Expression): boolean {
+  const unwrapped = ts.isParenthesizedExpression(expr) ? expr.expression : expr
+  if (ts.isElementAccessExpression(unwrapped)) {
+    return ts.isIdentifier(unwrapped.expression)
+      && unwrapped.expression.text === 'owlFeatures'
+      && ts.isStringLiteral(unwrapped.argumentExpression)
+      && unwrapped.argumentExpression.text === 'out-of-process-engine'
+  }
+  return false
+}
+
+function isInsideInProcessEngineBranch(node: ts.Node): boolean {
+  let current: ts.Node | undefined = node
+  while (current?.parent) {
+    const parent: ts.Node = current.parent
+    if (ts.isConditionalExpression(parent) && parent.whenFalse === current && isOutOfProcessEngineFlag(parent.condition)) {
+      return true
+    }
+    if (ts.isIfStatement(parent)) {
+      if (parent.elseStatement === current && isOutOfProcessEngineFlag(parent.expression)) return true
+      if (
+        parent.thenStatement === current
+        && ts.isPrefixUnaryExpression(parent.expression)
+        && parent.expression.operator === ts.SyntaxKind.ExclamationToken
+        && isOutOfProcessEngineFlag(parent.expression.operand)
+      ) {
+        return true
+      }
+    }
+    current = parent
+  }
+  return false
 }
 
 function resolveLocalTsFile(fromFile: string, specifier: string): string | null {
@@ -88,7 +137,7 @@ function collectStaticImportGraph(entryFile: string): Set<string> {
     if (visited.has(current)) continue
     visited.add(current)
     const source = readFileSync(current, 'utf8')
-    for (const specifier of staticValueImportSpecifiers(source)) {
+    for (const specifier of staticValueImportSpecifiers(current, source)) {
       const target = resolveLocalTsFile(current, specifier)
       if (target !== null && !visited.has(target)) queue.push(target)
     }
@@ -108,11 +157,27 @@ describe('desktop engine zero-Electron boundary (ADR-0210)', () => {
     expect(offenders).toEqual([])
   })
 
-  it('keeps src/main/index.ts free of static imports into the desktop engine graph so Owl does not evaluate it twice (ADR-0210)', () => {
+  it('keeps src/main/index.ts free of static imports into the desktop engine graph and confines dynamic loading to the in-process branch (ADR-0210)', () => {
     const entryPath = join(process.cwd(), 'src/main/index.ts')
     const entrySource = readFileSync(entryPath, 'utf8')
-    expect(entrySource).not.toMatch(/^\s*import\s+(?!type\b)[\s\S]*?from\s+['"]\.\/engine\/createDesktopEngine['"]/mu)
-    expect(entrySource).toMatch(/import\(\s*['"]\.\/engine\/createDesktopEngine['"]\s*\)/u)
+    const parsedEntry = ts.createSourceFile(entryPath, entrySource, ts.ScriptTarget.Latest, true)
+
+    const dynamicEngineImports: ts.CallExpression[] = []
+    const findDynamicImports = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node)
+        && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments[0]
+        && ts.isStringLiteral(node.arguments[0])
+        && node.arguments[0].text === './engine/createDesktopEngine'
+      ) {
+        dynamicEngineImports.push(node)
+      }
+      ts.forEachChild(node, findDynamicImports)
+    }
+    findDynamicImports(parsedEntry)
+    expect(dynamicEngineImports).toHaveLength(1)
+    expect(isInsideInProcessEngineBranch(dynamicEngineImports[0]!)).toBe(true)
 
     const reachable = [...collectStaticImportGraph(entryPath)].map(file => relative(process.cwd(), file).replaceAll('\\', '/'))
     const forbidden = [

@@ -17,10 +17,14 @@ in its child process.
   Extracted the 1-line `phonesCompressed()` env helper (re-exported from `src/main/phones/phoneAccess.ts`) and the
   Electron folder picker `chooseProjectDirectoryInElectron()` (re-exported from `src/main/agents/ipc.ts`) so
   `src/main/index.ts` does not transitively import `socketServer.ts` or `ipcCore.ts`.
-- **Deterministic CI boundary guard (`tests/unit/main/engine/engineBoundary.test.ts`).** Walks the transitive static
-  value-import graph of `src/main/index.ts` and asserts that `createDesktopEngine.ts`, `control.ts`, `watcher.ts`,
+- **Deterministic CI boundary guards (`tests/unit/main/engine/engineBoundary.test.ts`, `tests/e2e/engine-lazy-load.spec.ts`).**
+  Uses TypeScript's parser (`ts.createSourceFile`) to walk the transitive static value-import graph of `src/main/index.ts`
+  (including side-effect imports and `require()`) and assert that `createDesktopEngine.ts`, `control.ts`, `watcher.ts`,
   `ipcCore.ts`, `desktopHostRouter.ts`, `desktopHosts.ts`, `phoneAccess.ts`, `socketServer.ts`, and everything under
-  `src/main/agents/providers/` are unreachable statically from Electron's shell entry.
+  `src/main/agents/providers/` are unreachable statically, while verifying that the sole dynamic
+  `import('./engine/createDesktopEngine')` sits inside the in-process branch of `owlFeatures['out-of-process-engine']`.
+  `tests/e2e/engine-lazy-load.spec.ts` launches the built app in both modes and asserts the `createDesktopEngine` chunk
+  is absent from Electron main's module cache when `out-of-process-engine=1` and present in-process.
 
 ## Bundle size (`npm run build`, `out/main/`)
 
@@ -78,4 +82,5 @@ npm run build
 $env:SOTTO_OWL_FEATURES = 'out-of-process-engine=1'; $env:SOTTO_PERF_BENCH = '1'; $env:SOTTO_LAUNCH_RUNS = '7'
 npx playwright test tests/e2e/launch-time.spec.ts
 npx vitest run tests/unit/main/engine/engineBoundary.test.ts tests/unit/release/packaging.test.ts --maxWorkers=2
+npx playwright test tests/e2e/engine-lazy-load.spec.ts
 ```
