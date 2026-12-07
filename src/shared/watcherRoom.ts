@@ -578,19 +578,18 @@ export function stripWatcherLeakedTurn(text: string): string {
   lines.push({ start, text: text.slice(start) })
 
   let fence: CodeFenceState | undefined
-  let sawContent = false
+  let leadingSilentOnly = true
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.text
     const nextFence = advanceLeakedTurnFence(line, fence)
     fence = nextFence.fence
-    if (nextFence.toggled || fence) { sawContent = true; continue }
+    if (nextFence.toggled || fence) { leadingSilentOnly = false; continue }
     if (line.trim().length === 0) continue
-    const firstContent = !sawContent
-    sawContent = true
     // Require unindented column-0 boundaries so Markdown indented code blocks (4 spaces or tab) are never truncated.
-    if (isAsciiOrUnicodeSpace(line, 0)) continue
+    if (isAsciiOrUnicodeSpace(line, 0)) { leadingSilentOnly = false; continue }
     const trimmedEnd = line.trimEnd()
-    const isLeadingSilent = firstContent && trimmedEnd === WATCHER_SILENT_REPLY
+    const isLeadingSilent = leadingSilentOnly && trimmedEnd === WATCHER_SILENT_REPLY
+    if (!isLeadingSilent) leadingSilentOnly = false
     const isRoleLine = WATCHER_LEAKED_ROLE_SET.has(trimmedEnd)
     const isTagLine = trimmedEnd === '<USER_REQUEST>'
     if (!isLeadingSilent && !isRoleLine && !isTagLine) continue

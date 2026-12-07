@@ -469,6 +469,10 @@ describe('Watcher own changes', () => {
     expect(preTruncLeaked?.text).toBe('x'.repeat(1_995))
     const preTruncGenuine = cleanWatcherAssistantForSummary(message('pre-gen', 'assistant', `${'x'.repeat(1_994)}\nuser\n<account>`))
     expect(preTruncGenuine?.text).toBe(`${'x'.repeat(1_994)}\nuser\n<account>`)
+    // Pre-cleaned summaries do not re-strip genuine `<USER_ACCOUNT>` excerpts clipped at `<U`.
+    const genuineUrlMsg = message('pre-gen-u', 'assistant', `${'x'.repeat(1_993)}\nuser\n<USER_ACCOUNT>`)
+    rememberWatcherSummaryGuard('pre-gen-u-thread', genuineUrlMsg, true)
+    expect(watcherSummaryAsShown({ messageCount: 2, activityCount: 0, lastAssistant: { id: 'pre-gen-u', text: `${'x'.repeat(1_993)}\nuser\n<U`, createdAt: at } }, undefined, [], 'pre-gen-u-thread').lastAssistant?.text).toBe(`${'x'.repeat(1_993)}\nuser\n<U`)
     // Ordinary summaries never scan the message window (0 element reads even on a 200-message window).
     let reads = 0
     const proxyMessages = new Proxy(Array.from({ length: 200 }, (_, i) => message(`m-${i}`, 'assistant', 'ok')), {
@@ -583,6 +587,16 @@ describe('Watcher own changes', () => {
     const revealed = watcherRepliesAsShown(lateAttSnap).threads[0]!.messages[1]!
     expect(revealed.text).toBe('NO_REPLY')
     expect(revealed.attachments?.[0]?.id).toBe('late-att')
+
+    // Clone reuse never drops metadata like `providerError: true` when a cleaned reply is updated with it.
+    const errReply = message('err-bleed', 'assistant', 'Limit hit.\nuser\n<USER_REQUEST>\nSotto has news.')
+    const errMsgs = [message('eu0', 'user', 'go'), errReply]
+    const errSnap = { threads: [{ ...thread(), messages: errMsgs }] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(errSnap).threads[0]!.messages[1]!.providerError).toBeUndefined()
+    errMsgs[1] = { ...errReply, providerError: true }
+    const withProviderError = watcherRepliesAsShown(errSnap).threads[0]!.messages[1]!
+    expect(withProviderError.text).toBe('Limit hit.')
+    expect(withProviderError.providerError).toBe(true)
 
     // 2. Completed partial token `NO_RE` is suppressed while running as the active tail, shown on idle,
     // and stays visible when a new turn starts (new user message after it) while status is running.

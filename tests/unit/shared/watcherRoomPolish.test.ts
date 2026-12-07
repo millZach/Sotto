@@ -153,6 +153,7 @@ describe('a shown reply', () => {
     expect(stripWatcherLeakedTurn('Done.\nuser\n<US')).toBe('Done.')
     expect(stripWatcherLeakedTurn('Done.\nuser\n[Sotto')).toBe('Done.')
     expect(stripWatcherLeakedTurn('NO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata')).toBe('NO_REPLY')
+    expect(stripWatcherLeakedTurn('NO_REPLY\nNO_REPLY\n<ADDITIONAL_METADATA>\nprivate metadata')).toBe('NO_REPLY\nNO_REPLY')
     // Single `<` at EOF (e.g. genuine `\nuser\n<account>` clipped at 2,000 chars) is preserved, not falsely stripped.
     expect(stripWatcherLeakedTurn('Account summary:\nuser\n<')).toBe('Account summary:\nuser\n<')
     const fencedBackticks = 'Example of the bug:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nFixed now.'

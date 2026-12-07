@@ -3696,7 +3696,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
         const events = this.heldEvents(thread.id, true)
         const effective = events.length === 0 ? messages : applyEventsToSummary(messages, events)
         if (thread.kind === 'watcher' || thread.kind === 'watcher-history') {
-          rememberWatcherSummaryGuard(thread.id, effective.assistant)
+          rememberWatcherSummaryGuard(thread.id, effective.assistant, true)
           return summaryOf({ ...effective, assistant: cleanWatcherAssistantForSummary(effective.assistant) })
         }
         return summaryOf(effective)
@@ -4309,7 +4309,7 @@ export class WorkspaceHost implements AgentHost, BabysitStore {
     if (window.earlierAvailable && preloaded?.summary !== undefined) {
       const beside = this.withStoredCount(thread, summarizeThread({ messages: [], activities: thread.activities }))
       const stored = thread.kind === 'watcher' || thread.kind === 'watcher-history'
-        ? (rememberWatcherSummaryGuard(thread.id, preloaded.summary.assistant),
+        ? (rememberWatcherSummaryGuard(thread.id, preloaded.summary.assistant, true),
            summaryOf({ ...preloaded.summary, assistant: cleanWatcherAssistantForSummary(preloaded.summary.assistant) }))
         : summaryOf(preloaded.summary)
       thread.summary = withRunningTurn({

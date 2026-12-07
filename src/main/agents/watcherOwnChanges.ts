@@ -105,12 +105,17 @@ const shownReplies = new WeakMap<AgentMessage, ShownReplyCacheEntry>()
  * a thread's newest non-visual assistant message carried `attachments` or `watcherOwnChange` so `unloadWindow` clearing
  * `messages` and cold restarts reading summaries from `ThreadStore` keep the exact guard.
  */
-const summaryGuardByThread = new Map<string, { readonly id: string; readonly guarded: boolean }>()
+const summaryGuardByThread = new Map<string, { readonly id: string; readonly guarded: boolean; readonly preCleaned: boolean }>()
 
-/** Records a Watcher thread's summary guard from its stored newest assistant message (used by `workspace.ts` on load/summary). */
-export function rememberWatcherSummaryGuard(threadId: string, assistant: AgentMessage | undefined): void {
+/** Records a Watcher thread's summary guard (and whether full-text leak cleanup already ran before excerpt truncation). */
+export function rememberWatcherSummaryGuard(threadId: string, assistant: AgentMessage | undefined, preCleaned = false): void {
   if (assistant === undefined) { summaryGuardByThread.delete(threadId); return }
-  summaryGuardByThread.set(threadId, { id: assistant.id, guarded: Boolean(assistant.attachments?.length || assistant.watcherOwnChange) })
+  const prev = summaryGuardByThread.get(threadId)
+  summaryGuardByThread.set(threadId, {
+    id: assistant.id,
+    guarded: Boolean(assistant.attachments?.length || assistant.watcherOwnChange),
+    preCleaned: preCleaned || (prev?.id === assistant.id && prev.preCleaned),
+  })
 }
 
 const isWatcherConversation = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
@@ -123,6 +128,7 @@ interface TailFingerprint {
   readonly text: string | undefined
   readonly ownChange: AgentMessage['watcherOwnChange']
   readonly reason: string | null | undefined
+  readonly providerError: AgentMessage['providerError']
   readonly attachments: AgentMessage['attachments']
   readonly attachmentItems: readonly unknown[] | undefined
 }
@@ -158,6 +164,7 @@ function fingerprintOf(message: AgentMessage | undefined): TailFingerprint {
     text: message?.text,
     ownChange: message?.watcherOwnChange,
     reason: message?.watcherOwnChange?.reason,
+    providerError: message?.providerError,
     attachments: message?.attachments,
     attachmentItems: message?.attachments === undefined ? undefined : message.attachments.slice(),
   }
@@ -168,6 +175,7 @@ function sameFingerprint(cached: TailFingerprint, message: AgentMessage | undefi
   if (message === undefined) return true
   return cached.text === message.text && cached.ownChange === message.watcherOwnChange
     && cached.reason === message.watcherOwnChange?.reason
+    && cached.providerError === message.providerError
     && sameAttachmentRefs(cached, message.attachments)
 }
 
@@ -180,6 +188,15 @@ function sameAttachmentRefs(cached: { readonly attachments: AgentMessage['attach
   return true
 }
 
+function sameMessageMetadata(left: AgentMessage, right: AgentMessage): boolean {
+  return left.id === right.id && left.role === right.role && left.createdAt === right.createdAt
+    && left.commandId === right.commandId && left.turnMessageId === right.turnMessageId
+    && left.watcherOwnChange === right.watcherOwnChange && left.watcherObservedChanges === right.watcherObservedChanges
+    && left.visual === right.visual && left.wakeUp === right.wakeUp && left.providerError === right.providerError
+    && left.hiddenWakeUp === right.hiddenWakeUp && left.watcherAsks === right.watcherAsks
+    && left.handover === right.handover && left.attachments === right.attachments
+}
+
 function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts: boolean, streaming: boolean): AgentMessage {
   if (message.role !== 'assistant' || isVisualMessage(message)) return message
   const ownChange = message.watcherOwnChange
@@ -187,7 +204,7 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
   const attachments = message.attachments
   const cached = shownReplies.get(message)
   if (cached && cached.text === message.text && cached.ownChange === ownChange && cached.reason === reason
-    && sameAttachmentRefs(cached, attachments)
+    && sameAttachmentRefs(cached, attachments) && sameMessageMetadata(cached.shown, message)
     && cached.prefix === prefix && cached.stripWatcherArtifacts === stripWatcherArtifacts && cached.streaming === streaming) {
     return cached.shown
   }
@@ -197,10 +214,7 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
     if (text !== message.text) {
       if (cached && cached.shown !== message && cached.shown.text === text
         && cached.ownChange === ownChange && cached.reason === reason
-        && sameAttachmentRefs(cached, attachments)
-        && cached.shown.id === message.id && cached.shown.role === message.role
-        && cached.shown.createdAt === message.createdAt && cached.shown.commandId === message.commandId
-        && cached.shown.turnMessageId === message.turnMessageId) {
+        && sameAttachmentRefs(cached, attachments) && sameMessageMetadata(cached.shown, message)) {
         shown = cached.shown
       } else {
         shown = { ...message, text }
@@ -213,10 +227,7 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
 }
 
 function sameShownClone(left: AgentMessage, right: AgentMessage): boolean {
-  return left.id === right.id && left.role === right.role && left.text === right.text
-    && left.createdAt === right.createdAt && left.commandId === right.commandId
-    && left.turnMessageId === right.turnMessageId && left.watcherOwnChange === right.watcherOwnChange
-    && left.attachments === right.attachments
+  return left.text === right.text && sameMessageMetadata(left, right)
 }
 
 /**
@@ -435,7 +446,7 @@ export function cleanWatcherMessagesForSummary(threadId: string, messages: reado
   }
   if (lastIndex < 0) return messages
   const assistant = messages[lastIndex]!
-  rememberWatcherSummaryGuard(threadId, assistant)
+  rememberWatcherSummaryGuard(threadId, assistant, true)
   const cleaned = cleanWatcherAssistantForSummary(assistant)
   if (cleaned === assistant || cleaned === undefined) return messages
   const next = messages.slice()
@@ -471,7 +482,9 @@ export function watcherSummaryAsShown(
         : (summary.lastUser === undefined || Date.parse(lastAssistant.createdAt) > Date.parse(summary.lastUser.createdAt))
       if (activeStreaming) silentCandidate = true
     }
-    const stripped = !silentCandidate ? stripWatcherLeakedTurn(lastAssistant.text) : lastAssistant.text
+    const remembered = threadId !== undefined ? summaryGuardByThread.get(threadId) : undefined
+    const alreadyPreCleaned = remembered?.id === lastAssistant.id && remembered.preCleaned
+    const stripped = !silentCandidate && !alreadyPreCleaned ? stripWatcherLeakedTurn(lastAssistant.text) : lastAssistant.text
     const leakStripped = !silentCandidate && stripped !== lastAssistant.text
     // Ordinary summaries and prose mentioning `<USER_REQUEST>` take neither branch and never walk `messages`.
     if (silentCandidate || leakStripped) {
@@ -481,7 +494,7 @@ export function watcherSummaryAsShown(
           const item = messages[i]!
           if (item.id === lastAssistant.id) {
             guarded = Boolean(item.attachments?.length || item.watcherOwnChange)
-            if (threadId !== undefined) summaryGuardByThread.set(threadId, { id: item.id, guarded })
+            if (threadId !== undefined) rememberWatcherSummaryGuard(threadId, item)
             break
           }
         }
