@@ -35,6 +35,7 @@ interface PhoneTailEntry {
 interface CachedPhoneDetail {
   readonly threadId: string
   readonly revision: number
+  readonly running: boolean
   readonly presented: readonly AgentMessage[]
   readonly presentedLength: number
   readonly earlierFlag: boolean
@@ -45,9 +46,13 @@ interface CachedPhoneDetail {
   readonly detail: AgentThreadDetail
 }
 
-export function isVisiblePhoneMessage(message: AgentMessage): boolean {
+function isVisiblePhoneMessageAt(message: AgentMessage, streaming: boolean): boolean {
   return !(message.role === 'assistant' && !message.attachments?.length
-    && (message.text === '' || (!message.watcherOwnChange && isWatcherSilentReply(message.text))))
+    && (message.text === '' || (!message.watcherOwnChange && isWatcherSilentReply(message.text, streaming ? { streaming: true } : undefined))))
+}
+
+export function isVisiblePhoneMessage(message: AgentMessage): boolean {
+  return isVisiblePhoneMessageAt(message, false)
 }
 
 function copyForDecoration(message: AgentMessage): AgentMessage {
@@ -107,15 +112,15 @@ function samePlainMessage(cached: AgentMessage, raw: AgentMessage): boolean {
     && cached.handover === raw.handover
 }
 
-function sameTailEntry(entry: PhoneTailEntry, raw: AgentMessage): boolean {
-  if (!entry.visible) return !isVisiblePhoneMessage(raw)
-  return entry.raw === raw && isVisiblePhoneMessage(raw) && samePlainMessage(entry.rawSnapshot!, raw) && sameRawAttachments(entry, raw)
+function sameTailEntry(entry: PhoneTailEntry, raw: AgentMessage, streaming = false): boolean {
+  if (!entry.visible) return !isVisiblePhoneMessageAt(raw, streaming)
+  return entry.raw === raw && isVisiblePhoneMessageAt(raw, streaming) && samePlainMessage(entry.rawSnapshot!, raw) && sameRawAttachments(entry, raw)
 }
 
-function tailEntriesMatch(entries: readonly PhoneTailEntry[], presented: readonly AgentMessage[], count: number): boolean {
+function tailEntriesMatch(entries: readonly PhoneTailEntry[], presented: readonly AgentMessage[], count: number, streamingIndex: number): boolean {
   for (let i = 0; i < count; i++) {
     const entry = entries[i]!
-    if (entry.index >= presented.length || !sameTailEntry(entry, presented[entry.index]!)) return false
+    if (entry.index >= presented.length || !sameTailEntry(entry, presented[entry.index]!, entry.index === streamingIndex)) return false
   }
   return true
 }
@@ -168,6 +173,13 @@ export class PhoneDetailCache {
     if (retained) this.retainedThreadId = threadId
 
     const presentedLength = presented.length
+    const running = thread.status === 'running'
+    let streamingIndex = -1
+    if (running) {
+      for (let i = presentedLength - 1; i >= 0; i--) {
+        if (presented[i]!.role === 'assistant') { streamingIndex = i; break }
+      }
+    }
     const earlierFlag = Boolean(thread.earlierAvailable)
     const cached = canCache ? this.cached : undefined
 
@@ -175,12 +187,12 @@ export class PhoneDetailCache {
     if (cached && cached.threadId === threadId && cached.revision === revision
       && cached.presented === presented && cached.presentedLength === presentedLength
       && cached.earlierFlag === earlierFlag && cached.previewStamp === previewStamp) {
-      if (Object.isFrozen(presented) && cached.allTailFrozen) {
+      if (Object.isFrozen(presented) && cached.allTailFrozen && cached.running === running) {
         return { detail: cached.detail, retained, lastMessageOnlyUpdated: false, previousDetail: cached.detail }
       }
       const witnessOk = cached.earlierWitnessIndex < 0
-        || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessage(presented[cached.earlierWitnessIndex]!))
-      if (witnessOk && tailEntriesMatch(cached.tailEntries, presented, cached.tailEntries.length)) {
+        || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessageAt(presented[cached.earlierWitnessIndex]!, cached.earlierWitnessIndex === streamingIndex))
+      if (witnessOk && tailEntriesMatch(cached.tailEntries, presented, cached.tailEntries.length, streamingIndex)) {
         return { detail: cached.detail, retained, lastMessageOnlyUpdated: false, previousDetail: cached.detail }
       }
     }
@@ -190,14 +202,14 @@ export class PhoneDetailCache {
       && cached.earlierFlag === earlierFlag && presentedLength === cached.presentedLength
       && presentedLength > 0 && cached.tailEntries.length > 0) {
       const witnessOk = cached.earlierWitnessIndex < 0
-        || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessage(presented[cached.earlierWitnessIndex]!))
+        || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessageAt(presented[cached.earlierWitnessIndex]!, cached.earlierWitnessIndex === streamingIndex))
       const lastTailPos = cached.tailEntries.length - 1
       const lastEntry = cached.tailEntries[lastTailPos]!
       const lastRaw = presented[presentedLength - 1]!
       if (witnessOk && lastEntry.visible && lastEntry.index === presentedLength - 1
-        && isVisiblePhoneMessage(lastRaw) && lastEntry.decorated!.id === lastRaw.id
+        && isVisiblePhoneMessageAt(lastRaw, presentedLength - 1 === streamingIndex) && lastEntry.decorated!.id === lastRaw.id
         && lastEntry.decorated!.role === lastRaw.role && lastEntry.decorated!.createdAt === lastRaw.createdAt
-        && tailEntriesMatch(cached.tailEntries, presented, lastTailPos)) {
+        && tailEntriesMatch(cached.tailEntries, presented, lastTailPos, streamingIndex)) {
         const decoratedLast = copyForDecoration(lastRaw)
         if (lastRaw.attachments?.length || (previewStamp.length > 0 && lastRaw.role === 'user') || forceDecorate) {
           decorateMessages([decoratedLast])
@@ -209,7 +221,7 @@ export class PhoneDetailCache {
         const earlierAvailable = earlierFlag || cached.earlierWitnessIndex >= 0
         const detail: AgentThreadDetail = { threadId, revision, messages: nextMessages, ...(earlierAvailable ? { earlierAvailable: true } : {}) }
         this.cached = {
-          threadId, revision, presented, presentedLength, earlierFlag, earlierWitnessIndex: cached.earlierWitnessIndex,
+          threadId, revision, running, presented, presentedLength, earlierFlag, earlierWitnessIndex: cached.earlierWitnessIndex,
           previewStamp, allTailFrozen: cached.allTailFrozen && isMessageDeepFrozen(lastRaw), tailEntries: nextTailEntries, detail,
         }
         return { detail, retained, lastMessageOnlyUpdated: true, previousDetail: cached.detail }
@@ -221,7 +233,7 @@ export class PhoneDetailCache {
     let tailStartIndex = presentedLength
     let earlierWitnessIndex = -1
     for (let i = presentedLength - 1; i >= 0; i--) {
-      if (isVisiblePhoneMessage(presented[i]!)) {
+      if (isVisiblePhoneMessageAt(presented[i]!, i === streamingIndex)) {
         if (visibleCount < PHONE_VISIBLE_MESSAGES_MAX) {
           visibleCount++
           tailStartIndex = i
@@ -247,14 +259,15 @@ export class PhoneDetailCache {
     for (let i = tailStartIndex; i < presentedLength; i++) {
       const raw = presented[i]!
       if (keepTailCache && allTailFrozen && !isMessageDeepFrozen(raw)) allTailFrozen = false
-      if (!isVisiblePhoneMessage(raw)) {
+      const isStreaming = i === streamingIndex
+      if (!isVisiblePhoneMessageAt(raw, isStreaming)) {
         if (keepTailCache) {
           tailEntries.push({ index: i, raw, visible: false, rawSnapshot: undefined, rawAttachments: undefined, rawAttachmentSnapshots: undefined, decorated: undefined })
         }
         continue
       }
       const prev = cachedByIndex?.get(i)
-      if (prev && sameTailEntry(prev, raw)) {
+      if (prev && sameTailEntry(prev, raw, isStreaming)) {
         if (keepTailCache) tailEntries.push(prev)
         messages.push(prev.decorated!)
         continue
@@ -271,7 +284,7 @@ export class PhoneDetailCache {
     const detail: AgentThreadDetail = { threadId, revision, messages, ...(earlierAvailable ? { earlierAvailable: true } : {}) }
     if (keepTailCache) {
       this.cached = {
-        threadId, revision, presented, presentedLength, earlierFlag, earlierWitnessIndex,
+        threadId, revision, running, presented, presentedLength, earlierFlag, earlierWitnessIndex,
         previewStamp, allTailFrozen, tailEntries, detail,
       }
     } else if (this.cached?.threadId === threadId) {

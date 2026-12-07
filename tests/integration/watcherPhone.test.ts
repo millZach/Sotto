@@ -1446,6 +1446,7 @@ describe('a phone\'s Watcher page between pushes (#2755)', () => {
     await peer.call('send', f.send(peer.paired.clientId))
     const native = f.native(f.target.threadId)
     const streamingMsg: AgentMessage = { id: 'silent-bleed', role: 'assistant', text: 'NO_RE', createdAt: new Date().toISOString() }
+    native.status = 'running'
     native.messages.push(streamingMsg)
     const deltas = [
       '',
@@ -1466,6 +1467,7 @@ describe('a phone\'s Watcher page between pushes (#2755)', () => {
       const detail = f.control.threadDetail(f.target.threadId)
       expect(detail?.messages.find(item => item.id === 'silent-bleed')?.text).toBe('')
     }
+    native.status = 'idle'
 
     // Non-silent reply followed by leaked simulated turn keeps only the real reply; prose mentioning NO_REPLY stays intact.
     native.messages.push(

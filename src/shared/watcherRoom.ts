@@ -352,14 +352,21 @@ const WATCHER_LEAKED_SOTTO_NOTES = [
 export interface CodeFenceState { readonly character: string; readonly length: number }
 
 /**
- * Advances fenced-code-block state for one line: returns `{ fence, toggled: true }` when the line opens or closes a
- * backtick/tilde fence, or `{ fence, toggled: false }` otherwise.
+ * Advances CommonMark fenced-code-block state for one line: returns `{ fence, toggled: true }` when the line opens or
+ * closes a backtick/tilde fence (0-3 leading spaces; closing fences allow only trailing horizontal whitespace), or
+ * `{ fence, toggled: false }` otherwise.
  */
 export function advanceCodeFence(line: string, fence: CodeFenceState | undefined): { readonly fence: CodeFenceState | undefined; readonly toggled: boolean } {
-  const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
-  if (!marker) return { fence, toggled: false }
-  if (!fence) return { fence: { character: marker[0]!, length: marker.length }, toggled: true }
-  if (marker[0] === fence.character && marker.length >= fence.length) return { fence: undefined, toggled: true }
+  const match = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/u.exec(line)
+  if (!match) return { fence, toggled: false }
+  const marker = match[1]!, rest = match[2]!
+  if (!fence) {
+    if (marker[0] === '`' && rest.includes('`')) return { fence, toggled: false }
+    return { fence: { character: marker[0]!, length: marker.length }, toggled: true }
+  }
+  if (marker[0] === fence.character && marker.length >= fence.length && /^[ \t]*$/u.test(rest)) {
+    return { fence: undefined, toggled: true }
+  }
   return { fence, toggled: false }
 }
 
@@ -370,15 +377,33 @@ const isAsciiOrUnicodeSpace = (text: string, index: number): boolean => {
 const isLineBreakCode = (code: number): boolean =>
   code === 10 || code === 13 || code === 11 || code === 12 || code === 0x2028 || code === 0x2029
 
-function matchesSilentPayloadOrPrefix(rest: string): boolean {
-  for (const prefix of WATCHER_LEAKED_SILENT_PREFIXES) {
-    if (rest.startsWith(prefix) || prefix.startsWith(rest)) return true
+/** Whether the line containing `tokenStart` begins with a Markdown indented code block prefix (a tab or 4+ spaces). */
+function isIndentedCodeLine(text: string, tokenStart: number): boolean {
+  let lineStart = tokenStart
+  while (lineStart > 0 && !isLineBreakCode(text.charCodeAt(lineStart - 1))) lineStart--
+  let spaces = 0
+  for (let i = lineStart; i < tokenStart; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 9) return true
+    if (code === 32) {
+      spaces++
+      if (spaces >= 4) return true
+    } else {
+      return false
+    }
   }
   return false
 }
 
-function isLeakedTurnContinuation(rest: string): boolean {
-  if (matchesSilentPayloadOrPrefix(rest)) return true
+function matchesSilentPayload(rest: string, streaming: boolean): boolean {
+  for (const prefix of WATCHER_LEAKED_SILENT_PREFIXES) {
+    if (rest.startsWith(prefix) || (streaming && prefix.startsWith(rest))) return true
+  }
+  return false
+}
+
+function isLeakedTurnContinuation(rest: string, streaming: boolean): boolean {
+  if (matchesSilentPayload(rest, streaming)) return true
   let lineEnd = 0
   while (lineEnd < rest.length && !isLineBreakCode(rest.charCodeAt(lineEnd))) lineEnd++
   const hasNewline = lineEnd < rest.length
@@ -386,31 +411,35 @@ function isLeakedTurnContinuation(rest: string): boolean {
   let matchedRole = false
   for (const role of WATCHER_LEAKED_ROLE_LINES) {
     if (firstLine === role) { matchedRole = true; break }
-    if (!hasNewline && role.startsWith(rest)) return true
+    if (streaming && !hasNewline && role.startsWith(rest)) return true
   }
   if (!matchedRole) return false
-  if (!hasNewline) return true
+  if (!hasNewline) return streaming
   let next = lineEnd
   while (next < rest.length && isAsciiOrUnicodeSpace(rest, next)) next++
-  if (next === rest.length) return true
+  if (next === rest.length) return streaming
+  if (isIndentedCodeLine(rest, next)) return false
   const afterRole = rest.slice(next)
-  return matchesSilentPayloadOrPrefix(afterRole)
+  return matchesSilentPayload(afterRole, streaming)
 }
 
 /**
  * Whether a Watcher assistant reply is the silent no-op sentinel (`NO_REPLY`) and carries nothing for the user:
- * exact `NO_REPLY` (ignoring surrounding whitespace), a split-token streaming prefix (`NO_` through `NO_REPL`), or
- * `NO_REPLY` alone on its first non-empty line followed by leaked turn/prompt continuation (including mid-stream
- * partial prefixes so streaming never flashes leaked turns).
+ * exact `NO_REPLY` (ignoring surrounding whitespace), or unindented `NO_REPLY` alone on its first non-empty line
+ * followed by an unindented leaked turn/prompt continuation. When `streaming: true` (active running turn only),
+ * unambiguous split-token (`NO_`..`NO_REPL`) and mid-stream continuation prefixes are also suppressed so streaming
+ * never flashes leaked turns; once completed (`streaming: false`), partial tokens like `NO_RE` are not hidden.
  */
-export function isWatcherSilentReply(text: string): boolean {
+export function isWatcherSilentReply(text: string, options?: { readonly streaming?: boolean }): boolean {
+  const streaming = options?.streaming === true
   let cursor = 0
   const len = text.length
   while (cursor < len) {
     while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) cursor++
     if (cursor === len) return false
+    const tokenStart = cursor
     if (!text.startsWith(WATCHER_SILENT_REPLY, cursor)) {
-      // Mid-stream split of `NO_REPLY` (e.g. `NO_` / `NO_RE` before `PLY` arrives) never flashes on screen.
+      if (!streaming || isIndentedCodeLine(text, tokenStart)) return false
       const remaining = text.slice(cursor)
       return remaining.length >= WATCHER_SILENT_MIN_PREFIX.length
         && remaining.length < WATCHER_SILENT_REPLY.length
@@ -424,12 +453,14 @@ export function isWatcherSilentReply(text: string): boolean {
     }
     if (cursor === len) return true
     if (!sawBreak) return false
+    // An indented `NO_REPLY` or indented continuation belongs to a Markdown indented code example, not a leaked turn.
+    if (isIndentedCodeLine(text, tokenStart) || isIndentedCodeLine(text, cursor)) return false
     const rest = text.slice(cursor)
     if (rest.startsWith(WATCHER_SILENT_REPLY)) {
       if (rest.length === WATCHER_SILENT_REPLY.length || isAsciiOrUnicodeSpace(rest, WATCHER_SILENT_REPLY.length)) continue
     }
-    if (WATCHER_SILENT_REPLY.startsWith(rest)) return true
-    return isLeakedTurnContinuation(rest)
+    if (streaming && WATCHER_SILENT_REPLY.startsWith(rest)) return true
+    return isLeakedTurnContinuation(rest, streaming)
   }
   return false
 }

@@ -113,4 +113,32 @@ describe('PhoneDetailCache silent NO_REPLY bleed suppression', () => {
     })
     expect(second.detail.messages.map(m => m.text)).toEqual(['PR #3035 is ready to merge.'])
   })
+
+  it('reveals a completed partial token like NO_RE once the thread transitions from running to idle', () => {
+    const cache = new PhoneDetailCache()
+    const presented: AgentMessage[] = [{ id: 'a-part', role: 'assistant', text: 'NO_RE', createdAt: AT }]
+    const running = cache.read({
+      thread: { ...threadWith(presented), status: 'running' },
+      revision: 1,
+      presented,
+      retained: true,
+      canCache: true,
+      previewStamp: '',
+      forceDecorate: false,
+      decorateMessages: () => undefined,
+    })
+    expect(running.detail.messages).toEqual([])
+
+    const completed = cache.read({
+      thread: { ...threadWith(presented), status: 'idle' },
+      revision: 1,
+      presented,
+      retained: true,
+      canCache: true,
+      previewStamp: '',
+      forceDecorate: false,
+      decorateMessages: () => undefined,
+    })
+    expect(completed.detail.messages.map(m => m.text)).toEqual(['NO_RE'])
+  })
 })

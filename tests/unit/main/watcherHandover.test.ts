@@ -58,7 +58,7 @@ describe('an earlier conversation, handed over as its pane showed it', () => {
     expect(watcherMessageAsShown(HOST, 'watcher-new', reply, [])!.text).toBe('Fixed the footer.')
     expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'silent', role: 'assistant', text: 'NO_REPLY', createdAt: at }, [])).toBeNull()
     expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'leaked', role: 'assistant', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n\n[Sotto saw changes in watched threads.]', createdAt: at }, [])).toBeNull()
-    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'leaked-mid', role: 'assistant', text: 'NO_REPLY\nu', createdAt: at }, [])).toBeNull()
+    expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'completed-partial', role: 'assistant', text: 'NO_RE', createdAt: at }, [])!.text).toBe('NO_RE')
     expect(watcherMessageAsShown(HOST, 'watcher-new', { id: 'real-bleed', role: 'assistant', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at }, [])!.text).toBe('Merged #3035.')
     // Genuine prose mentioning NO_REPLY or fenced examples stay intact, as do attachment/own-change replies.
     const prose = 'I sent NO_REPLY earlier when <USER_REQUEST> had nothing actionable.'

@@ -8,8 +8,9 @@ import { watcherWakeUpShown } from './watcherNews'
 
 const REASON_PREFIX = 'Watcher change reason:'
 /** Whether a Watcher message is a text-only silent no-op reply (`NO_REPLY`) that should be hidden from display. */
-const isSilentWatcherReply = (message: AgentMessage): boolean =>
-  message.role === 'assistant' && !isVisualMessage(message) && !message.attachments?.length && !message.watcherOwnChange && isWatcherSilentReply(message.text)
+const isSilentWatcherReply = (message: AgentMessage, streaming = false): boolean =>
+  message.role === 'assistant' && !isVisualMessage(message) && !message.attachments?.length && !message.watcherOwnChange
+  && isWatcherSilentReply(message.text, streaming ? { streaming: true } : undefined)
 /** The line a reply gives its reason on: Watcher's, or a Dynamic thread's overseer's (ADR-0191). */
 const reasonPrefixOf = (thread: Pick<AgentThread, 'dynamic'>): string => thread.dynamic === true ? OVERSEER_REASON_PREFIX : REASON_PREFIX
 const REASON_MAX = 2_000
@@ -46,8 +47,9 @@ export function watcherReplyDisplay(
   message: AgentMessage,
   prefix: string = REASON_PREFIX,
   stripWatcherArtifacts = true,
+  streaming = false,
 ): { readonly text: string; readonly hidden: boolean } {
-  if (stripWatcherArtifacts && isSilentWatcherReply(message)) return { text: '', hidden: true }
+  if (stripWatcherArtifacts && isSilentWatcherReply(message, streaming)) return { text: '', hidden: true }
   const stripped = stripWatcherArtifacts && message.role === 'assistant' && !isVisualMessage(message)
     ? stripWatcherLeakedTurn(message.text) : message.text
   const leakedOnly = stripWatcherArtifacts && message.role === 'assistant' && !isVisualMessage(message)
@@ -79,80 +81,116 @@ export function watcherReplyDisplay(
  * stood in a paragraph of its own; every other character, line break and fenced example stays. A reply with no
  * own-change reason, or nothing else in it, is shown as it was written.
  */
-export function watcherReplyAsShown(message: AgentMessage, prefix: string = REASON_PREFIX, stripWatcherArtifacts = true): string {
-  return watcherReplyDisplay(message, prefix, stripWatcherArtifacts).text
+export function watcherReplyAsShown(message: AgentMessage, prefix: string = REASON_PREFIX, stripWatcherArtifacts = true, streaming = false): string {
+  return watcherReplyDisplay(message, prefix, stripWatcherArtifacts, streaming).text
 }
 
 interface ShownReplyCacheEntry {
   readonly text: string
+  readonly ownChange: AgentMessage['watcherOwnChange']
   readonly reason: string | null | undefined
-  readonly hasAttachments: boolean
-  readonly hasOwnChange: boolean
+  readonly attachments: AgentMessage['attachments']
+  readonly attachmentItems: readonly unknown[] | undefined
   readonly prefix: string
   readonly stripWatcherArtifacts: boolean
+  readonly streaming: boolean
   readonly shown: AgentMessage
 }
 const shownReplies = new WeakMap<AgentMessage, ShownReplyCacheEntry>()
+/**
+ * Bounded set of Watcher assistant message IDs observed with `attachments` or `watcherOwnChange` (IDs only, never
+ * text, ADR-0073) so unloaded summary-only rows still preserve their guard after `unloadWindow` clears `messages`.
+ */
+const GUARDED_SUMMARY_IDS_MAX = 256
+const guardedSummaryAssistantIds = new Set<string>()
+function rememberGuardedAssistantId(id: string): void {
+  if (guardedSummaryAssistantIds.has(id)) return
+  if (guardedSummaryAssistantIds.size >= GUARDED_SUMMARY_IDS_MAX) {
+    const oldest = guardedSummaryAssistantIds.values().next().value
+    if (oldest !== undefined) guardedSummaryAssistantIds.delete(oldest)
+  }
+  guardedSummaryAssistantIds.add(id)
+}
+
 const isWatcherConversation = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
-/** Cached per-window reply cleanup check, tracking tail mutation so in-place streaming updates never read stale `false`. */
-interface WindowCleanupCacheEntry {
+/** Cached frozen-window projection so unchanged frozen histories return in O(1) with zero element reads. */
+interface FrozenWindowProjection {
   readonly prefix: string
   readonly isWatcher: boolean
-  readonly length: number
-  readonly last: AgentMessage | undefined
-  readonly lastText: string | undefined
-  readonly lastReason: string | null | undefined
-  readonly frozen: boolean
-  readonly needsCleanup: boolean
+  readonly running: boolean
+  readonly projected: readonly AgentMessage[]
 }
-const windowCleanupCache = new WeakMap<readonly AgentMessage[], WindowCleanupCacheEntry>()
+const frozenWindowCache = new WeakMap<readonly AgentMessage[], FrozenWindowProjection>()
 const carriesReason = (message: AgentMessage, prefix: string): boolean => Boolean(message.role === 'assistant' && message.watcherOwnChange
   && message.text.includes(prefix))
 
-function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts: boolean): AgentMessage {
+function sameAttachmentRefs(cached: ShownReplyCacheEntry, attachments: AgentMessage['attachments']): boolean {
+  if (cached.attachments !== attachments) return false
+  if (attachments === undefined) return true
+  const items = cached.attachmentItems
+  if (items === undefined || items.length !== attachments.length) return false
+  for (let i = 0; i < items.length; i++) if (items[i] !== attachments[i]) return false
+  return true
+}
+
+function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts: boolean, streaming: boolean): AgentMessage {
   if (message.role !== 'assistant' || isVisualMessage(message)) return message
-  const reason = message.watcherOwnChange?.reason
-  const hasAttachments = Boolean(message.attachments?.length)
-  const hasOwnChange = Boolean(message.watcherOwnChange)
+  const ownChange = message.watcherOwnChange
+  const reason = ownChange?.reason
+  const attachments = message.attachments
+  if (stripWatcherArtifacts && (attachments?.length || ownChange)) rememberGuardedAssistantId(message.id)
   const cached = shownReplies.get(message)
-  if (cached && cached.text === message.text && cached.reason === reason
-    && cached.hasAttachments === hasAttachments && cached.hasOwnChange === hasOwnChange
-    && cached.prefix === prefix && cached.stripWatcherArtifacts === stripWatcherArtifacts) {
+  if (cached && cached.text === message.text && cached.ownChange === ownChange && cached.reason === reason
+    && sameAttachmentRefs(cached, attachments)
+    && cached.prefix === prefix && cached.stripWatcherArtifacts === stripWatcherArtifacts && cached.streaming === streaming) {
     return cached.shown
   }
   let shown = message
-  if (carriesReason(message, prefix) || (stripWatcherArtifacts && (isSilentWatcherReply(message) || mayContainWatcherLeakedTurn(message.text)))) {
-    const text = watcherReplyAsShown(message, prefix, stripWatcherArtifacts)
+  if (carriesReason(message, prefix) || (stripWatcherArtifacts && (isSilentWatcherReply(message, streaming) || mayContainWatcherLeakedTurn(message.text)))) {
+    const text = watcherReplyAsShown(message, prefix, stripWatcherArtifacts, streaming)
     if (text !== message.text) shown = { ...message, text }
   }
-  shownReplies.set(message, { text: message.text, reason, hasAttachments, hasOwnChange, prefix, stripWatcherArtifacts, shown })
+  const attachmentItems = attachments === undefined ? undefined : attachments.slice()
+  shownReplies.set(message, { text: message.text, ownChange, reason, attachments, attachmentItems, prefix, stripWatcherArtifacts, streaming, shown })
   return shown
 }
 
-function windowNeedsReplyCleanup(messages: readonly AgentMessage[], prefix: string, isWatcher: boolean): boolean {
-  const length = messages.length
-  const last = length > 0 ? messages[length - 1] : undefined
-  const lastText = last?.text
-  const lastReason = last?.watcherOwnChange?.reason
-  const kept = windowCleanupCache.get(messages)
-  if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher && kept.length === length
-    && (kept.frozen || (kept.last === last && kept.lastText === lastText && kept.lastReason === lastReason))) {
-    return kept.needsCleanup
+/** Single-pass projection for one thread's messages: zero element reads for frozen unchanged arrays, zero allocations when clean. */
+function projectThreadMessages(messages: readonly AgentMessage[], prefix: string, isWatcher: boolean, running: boolean): readonly AgentMessage[] {
+  const isFrozen = Object.isFrozen(messages)
+  if (isFrozen) {
+    const kept = frozenWindowCache.get(messages)
+    if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher && kept.running === running) return kept.projected
   }
-  let needsCleanup = false
-  for (let i = 0; i < length; i++) {
+  let lastAssistantIndex = -1
+  if (running && isWatcher) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.role === 'assistant') { lastAssistantIndex = i; break }
+    }
+  }
+  let projected: AgentMessage[] | undefined
+  let allFrozen = isFrozen
+  for (let i = 0; i < messages.length; i++) {
     const message = messages[i]!
-    if (shownReply(message, prefix, isWatcher) !== message) { needsCleanup = true; break }
+    if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
+    const next = shownReply(message, prefix, isWatcher, i === lastAssistantIndex)
+    if (next !== message) {
+      projected ??= messages.slice(0, i)
+      projected.push(next)
+    } else if (projected !== undefined) {
+      projected.push(message)
+    }
   }
-  const frozen = Object.isFrozen(messages) && (length === 0 || Object.isFrozen(last))
-  windowCleanupCache.set(messages, { prefix, isWatcher, length, last, lastText, lastReason, frozen, needsCleanup })
-  return needsCleanup
+  const result = projected ?? messages
+  if (allFrozen) frozenWindowCache.set(messages, { prefix, isWatcher, running, projected: result })
+  return result
 }
 
 /**
  * A Watcher thread row's summary as shown: removes Sotto's wake-up news from `lastUser`, drops silent `NO_REPLY`
  * (including leaked continuation bleed) from `lastAssistant`, and strips leaked simulated-turn tails while preserving
- * `attachments` and `watcherOwnChange` guards when the corresponding message is held.
+ * `attachments` and `watcherOwnChange` guards (including after `unloadWindow` clears `messages`) and keeping O(1)
+ * zero-walk cost for ordinary replies.
  */
 export function watcherSummaryAsShown(
   summary: AgentThreadSummary,
@@ -167,19 +205,28 @@ export function watcherSummaryAsShown(
   let assistantSilent = false
   let assistantCleaned: string | undefined
   if (lastAssistant !== undefined) {
-    let held: AgentMessage | undefined
-    if (messages) {
-      for (let i = messages.length - 1; i >= 0; i--) {
-        if (messages[i]!.id === lastAssistant.id) { held = messages[i]; break }
+    const silentCandidate = isWatcherSilentReply(lastAssistant.text)
+    const leakCandidate = !silentCandidate && mayContainWatcherLeakedTurn(lastAssistant.text)
+    // Ordinary summaries (`Completed.`, etc.) take neither branch and never walk `messages`.
+    if (silentCandidate || leakCandidate) {
+      let guarded = guardedSummaryAssistantIds.has(lastAssistant.id)
+      if (!guarded && messages) {
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const item = messages[i]!
+          if (item.id === lastAssistant.id) {
+            guarded = Boolean(item.attachments?.length || item.watcherOwnChange)
+            if (guarded) rememberGuardedAssistantId(item.id)
+            break
+          }
+        }
       }
-    }
-    const guarded = Boolean(held?.attachments?.length || held?.watcherOwnChange)
-    if (!guarded && isWatcherSilentReply(lastAssistant.text)) {
-      assistantSilent = true
-    } else {
-      const stripped = stripWatcherLeakedTurn(lastAssistant.text)
-      if (stripped === '' && lastAssistant.text !== '' && !guarded) assistantSilent = true
-      else if (stripped !== '' && stripped !== lastAssistant.text) assistantCleaned = stripped
+      if (silentCandidate && !guarded) {
+        assistantSilent = true
+      } else if (leakCandidate || guarded) {
+        const stripped = stripWatcherLeakedTurn(lastAssistant.text)
+        if (stripped === '' && lastAssistant.text !== '' && !guarded) assistantSilent = true
+        else if (stripped !== '' && stripped !== lastAssistant.text) assistantCleaned = stripped
+      }
     }
   }
   const assistantChanged = assistantSilent || (lastAssistant !== undefined && assistantCleaned !== undefined && assistantCleaned !== lastAssistant.text)
@@ -204,14 +251,23 @@ export function watcherSummaryAsShown(
  */
 export function watcherRepliesAsShown(snapshot: AgentHostSnapshot, dynamicThreads = false): AgentHostSnapshot {
   // A Dynamic thread's reason line too where that feature is on (ADR-0191); silent `NO_REPLY` suppression and leaked-turn stripping are Watcher-only.
-  const carrying = (thread: AgentThread): boolean => (isWatcherConversation(thread) || dynamicThreads && thread.dynamic === true)
-    && windowNeedsReplyCleanup(thread.messages, reasonPrefixOf(thread), isWatcherConversation(thread))
-  if (!snapshot.threads.some(carrying)) return snapshot
-  return { ...snapshot, threads: snapshot.threads.map(thread => {
-    if (!carrying(thread)) return thread
-    const prefix = reasonPrefixOf(thread), isWatcher = isWatcherConversation(thread)
-    return { ...thread, messages: thread.messages.map(message => shownReply(message, prefix, isWatcher)) }
-  }) }
+  let threads: AgentThread[] | undefined
+  for (let i = 0; i < snapshot.threads.length; i++) {
+    const thread = snapshot.threads[i]!
+    const isWatcher = isWatcherConversation(thread)
+    if (!isWatcher && !(dynamicThreads && thread.dynamic === true)) {
+      threads?.push(thread)
+      continue
+    }
+    const nextMessages = projectThreadMessages(thread.messages, reasonPrefixOf(thread), isWatcher, thread.status === 'running')
+    if (nextMessages !== thread.messages) {
+      threads ??= snapshot.threads.slice(0, i)
+      threads.push({ ...thread, messages: nextMessages as AgentMessage[] })
+    } else if (threads !== undefined) {
+      threads.push(thread)
+    }
+  }
+  return threads === undefined ? snapshot : { ...snapshot, threads }
 }
 
 /** Compare equivalent provider paths without changing the spelling the provider reported. */

@@ -60,7 +60,7 @@ describe('a shown reply', () => {
     expect(isShownReply({ ...reply, text: 'NO_REPLY' })).toBe(false)
     expect(isShownReply({ ...reply, text: '  NO_REPLY\n ' })).toBe(false)
     expect(isShownReply({ ...reply, text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.' })).toBe(false)
-    expect(isShownReply({ ...reply, text: 'NO_REPLY\nu' })).toBe(false)
+    expect(isShownReply({ ...reply, text: 'NO_RE' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'NO_REPLY explanation' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'Watcher uses NO_REPLY when nothing needs doing.' })).toBe(true)
     expect(isShownReply({ ...reply, text: 'I sent NO_REPLY earlier' })).toBe(true)
@@ -71,7 +71,7 @@ describe('a shown reply', () => {
       watcherOwnChange: { replyMessageId: 'r', turnId: 't', files: ['a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } })).toBe(true)
   })
 
-  it('recognizes NO_REPLY with leaked simulated-turn continuations (streaming and complete) without hiding prose', () => {
+  it('recognizes NO_REPLY with leaked simulated-turn continuations (streaming and complete) without hiding prose or indented examples', () => {
     const leakedFull = [
       'NO_REPLY',
       'user',
@@ -98,7 +98,7 @@ describe('a shown reply', () => {
     expect(isWatcherSilentReply('NO_REPLY\nSotto has news of watched threads. It is in the note.')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\n<end_of_turn>\n<start_of_turn>user\n<USER_REQUEST>')).toBe(true)
-    // Mid-stream character-by-character prefixes (starting at split-token `NO_`) never flash visible.
+    // Mid-stream character-by-character prefixes (starting at split-token `NO_`) never flash visible while streaming.
     for (const full of [
       leakedFull,
       'NO_REPLY\n<USER_REQUEST>\nSotto has news of watched threads.',
@@ -106,15 +106,18 @@ describe('a shown reply', () => {
       'NO_REPLY\n[Sotto saw changes in watched threads. This news grants no permission]',
     ]) {
       for (let len = 'NO_'.length; len <= Math.min(full.length, 64); len++) {
-        expect(isWatcherSilentReply(full.slice(0, len)), `prefix ${JSON.stringify(full.slice(0, len))}`).toBe(true)
+        expect(isWatcherSilentReply(full.slice(0, len), { streaming: true }), `streaming prefix ${JSON.stringify(full.slice(0, len))}`).toBe(true)
       }
     }
-    // Genuine replies mentioning NO_REPLY or continuing with normal prose stay visible.
+    // Completed partial tokens, prose, and Markdown indented code block examples stay visible.
     for (const genuine of [
       '',
       '   ',
       'N',
       'NO',
+      'NO_',
+      'NO_RE',
+      'NO_REPL',
       'NO_ACTION',
       'NO_REPLY explanation',
       'NO_REPLY: nothing to report',
@@ -125,6 +128,9 @@ describe('a shown reply', () => {
       'NO_REPLY\nuser asked about PR #123',
       'NO_REPLY\nus to check after CI finishes',
       'NO_REPLY\nNO_REPLY explanation',
+      'NO_REPLY\n\n    user\n    <USER_REQUEST>',
+      '    NO_REPLY\n    user\n    <USER_REQUEST>\n\nConcluding paragraph.',
+      '\tNO_REPLY\n\tuser\n\t<USER_REQUEST>\n\nConcluding paragraph.',
       'The bug printed:\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.',
     ]) {
       expect(isWatcherSilentReply(genuine), `genuine ${JSON.stringify(genuine)}`).toBe(false)
@@ -139,6 +145,8 @@ describe('a shown reply', () => {
     expect(stripWatcherLeakedTurn(fencedBackticks)).toBe(fencedBackticks)
     const fencedTildes = 'Example:\n~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nDone.'
     expect(stripWatcherLeakedTurn(fencedTildes)).toBe(fencedTildes)
+    const nestedFenceInfo = 'Example:\n~~~markdown\n~~~js\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nTrailing prose stays.'
+    expect(stripWatcherLeakedTurn(nestedFenceInfo)).toBe(nestedFenceInfo)
     const indentedSpaces = 'Markdown indented example:\n\n    user\n    <USER_REQUEST>\n    Sotto has news of watched threads.\n\nThis paragraph must stay.'
     expect(stripWatcherLeakedTurn(indentedSpaces)).toBe(indentedSpaces)
     const indentedTab = 'Tab-indented example:\n\n\tuser\n\t<USER_REQUEST>\n\tSotto has news of watched threads.\n\nTrailing prose stays.'
