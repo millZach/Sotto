@@ -73,6 +73,7 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
   threadValuesScans = 0
   threadValuesVisits = 0
   preCommitHook: (() => Promise<unknown> | undefined) | undefined
+  persistGate: (() => Promise<void>) | undefined
   sendReady = true
 
   constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean; rollbackOriginOnSendConnectionChange?: boolean } = {}) {
@@ -138,6 +139,14 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
       this.patchText = this.overlayFingerprint(this.servers)
       return { version: this.nextVersion, models: this.buildCatalog(this.servers, false) }
     })
+  }
+  protected override async persist(): Promise<void> {
+    if (this.persistGate) {
+      const gate = this.persistGate
+      this.persistGate = undefined
+      await gate()
+    }
+    return super.persist()
   }
   protected override beforeSendCommit(): Promise<unknown> | undefined { return this.preCommitHook?.() }
   protected override assertSendReady(): void { if (!this.sendReady) throw new Error('Send sign-in missing') }
@@ -345,11 +354,26 @@ describe('OwnServerAcpHost', () => {
     expect(persistedAfterGuard.t1?.origins).toEqual([])
     expect((await host.snapshot()).threads.find(t => t.id === 't1')?.status).toBe('idle')
 
-    // 2. Concurrent sign-out during beforeSendCommit is caught synchronously by assertSendReady before session/prompt.
-    host.preCommitHook = () => Promise.resolve().then(() => { host.sendReady = false })
-    await expect(host.execute(
+    // 2. Concurrent sign-out during persist() is caught when beforeSendCommit starts ONLY after persist() resolves.
+    let releasePersist!: () => void
+    let persistEntered!: () => void
+    const persistEnteredPromise = new Promise<void>(resolve => { persistEntered = resolve })
+    host.persistGate = () => { persistEntered(); return new Promise<void>(resolve => { releasePersist = resolve }) }
+    let preCommitCalled = false
+    host.preCommitHook = () => {
+      preCommitCalled = true
+      return Promise.resolve()
+    }
+    const pendingSend = host.execute(
       { type: 'send', commandId: 'cmd-w2', threadId: 't1', messageId: 'msg-w2', text: 'signed out mid-flight' },
-    )).rejects.toThrow('Send sign-in missing')
+    )
+    await persistEnteredPromise
+    expect(preCommitCalled).toBe(false)
+    // Simulate ChatGPT sign-out occurring while the origin write is in flight (ADR-0208).
+    host.sendReady = false
+    releasePersist()
+    await expect(pendingSend).rejects.toThrow('Send sign-in missing')
+    expect(preCommitCalled).toBe(true)
     expect(rpc.requests).toEqual([])
     const persistedAfterSignOut = JSON.parse(await readFile(join(dir, 'threads.json'), 'utf8')) as Record<string, { origins: unknown[] }>
     expect(persistedAfterSignOut.t1?.origins).toEqual([])

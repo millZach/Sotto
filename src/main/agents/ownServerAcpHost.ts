@@ -6,20 +6,17 @@ import { heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { acpInitializeSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpThreadIndex, activeAcpTurn, asRecord as record, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
-import { AcpSessionHost, type AcpAliasRecord, type AcpPendingRequest, type AcpRpcHandle, type AcpSessionConnection, type AcpSessionHostConfig } from './acpSessionHost'
+import { AcpSessionHost, type AcpAliasRecord, type AcpConfigureChange, type AcpNewAliasBase, type AcpPendingRequest, type AcpPreparedSend, type AcpRpcHandle, type AcpSessionConnection, type AcpSessionHostConfig } from './acpSessionHost'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
-import type { AgentHostCommand, AgentHostResult } from './host'
+import type { AgentHostCommand } from './host'
 import { permissionValue, unreadableRequest } from './nativeRequests'
-import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { cardUnderHeadline, commandCard, modelSummary, otherRequestCard } from './requestInput'
-import { markSendStage } from './sendStages'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import type { MediaCapture } from './threadMedia'
-import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
+import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
-import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
 
@@ -213,11 +210,13 @@ export abstract class OwnServerAcpHost<
     return saved
   }
 
+  protected get providerId(): 'deepseek' | 'hermes' { return this.own.providerId }
   protected declinePending(pending: Pending): unknown { return ownServerDecline(pending) }
+  protected isUncertainError(error: unknown): boolean { return this.own.isUncertain(error) }
+  protected isRejectedError(error: unknown): boolean { return this.own.isRejected(error) }
+  protected createUncertainError(message: string): Error { return this.own.createUncertain(message) }
   protected guardSessionAccess(id: string): Promise<void> { return this.refuseWatcher(id) }
-  protected assertGeneration(generation: number): void {
-    if (generation !== this.generation) throw this.own.createUncertain(`${this.state.name}’s connection changed before this could finish.`)
-  }
+  protected override shouldGuardCommand(command: AgentHostCommand & { threadId: string }): boolean { return command.type !== 'interrupt' }
   /** Whether a process started before the newest client or overlay. */
   protected override stale(connection: Connection): boolean {
     return super.stale(connection) || connection.patchRevision < this.patchRevision
@@ -363,38 +362,16 @@ export abstract class OwnServerAcpHost<
   protected beforeSessionResume(connection: Connection): void { void connection }
   protected afterSessionResume(connection: Connection): void { void connection }
 
-  protected async load(id: string): Promise<Connection> {
-    const generation = this.generation
-    await this.refuseWatcher(id)
+  protected async attachLoadedSession(id: string, alias: Alias, sessionId: string, connection: Connection, generation: number): Promise<void> {
+    const mcpServers = await this.toolServers(id)
     this.assertGeneration(generation)
-    const alias = this.aliases[id]
-    const sessionId = alias ? this.sessionIdOf(alias) : undefined
-    if (!alias || !sessionId) throw new Error(`${this.state.name} did not confirm this thread’s session. Your thread is kept. Start a new thread to carry on.`)
-    const cwd = await existingWorkingDirectory(alias.cwd)
-    this.assertGeneration(generation)
-    const connection = await this.startProcess(id, alias, cwd)
-    if (generation !== this.generation) { this.close(connection); throw this.own.createUncertain(`${this.state.name}’s connection changed while the thread was opening.`) }
-    this.connections.set(id, connection)
-    if (this.stale(connection)) this.outdated.add(id)
-    try {
-      const mcpServers = await this.toolServers(id)
-      this.assertGeneration(generation)
-      this.beforeSessionResume(connection)
-      await connection.rpc.request('session/resume', { sessionId, cwd: alias.cwd, mcpServers }, value => {
-        this.readSettings(connection, value); this.afterSessionResume(connection)
-      })
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw this.own.createUncertain(`${this.state.name}’s connection changed while the thread was opening.`)
-      await this.applySettings(alias, connection, id)
-      this.log.pin(id); this.reaper.touch(id)
-      const thread = this.thread(id)
-      if (!this.turns.get(id) || this.turns.get(id)!.ended) thread.status = 'idle'
-      return connection
-    } catch (error) {
-      if (this.connections.get(id) === connection) this.connections.delete(id)
-      this.close(connection)
-      if (this.own.isRejected(error)) throw new Error(`${this.state.name} could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.`, { cause: error })
-      throw error
-    }
+    this.beforeSessionResume(connection)
+    await connection.rpc.request('session/resume', { sessionId, cwd: alias.cwd, mcpServers }, value => {
+      this.readSettings(connection, value); this.afterSessionResume(connection)
+    })
+  }
+  protected finishLoadedSession(id: string, alias: Alias, connection: Connection): Promise<void> {
+    return this.applySettings(alias, connection, id)
   }
 
   // ---- What the harness says -----------------------------------------------------------------------------------------
@@ -549,143 +526,42 @@ export abstract class OwnServerAcpHost<
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    void command; void generation; void watcherGuard
-    throw new Error(`${this.state.name} takes no message while it works. Queue this follow-up instead.`)
-  }
-
-  protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const generation = this.generation
-    if ('threadId' in command && command.type !== 'interrupt') {
-      try { await this.refuseWatcher(command.threadId) }
-      catch (error) { if (this.own.isUncertain(error)) return { accepted: false, uncertain: true }; throw error }
-      this.assertGeneration(generation)
-    }
-    if (command.type === 'steer') return this.handleSteer(command, generation, watcherGuard)
-    if (command.type === 'compact-thread') throw new Error(`${this.state.name} cannot compact a thread.`)
-    if (!this.state.connected) throw new Error(`Connect ${this.state.name} before managing threads.`)
-    if (command.type !== 'send' && command.type !== 'create-thread') return this.run(command, generation, watcherGuard)
-    if (this.dispatching.has(command.threadId)) throw new Error(`${this.state.name} is already receiving work for this thread. Wait for its delivery result.`)
-    this.dispatching.add(command.threadId)
-    try { return await this.run(command, generation, watcherGuard) } finally { this.dispatching.delete(command.threadId); this.stopOutdated() }
-  }
-
-  private async run(command: AgentHostCommand, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    try {
-      if (command.type === 'create-project') return await this.createProject(command)
-      if (command.type === 'create-thread') return await this.create(command, generation, watcherGuard)
-      if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
-      const id = command.threadId, alias = this.aliases[id]
-      if (!alias || !this.sessionIdOf(alias)) throw new Error(`${this.state.name} did not confirm this thread’s session. Your thread is kept. Do not repeat its creation automatically.`)
-      if (command.type === 'interrupt') return await this.interrupt(id, alias, watcherGuard)
-      const connection = await this.open(id)
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw this.own.createUncertain(`${this.state.name}’s connection changed.`)
-      this.reaper.touch(id)
-      if (command.type === 'send') return await this.send(command, alias, connection, generation, watcherGuard)
-      if (command.type === 'answer') return await this.answer(command, alias, connection)
-      throw new Error(`${this.state.name} does not take that action.`)
-    } catch (error) {
-      if (this.own.isUncertain(error)) return { accepted: false, uncertain: true }
-      throw error
-    }
-  }
-
-  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AgentRuntimeMode {
+  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): Alias['runtimeMode'] {
     const mode = command.runtimeMode ?? this.own.defaultRuntimeMode
     if (!this.own.supportedRuntimeModes.includes(mode)) throw new Error('That permission mode is not supported by this provider.')
-    return mode
+    return mode as Alias['runtimeMode']
   }
-  protected model(modelId: string): AgentModel | undefined { return this.state.models.find(model => model.id === modelId) }
+  protected createAlias(base: AcpNewAliasBase<Alias['runtimeMode']>): Alias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [] } as unknown as Alias
+  }
   protected deferToolsUntilSessionLoad(alias: Alias, mcpServers: readonly ThreadMcpServer[]): boolean {
     void alias; void mcpServers
     return false
   }
-  protected onThreadCreated(thread: AgentThread, alias: Alias): void { void thread; void alias }
-  protected onThreadConfigured(thread: AgentThread, command: Extract<AgentHostCommand, { type: 'configure-thread' }>): void { void thread; void command }
-
-  private async create(command: Extract<AgentHostCommand, { type: 'create-thread' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const saved = this.aliases[command.threadId]
-    if (saved) return this.sessionIdOf(saved) ? { accepted: true } : { accepted: false, uncertain: true }
-    const runtimeMode = this.runtimeModeOf(command)
-    validateThreadOptions(this.state, { ...command, runtimeMode })
-    const project = this.state.projects.find(item => item.id === command.projectId)
-    if (!project) throw new Error(`Choose a ${this.state.name} project first.`)
-    // A create that names no effort starts on the model's default and says so, so the chip names the effort it runs at.
-    const reasoningEffort = command.reasoningEffort ?? this.model(command.modelId)?.defaultReasoningEffort
-    const alias = { projectId: project.id, cwd: await existingWorkingDirectory(command.workingDirectory ?? project.path), title: command.title, createdAt: new Date().toISOString(),
-      modelId: command.modelId, ...(reasoningEffort ? { reasoningEffort } : {}), runtimeMode, turns: 0, origins: [], answeredRequestIds: [] } as unknown as Alias
+  protected async createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void> {
+    const mcpServers = await this.toolServers(id)
     this.assertGeneration(generation)
-    const connection = await this.startProcess(command.threadId, alias, alias.cwd)
-    if (generation !== this.generation) { this.close(connection); throw this.own.createUncertain(`${this.state.name}’s connection changed.`) }
-    // The process is the thread's from here, so what it says while its session is made reaches the thread.
-    this.connections.set(command.threadId, connection)
-    if (this.stale(connection)) this.outdated.add(command.threadId)
-    try {
-      this.aliases[command.threadId] = alias; await this.persist()
-      const mcpServers = await this.toolServers(command.threadId)
+    watcherGuard?.()
+    const attachAfterCreate = this.deferToolsUntilSessionLoad(alias, mcpServers)
+    await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers: attachAfterCreate ? [] : mcpServers }, async value => {
+      this.setSessionId(alias, acpSessionIdSchema.parse(value).sessionId); this.readSettings(connection, value); await this.persist()
+    })
+    this.assertGeneration(generation)
+    if (attachAfterCreate) {
+      await connection.rpc.request('session/load', { sessionId: this.sessionIdOf(alias), cwd: alias.cwd, mcpServers },
+        value => this.readSettings(connection, value))
       this.assertGeneration(generation)
-      watcherGuard?.()
-      const attachAfterCreate = this.deferToolsUntilSessionLoad(alias, mcpServers)
-      await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers: attachAfterCreate ? [] : mcpServers }, async value => {
-        this.setSessionId(alias, acpSessionIdSchema.parse(value).sessionId); this.readSettings(connection, value); await this.persist()
-      })
-      this.assertGeneration(generation)
-      if (attachAfterCreate) {
-        await connection.rpc.request('session/load', { sessionId: this.sessionIdOf(alias), cwd: alias.cwd, mcpServers },
-          value => this.readSettings(connection, value))
-        this.assertGeneration(generation)
-      }
-      await this.applySettings(alias, connection, command.threadId)
-    } catch (error) {
-      if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
-      this.close(connection)
-      if (this.aliases[command.threadId] === alias && this.sessionIdOf(alias)) this.thread(command.threadId).status = 'error'
-      throw error
     }
-    const thread = this.thread(command.threadId)
-    thread.status = 'idle'; thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort
-    this.onThreadCreated(thread, alias)
-    this.loaded.add(command.threadId); this.log.pin(command.threadId); this.reaper.touch(command.threadId)
-    this.emit(); return { accepted: true }
+    await this.applySettings(alias, connection, id)
   }
-
-  private async configure(command: Extract<AgentHostCommand, { type: 'configure-thread' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const id = command.threadId, alias = this.aliases[id]
-    if (!alias || !this.sessionIdOf(alias)) throw new Error(`${this.state.name} did not confirm this thread’s session. Your thread is kept.`)
-    if (command.providerMode !== undefined) throw new Error('That permission mode is not supported by this provider.')
-    const runtimeMode = command.runtimeMode === undefined ? undefined : this.runtimeModeOf(command)
-    const modelId = command.modelId ?? alias.modelId
-    const reasoningEffort = effortAfterChange(this.state, command, alias.reasoningEffort)
-    validateThreadOptions(this.state, { modelId, ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}), ...(runtimeMode ? { runtimeMode } : {}) }, alias.modelId)
-    const thread = this.thread(id)
-    const modeChanges = runtimeMode !== undefined && runtimeMode !== alias.runtimeMode
-    watcherGuard?.()
-    if (modeChanges) { await this.loading.get(id)?.catch(() => undefined); await this.stopping.get(id); this.assertGeneration(generation) }
-    // A process takes its sandbox/mode when it starts, so a new mode means a new process, once the thread is quiet.
-    if (modeChanges && this.busy(id)) throw new Error(`${this.state.name} is working on this thread. Its permission mode is unchanged. Change it once the thread is idle.`)
-    const settingsChange = modelId !== alias.modelId || reasoningEffort !== alias.reasoningEffort
-    watcherGuard?.()
-    alias.modelId = modelId
-    if (reasoningEffort) alias.reasoningEffort = reasoningEffort; else delete alias.reasoningEffort
-    if (runtimeMode) alias.runtimeMode = runtimeMode
-    await this.persist()
-    this.assertGeneration(generation)
-    thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort; else delete thread.reasoningEffort
-    this.onThreadConfigured(thread, command)
-    this.changed(id)
-    if (modeChanges && this.connections.has(id)) {
-      await this.stopSession(id)
-      this.assertGeneration(generation)
-      if (this.observed.has(id)) void this.open(id).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-    } else if (settingsChange) {
+  protected override applyConfiguredThread(id: string, alias: Alias, thread: AgentThread, generation: number, change: AcpConfigureChange): Promise<void> | void {
+    if (change.modeChanges && this.connections.has(id)) return super.applyConfiguredThread(id, alias, thread, generation, change)
+    if (change.settingsChange) {
       // Model and effort reach the running session in place, before its next prompt, and are read back now.
       const connection = this.connections.get(id)
-      if (connection && !this.busy(id)) await this.applySettings(alias, connection, id)
+      if (connection && !this.busy(id)) return this.applySettings(alias, connection, id)
     }
-    this.emit()
-    return { accepted: true, snapshot: this.current(command.historyFromEvents) }
+    return undefined
   }
 
   protected beforeDeliverAttachments(command: Extract<AgentHostCommand, { type: 'send' }>): void { void command }
@@ -707,20 +583,17 @@ export abstract class OwnServerAcpHost<
     this.emit()
   }
 
-  private async send(command: Extract<AgentHostCommand, { type: 'send' }>, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const id = command.threadId, sessionId = this.sessionIdOf(alias)!
-    const current = (): void => {
-      if (generation !== this.generation || this.connections.get(id) !== connection || !this.state.connected) throw this.own.createUncertain(`${this.state.name}’s connection changed. Delivery has not been confirmed.`)
-    }
-    const index = this.indexOf(id, alias), previous = index.sent(command.commandId, command.messageId)
-    if (previous) {
-      if (previous.messageId !== command.messageId || previous.commandId !== command.commandId) throw new Error(`This ${this.state.name} message identity is already in use.`)
-      return this.log.has(id, previous.messageId) ? { accepted: true } : { accepted: false, uncertain: true }
-    }
-    if (command.expectedLastUserMessageId !== undefined && (this.log.lastUserMessageId(id) ?? null) !== command.expectedLastUserMessageId) throw new Error('The latest user message changed. Review the thread before replying.')
-    const running = this.turns.get(id)
-    if (running && !running.ended) throw new Error(`${this.state.name} is still working on this thread. Queue this follow-up.`)
-    if (this.thread(id).requests.length) throw new Error(`Answer ${this.state.name}’s pending request before sending another message.`)
+  protected async prepareSend(
+    command: Extract<AgentHostCommand, { type: 'send' }>,
+    alias: Alias,
+    sessionId: string,
+    connection: Connection,
+    generation: number,
+    _access: void,
+    current: () => void,
+  ): Promise<AcpPreparedSend<AcpOrigin, AcpLiveTurn<AcpOrigin>>> {
+    void _access
+    const id = command.threadId
     // An image is refused here, before any bytes are read, unless the model's record and the harness both take images.
     const attachments = validatePromptAttachments(this.state, alias.modelId, command.attachments, { workingDirectory: alias.cwd })
     verifyFileMentions(command.text, command.files)
@@ -735,68 +608,28 @@ export abstract class OwnServerAcpHost<
     current()
     const origin: AcpOrigin = { messageId: command.messageId, commandId: command.commandId, digest: digest(nativeText), createdAt: new Date().toISOString(), turn: alias.turns,
       attachments: attachmentReferences(attachments) }
-    index.add(origin); alias.turns++
-    // A record that cannot be written takes the origin back out, so the same command can be sent again.
-    try { await this.persist() } catch (error) { index.remove(origin); alias.turns--; throw error }
-    const preCommit = this.beforeSendCommit(alias)
-    if (preCommit) {
-      try {
-        await preCommit
-        this.assertSendReady(alias)
-        current()
-        watcherGuard?.()
-      } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
-    } else if (this.own.rollbackOriginOnSendConnectionChange) {
-      try {
-        this.assertSendReady(alias)
-        current()
-        watcherGuard?.()
-      } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
-    } else {
-      this.assertSendReady(alias)
-      current()
-      try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
+    return {
+      origin,
+      createTurn: () => activeAcpTurn(this.own.providerId, origin),
+      ownServer: () => this.ownServerTurn(alias),
+      beforeCommit: () => this.beforeSendCommit(alias),
+      assertReady: () => this.assertSendReady(alias),
+      rollbackOnConnectionChange: this.own.rollbackOriginOnSendConnectionChange,
+      dispatch: turn => {
+        const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
+        void connection.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
+          if (superseded()) return
+          this.settlePromptAnswer(id, turn, acpPromptAnswerSchema.parse(value).stopReason, superseded)
+        }, true).catch((error: unknown) => {
+          if (superseded() || turn.ended) return
+          this.endTurn(id, 'failed', connection.rpc.alive ? this.own.isRejected(error) ? `${this.state.name} refused this message. Nothing else was lost. Check the thread’s model server, then send again.` : undefined : this.own.processLostMessage, connection.rpc.alive)
+          this.emit()
+        })
+      },
     }
-    const thread = this.thread(id)
-    delete thread.requestNotice
-    const turn = activeAcpTurn(this.own.providerId, origin)
-    this.turns.set(id, turn)
-    thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
-    const ownServer = this.ownServerTurn(alias)
-    thread.activities = markTurnActivity(thread.activities, { provider: this.own.providerId, turnId: origin.messageId, status: 'running', afterMessageId: origin.messageId, ...(ownServer ? { ownServer } : {}) })
-    this.emit()
-    this.log.add(id, { id: origin.messageId, role: 'user', text: command.text, commandId: origin.commandId, createdAt: origin.createdAt,
-      ...(origin.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}) })
-    this.emit()
-    markSendStage(command.commandId, 'written')
-    const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
-    void connection.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
-      if (superseded()) return
-      const stop = acpPromptAnswerSchema.parse(value).stopReason
-      this.settlePromptAnswer(id, turn, stop, superseded)
-    }, true).catch((error: unknown) => {
-      if (superseded() || turn.ended) return
-      this.endTurn(id, 'failed', connection.rpc.alive ? this.own.isRejected(error) ? `${this.state.name} refused this message. Nothing else was lost. Check the thread’s model server, then send again.` : undefined : this.own.processLostMessage, connection.rpc.alive)
-      this.emit()
-    })
-    return this.awaitTaken(command.commandId, turn, generation)
   }
 
-  private async answer(command: Extract<AgentHostCommand, { type: 'answer' }>, alias: Alias, connection: Connection): Promise<AgentHostResult> {
-    const pending = this.pending.get(command.requestId)
-    if (!pending || pending.threadId !== command.threadId) throw new Error(`That ${this.state.name} request is no longer waiting.`)
-    if (pending.connection !== connection) return { accepted: false, uncertain: true }
-    if (pending.answering) return { accepted: false, uncertain: true }
-    const result = ownServerAnswer(this.state.name, pending, command.approved, command.permissionChoice)
-    pending.answering = true
-    const index = this.indexOf(command.threadId, alias)
-    index.answer(pending.request.id)
-    try { await this.persist() } catch (error) { index.unanswer(pending.request.id); pending.answering = false; throw error }
-    if (this.pending.get(command.requestId) !== pending || this.connections.get(command.threadId) !== connection) return { accepted: false, uncertain: true }
-    try { await connection.rpc.reply(pending.wireId, result); this.removeRequest(command.requestId) }
-    catch { pending.request.delivery = 'uncertain'; this.changed(command.threadId); this.emit(); return { accepted: false, uncertain: true } }
-    const turn = this.turns.get(command.threadId)
-    if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), turn && !turn.ended ? turn.places.key : undefined)) this.changed(command.threadId)
-    this.emit(); return { accepted: true }
+  protected answerPending(pending: Pending, command: Extract<AgentHostCommand, { type: 'answer' }>): unknown {
+    return ownServerAnswer(this.state.name, pending, command.approved, command.permissionChoice)
   }
 }

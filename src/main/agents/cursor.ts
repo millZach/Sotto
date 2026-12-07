@@ -3,11 +3,12 @@ import { mkdir } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentMessage, type AgentModel, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
+import type { AcpNewAliasBase, AcpPreparedSend } from './acpSessionHost'
 import { WatcherAcpSessionHost } from './watcherLaunchGuard'
 import { BROWSER_MCP_SERVER } from './browserAgentServer'
 import { cursorActivities, cursorImage, cursorToolId, cursorTask, cursorTaskEnded, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
@@ -16,24 +17,22 @@ import { cursorAnswer, cursorDecline, cursorPending, type CursorPending } from '
 import { CursorSubagents } from './cursorSubagents'
 import { compareCursorVersions, cursorEnvironment, CursorRejected, CursorRpc, CursorUncertain, CURSOR_ACP_VERSION, CURSOR_CLI_VERSION, findCursorProgram,
   readCursorSignIn, readCursorVersion, writeCursorConfig, writeCursorSideConfig, type CursorFrame, type CursorProgram } from './cursorRpc'
-import type { AgentHostCommand, AgentHostResult, AgentSkillScope, ShortTextPrompt, WatcherLaunchProfile } from './host'
+import type { AgentHostCommand, AgentSkillScope, ShortTextPrompt, WatcherLaunchProfile } from './host'
 import { watcherMayWrite } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
-import { markSendStage } from './sendStages'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
-import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
+import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
-import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
-import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
+import { watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
 
 /**
@@ -160,7 +159,8 @@ export interface CursorAcpOptions {
   captureMediaFile?: MediaFileCapture
 }
 
-export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
+export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending, Origin> {
+  protected readonly providerId = 'cursor' as const
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
   private facts = new Map<string, CursorModelFacts>()
@@ -191,18 +191,13 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
   get folder(): string { return this.configDirectory }
   protected sessionIdOf(alias: Alias): string | undefined { return alias.cursorSessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new ReplayableAcpThreadIndex(alias) }
-  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
+  protected isUncertainError(error: unknown): boolean { return error instanceof CursorUncertain }
+  protected isRejectedError(error: unknown): boolean { return error instanceof CursorRejected }
+  protected createUncertainError(message: string): Error { return new CursorUncertain(message) }
   protected declinePending(pending: Pending): unknown { return cursorDecline(pending) }
   protected override onStopSession(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }
   protected override onProcessLost(id: string, connection: Connection): void { connection.subagents.clear(); this.publishSubagents(id, undefined) }
   protected override onForgetThread(id: string): void { this.knownLaunchProfiles.delete(id) }
-  protected assertGeneration(generation: number): void {
-    if (generation !== this.generation) throw new CursorUncertain('Cursor’s connection changed before this could finish.')
-  }
-
-  protected override profileCheckChanged(): Error {
-    return new CursorUncertain('Cursor’s connection changed while the thread’s profile was checked.')
-  }
 
   /**
    * The names of every Sotto tool server, which Sotto's rules in its Cursor folder allow (ADR-0128), and Watcher's own once
@@ -251,7 +246,8 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
     return client!
   }
   /** This thread's own process, started in the thread's permission mode and ready for a session. */
-  private async startProcess(id: string, alias: Alias, cwd: string, watcher: boolean): Promise<Connection> {
+  protected async startProcess(id: string, alias: Alias, cwd: string, profile: WatcherLaunchProfile | undefined): Promise<Connection> {
+    const watcher = profile !== undefined
     const program = this.program
     if (!program || !this.state.connected) throw new Error('Connect Cursor before using its threads.')
     await writeCursorConfig(this.configDirectory, this.serverNames())
@@ -351,37 +347,18 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------
 
-  protected async load(id: string): Promise<Connection> {
-    const generation = this.generation
-    const profile = await this.launchProfile(id)
+  protected async attachLoadedSession(id: string, alias: Alias, sessionId: string, connection: Connection, generation: number): Promise<void> {
+    const mcpServers = await this.toolServers(id, connection.watcher)
     this.assertGeneration(generation)
-    const alias = this.aliases[id]
-    if (!alias?.cursorSessionId) throw new Error('Cursor did not confirm this thread’s session. Your thread is kept. Start a new thread to carry on.')
-    const cwd = await existingWorkingDirectory(alias.cwd)
-    this.assertGeneration(generation)
-    const connection = await this.startProcess(id, alias, cwd, profile !== undefined)
-    if (generation !== this.generation) { this.close(connection); throw new CursorUncertain('Cursor’s connection changed while the thread was opening.') }
-    this.connections.set(id, connection)
-    try {
-      const mcpServers = await this.toolServers(id, connection.watcher)
-      this.assertGeneration(generation)
-      connection.replay = { messages: [], byId: new Map(), digestCursor: new Map(), activities: [], turns: 0, turn: undefined, createdAt: alias.createdAt, userCreatedAt: alias.createdAt }
-      await connection.rpc.request('session/load', { sessionId: alias.cursorSessionId, cwd: alias.cwd, mcpServers }, value => { this.readSettings(connection, value) })
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw new CursorUncertain('Cursor’s connection changed while the thread was opening.')
-      const replay = connection.replay
-      connection.replay = undefined
-      this.mergeReplay(id, replay)
-      if (alias.turns !== replay.turns) { alias.turns = replay.turns; await this.persist() }
-      this.log.pin(id); this.reaper.touch(id)
-      const thread = this.thread(id)
-      if (!this.turns.get(id) || this.turns.get(id)!.ended) thread.status = 'idle'
-      return connection
-    } catch (error) {
-      if (this.connections.get(id) === connection) this.connections.delete(id)
-      this.close(connection)
-      if (error instanceof CursorRejected) throw new Error('Cursor could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.', { cause: error })
-      throw error
-    }
+    connection.replay = { messages: [], byId: new Map(), digestCursor: new Map(), activities: [], turns: 0, turn: undefined, createdAt: alias.createdAt, userCreatedAt: alias.createdAt }
+    await connection.rpc.request('session/load', { sessionId, cwd: alias.cwd, mcpServers }, value => { this.readSettings(connection, value) })
+  }
+  protected finishLoadedSession(id: string, alias: Alias, connection: Connection): Promise<void> | void {
+    const replay = connection.replay!
+    connection.replay = undefined
+    this.mergeReplay(id, replay)
+    if (alias.turns !== replay.turns) { alias.turns = replay.turns; return this.persist() }
+    return undefined
   }
 
   // ---- What Cursor says ----------------------------------------------------------------------------------------------
@@ -649,85 +626,29 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const generation = this.generation
-    let profile: WatcherLaunchProfile | undefined
-    if ('threadId' in command) {
-      try { profile = await this.checkLaunchProfile(command.threadId) }
-      catch (error) { if (error instanceof CursorUncertain) return { accepted: false, uncertain: true }; throw error }
-      this.assertGeneration(generation)
-      if (profile) assertWatcherPermission(command)
-    }
-    if (command.type === 'steer') throw new Error('Cursor takes no message while it works. Queue this follow-up instead.')
-    if (command.type === 'compact-thread') throw new Error('Cursor cannot compact a thread.')
-    if (!this.state.connected) throw new Error('Connect Cursor before managing threads.')
-    if (command.type !== 'send' && command.type !== 'create-thread') return this.run(command, generation, profile, watcherGuard)
-    if (this.dispatching.has(command.threadId)) throw new Error('Cursor is already receiving work for this thread. Wait for its delivery result.')
-    this.dispatching.add(command.threadId)
-    try { return await this.run(command, generation, profile, watcherGuard) } finally { this.dispatching.delete(command.threadId); this.stopOutdated() }
+  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): CursorRuntimeMode { return cursorRuntimeMode(command.runtimeMode) }
+  protected override model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
+  protected createAlias(base: AcpNewAliasBase<CursorRuntimeMode>): Alias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [] }
   }
-  private async run(command: AgentHostCommand, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    try {
-      if (command.type === 'create-project') return await this.createProject(command)
-      if (command.type === 'create-thread') return await this.create(command, generation, profile, watcherGuard)
-      if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
-      const id = command.threadId, alias = this.aliases[id]
-      if (!alias?.cursorSessionId) throw new Error('Cursor did not confirm this thread’s session. Your thread is kept. Do not repeat its creation automatically.')
-      if (command.type === 'interrupt') return await this.interrupt(id, alias, watcherGuard)
-      const connection = await this.open(id)
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw new CursorUncertain('Cursor’s connection changed.')
-      this.reaper.touch(id)
-      if (command.type === 'send') return await this.send(command, alias, connection, generation, profile, watcherGuard)
-      if (command.type === 'answer') return await this.answer(command, alias, connection, profile)
-      throw new Error('Cursor does not take that action.')
-    } catch (error) {
-      if (error instanceof CursorUncertain) return { accepted: false, uncertain: true }
-      throw error
-    }
-  }
-  private async create(command: Extract<AgentHostCommand, { type: 'create-thread' }>, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const saved = this.aliases[command.threadId]
-    if (saved) return saved.cursorSessionId ? { accepted: true } : { accepted: false, uncertain: true }
-    const allowEdits = command.runtimeMode === 'auto-accept-edits'
-    const runtimeMode = cursorRuntimeMode(command.runtimeMode)
-    validateThreadOptions(this.state, { ...command, runtimeMode })
-    const project = this.state.projects.find(item => item.id === command.projectId)
-    if (!project) throw new Error('Choose a Cursor project first.')
-    // A create that names no effort starts on the model's default and says so to Cursor, so the chip names the effort it runs at.
-    const reasoningEffort = command.reasoningEffort ?? this.model(command.modelId)?.defaultReasoningEffort
-    const alias: Alias = { projectId: project.id, cwd: await existingWorkingDirectory(command.workingDirectory ?? project.path), title: command.title, createdAt: new Date().toISOString(),
-      modelId: command.modelId, ...(reasoningEffort ? { reasoningEffort } : {}), runtimeMode, turns: 0, origins: [], answeredRequestIds: [] }
+  protected async createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void> {
+    const mcpServers = await this.toolServers(id, connection.watcher)
     this.assertGeneration(generation)
-    const connection = await this.startProcess(command.threadId, alias, alias.cwd, profile !== undefined)
-    if (generation !== this.generation) { this.close(connection); throw new CursorUncertain('Cursor’s connection changed.') }
-    // The process is the thread's from here, so what it says while its session is made reaches the thread.
-    this.connections.set(command.threadId, connection)
-    try {
-      this.aliases[command.threadId] = alias; await this.persist()
-      const mcpServers = await this.toolServers(command.threadId, connection.watcher)
-      this.assertGeneration(generation)
-      watcherGuard?.()
-      await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
-        const answer = sessionNewSchema.parse(value)
-        alias.cursorSessionId = answer.sessionId; this.readSettings(connection, answer); await this.persist()
-      })
-      this.assertGeneration(generation)
-      await this.applySettings(alias, connection)
-    } catch (error) {
-      if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
-      this.close(connection)
-      if (this.aliases[command.threadId] === alias && alias.cursorSessionId) this.thread(command.threadId).status = 'error'
-      throw error
-    }
-    const thread = this.thread(command.threadId)
-    thread.status = 'idle'; thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort
-    if (allowEdits) thread.requestNotice = CURSOR_ALLOW_EDITS_NOTICE
-    // A session made just now has nothing to replay: it is open and up to date.
-    this.loaded.add(command.threadId); this.log.pin(command.threadId); this.reaper.touch(command.threadId)
-    this.emit(); return { accepted: true }
+    watcherGuard?.()
+    await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers }, async value => {
+      const answer = sessionNewSchema.parse(value)
+      alias.cursorSessionId = answer.sessionId; this.readSettings(connection, answer); await this.persist()
+    })
+    this.assertGeneration(generation)
+    await this.applySettings(alias, connection)
   }
-  private model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
+  protected override onThreadCreated(thread: AgentThread, _alias: Alias, command: Extract<AgentHostCommand, { type: 'create-thread' }>): void {
+    void _alias
+    if (command.runtimeMode === 'auto-accept-edits') thread.requestNotice = CURSOR_ALLOW_EDITS_NOTICE
+  }
+  protected override onThreadConfigured(thread: AgentThread, command: Extract<AgentHostCommand, { type: 'configure-thread' }>): void {
+    if (command.runtimeMode === 'auto-accept-edits') thread.requestNotice = CURSOR_ALLOW_EDITS_NOTICE
+  }
   /**
    * Put the session on the thread's model and effort before a prompt that needs them, and read both back from
    * Cursor's answer (ADR-0128). Cursor applies a model to every session in its process, which is only this thread's.
@@ -743,58 +664,16 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
       if (connection.effort !== effort) throw new Error('Cursor did not confirm this thread’s effort. Your thread and draft are kept. Choose the effort again, then send.')
     }
   }
-  private async configure(command: Extract<AgentHostCommand, { type: 'configure-thread' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const id = command.threadId, alias = this.aliases[id]
-    if (!alias?.cursorSessionId) throw new Error('Cursor did not confirm this thread’s session. Your thread is kept.')
-    if (command.providerMode !== undefined) throw new Error('That permission mode is not supported by this provider.')
-    const runtimeMode = command.runtimeMode === undefined ? undefined : cursorRuntimeMode(command.runtimeMode)
-    const modelId = command.modelId ?? alias.modelId
-    const reasoningEffort = effortAfterChange(this.state, command, alias.reasoningEffort)
-    validateThreadOptions(this.state, { modelId, ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}), ...(runtimeMode ? { runtimeMode } : {}) }, alias.modelId)
-    const thread = this.thread(id)
-    const modeChanges = runtimeMode !== undefined && runtimeMode !== alias.runtimeMode
-    // A change Watcher's room or a phone asked for is checked before anything changes, and again at the write: a phone
-    // that let go of Watcher meanwhile changes nothing (ADR-0073).
-    watcherGuard?.()
-    // A session still opening or stopping, as one does after the last mode change, is not work: the change waits for it.
-    if (modeChanges) { await this.loading.get(id)?.catch(() => undefined); await this.stopping.get(id); this.assertGeneration(generation) }
-    // A process takes its approval mode when it starts, so a new mode means a new process, once the thread is quiet.
-    if (modeChanges && this.busy(id)) throw new Error('Cursor is working on this thread. Its permission mode is unchanged. Change it once the thread is idle.')
-    watcherGuard?.()
-    alias.modelId = modelId
-    if (reasoningEffort) alias.reasoningEffort = reasoningEffort; else delete alias.reasoningEffort
-    if (runtimeMode) alias.runtimeMode = runtimeMode
-    await this.persist()
-    this.assertGeneration(generation)
-    thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort; else delete thread.reasoningEffort
-    if (command.runtimeMode === 'auto-accept-edits') thread.requestNotice = CURSOR_ALLOW_EDITS_NOTICE
-    this.changed(id)
-    // The model and effort reach Cursor before the next prompt that needs them. The mode starts a fresh process, which
-    // loads the session there straight away for a thread someone is looking at.
-    if (modeChanges && this.connections.has(id)) {
-      await this.stopSession(id)
-      this.assertGeneration(generation)
-      if (this.observed.has(id)) void this.open(id).catch((error: unknown) => { if (generation === this.generation) this.markOpenFailed(id, error) })
-    }
-    this.emit()
-    return { accepted: true, snapshot: this.current(command.historyFromEvents) }
-  }
-  private async send(command: Extract<AgentHostCommand, { type: 'send' }>, alias: Alias, connection: Connection, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected async prepareSend(
+    command: Extract<AgentHostCommand, { type: 'send' }>,
+    alias: Alias,
+    sessionId: string,
+    connection: Connection,
+    generation: number,
+    profile: WatcherLaunchProfile | undefined,
+    current: () => void,
+  ): Promise<AcpPreparedSend<Origin, LiveTurn>> {
     const id = command.threadId
-    const current = (): void => {
-      if (generation !== this.generation || this.connections.get(id) !== connection || !this.state.connected) throw new CursorUncertain('Cursor’s connection changed. Delivery has not been confirmed.')
-    }
-    const index = this.indexOf(id, alias)
-    const previous = index.sent(command.commandId, command.messageId)
-    if (previous) {
-      if (previous.messageId !== command.messageId || previous.commandId !== command.commandId) throw new Error('This Cursor message identity is already in use.')
-      return this.log.has(id, previous.messageId) ? { accepted: true } : { accepted: false, uncertain: true }
-    }
-    if (command.expectedLastUserMessageId !== undefined && (this.log.lastUserMessageId(id) ?? null) !== command.expectedLastUserMessageId) throw new Error('The latest user message changed. Review the thread before replying.')
-    const running = this.turns.get(id)
-    if (running && !running.ended) throw new Error('Cursor is still working on this thread. Queue this follow-up.')
-    if (this.thread(id).requests.length) throw new Error('Answer Cursor’s pending request before sending another message.')
     const attachments = validatePromptAttachments(this.state, alias.modelId, command.attachments, { workingDirectory: alias.cwd })
     verifyFileMentions(command.text, command.files)
     // A skill is Cursor's own `/name`, read at the start of the prompt. One the user typed at the start of the words stays
@@ -829,59 +708,30 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
     const origin: Origin = { messageId: command.messageId, commandId: command.commandId, digest: digest(nativeText), createdAt: new Date().toISOString(), turn: alias.turns,
       attachments: attachmentReferences(attachments),
       ...(profile ? { ...(lead.length ? { sottoAt: lead.length } : {}), sottoHead: head.length, sottoTail } : delivered.note ? { sottoTail } : {}) }
-    index.add(origin); alias.turns++
-    await this.persist()
-    current()
-    try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
-    const thread = this.thread(id)
-    delete thread.requestNotice
-    // A prompt Cursor did not take keeps the instructions owed.
-    const turn: LiveTurn = { ...activeAcpTurn('cursor', origin), ...(instructing ? { instructs: connection } : {}) }
-    this.turns.set(id, turn)
-    // Running goes out before the prompt's own message. The workspace publishes that message as soon as it hears of it,
-    // and the coordinator takes the send it settles as answered and reads nothing after (#765), so a thread published
-    // running only after it could answer its send idle until the next publish.
-    thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
-    thread.activities = markTurnActivity(thread.activities, { provider: 'cursor', turnId: origin.messageId, status: 'running', afterMessageId: origin.messageId })
-    this.emit()
-    this.log.add(id, { id: origin.messageId, role: 'user', text: command.text, commandId: origin.commandId, createdAt: origin.createdAt,
-      ...(origin.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}) })
-    this.emit()
-    markSendStage(command.commandId, 'written')
-    const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
-    void connection.rpc.request('session/prompt', { sessionId: alias.cursorSessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
-      if (superseded()) return
-      const stop = acpPromptAnswerSchema.parse(value).stopReason
-      // Cursor answered the prompt, so its session holds what the prompt carried.
-      if (instructing) connection.instructed = true
-      this.endTurn(id, stop === 'end_turn' ? 'completed' : stop === 'cancelled' ? 'interrupted' : stop === 'refusal' ? 'failed' : 'completed',
-        stop === 'refusal' ? 'Cursor refused this turn. Nothing else was lost.' : undefined)
-      this.emit()
-    }, true).catch((error: unknown) => {
-      if (superseded() || turn.ended) return
-      this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof CursorRejected ? 'Cursor refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST, connection.rpc.alive)
-      this.emit()
-    })
-    return this.awaitTaken(command.commandId, turn, generation)
+    return {
+      origin,
+      // A prompt Cursor did not take keeps the instructions owed.
+      createTurn: () => ({ ...activeAcpTurn('cursor', origin), ...(instructing ? { instructs: connection } : {}) }),
+      dispatch: turn => {
+        const superseded = (): boolean => generation !== this.generation || this.turns.get(id) !== turn
+        void connection.rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: nativeText }, ...images] }, value => {
+          if (superseded()) return
+          const stop = acpPromptAnswerSchema.parse(value).stopReason
+          // Cursor answered the prompt, so its session holds what the prompt carried.
+          if (instructing) connection.instructed = true
+          this.endTurn(id, stop === 'end_turn' ? 'completed' : stop === 'cancelled' ? 'interrupted' : stop === 'refusal' ? 'failed' : 'completed',
+            stop === 'refusal' ? 'Cursor refused this turn. Nothing else was lost.' : undefined)
+          this.emit()
+        }, true).catch((error: unknown) => {
+          if (superseded() || turn.ended) return
+          this.endTurn(id, 'failed', connection.rpc.alive ? error instanceof CursorRejected ? 'Cursor refused this message. Nothing else was lost. Check the thread’s model, then send again.' : undefined : PROCESS_LOST, connection.rpc.alive)
+          this.emit()
+        })
+      },
+    }
   }
-  private async answer(command: Extract<AgentHostCommand, { type: 'answer' }>, alias: Alias, connection: Connection, profile: WatcherLaunchProfile | undefined): Promise<AgentHostResult> {
-    const pending = this.pending.get(command.requestId)
-    if (!pending || pending.threadId !== command.threadId) throw new Error('That Cursor request is no longer waiting.')
-    // Watcher keeps no remembered grant on any provider; Cursor offers none, and this holds if it ever does.
-    if (profile) assertWatcherPermissionChoice(pending.request, command.permissionChoice)
-    if (pending.connection !== connection) return { accepted: false, uncertain: true }
-    if (pending.answering) return { accepted: false, uncertain: true }
-    const result = cursorAnswer(pending, command.answer, command.approved, command.questionAnswers, command.permissionChoice, command.skipped)
-    pending.answering = true
-    const index = this.indexOf(command.threadId, alias)
-    index.answer(pending.request.id)
-    try { await this.persist() } catch (error) { index.unanswer(pending.request.id); pending.answering = false; throw error }
-    if (this.pending.get(command.requestId) !== pending || this.connections.get(command.threadId) !== connection) return { accepted: false, uncertain: true }
-    try { await connection.rpc.reply(pending.wireId, result); this.removeRequest(command.requestId) }
-    catch { pending.request.delivery = 'uncertain'; this.changed(command.threadId); this.emit(); return { accepted: false, uncertain: true } }
-    const turn = this.turns.get(command.threadId)
-    if (markThreadRunningAfterAnswer(this.threads.get(command.threadId), turn && !turn.ended ? turn.places.key : undefined)) this.changed(command.threadId)
-    this.emit(); return { accepted: true }
+  protected answerPending(pending: Pending, command: Extract<AgentHostCommand, { type: 'answer' }>): unknown {
+    return cursorAnswer(pending, command.answer, command.approved, command.questionAnswers, command.permissionChoice, command.skipped)
   }
 
   // ---- Skills and short text -----------------------------------------------------------------------------------------

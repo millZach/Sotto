@@ -3,13 +3,14 @@ import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
-import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentThread } from '../../shared/agents'
+import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities, settleSubagentSteps, type AgentActivity } from '../../shared/agentActivity'
 import { BACKGROUND_WORK_LABELS, type AgentBackgroundWork } from '../../shared/agentMonitoring'
 import { compactionPending, idleMark } from '../../shared/compaction'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import type { AcpConfigureChange, AcpNewAliasBase, AcpPreparedSend } from './acpSessionHost'
 import { WatcherAcpSessionHost } from './watcherLaunchGuard'
 import { antigravityActivities, antigravityReadCallInfo, antigravityReadImagePath, antigravityToolCallSignal, antigravityToolId, ANTIGRAVITY_THINKING_ID_PREFIX, parseAntigravitySystemWakeup, type AntigravityReadCallInfo } from './antigravityActivity'
 import { AntigravityBackgroundTasks, antigravityBackgroundCommand, mergeAntigravityBackgroundWork, sanitizeAntigravityWorkLabel } from './antigravityBackgroundWork'
@@ -37,19 +38,18 @@ import { needsPerson, unreadableRequest } from './nativeRequests'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { questionInstructions } from './questionInstructions'
-import { markSendStage } from './sendStages'
 import { busyHolds, type SessionBusyHold } from './sessionReaper'
 import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import type { UsageHistorySink } from './usageHistory/sink'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
-import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
+import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers } from './threadToolServer'
 import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
-import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
+import { watcherThreadTools } from './watcherProviderTools'
 import { watcherRequestLine } from './watcherRequestNote'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 
@@ -277,6 +277,7 @@ export interface AntigravityAcpOptions {
 }
 
 export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, AntigravityRpc, Connection, LiveTurn, Pending> {
+  protected readonly providerId = 'antigravity' as const
   /** Each thread's `/compact` in flight, by its command, and the boundary each thread's next context size closes. */
   private readonly compactions = new Map<string, string>()
   private readonly compactedSince = new Map<string, CompactionMark>()
@@ -331,7 +332,9 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
   async signInNow(): Promise<AntigravitySignIn> { return await this.options.signIn?.() ?? GOOGLE_ACCOUNT }
   protected sessionIdOf(alias: Alias): string | undefined { return alias.antigravitySessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new AcpThreadIndex(alias, KEPT) }
-  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
+  protected isUncertainError(error: unknown): boolean { return error instanceof AntigravityUncertain }
+  protected isRejectedError(error: unknown): boolean { return error instanceof AntigravityRejected }
+  protected createUncertainError(message: string): Error { return new AntigravityUncertain(message) }
   protected declinePending(pending: Pending): unknown { return antigravityDecline(pending) }
   protected override working(id: string): boolean { return this.foregroundWorking(id) || this.backgroundWorking(id) }
   protected override whyReaperBusy(id: string): readonly SessionBusyHold[] { return busyHolds({ busy: this.foregroundWorking(id), request: this.asking(id), background: this.backgroundWorking(id) }) }
@@ -367,15 +370,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     thread.requests = []
     delete thread.backgroundWork
   }
-  protected assertGeneration(generation: number): void {
-    if (generation !== this.generation) throw new AntigravityUncertain('Antigravity’s connection changed before this could finish.')
-  }
 
   // ---- Watcher -------------------------------------------------------------------------------------------------------
-
-  protected override profileCheckChanged(): Error {
-    return new AntigravityUncertain('Antigravity’s connection changed while the thread’s profile was checked.')
-  }
   /**
    * Sotto's tool servers for this thread, each with the thread's bearer token, then the user's own from their `agy` setup.
    * Watcher's thread gets its own only: never the browser, never the user's. Either way it records the local servers
@@ -450,7 +446,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     }
     return client!
   }
-  private async startProcess(id: string, alias: Alias, cwd: string, watcher: boolean): Promise<Connection> {
+  protected async startProcess(id: string, alias: Alias, cwd: string, profile: WatcherLaunchProfile | undefined): Promise<Connection> {
+    const watcher = profile !== undefined
     const executable = this.executable
     if (!executable || !this.state.connected) throw new Error('Connect Antigravity before using its threads.')
     const signIn = await this.signInNow()
@@ -781,36 +778,20 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     this.endTurn(id, 'completed')
     this.emit()
   }
-  protected async load(id: string): Promise<Connection> {
-    const generation = this.generation
-    const profile = await this.launchProfile(id)
+  protected async attachLoadedSession(id: string, alias: Alias, sessionId: string, connection: Connection, generation: number): Promise<void> {
+    const mcpServers = await this.toolServers(id, connection)
+    const meta = await this.sessionMeta(id, connection.watcher)
     this.assertGeneration(generation)
-    const alias = this.aliases[id]
-    if (!alias?.antigravitySessionId) throw new Error('Antigravity did not confirm this thread’s session. Your thread is kept. Start a new thread to carry on.')
-    const cwd = await existingWorkingDirectory(alias.cwd)
-    this.assertGeneration(generation)
-    const connection = await this.startProcess(id, alias, cwd, profile !== undefined)
-    if (generation !== this.generation) { this.close(connection); throw new AntigravityUncertain('Antigravity’s connection changed while the thread was opening.') }
-    this.connections.set(id, connection)
-    try {
-      const mcpServers = await this.toolServers(id, connection)
-      const meta = await this.sessionMeta(id, connection.watcher)
-      this.assertGeneration(generation)
-      // T3 resumes rather than loads: a resumed session replays nothing, so no earlier tool call runs or shows again.
-      await connection.rpc.request('session/resume', { sessionId: alias.antigravitySessionId, cwd: alias.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) },
-        value => { this.readSettings(connection, value) })
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw new AntigravityUncertain('Antigravity’s connection changed while the thread was opening.')
-      await this.applySettings(alias, connection)
-      this.log.pin(id); this.reaper.touch(id)
-      const thread = this.thread(id)
-      if (!this.turns.get(id) || this.turns.get(id)!.ended) thread.status = 'idle'
-      return connection
-    } catch (error) {
-      if (this.connections.get(id) === connection) this.connections.delete(id)
-      this.close(connection)
-      if (error instanceof AntigravityRejected) throw new Error('Antigravity could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.', { cause: error })
-      throw error
-    }
+    // T3 resumes rather than loads: a resumed session replays nothing, so no earlier tool call runs or shows again.
+    await connection.rpc.request('session/resume', { sessionId, cwd: alias.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) },
+      value => { this.readSettings(connection, value) })
+  }
+  protected finishLoadedSession(_id: string, alias: Alias, connection: Connection): Promise<void> {
+    void _id
+    return this.applySettings(alias, connection)
+  }
+  protected override onThreadLoaded(thread: AgentThread, connection: Connection): void {
+    if (connection.commands) thread.manualCompactionSupported = connection.commands.some(skill => skill.name === 'compact')
   }
 
   // ---- What Antigravity says -----------------------------------------------------------------------------------------
@@ -1292,86 +1273,37 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const generation = this.generation
-    let profile: WatcherLaunchProfile | undefined
-    if ('threadId' in command) {
-      try { profile = await this.checkLaunchProfile(command.threadId) }
-      catch (error) { if (error instanceof AntigravityUncertain) return { accepted: false, uncertain: true }; throw error }
-      this.assertGeneration(generation)
-      if (profile) assertWatcherPermission(command)
-    }
-    if (!this.state.connected) throw new Error('Connect Antigravity before managing threads.')
-    if (command.type !== 'send' && command.type !== 'create-thread' && command.type !== 'compact-thread') return this.run(command, generation, profile, watcherGuard)
-    if (this.dispatching.has(command.threadId)) throw new Error('Antigravity is already receiving work for this thread. Wait for its delivery result.')
-    this.dispatching.add(command.threadId)
-    try { return await this.run(command, generation, profile, watcherGuard) } finally { this.dispatching.delete(command.threadId); this.stopOutdated() }
+  protected override steerSupport(): 'connected' { return 'connected' }
+  protected override compactSupport(): boolean { return true }
+  protected override restartsProcessOnModeChange(): boolean { return false }
+  protected override get busySendMessage(): string { return 'Antigravity is still working on this thread. Steer it, or queue this follow-up.' }
+  protected override assertCanSend(id: string): void { if (this.compactions.has(id)) throw new Error(COMPACTING) }
+  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AntigravityRuntimeMode { return this.allowedMode(command.runtimeMode) }
+  protected override model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
+  protected createAlias(base: AcpNewAliasBase<AntigravityRuntimeMode>): Alias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [], childWatches: [] }
   }
-  private async run(command: AgentHostCommand, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    try {
-      if (command.type === 'create-project') return await this.createProject(command)
-      if (command.type === 'create-thread') return await this.create(command, generation, profile, watcherGuard)
-      if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
-      const id = command.threadId, alias = this.aliases[id]
-      if (!alias?.antigravitySessionId) throw new Error('Antigravity did not confirm this thread’s session. Your thread is kept. Do not repeat its creation automatically.')
-      if (command.type === 'interrupt') return await this.interrupt(id, alias, watcherGuard)
-      if (command.type === 'steer') return await this.steer(command, alias, generation, profile, watcherGuard)
-      const connection = await this.open(id)
-      if (generation !== this.generation || this.connections.get(id) !== connection) throw new AntigravityUncertain('Antigravity’s connection changed.')
-      this.reaper.touch(id)
-      if (command.type === 'send') return await this.send(command, alias, connection, generation, profile, watcherGuard)
-      if (command.type === 'answer') return await this.answer(command, alias, connection, profile)
-      if (command.type === 'compact-thread') return await this.compact(command, alias, connection, generation, watcherGuard)
-      throw new Error('Antigravity does not take that action.')
-    } catch (error) {
-      if (error instanceof AntigravityUncertain) return { accepted: false, uncertain: true }
-      throw error
-    }
-  }
-  private async create(command: Extract<AgentHostCommand, { type: 'create-thread' }>, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const saved = this.aliases[command.threadId]
-    if (saved) return saved.antigravitySessionId ? { accepted: true } : { accepted: false, uncertain: true }
-    const runtimeMode = this.allowedMode(command.runtimeMode)
-    validateThreadOptions(this.state, { ...command, runtimeMode })
-    const project = this.state.projects.find(item => item.id === command.projectId)
-    if (!project) throw new Error('Choose an Antigravity project first.')
-    const reasoningEffort = command.reasoningEffort ?? this.model(command.modelId)?.defaultReasoningEffort
-    const alias: Alias = { projectId: project.id, cwd: await existingWorkingDirectory(command.workingDirectory ?? project.path), title: command.title, createdAt: new Date().toISOString(),
-      modelId: command.modelId, ...(reasoningEffort ? { reasoningEffort } : {}), runtimeMode, turns: 0, origins: [], answeredRequestIds: [], childWatches: [] }
+  protected async createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void> {
+    const mcpServers = await this.toolServers(id, connection)
+    const meta = await this.sessionMeta(id, connection.watcher)
     this.assertGeneration(generation)
-    const connection = await this.startProcess(command.threadId, alias, alias.cwd, profile !== undefined)
-    if (generation !== this.generation) { this.close(connection); throw new AntigravityUncertain('Antigravity’s connection changed.') }
-    this.connections.set(command.threadId, connection)
-    try {
-      this.aliases[command.threadId] = alias; await this.persist()
-      const mcpServers = await this.toolServers(command.threadId, connection)
-      const meta = await this.sessionMeta(command.threadId, connection.watcher)
-      this.assertGeneration(generation)
-      watcherGuard?.()
-      await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) }, async value => {
-        const answer = sessionNewSchema.parse(value)
-        alias.antigravitySessionId = answer.sessionId; this.readSettings(connection, answer); await this.persist()
-      })
-      this.assertGeneration(generation)
-      await this.applySettings(alias, connection)
-    } catch (error) {
-      if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
-      this.close(connection)
-      if (this.aliases[command.threadId] === alias && alias.antigravitySessionId) this.thread(command.threadId).status = 'error'
-      throw error
-    }
-    const thread = this.thread(command.threadId)
-    thread.status = 'idle'; thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort
-    this.loaded.add(command.threadId); this.log.pin(command.threadId); this.reaper.touch(command.threadId)
-    this.emit(); return { accepted: true }
+    watcherGuard?.()
+    await connection.rpc.request('session/new', { cwd: alias.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) }, async value => {
+      const answer = sessionNewSchema.parse(value)
+      alias.antigravitySessionId = answer.sessionId; this.readSettings(connection, answer); await this.persist()
+    })
+    this.assertGeneration(generation)
+    await this.applySettings(alias, connection)
+  }
+  protected override onThreadCreated(thread: AgentThread, _alias: Alias, _command: Extract<AgentHostCommand, { type: 'create-thread' }>, connection: Connection): void {
+    void _alias; void _command
+    if (connection.commands) thread.manualCompactionSupported = connection.commands.some(skill => skill.name === 'compact')
   }
   /** A mode the account offers: Auto only where `agy`'s own Auto is offered, else Ask for approval, as T3 runs it. */
   private allowedMode(mode: Parameters<typeof antigravityRuntimeMode>[0]): AntigravityRuntimeMode {
     const wanted = antigravityRuntimeMode(mode)
     return wanted === 'auto' && !this.state.models.some(model => model.runtimeModes?.includes('auto')) ? 'approval-required' : wanted
   }
-  private model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
   /**
    * Put the session on the thread's model, effort and session mode before a prompt that needs them, and read each back.
    * A permission mode changes no process: `agy` takes a new session mode at once, and Sotto's own answers follow the
@@ -1400,28 +1332,12 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     else { await rpc.request('session/set_mode', { sessionId, modeId: sessionMode }); connection.mode = sessionMode }
     if (connection.mode !== sessionMode) throw new Error('Antigravity did not confirm this thread’s permission mode. Your thread and draft are kept. Choose the mode again, then send.')
   }
-  private async configure(command: Extract<AgentHostCommand, { type: 'configure-thread' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
-    const id = command.threadId, alias = this.aliases[id]
-    if (!alias?.antigravitySessionId) throw new Error('Antigravity did not confirm this thread’s session. Your thread is kept.')
-    if (command.providerMode !== undefined) throw new Error('That permission mode is not supported by this provider.')
-    const runtimeMode = command.runtimeMode === undefined ? undefined : this.allowedMode(command.runtimeMode)
-    const modelId = command.modelId ?? alias.modelId
-    const reasoningEffort = effortAfterChange(this.state, command, alias.reasoningEffort)
-    validateThreadOptions(this.state, { modelId, ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}), ...(runtimeMode ? { runtimeMode } : {}) }, alias.modelId)
-    watcherGuard?.()
-    alias.modelId = modelId
-    if (reasoningEffort) alias.reasoningEffort = reasoningEffort; else delete alias.reasoningEffort
-    if (runtimeMode) alias.runtimeMode = runtimeMode
-    await this.persist()
-    this.assertGeneration(generation)
-    const thread = this.thread(id)
-    thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
-    if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort; else delete thread.reasoningEffort
-    this.changed(id)
+  protected override async applyConfiguredThread(id: string, alias: Alias, thread: AgentThread, _generation: number, change: AcpConfigureChange): Promise<void> {
+    void _generation
     // A new mode reaches agy at once, even mid-turn, so leaving Auto takes agy's own approvals away now rather than at the
     // next prompt. If agy will not take it, the turn is stopped rather than left running on the wider mode.
     const live = this.connections.get(id)
-    if (runtimeMode && live && !live.closing) {
+    if (change.runtimeMode && live && !live.closing) {
       try { await this.applyMode(live, live.rpc, alias.antigravitySessionId, alias.runtimeMode) }
       catch {
         try { live.rpc.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: alias.antigravitySessionId } }) } catch { /* A closed pipe runs nothing more. */ }
@@ -1436,8 +1352,6 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
       try { await pending.connection.rpc.reply(pending.wireId, { outcome: { outcome: 'selected', optionId: automatic } }); this.removeRequest(requestId) }
       catch { pending.answering = false }
     }
-    this.emit()
-    return { accepted: true, snapshot: this.current(command.historyFromEvents) }
   }
   /** The prompt's content: the words as one text part, then images `agy` takes natively. */
   private async promptOf(alias: Alias, command: { text: string; attachments?: readonly PromptImage[] }, tail: string): Promise<{ text: string; blocks: unknown[]; attachments: PromptImage[] }> {
@@ -1447,22 +1361,16 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     const images = await acpImageBlocks(delivered.images)
     return { text, blocks: [{ type: 'text', text }, ...images], attachments }
   }
-  private async send(command: Extract<AgentHostCommand, { type: 'send' }>, alias: Alias, connection: Connection, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected async prepareSend(
+    command: Extract<AgentHostCommand, { type: 'send' }>,
+    alias: Alias,
+    sessionId: string,
+    connection: Connection,
+    generation: number,
+    profile: WatcherLaunchProfile | undefined,
+    current: () => void,
+  ): Promise<AcpPreparedSend<Origin, LiveTurn>> {
     const id = command.threadId
-    const current = (): void => {
-      if (generation !== this.generation || this.connections.get(id) !== connection || !this.state.connected) throw new AntigravityUncertain('Antigravity’s connection changed. Delivery has not been confirmed.')
-    }
-    const index = this.indexOf(id, alias)
-    const previous = index.sent(command.commandId, command.messageId)
-    if (previous) {
-      if (previous.messageId !== command.messageId || previous.commandId !== command.commandId) throw new Error('This Antigravity message identity is already in use.')
-      return this.log.has(id, previous.messageId) ? { accepted: true } : { accepted: false, uncertain: true }
-    }
-    if (command.expectedLastUserMessageId !== undefined && (this.log.lastUserMessageId(id) ?? null) !== command.expectedLastUserMessageId) throw new Error('The latest user message changed. Review the thread before replying.')
-    const running = this.turns.get(id)
-    if (running && !running.ended) throw new Error('Antigravity is still working on this thread. Steer it, or queue this follow-up.')
-    if (this.compactions.has(id)) throw new Error(COMPACTING)
-    if (this.thread(id).requests.length) throw new Error('Answer Antigravity’s pending request before sending another message.')
     verifyFileMentions(command.text, command.files)
     // A skill is `agy`'s own `/name`, read at the start of the prompt; one chosen and not typed goes first.
     const skills = (command.skills ?? []).map(skill => `/${skill.name}`).filter(token => !new RegExp(`(^|\\s)${escapeRegExp(token)}(\\s|$)`, 'u').test(command.text))
@@ -1471,27 +1379,15 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     const prompt = await this.promptOf(alias, { text: words, ...(command.attachments ? { attachments: command.attachments } : {}) }, note ? watcherRequestLine(note) : '')
     await this.applySettings(alias, connection)
     current()
-    const outcome = await watchAntigravityTurnOutcome(this.folders.appData, alias.antigravitySessionId)
+    const outcome = await watchAntigravityTurnOutcome(this.folders.appData, sessionId)
     current()
     const origin: Origin = { messageId: command.messageId, commandId: command.commandId, digest: digest(prompt.text), createdAt: new Date().toISOString(), turn: alias.turns,
       attachments: attachmentReferences(prompt.attachments) }
-    index.add(origin); alias.turns++
-    await this.persist()
-    current()
-    try { watcherGuard?.() } catch (error) { index.remove(origin); alias.turns--; await this.persist(); throw error }
-    const thread = this.thread(id)
-    delete thread.requestNotice
-    const turn = this.createTurn(origin.messageId, origin, outcome, false, this.turns.get(id)?.places)
-    this.turns.set(id, turn)
-    thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
-    thread.activities = markTurnActivity(thread.activities, { provider: 'antigravity', turnId: origin.messageId, status: 'running', afterMessageId: origin.messageId })
-    this.emit()
-    this.log.add(id, { id: origin.messageId, role: 'user', text: command.text, commandId: origin.commandId, createdAt: origin.createdAt,
-      ...(origin.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}) })
-    this.emit()
-    markSendStage(command.commandId, 'written')
-    this.prompt(id, alias, connection, turn, generation, prompt.blocks)
-    return this.awaitTaken(command.commandId, turn, generation)
+    return {
+      origin,
+      createTurn: () => this.createTurn(origin.messageId, origin, outcome, false, this.turns.get(id)?.places),
+      dispatch: turn => this.prompt(id, alias, connection, turn, generation, prompt.blocks),
+    }
   }
   /**
    * One `session/prompt` into the turn's session: the first, or a steer. `agy` 1.5 steers a running turn by the next
@@ -1526,9 +1422,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     })
   }
   /** A message into the running turn, as T3 steers `agy` 1.5: a new prompt in the same session. */
-  private async steer(command: Extract<AgentHostCommand, { type: 'steer' }>, alias: Alias, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    void profile
-    const id = command.threadId, turn = this.turns.get(id), connection = this.connections.get(id)
+  protected override async steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+    const id = command.threadId, alias = this.aliases[id]!, turn = this.turns.get(id), connection = this.connections.get(id)
     if (this.compactions.has(id)) throw new Error(COMPACTING)
     if (!turn || turn.ended || !connection) throw new Error('Antigravity is not working on this thread. Send a follow-up instead.')
     const index = this.indexOf(id, alias), previous = index.sent(command.commandId, command.messageId)
@@ -1558,7 +1453,7 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
    * reply, an `end_turn`, and the next turn's context is the smaller one (checked on 1.5.13, November 21, 2026). The
    * compaction is held in memory, like the token count, so a restart forgets its record but not what `agy` folded.
    */
-  private async compact(command: Extract<AgentHostCommand, { type: 'compact-thread' }>, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected override async compactSession(command: Extract<AgentHostCommand, { type: 'compact-thread' }>, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
     const id = command.threadId, thread = this.thread(id), running = this.turns.get(id)
     if (thread.compaction?.commandId === command.commandId) return { accepted: true }
     if ((running && !running.ended) || this.compactions.has(id) || compactionPending(thread.compaction)) throw new Error('Antigravity is still working on this thread. Wait for it to finish before compacting.')
@@ -1609,31 +1504,21 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     this.changed(id); this.reaper.touch(id)
     if (publish) this.emit()
   }
-  private async answer(command: Extract<AgentHostCommand, { type: 'answer' }>, alias: Alias, connection: Connection, profile: WatcherLaunchProfile | undefined): Promise<AgentHostResult> {
-    const pending = this.pending.get(command.requestId)
-    if (!pending || pending.threadId !== command.threadId) throw new Error('That Antigravity request is no longer waiting.')
-    if (profile) assertWatcherPermissionChoice(pending.request, command.permissionChoice)
-    if (pending.connection !== connection || pending.answering) return { accepted: false, uncertain: true }
-    const result = antigravityAnswer(pending, command.answer, command.approved, command.questionAnswers, command.permissionChoice, command.skipped)
-    pending.answering = true
-    const index = this.indexOf(command.threadId, alias)
-    index.answer(pending.request.id)
-    try { await this.persist() } catch (error) { index.unanswer(pending.request.id); pending.answering = false; throw error }
-    if (this.pending.get(command.requestId) !== pending || this.connections.get(command.threadId) !== connection) return { accepted: false, uncertain: true }
-    try { await connection.rpc.reply(pending.wireId, result); this.removeRequest(command.requestId) }
-    catch { pending.request.delivery = 'uncertain'; this.changed(command.threadId); this.emit(); return { accepted: false, uncertain: true } }
-    const thread = this.threads.get(command.threadId)
+  protected answerPending(pending: Pending, command: Extract<AgentHostCommand, { type: 'answer' }>): unknown {
+    return antigravityAnswer(pending, command.answer, command.approved, command.questionAnswers, command.permissionChoice, command.skipped)
+  }
+  protected override afterAnswerDelivered(threadId: string): void {
+    const thread = this.threads.get(threadId)
     if (thread && !thread.requests.length && thread.status !== 'running') {
-      const turn = this.turns.get(command.threadId)
+      const turn = this.turns.get(threadId)
       if (turn && !turn.ended) {
         thread.status = 'running'
         thread.lastTurn = { id: turn.places.key, status: 'running' }
       } else {
-        this.startReactiveTurn(command.threadId, turn)
+        this.startReactiveTurn(threadId, turn)
       }
-      this.changed(command.threadId)
+      this.changed(threadId)
     }
-    this.emit(); return { accepted: true }
   }
   /** `agy`'s forms still open when the thread's turn ended, as on a Stop that only cancelled: cancelled, their cards gone. */
   private closeForms(id: string): void {
