@@ -3,111 +3,137 @@
 
 Discovers every XCTestCase test method under Tests/SottoUITests/ (excluding the
 opt-in Duo and benchmark suites skipped by verify-ui.sh) from the Swift sources
-and distributes them greedily by measured CI duration so each shard runs in
-roughly the same wall-clock time. Any newly added test method is discovered
-automatically and assigned a default weight, so no test can be silently dropped.
+and distributes them greedily by measured per-phone CI duration so each shard
+runs in roughly the same wall-clock time. Any newly added test method is
+discovered automatically and assigned a default weight, so no test can be
+silently dropped.
 
 Usage:
-  python3 Scripts/ui-shard.py <shard>/<total>
-  python3 Scripts/ui-shard.py --verify [total]
+  python3 Scripts/ui-shard.py <shard>/<total> [--phone small|large|both] [--tests-dir DIR]
+  python3 Scripts/ui-shard.py --skip-args
+  python3 Scripts/ui-shard.py --verify [total] [--phone small|large|both] [--tests-dir DIR]
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
 
 TARGET_NAME = "SottoUITests"
-SKIPPED_CLASSES = frozenset({
+SKIPPED_CLASSES = (
     "PerformanceJourneyTests",
     "DuoCaptureTests",
     "DuoJourneyTests",
-})
+)
+SKIPPED_CLASS_SET = frozenset(SKIPPED_CLASSES)
 
-# Measured average durations (seconds) across small and large iPhone runs on
-# macos-26 (CI run 47694992348, December 6, 2026). Newly added methods not
-# listed here get DEFAULT_WEIGHT seconds until refreshed.
+# Measured (small, large) durations in seconds on macos-26 (CI run 47694992348,
+# December 6, 2026). Tests that skip on the large phone or require opt-in flags
+# carry 0.2 s. Newly added methods get DEFAULT_WEIGHT seconds until refreshed.
 DEFAULT_WEIGHT = 40.0
-TEST_WEIGHTS: dict[str, float] = {
-    "FocusJourneyTests/testALongThreadShowsItsEndWithoutAScroll": 29.5,
-    "FocusJourneyTests/testANeedsYouRowOpensItsThreadOnTheQuestion": 19.8,
-    "FocusJourneyTests/testAPhoneThatCantAnswerCanOnlyKeepWatcherAskingFirst": 36.4,
-    "FocusJourneyTests/testAPictureThreadStaysStillUnderItsReader": 126.4,
-    "FocusJourneyTests/testAReceiptRowOpensItsThread": 51.1,
-    "FocusJourneyTests/testAReplyWhereWatcherChangedFilesItselfSaysSo": 58.7,
-    "FocusJourneyTests/testARequestSheetLeadsWithWhatItAsks": 17.6,
-    "FocusJourneyTests/testARowsLongPressOffersSettle": 16.9,
-    "FocusJourneyTests/testARunOfStepsOpensInPlaceAndFoldsAgain": 23.6,
-    "FocusJourneyTests/testASettledRowsLongPressOffersRestore": 24.4,
-    "FocusJourneyTests/testASharedFileAndLinkLandInWatchersBox": 16.9,
-    "FocusJourneyTests/testAThreadStaysInsideTheScreenAtTheLargestTextSizes": 58.8,
-    "FocusJourneyTests/testAThreadStaysOnScreenWhileItsComputerReconnects": 13.9,
-    "FocusJourneyTests/testAThreadWithPicturesStaysAtItsEnd": 95.2,
-    "FocusJourneyTests/testAThreadWithPicturesStaysAtItsEndWhileAReplyStreams": 98.8,
-    "FocusJourneyTests/testAThreadsSettingsChangeFromItsReplyBox": 100.2,
-    "FocusJourneyTests/testAWaitingCardStaysAboveTheBoxWhileWatcherKeepsWriting": 38.9,
-    "FocusJourneyTests/testAWholeCardStaysAnswerableOverALowerOneWhileWatcherWrites": 37.9,
-    "FocusJourneyTests/testAWorkersCardIsAnsweredInWatchersPage": 45.4,
-    "FocusJourneyTests/testAgentsOpensADelegatedThreadAndBackReturnsToTheSheet": 56.2,
-    "FocusJourneyTests/testAnsweringAQuestionKeepsTheConversationAtItsEnd": 46.0,
-    "FocusJourneyTests/testAppearanceAndLargerTextPersist": 32.1,
-    "FocusJourneyTests/testAttachmentListAboveTheDraftOpensFiles": 34.3,
-    "FocusJourneyTests/testComputerScopePreservesSearchAndLandscape": 36.9,
-    "FocusJourneyTests/testCreateThreadByBrowsingANewFolder": 31.6,
-    "FocusJourneyTests/testCreateThreadInAKnownProject": 28.9,
-    "FocusJourneyTests/testFocusSearchAndNavigation": 105.9,
-    "FocusJourneyTests/testFolderReadTimeoutInBothAppearances": 29.4,
-    "FocusJourneyTests/testIdleCPUInAThread": 0.2,
-    "FocusJourneyTests/testIdleCPUInAThreadWithTheKeyboardOpen": 0.2,
-    "FocusJourneyTests/testIdleCPUInAThreadWithoutLoopingAnimations": 0.2,
-    "FocusJourneyTests/testIdleCPUOnThreads": 0.2,
-    "FocusJourneyTests/testIdleCPUOnThreadsWithoutLoopingAnimations": 0.2,
-    "FocusJourneyTests/testLaunchPerformance": 0.2,
-    "FocusJourneyTests/testNewThreadFieldsOpenFromTheirWholeBox": 27.6,
-    "FocusJourneyTests/testPastingACopiedFileAttachesItAndWordsStayWords": 31.4,
-    "FocusJourneyTests/testPressingTheChosenTabAgainScrollsItsPageToTheTop": 22.9,
-    "FocusJourneyTests/testRecoveryAndNeutralDeliveryFeedbackInBothAppearances": 51.0,
-    "FocusJourneyTests/testScrollingCPUOnThreads": 0.2,
-    "FocusJourneyTests/testSearchClosesOnReturn": 15.5,
-    "FocusJourneyTests/testSendMediumThreadConfirmFirst": 32.5,
-    "FocusJourneyTests/testSendMediumThreadMessageFirst": 32.5,
-    "FocusJourneyTests/testSendMediumThreadNoKeyboard": 24.7,
-    "FocusJourneyTests/testSendMediumThreadThreeLines": 33.8,
-    "FocusJourneyTests/testSendMediumThreadTogether": 30.8,
-    "FocusJourneyTests/testSendWatcherIdle": 32.3,
-    "FocusJourneyTests/testSendWatcherNoKeyboard": 27.5,
-    "FocusJourneyTests/testSendWatcherWorking": 31.7,
-    "FocusJourneyTests/testSettingsThemeAppearanceDensityAndAlerts": 65.7,
-    "FocusJourneyTests/testSheetHeadersAndDefaultsStackAtTheLargestTextSizes": 27.2,
-    "FocusJourneyTests/testShowEarlierMessagesShowsWhatItBrings": 80.5,
-    "FocusJourneyTests/testStopAllAsksFirst": 47.1,
-    "FocusJourneyTests/testStreamingCPUInTheThread": 0.2,
-    "FocusJourneyTests/testStreamingCPUInTheThreadPublishingEverything": 0.2,
-    "FocusJourneyTests/testStreamingCPUOnThreads": 0.2,
-    "FocusJourneyTests/testStreamingCPUOnThreadsPublishingEverything": 0.2,
-    "FocusJourneyTests/testStreamingCPUOnWatcher": 0.2,
-    "FocusJourneyTests/testTheOwletsTabListsOwletsEditsOneAndMakesOne": 49.3,
-    "FocusJourneyTests/testThePullRequestChipOpensItsSheetAndBabysitsIt": 58.4,
-    "FocusJourneyTests/testTheReplyBoxGoesSmallInAThreadAndComesBackToWrite": 29.4,
-    "FocusJourneyTests/testTheSettingsSheetOpensAtTheTopWithEveryProviderClosed": 64.8,
-    "FocusJourneyTests/testTheSmallReplyBoxOffersStopAndANewEmptyThreadStaysFull": 73.1,
-    "FocusJourneyTests/testTheWatcherTabOpensAndTakesAMessage": 63.8,
-    "FocusJourneyTests/testThreadPageKeepsItsPlaceAndReadsMarkdown": 88.0,
-    "FocusJourneyTests/testThreadsAndComputersInTheGlowLook": 23.2,
-    "FocusJourneyTests/testTypingCPUInAReply": 0.2,
-    "FocusJourneyTests/testTypingCPUInAReplyPublishingEverything": 0.2,
-    "FocusJourneyTests/testTypingCPUInWatcher": 0.2,
-    "FocusJourneyTests/testWatchAThreadFromItsPageAndStopWatchingFromItsPage": 82.2,
-    "FocusJourneyTests/testWatcherIsWorkingStaysAboveATallBox": 27.0,
-    "FocusJourneyTests/testWatchersBoxChangesItsModelAndStartsANewWatcher": 59.4,
-    "FocusJourneyTests/testWatchersBoxGoesSmallAndComesBackToWrite": 28.6,
-    "FocusJourneyTests/testWatchersHeroScrollsAwayAndTheWatcherTabBringsItBack": 46.6,
-    "FocusJourneyTests/testWatchersNewWordsLeaveAReaderOfEarlierMessagesWhereTheyAre": 47.7,
-    "FocusJourneyTests/testWatchersOwnTurnStopsFromItsBox": 26.8,
-    "FocusJourneyTests/testWatchersPermissionsChangeFromItsBox": 129.0,
-    "FocusJourneyTests/testWordsSelectedInAReplyAreAddedToThePrompt": 56.1,
+TEST_WEIGHTS: dict[str, tuple[float, float]] = {
+    "FocusJourneyTests/testALongThreadShowsItsEndWithoutAScroll": (26.6, 32.3),
+    "FocusJourneyTests/testANeedsYouRowOpensItsThreadOnTheQuestion": (24.2, 15.5),
+    "FocusJourneyTests/testAPhoneThatCantAnswerCanOnlyKeepWatcherAskingFirst": (35.5, 37.3),
+    "FocusJourneyTests/testAPictureThreadStaysStillUnderItsReader": (121.7, 131.0),
+    "FocusJourneyTests/testAReceiptRowOpensItsThread": (50.9, 51.3),
+    "FocusJourneyTests/testAReplyWhereWatcherChangedFilesItselfSaysSo": (57.3, 60.0),
+    "FocusJourneyTests/testARequestSheetLeadsWithWhatItAsks": (18.7, 16.4),
+    "FocusJourneyTests/testARowsLongPressOffersSettle": (15.3, 18.5),
+    "FocusJourneyTests/testARunOfStepsOpensInPlaceAndFoldsAgain": (25.8, 21.4),
+    "FocusJourneyTests/testASettledRowsLongPressOffersRestore": (21.1, 27.7),
+    "FocusJourneyTests/testASharedFileAndLinkLandInWatchersBox": (19.2, 14.5),
+    "FocusJourneyTests/testAThreadStaysInsideTheScreenAtTheLargestTextSizes": (58.8, 0.2),
+    "FocusJourneyTests/testAThreadStaysOnScreenWhileItsComputerReconnects": (14.2, 13.7),
+    "FocusJourneyTests/testAThreadWithPicturesStaysAtItsEnd": (99.8, 90.6),
+    "FocusJourneyTests/testAThreadWithPicturesStaysAtItsEndWhileAReplyStreams": (99.5, 98.1),
+    "FocusJourneyTests/testAThreadsSettingsChangeFromItsReplyBox": (102.8, 97.5),
+    "FocusJourneyTests/testAWaitingCardStaysAboveTheBoxWhileWatcherKeepsWriting": (42.7, 35.2),
+    "FocusJourneyTests/testAWholeCardStaysAnswerableOverALowerOneWhileWatcherWrites": (40.4, 35.5),
+    "FocusJourneyTests/testAWorkersCardIsAnsweredInWatchersPage": (45.9, 45.0),
+    "FocusJourneyTests/testAgentsOpensADelegatedThreadAndBackReturnsToTheSheet": (54.8, 57.6),
+    "FocusJourneyTests/testAnsweringAQuestionKeepsTheConversationAtItsEnd": (50.1, 41.8),
+    "FocusJourneyTests/testAppearanceAndLargerTextPersist": (32.3, 31.9),
+    "FocusJourneyTests/testAttachmentListAboveTheDraftOpensFiles": (38.1, 30.5),
+    "FocusJourneyTests/testComputerScopePreservesSearchAndLandscape": (38.4, 35.4),
+    "FocusJourneyTests/testCreateThreadByBrowsingANewFolder": (32.5, 30.6),
+    "FocusJourneyTests/testCreateThreadInAKnownProject": (29.9, 27.8),
+    "FocusJourneyTests/testFocusSearchAndNavigation": (102.4, 109.5),
+    "FocusJourneyTests/testFolderReadTimeoutInBothAppearances": (31.5, 27.3),
+    "FocusJourneyTests/testIdleCPUInAThread": (0.2, 0.2),
+    "FocusJourneyTests/testIdleCPUInAThreadWithTheKeyboardOpen": (0.2, 0.2),
+    "FocusJourneyTests/testIdleCPUInAThreadWithoutLoopingAnimations": (0.2, 0.2),
+    "FocusJourneyTests/testIdleCPUOnThreads": (0.2, 0.2),
+    "FocusJourneyTests/testIdleCPUOnThreadsWithoutLoopingAnimations": (0.2, 0.2),
+    "FocusJourneyTests/testLaunchPerformance": (0.2, 0.2),
+    "FocusJourneyTests/testNewThreadFieldsOpenFromTheirWholeBox": (26.2, 28.9),
+    "FocusJourneyTests/testPastingACopiedFileAttachesItAndWordsStayWords": (35.9, 27.0),
+    "FocusJourneyTests/testPressingTheChosenTabAgainScrollsItsPageToTheTop": (23.8, 22.0),
+    "FocusJourneyTests/testRecoveryAndNeutralDeliveryFeedbackInBothAppearances": (55.8, 46.2),
+    "FocusJourneyTests/testScrollingCPUOnThreads": (0.2, 0.2),
+    "FocusJourneyTests/testSearchClosesOnReturn": (16.8, 14.3),
+    "FocusJourneyTests/testSendMediumThreadConfirmFirst": (30.2, 34.8),
+    "FocusJourneyTests/testSendMediumThreadMessageFirst": (30.2, 34.7),
+    "FocusJourneyTests/testSendMediumThreadNoKeyboard": (24.3, 25.1),
+    "FocusJourneyTests/testSendMediumThreadThreeLines": (33.5, 34.2),
+    "FocusJourneyTests/testSendMediumThreadTogether": (29.7, 32.0),
+    "FocusJourneyTests/testSendWatcherIdle": (33.9, 30.8),
+    "FocusJourneyTests/testSendWatcherNoKeyboard": (26.5, 28.5),
+    "FocusJourneyTests/testSendWatcherWorking": (31.8, 31.6),
+    "FocusJourneyTests/testSettingsThemeAppearanceDensityAndAlerts": (65.9, 65.5),
+    "FocusJourneyTests/testSheetHeadersAndDefaultsStackAtTheLargestTextSizes": (27.2, 0.2),
+    "FocusJourneyTests/testShowEarlierMessagesShowsWhatItBrings": (65.1, 95.8),
+    "FocusJourneyTests/testStopAllAsksFirst": (45.9, 48.4),
+    "FocusJourneyTests/testStreamingCPUInTheThread": (0.2, 0.2),
+    "FocusJourneyTests/testStreamingCPUInTheThreadPublishingEverything": (0.2, 0.2),
+    "FocusJourneyTests/testStreamingCPUOnThreads": (0.2, 0.2),
+    "FocusJourneyTests/testStreamingCPUOnThreadsPublishingEverything": (0.2, 0.2),
+    "FocusJourneyTests/testStreamingCPUOnWatcher": (0.2, 0.2),
+    "FocusJourneyTests/testTheOwletsTabListsOwletsEditsOneAndMakesOne": (53.0, 45.6),
+    "FocusJourneyTests/testThePullRequestChipOpensItsSheetAndBabysitsIt": (56.5, 60.3),
+    "FocusJourneyTests/testTheReplyBoxGoesSmallInAThreadAndComesBackToWrite": (39.4, 19.3),
+    "FocusJourneyTests/testTheSettingsSheetOpensAtTheTopWithEveryProviderClosed": (72.9, 56.7),
+    "FocusJourneyTests/testTheSmallReplyBoxOffersStopAndANewEmptyThreadStaysFull": (73.1, 0.2),
+    "FocusJourneyTests/testTheWatcherTabOpensAndTakesAMessage": (75.6, 51.9),
+    "FocusJourneyTests/testThreadPageKeepsItsPlaceAndReadsMarkdown": (96.5, 79.4),
+    "FocusJourneyTests/testThreadsAndComputersInTheGlowLook": (24.0, 22.4),
+    "FocusJourneyTests/testTypingCPUInAReply": (0.2, 0.2),
+    "FocusJourneyTests/testTypingCPUInAReplyPublishingEverything": (0.2, 0.2),
+    "FocusJourneyTests/testTypingCPUInWatcher": (0.2, 0.2),
+    "FocusJourneyTests/testWatchAThreadFromItsPageAndStopWatchingFromItsPage": (73.8, 90.7),
+    "FocusJourneyTests/testWatcherIsWorkingStaysAboveATallBox": (25.9, 28.2),
+    "FocusJourneyTests/testWatchersBoxChangesItsModelAndStartsANewWatcher": (62.1, 56.7),
+    "FocusJourneyTests/testWatchersBoxGoesSmallAndComesBackToWrite": (28.6, 0.2),
+    "FocusJourneyTests/testWatchersHeroScrollsAwayAndTheWatcherTabBringsItBack": (44.5, 48.8),
+    "FocusJourneyTests/testWatchersNewWordsLeaveAReaderOfEarlierMessagesWhereTheyAre": (38.1, 57.3),
+    "FocusJourneyTests/testWatchersOwnTurnStopsFromItsBox": (27.6, 25.9),
+    "FocusJourneyTests/testWatchersPermissionsChangeFromItsBox": (123.4, 134.6),
+    "FocusJourneyTests/testWordsSelectedInAReplyAreAddedToThePrompt": (53.3, 58.8),
 }
+
+
+def weight_for(test_id: str, phone: str) -> float:
+    pair = TEST_WEIGHTS.get(test_id)
+    if pair is None:
+        return DEFAULT_WEIGHT
+    if phone == "small":
+        return pair[0]
+    if phone == "large":
+        return pair[1]
+    return (pair[0] + pair[1]) / 2.0
+
+
+def _raw_string_hashes(source: str, pos: int) -> int:
+    """Return the count of leading `#` characters if `source[pos:]` starts a raw string literal."""
+    j = pos
+    n = len(source)
+    while j < n and source[j] == "#":
+        j += 1
+    if j > pos and j < n and source[j] == '"':
+        return j - pos
+    return 0
 
 
 def _consume_string_literal(source: str, start: int, hashes: int, out: list[str]) -> int:
@@ -163,17 +189,6 @@ def _consume_string_literal(source: str, start: int, hashes: int, out: list[str]
     return i
 
 
-def _raw_string_hashes(source: str, pos: int) -> int:
-    """Return the count of leading `#` characters if `source[pos:]` starts a raw string literal."""
-    j = pos
-    n = len(source)
-    while j < n and source[j] == "#":
-        j += 1
-    if j > pos and j < n and source[j] == '"':
-        return j - pos
-    return 0
-
-
 def strip_swift_comments_and_strings(source: str) -> str:
     """Replace Swift comments and string literals with spaces while keeping newlines."""
     out: list[str] = []
@@ -226,7 +241,7 @@ TEST_FUNC_RE = re.compile(
 
 
 def discover_tests(tests_dir: Path) -> list[str]:
-    """Return sorted SottoUITests/<Class>/<method> identifiers for all active UI tests."""
+    """Return sorted <Class>/<method> identifiers for all active UI tests."""
     cleaned_files: list[tuple[Path, str]] = []
     xctest_classes: set[str] = set()
 
@@ -257,7 +272,7 @@ def discover_tests(tests_dir: Path) -> list[str]:
                     name = ext_match.group(1)
                     pending_type = name if name in xctest_classes else None
             elif current_type is not None and brace_depth == type_depth:
-                if current_type not in SKIPPED_CLASSES:
+                if current_type not in SKIPPED_CLASS_SET:
                     func_match = TEST_FUNC_RE.match(stripped)
                     if func_match:
                         discovered.add(f"{current_type}/{func_match.group(1)}")
@@ -278,15 +293,15 @@ def discover_tests(tests_dir: Path) -> list[str]:
     return sorted(discovered)
 
 
-def assign_shards(tests: list[str], total: int) -> list[list[str]]:
+def assign_shards(tests: list[str], total: int, phone: str = "both") -> list[list[str]]:
     """Assign tests to `total` shards using longest-processing-time-first balancing."""
-    weighted = sorted(tests, key=lambda name: (-TEST_WEIGHTS.get(name, DEFAULT_WEIGHT), name))
+    weighted = sorted(tests, key=lambda name: (-weight_for(name, phone), name))
     loads = [0.0] * total
     shards: list[list[str]] = [[] for _ in range(total)]
     for name in weighted:
         target = min(range(total), key=lambda idx: (loads[idx], idx))
         shards[target].append(name)
-        loads[target] += TEST_WEIGHTS.get(name, DEFAULT_WEIGHT)
+        loads[target] += weight_for(name, phone)
     return [sorted(items) for items in shards]
 
 
@@ -301,46 +316,65 @@ def parse_shard_spec(spec: str) -> tuple[int, int]:
 
 
 def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("spec", nargs="?", help="Shard specifier such as 1/2, or shard count with --verify")
+    parser.add_argument("--verify", action="store_true", help="Verify shard partition covers every discovered test")
+    parser.add_argument("--skip-args", action="store_true", help="Print -skip-testing flags for non-Focus suites")
+    parser.add_argument("--phone", choices=("small", "large", "both"), default="both")
+    parser.add_argument("--tests-dir", type=Path, default=None)
+    args = parser.parse_args(argv[1:])
+
+    if args.skip_args:
+        for cls in SKIPPED_CLASSES:
+            print(f"-skip-testing:{TARGET_NAME}/{cls}")
+        return 0
+
     ios_root = Path(__file__).resolve().parent.parent
-    tests_dir = ios_root / "Tests" / "SottoUITests"
+    tests_dir = args.tests_dir or (ios_root / "Tests" / "SottoUITests")
     tests = discover_tests(tests_dir)
     if not tests:
         print(f"ui-shard.py: found no XCTestCase methods under {tests_dir}", file=sys.stderr)
         return 1
 
-    if len(argv) >= 2 and argv[1] == "--verify":
-        total = int(argv[2]) if len(argv) >= 3 else 2
+    if args.verify:
+        try:
+            total = int(args.spec) if args.spec is not None else 2
+        except ValueError:
+            print(f"ui-shard.py: invalid shard count '{args.spec}'", file=sys.stderr)
+            return 2
         if total < 1:
             print("ui-shard.py: shard count must be at least 1", file=sys.stderr)
             return 2
-        shards = assign_shards(tests, total)
-        seen: list[str] = []
-        for idx, items in enumerate(shards, 1):
-            if not items:
-                print(f"ui-shard.py: shard {idx}/{total} is empty", file=sys.stderr)
+        phones = ("small", "large") if args.phone == "both" else (args.phone,)
+        for phone in phones:
+            shards = assign_shards(tests, total, phone=phone)
+            seen: list[str] = []
+            for idx, items in enumerate(shards, 1):
+                if not items:
+                    print(f"ui-shard.py: {phone} shard {idx}/{total} is empty", file=sys.stderr)
+                    return 1
+                seen.extend(items)
+            if len(seen) != len(set(seen)) or set(seen) != set(tests):
+                print(f"ui-shard.py: {phone} shard partition does not match discovered tests", file=sys.stderr)
                 return 1
-            seen.extend(items)
-        if len(seen) != len(set(seen)) or set(seen) != set(tests):
-            print("ui-shard.py: shard partition does not match discovered tests", file=sys.stderr)
-            return 1
-        summary = ", ".join(
-            f"shard {i}/{total}: {len(items)} tests ({sum(TEST_WEIGHTS.get(t, DEFAULT_WEIGHT) for t in items):.1f}s)"
-            for i, items in enumerate(shards, 1)
-        )
-        print(f"Verified {len(tests)} UI tests across {total} shards ({summary}).")
+            summary = ", ".join(
+                f"shard {i}/{total}: {len(items)} tests ({sum(weight_for(t, phone) for t in items):.1f}s)"
+                for i, items in enumerate(shards, 1)
+            )
+            print(f"Verified {len(tests)} UI tests for {phone} across {total} shards ({summary}).")
         return 0
 
-    if len(argv) != 2:
-        print("Usage: ui-shard.py <index>/<total> | --verify [total]", file=sys.stderr)
+    if args.spec is None:
+        parser.print_usage(sys.stderr)
         return 2
 
     try:
-        index, total = parse_shard_spec(argv[1])
+        index, total = parse_shard_spec(args.spec)
     except ValueError as exc:
         print(f"ui-shard.py: {exc}", file=sys.stderr)
         return 2
 
-    shards = assign_shards(tests, total)
+    shards = assign_shards(tests, total, phone=args.phone)
     chosen = shards[index - 1]
     if not chosen:
         print(f"ui-shard.py: shard {index}/{total} has no tests", file=sys.stderr)

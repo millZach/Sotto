@@ -19,15 +19,14 @@ run_dir=$(mktemp -d .build-ui/run-XXXXXX)
 # Resolve the shard filter before creating or booting any simulator so an invalid shard fails fast.
 test_args_file="$run_dir/test-args.txt"
 if [ -n "$shard" ]; then
-    python3 Scripts/ui-shard.py "$shard" > "$test_args_file"
+    python3 Scripts/ui-shard.py "$shard" --phone "$phone" > "$test_args_file"
 else
-    printf '%s\n' \
-        '-skip-testing:SottoUITests/PerformanceJourneyTests' \
-        '-skip-testing:SottoUITests/DuoCaptureTests' \
-        '-skip-testing:SottoUITests/DuoJourneyTests' > "$test_args_file"
+    python3 Scripts/ui-shard.py --skip-args > "$test_args_file"
 fi
 
-# Reuse the single-arch test bundle verify.sh (or CI's build job) already built; build it once here when run standalone.
+# Build incrementally once for this Mac's simulator architecture before running test-without-building on each phone.
+# CI's shard jobs pass SOTTO_UI_PREBUILT=1 after unpacking ios-build's products so they skip recompilation cleanly
+# without letting a standalone local run silently reuse stale binaries or Duo capture products.
 arch=$(uname -m)
 find_xctestrun() {
     for candidate in \
@@ -41,8 +40,13 @@ find_xctestrun() {
     done
     return 1
 }
-xctestrun=$(find_xctestrun || true)
-if [ -z "$xctestrun" ]; then
+if [ "${SOTTO_UI_PREBUILT:-0}" = "1" ]; then
+    xctestrun=$(find_xctestrun || true)
+    if [ -z "$xctestrun" ]; then
+        echo "verify-ui.sh: SOTTO_UI_PREBUILT=1 was set, but no Sotto_iphonesimulator*.xctestrun was found under .build-native/Build/Products." >&2
+        exit 1
+    fi
+else
     rm -f .build-native/Build/Products/Sotto_iphonesimulator*.xctestrun
     xcodebuild -project Sotto.xcodeproj -scheme Sotto -configuration Debug -sdk iphonesimulator \
         -destination 'generic/platform=iOS Simulator' -derivedDataPath .build-native \

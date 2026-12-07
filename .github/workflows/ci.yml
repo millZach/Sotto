@@ -494,13 +494,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: apps/ios/.build
-          key: macos-26-xcode26.6-spm-${{ hashFiles('apps/ios/Package.swift', 'apps/ios/Sources/**', 'apps/ios/Sotto/**', 'apps/ios/Tests/SottoCoreTests/**', 'apps/ios/Tests/SottoAppModelTests/**', 'apps/ios/Tests/SottoConnectionTests/**') }}
+          key: macos-26-xcode26.6-spm-${{ hashFiles('apps/ios/Package.swift') }}
           restore-keys: macos-26-xcode26.6-spm-
       - name: Test native protocol and build the simulator test bundle
         run: sh apps/ios/Scripts/verify.sh
       # Tar preserves executable bits and framework symlinks across upload-artifact/download-artifact; COPYFILE_DISABLE
       # keeps macOS AppleDouble files out. Naming the artifact by run_attempt and passing it through a job output lets a
-      # shard rerun still download attempt 1's build products.
+      # shard rerun still download attempt 1's build products for the 14-day retention window.
       - name: Archive simulator test products
         id: products
         run: |
@@ -512,20 +512,22 @@ jobs:
           name: ${{ steps.products.outputs.name }}
           path: ${{ runner.temp }}/ios-build-products.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 14
 
-  # Two duration-balanced shards per phone (four macOS jobs total, within GitHub's five-macOS concurrency cap).
-  # Each shard boots its own disposable simulator and runs test-without-building against ios-build's products.
+  # Two duration-balanced shards per phone. Four macOS jobs share GitHub's five-macOS concurrency cap with other
+  # concurrent macOS jobs (such as coreml-asr, ios-perf.yml or owl-nightly.yml). Each shard boots its own disposable
+  # simulator and runs test-without-building against ios-build's products.
   ios-small-1:
     name: Native iOS journeys on the small iPhone (1/2, macOS)
     needs: [changes, ios-build]
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 90
     env:
       PHONE: small
       SHARD: 1/2
-      SHARD_SLUG: '1'
+      SHARD_INDEX: '1'
+      SOTTO_UI_PREBUILT: '1'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps: &ios-journey-steps
       - name: Check out the repository
@@ -546,7 +548,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-focus-journeys-${{ env.PHONE }}-${{ env.SHARD_SLUG }}
+          name: ios-focus-journeys-${{ env.PHONE }}-${{ env.SHARD_INDEX }}
           path: apps/ios/.build-ui/
           include-hidden-files: true
           if-no-files-found: warn
@@ -557,11 +559,12 @@ jobs:
     needs: [changes, ios-build]
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 90
     env:
       PHONE: small
       SHARD: 2/2
-      SHARD_SLUG: '2'
+      SHARD_INDEX: '2'
+      SOTTO_UI_PREBUILT: '1'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps: *ios-journey-steps
 
@@ -570,11 +573,12 @@ jobs:
     needs: [changes, ios-build]
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 90
     env:
       PHONE: large
       SHARD: 1/2
-      SHARD_SLUG: '1'
+      SHARD_INDEX: '1'
+      SOTTO_UI_PREBUILT: '1'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps: *ios-journey-steps
 
@@ -583,11 +587,12 @@ jobs:
     needs: [changes, ios-build]
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 55
+    timeout-minutes: 90
     env:
       PHONE: large
       SHARD: 2/2
-      SHARD_SLUG: '2'
+      SHARD_INDEX: '2'
+      SOTTO_UI_PREBUILT: '1'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps: *ios-journey-steps
 
