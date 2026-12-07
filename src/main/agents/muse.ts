@@ -35,7 +35,8 @@ import { effortAfterChange, validatePromptAttachments, validateThreadOptions } f
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
-import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
+import { createWatcherProfileRefusalHandler, finishWatcherProfileRevocation, resolveWatcherLaunchProfile, verifyWatcherLaunchProfile, type WatcherLaunchContext } from './watcherLaunchGuard'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
@@ -344,50 +345,22 @@ const MUSE_LIMIT_KINDS: ReadonlySet<string> = new Set(['usageLimit', 'usageLimit
 export class MuseMspHost extends ProviderHostBase {
   /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  profileRefusalHandler(id: string) {
-    const generation = this.generation, entry = this.processes.get(id)
-    if (!entry) return undefined
-    return (reason: string): void => {
-      if (generation === this.generation && this.processes.get(id) === entry) this.revokeProfile(id, this.knownLaunchProfiles.get(id), reason)
+  private watcherLaunchContext(): WatcherLaunchContext<MuseRpc> {
+    return {
+      generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
+      entryOf: id => this.processes.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
+      assertGeneration: generation => this.assertGeneration(generation),
+      profileCheckChanged: () => new MuseUncertain('Muse connection changed while checking the thread profile.'),
+      missingWatcherToolsMessage: 'This Muse host started without Watcher’s tools. Nothing was sent. Reopen Watcher.',
     }
   }
+  profileRefusalHandler(id: string) { return createWatcherProfileRefusalHandler(this.watcherLaunchContext(), id) }
   private assertGeneration(generation: number): void {
     if (generation !== this.generation) throw new MuseUncertain('Muse connection changed before the operation could continue.')
   }
-  /**
-   * Watcher's launch profile for this thread, or undefined for every other thread (ADR-0073). A Watcher thread whose profile
-   * main can no longer verify is stopped, its tools revoked, rather than left running without them.
-   */
-  private async launchProfile(id: string, rpc?: MuseRpc): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, resolver = this.launchProfiles, entry = this.processes.get(id)
-    const current = (): boolean => generation === this.generation && resolver === this.launchProfiles && (!rpc || this.processes.get(id)?.rpc === rpc)
-    try {
-      const profile = await resolver?.profileFor(id)
-      if (!current()) throw new MuseUncertain('Muse connection changed while checking the thread profile.')
-      if (profile) { validateWatcherProfile(profile); this.knownLaunchProfiles.set(id, profile) }
-      else if (this.knownLaunchProfiles.has(id)) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Its session was stopped. Reopen Watcher to recover.')
-      return profile
-    } catch (error) {
-      if (!current()) throw new MuseUncertain('Muse connection changed while checking the thread profile.')
-      const refusal = error instanceof WatcherProfileRefusal ? error : new WatcherProfileRefusal('Watcher’s saved profile could not be verified. Its session was stopped. Reopen Watcher to recover.')
-      if (this.processes.get(id) === entry) {
-        try { this.revokeProfile(id, this.knownLaunchProfiles.get(id), refusal.message) } catch { /* A broken server cleanup never keeps the process alive. */ }
-      }
-      throw refusal
-    }
-  }
-  /** The profile, checked against the host already running the thread: one started without Watcher's tools is stopped. */
-  private async checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, entry = this.processes.get(id)
-    const profile = await this.launchProfile(id)
-    this.assertGeneration(generation)
-    if (profile && entry && !entry.watcher) {
-      const reason = 'This Muse host started without Watcher’s tools. Nothing was sent. Reopen Watcher.'
-      this.revokeProfile(id, profile, reason)
-      throw new WatcherProfileRefusal(reason)
-    }
-    return profile
-  }
+  /** Watcher's launch profile for this thread, or undefined for every other thread (ADR-0073). */
+  private launchProfile(id: string, rpc?: MuseRpc): Promise<WatcherLaunchProfile | undefined> { return resolveWatcherLaunchProfile(this.watcherLaunchContext(), id, rpc) }
+  private checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> { return verifyWatcherLaunchProfile(this.watcherLaunchContext(), id) }
   /**
    * Watcher's session must leave its approvals to the user, and Muse must show it: every session it reports for Watcher
    * names the user as its reviewer, read back with `session/read` when the reply leaves its permission state out. A
@@ -419,10 +392,10 @@ export class MuseMspHost extends ProviderHostBase {
     this.requestChanges.delete(id); this.requestReads.delete(id)
     this.activePrompts.delete(id); this.activeTurns.delete(id); this.turnTimes.delete(id); this.log.release(id)
     for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    const thread = this.threads.get(id)
-    if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; this.changed(id) }
-    if (entry) this.closeProcess(entry)
-    try { profile?.revoke(reason) } finally { this.emit() }
+    finishWatcherProfileRevocation({
+      thread: this.threads.get(id), reason, changed: () => this.changed(id),
+      closeProcess: () => { if (entry) this.closeProcess(entry) }, profile, emit: () => this.emit(),
+    })
   }
   /**
    * What the next `session/start` or `session/resume` on this host carries: Sotto's own tool servers for the thread

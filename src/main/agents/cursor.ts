@@ -8,7 +8,7 @@ import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActi
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
-import { AcpSessionHost } from './acpSessionHost'
+import { WatcherAcpSessionHost } from './watcherLaunchGuard'
 import { BROWSER_MCP_SERVER } from './browserAgentServer'
 import { cursorActivities, cursorImage, cursorToolId, cursorTask, cursorTaskEnded, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
 import { cursorCatalog, cursorModeArguments, cursorModelListSchema, cursorRuntimeMode, leastEffort, CURSOR_RUNTIME_MODES, type CursorModelFacts, type CursorRuntimeMode } from './cursorModels'
@@ -31,7 +31,7 @@ import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { markTurnActivity } from './turnActivity'
-import { WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherProfileRefusal } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { assertWatcherPermission, assertWatcherPermissionChoice, watcherThreadTools } from './watcherProviderTools'
 import { WATCHER_COMPACTED_NOTE, watcherRequestLine } from './watcherRequestNote'
@@ -160,11 +160,9 @@ export interface CursorAcpOptions {
   captureMediaFile?: MediaFileCapture
 }
 
-export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
+export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
-  /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
-  private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
   private facts = new Map<string, CursorModelFacts>()
   /** The skills the newest session listed, for a thread whose own session has not said yet. */
   private commands: AgentSkillCatalog['skills'] | undefined
@@ -202,63 +200,8 @@ export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc,
     if (generation !== this.generation) throw new CursorUncertain('Cursor’s connection changed before this could finish.')
   }
 
-  /**
-   * Watcher's launch profile for this thread, or undefined for every other thread (ADR-0073, ADR-0128). A Watcher thread
-   * whose profile main can no longer verify is stopped and its tools revoked, and nothing is sent.
-   */
-  private async launchProfile(id: string, rpc?: CursorRpc): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, resolver = this.launchProfiles, connection = this.connections.get(id)
-    const current = (): boolean => generation === this.generation && resolver === this.launchProfiles && (!rpc || this.connections.get(id)?.rpc === rpc)
-    try {
-      const profile = await resolver?.profileFor(id)
-      if (!current()) throw new CursorUncertain('Cursor’s connection changed while the thread’s profile was checked.')
-      if (profile) { validateWatcherProfile(profile); this.knownLaunchProfiles.set(id, profile) }
-      else if (this.knownLaunchProfiles.has(id)) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Its session was stopped. Reopen Watcher to recover.')
-      return profile
-    } catch (error) {
-      if (!current()) throw new CursorUncertain('Cursor’s connection changed while the thread’s profile was checked.')
-      const refusal = error instanceof WatcherProfileRefusal ? error : new WatcherProfileRefusal('Watcher’s saved profile could not be verified. Its session was stopped. Reopen Watcher to recover.')
-      if (this.connections.get(id) === connection) {
-        try { this.revokeProfile(id, this.knownLaunchProfiles.get(id), refusal.message) } catch { /* A broken server cleanup never keeps the process alive. */ }
-      }
-      throw refusal
-    }
-  }
-  /** The profile, checked against the process already running the thread: one started without Watcher's tools is stopped. */
-  private async checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation, connection = this.connections.get(id)
-    const profile = await this.launchProfile(id)
-    this.assertGeneration(generation)
-    if (profile && connection && !connection.watcher) {
-      const reason = 'This Cursor process started without Watcher’s tools. Nothing was sent. Reopen Watcher.'
-      this.revokeProfile(id, profile, reason)
-      throw new WatcherProfileRefusal(reason)
-    }
-    return profile
-  }
-  /**
-   * A profile failure ends the thread's process, even if closing it would fail, and revokes Watcher's tools. Every request
-   * still waiting is declined on the way out, which grants nothing.
-   */
-  private revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed', undefined, false)
-    const connection = this.connections.get(id)
-    this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
-    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
-      this.pending.delete(requestId)
-      if (!pending.answering) void pending.connection.rpc.reply(pending.wireId, cursorDecline(pending)).catch(() => undefined)
-    }
-    const thread = this.threads.get(id)
-    if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; this.changed(id) }
-    if (connection) this.close(connection)
-    try { profile?.revoke(reason) } finally { this.emit() }
-  }
-  profileRefusalHandler(id: string) {
-    const generation = this.generation, connection = this.connections.get(id)
-    if (!connection) return undefined
-    return (reason: string): void => {
-      if (generation === this.generation && this.connections.get(id) === connection) this.revokeProfile(id, this.knownLaunchProfiles.get(id), reason)
-    }
+  protected override profileCheckChanged(): Error {
+    return new CursorUncertain('Cursor’s connection changed while the thread’s profile was checked.')
   }
 
   /**

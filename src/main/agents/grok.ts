@@ -20,7 +20,8 @@ import type { AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchP
 import { watcherMayWrite } from './host'
 import { subagentRoleInstructions } from '../../shared/workerRoles'
 import { DELEGATE_MCP_SERVER } from '../../shared/delegation'
-import { WatcherHistoryRefusal, WatcherProfileRefusal, validateWatcherProfile } from './watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
+import { createWatcherProfileRefusalHandler, finishWatcherProfileRevocation, resolveWatcherLaunchProfile, verifyWatcherLaunchProfile, type WatcherLaunchContext } from './watcherLaunchGuard'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
 import { watcherRequestLine } from './watcherRequestNote'
 import { MARKDOWN_LINK_INSTRUCTIONS, questionInstructions } from './questionInstructions'
@@ -220,45 +221,21 @@ export class GrokAcpHost extends ProviderHostBase {
   private readonly usageEnabled: boolean
   /** Last supplied endpoint, used only to revoke when main can no longer resolve the profile. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  profileRefusalHandler(id: string) {
-    const generation = this.generation, entry = this.processes.get(id)
-    if (!entry) return undefined
-    return (reason: string): void => {
-      if (generation === this.generation && this.processes.get(id) === entry) this.revokeProfile(id, this.knownLaunchProfiles.get(id), reason)
+  private watcherLaunchContext(): WatcherLaunchContext<GrokRpc> {
+    return {
+      generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
+      entryOf: id => this.processes.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
+      assertGeneration: generation => this.assertGeneration(generation),
+      profileCheckChanged: () => new GrokUncertain('Grok connection changed while checking the thread profile.'),
+      missingWatcherToolsMessage: 'This Grok Build process started without Watcher’s settings. Nothing was sent. Reopen Watcher.',
     }
   }
+  profileRefusalHandler(id: string) { return createWatcherProfileRefusalHandler(this.watcherLaunchContext(), id) }
   private assertGeneration(generation: number): void {
     if (generation !== this.generation) throw new GrokUncertain('Grok connection changed before the operation could continue.')
   }
-  private async launchProfile(id: string, rpc?: GrokRpc): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation; const resolver = this.launchProfiles; const entry = this.processes.get(id)
-    const current = () => generation === this.generation && resolver === this.launchProfiles && (!rpc || this.processes.get(id)?.rpc === rpc)
-    try {
-      const profile = await resolver?.profileFor(id)
-      if (!current()) throw new GrokUncertain('Grok connection changed while checking the thread profile.')
-      if (profile) { validateWatcherProfile(profile); this.knownLaunchProfiles.set(id, profile) }
-      else if (this.knownLaunchProfiles.has(id)) throw new WatcherProfileRefusal('Watcher’s tools are no longer admitted. Its session was stopped. Reopen Watcher to recover.')
-      return profile
-    } catch (error) {
-      if (!current()) throw new GrokUncertain('Grok connection changed while checking the thread profile.')
-      const refusal = error instanceof WatcherProfileRefusal ? error : new WatcherProfileRefusal('Watcher’s saved profile could not be verified. Its session was stopped. Reopen Watcher to recover.')
-      if (this.processes.get(id) === entry) {
-        try { this.revokeProfile(id, this.knownLaunchProfiles.get(id), refusal.message) } catch { /* A broken server cleanup never keeps the process alive. */ }
-      }
-      throw refusal
-    }
-  }
-  private async checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> {
-    const generation = this.generation; const entry = this.processes.get(id)
-    const profile = await this.launchProfile(id)
-    this.assertGeneration(generation)
-    if (profile && entry && !entry.watcher) {
-      const reason = 'This Grok Build process started without Watcher’s settings. Nothing was sent. Reopen Watcher.'
-      this.revokeProfile(id, profile, reason)
-      throw new WatcherProfileRefusal(reason)
-    }
-    return profile
-  }
+  private launchProfile(id: string, rpc?: GrokRpc): Promise<WatcherLaunchProfile | undefined> { return resolveWatcherLaunchProfile(this.watcherLaunchContext(), id, rpc) }
+  private checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> { return verifyWatcherLaunchProfile(this.watcherLaunchContext(), id) }
   private async sessionMeta(id: string, mode: GrokRuntimeMode | undefined) {
     const profile = await this.checkLaunchProfile(id)
     return profile ? { ...sessionPolicy(mode), systemPromptOverride: profile.instructions ?? WATCHER_SYSTEM_PROMPT } : sessionPolicy(mode)
@@ -270,10 +247,10 @@ export class GrokAcpHost extends ProviderHostBase {
     this.processes.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.histories.delete(id); this.reaper.forget(id)
     this.activePrompts.delete(id); this.log.release(id)
     for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    const thread = this.threads.get(id)
-    if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; this.changed(id) }
-    if (entry) this.closeProcess(entry)
-    try { profile?.revoke(reason) } finally { this.emit() }
+    finishWatcherProfileRevocation({
+      thread: this.threads.get(id), reason, changed: () => this.changed(id),
+      closeProcess: () => { if (entry) this.closeProcess(entry) }, profile, emit: () => this.emit(),
+    })
   }
   /** Whether this Grok client takes HTTP MCP servers, which is how every one of Sotto's tool servers is reached. */
   private httpToolServers = false
