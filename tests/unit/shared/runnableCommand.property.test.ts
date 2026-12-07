@@ -65,9 +65,10 @@ const NON_RUNNABLE_LANGS = [undefined, '', 'ts', 'typescript', 'json', 'text', '
 const SAFE_COMMANDS = [
   'git status',
   'npm run typecheck',
-  'ls -la',
-  'echo hello world',
-  'cargo test --workspace',
+  'ls -la | wc -l',
+  'echo "hello world" && git log -n 1',
+  "grep 'owl' docs/guide.md ; true",
+  'echo `uname -s`',
   'vitest run tests/unit/shared/mods.test.ts',
 ] as const
 
@@ -214,8 +215,8 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'ps-transcript-drops-gt') {
-          // Mix both `$ ` and `PS>` / `PS C:\work>` prompts in one PowerShell transcript since POWERSHELL_PROMPTS[0] accepts both together.
-          const psPrefix = rng.bool() ? 'PS> ' : `PS C:\\work\\${rng.pick(['repo', 'app'])}> `
+          // Mix both `$ ` and `PS>` / `PS C:\>` / `PS C:\work\repo>` prompts in one PowerShell transcript since POWERSHELL_PROMPTS[0] accepts both together.
+          const psPrefix = rng.pick(['PS> ', 'PS C:\\> ', `PS C:\\work\\${rng.pick(['repo', 'app'])}> `])
           const { code, expected } = buildTranscript(rng, [psPrefix, '$ '], ['> npm run sub-step'], true)
           return {
             code,

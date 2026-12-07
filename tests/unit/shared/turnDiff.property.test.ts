@@ -169,7 +169,7 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
   return { text: joinFileLines(out), additions, deletions, hunks }
 }
 
-const LINE_ALPHABET = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', ''] as const
+const LINE_ALPHABET = ['alpha', 'beta', 'gamma', 'delta', 'epsilon\r', 'café', '東京', '🦉 owl', '🧪 test', ''] as const
 
 function buildText(lines: readonly string[], trailingNewline: boolean): string {
   if (lines.length === 0) return ''
@@ -248,7 +248,7 @@ describe('turnDiff properties', () => {
   })
 
   it('produces valid unified patches that round-trip byte-for-byte across context sizes, empty-side hunks, touching-hunk merges, and EOF newline changes', () => {
-    const modes = ['modify', 'pure-insert-mid', 'pure-delete-mid', 'added-file', 'deleted-file', 'eof-newline-flip', 'multi-hunk', 'touching-hunks', 'default-context', 'identical'] as const
+    const modes = ['modify', 'pure-insert-mid', 'pure-delete-mid', 'added-file', 'deleted-file', 'empty-add-delete', 'eof-newline-flip', 'multi-hunk', 'touching-hunks', 'default-context', 'identical'] as const
     type PatchMode = (typeof modes)[number]
     const seen = new Set<PatchMode>()
 
@@ -274,11 +274,21 @@ describe('turnDiff properties', () => {
           const text = buildText(generateLines(rng, 0, 10), rng.bool())
           return { mode, path, before: text, after: text, context }
         }
+        if (mode === 'empty-add-delete') {
+          // Adding or deleting a zero-byte file has zero line edits, so turnPatch emits an empty patch.
+          return rng.bool()
+            ? { mode, path, before: null, after: '', context }
+            : { mode, path, before: '', after: null, context }
+        }
         if (mode === 'added-file') {
-          return { mode, path, before: null, after: buildText(generateLines(rng, 1, 10), rng.bool()), context }
+          const content = generateLines(rng, 1, 10)
+          const text = buildText(content, rng.bool()) || `${rng.pick(['alpha', 'café', '🦉 owl'])}\n`
+          return { mode, path, before: null, after: text, context }
         }
         if (mode === 'deleted-file') {
-          return { mode, path, before: buildText(generateLines(rng, 1, 10), rng.bool()), after: null, context }
+          const content = generateLines(rng, 1, 10)
+          const text = buildText(content, rng.bool()) || `${rng.pick(['beta', '東京', '🧪 test'])}\n`
+          return { mode, path, before: text, after: null, context }
         }
         if (mode === 'pure-insert-mid') {
           const base = Array.from({ length: rng.int(3, 10) }, (_, i) => `line-${i}`)
@@ -336,9 +346,10 @@ describe('turnDiff properties', () => {
           }
         }
         if (mode === 'multi-hunk') {
-          // Two changes separated by `context * 2 + 2` unchanged lines must emit two distinct hunks with exact context.
+          // Two changes separated by exactly `context * 2 + 1` unchanged lines (edit-index gap `context * 2 + 2`)
+          // must emit two distinct hunks with exact context — pinning the exact merge cutoff at `<= context * 2 + 1`.
           const lead = context + 1
-          const gap = context * 2 + 2
+          const gap = context * 2 + 1
           const tail = context + 1
           const total = lead + 1 + gap + 1 + tail
           const base = Array.from({ length: total }, (_, i) => `stable-${i}`)
@@ -379,7 +390,7 @@ describe('turnDiff properties', () => {
           ? turnPatch(path, before, after, false)
           : turnPatch(path, before, after, false, context)
 
-        if (before !== null && after !== null && before === after) {
+        if ((before ?? '') === (after ?? '')) {
           expect(result).toEqual({ patch: '', additions: 0, deletions: 0 })
           return
         }
