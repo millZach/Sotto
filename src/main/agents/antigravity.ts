@@ -786,9 +786,12 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     await connection.rpc.request('session/resume', { sessionId, cwd: alias.cwd, mcpServers, ...(meta ? { _meta: meta } : {}) },
       value => { this.readSettings(connection, value) })
   }
-  protected async finishLoadedSession(id: string, alias: Alias, connection: Connection): Promise<void> {
-    await this.applySettings(alias, connection)
-    if (connection.commands) this.thread(id).manualCompactionSupported = connection.commands.some(skill => skill.name === 'compact')
+  protected finishLoadedSession(_id: string, alias: Alias, connection: Connection): Promise<void> {
+    void _id
+    return this.applySettings(alias, connection)
+  }
+  protected override onThreadLoaded(thread: AgentThread, connection: Connection): void {
+    if (connection.commands) thread.manualCompactionSupported = connection.commands.some(skill => skill.name === 'compact')
   }
 
   // ---- What Antigravity says -----------------------------------------------------------------------------------------
@@ -1270,17 +1273,15 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected override beforeConnectedCommand(): Promise<AgentHostResult> | undefined { return undefined }
-  protected override dispatchesCommand(command: AgentHostCommand): boolean {
-    return super.dispatchesCommand(command) || command.type === 'compact-thread'
-  }
+  protected override steerSupport(): 'connected' { return 'connected' }
+  protected override compactSupport(): boolean { return true }
   protected override restartsProcessOnModeChange(): boolean { return false }
   protected override get busySendMessage(): string { return 'Antigravity is still working on this thread. Steer it, or queue this follow-up.' }
   protected override assertCanSend(id: string): void { if (this.compactions.has(id)) throw new Error(COMPACTING) }
   protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AntigravityRuntimeMode { return this.allowedMode(command.runtimeMode) }
   protected override model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
-  protected createAlias(base: AcpNewAliasBase): Alias {
-    return { ...base, runtimeMode: this.allowedMode(base.runtimeMode), turns: 0, origins: [], answeredRequestIds: [], childWatches: [] }
+  protected createAlias(base: AcpNewAliasBase<AntigravityRuntimeMode>): Alias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [], childWatches: [] }
   }
   protected async createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void> {
     const mcpServers = await this.toolServers(id, connection)
@@ -1294,9 +1295,9 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     this.assertGeneration(generation)
     await this.applySettings(alias, connection)
   }
-  protected override onThreadCreated(thread: AgentThread): void {
-    const commands = this.connections.get(thread.id)?.commands
-    if (commands) thread.manualCompactionSupported = commands.some(skill => skill.name === 'compact')
+  protected override onThreadCreated(thread: AgentThread, _alias: Alias, _command: Extract<AgentHostCommand, { type: 'create-thread' }>, connection: Connection): void {
+    void _alias; void _command
+    if (connection.commands) thread.manualCompactionSupported = connection.commands.some(skill => skill.name === 'compact')
   }
   /** A mode the account offers: Auto only where `agy`'s own Auto is offered, else Ask for approval, as T3 runs it. */
   private allowedMode(mode: Parameters<typeof antigravityRuntimeMode>[0]): AntigravityRuntimeMode {
@@ -1421,9 +1422,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     })
   }
   /** A message into the running turn, as T3 steers `agy` 1.5: a new prompt in the same session. */
-  protected override async steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, alias: Alias, generation: number, profile: WatcherLaunchProfile | undefined, watcherGuard?: () => void): Promise<AgentHostResult> {
-    void profile
-    const id = command.threadId, turn = this.turns.get(id), connection = this.connections.get(id)
+  protected override async steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+    const id = command.threadId, alias = this.aliases[id]!, turn = this.turns.get(id), connection = this.connections.get(id)
     if (this.compactions.has(id)) throw new Error(COMPACTING)
     if (!turn || turn.ended || !connection) throw new Error('Antigravity is not working on this thread. Send a follow-up instead.')
     const index = this.indexOf(id, alias), previous = index.sent(command.commandId, command.messageId)

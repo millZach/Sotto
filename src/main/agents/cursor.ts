@@ -628,8 +628,8 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
 
   protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): CursorRuntimeMode { return cursorRuntimeMode(command.runtimeMode) }
   protected override model(modelId: string): AgentModel | undefined { return this.facts.get(modelId)?.model }
-  protected createAlias(base: AcpNewAliasBase): Alias {
-    return { ...base, runtimeMode: cursorRuntimeMode(base.runtimeMode), turns: 0, origins: [], answeredRequestIds: [] }
+  protected createAlias(base: AcpNewAliasBase<CursorRuntimeMode>): Alias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [] }
   }
   protected async createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void> {
     const mcpServers = await this.toolServers(id, connection.watcher)

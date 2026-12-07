@@ -24,6 +24,7 @@ import {
   type AcpRpcHandle,
   type AcpSessionConnection,
 } from '../../../src/main/agents/acpSessionHost'
+import { AntigravityAcpHost } from '../../../src/main/agents/antigravity'
 import type { AgentHostCommand, AgentHostResult } from '../../../src/main/agents/host'
 import { WatcherHistoryRefusal } from '../../../src/main/agents/watcherProfile'
 
@@ -71,7 +72,18 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   failAttachWith: Error | undefined
   failCreateSessionWith: Error | undefined
   failPersistOnce = false
+  persistGate: (() => Promise<void>) | undefined
   autoAcknowledgeSend = true
+  restartsOnModeChange = true
+  onStartProcessHook: (() => void) | undefined
+  onFinishLoadHook: ((id: string, conn: FakeConnection) => Promise<void> | void) | undefined
+  onCreateSessionHook: ((id: string, conn: FakeConnection) => Promise<void> | void) | undefined
+  onPrepareSendHook: (() => Promise<void> | void) | undefined
+  onBeforeCommitHook: (() => Promise<unknown> | undefined) | undefined
+  ownServerLabel = 'Primary Server'
+  createdThreadCalls = 0
+  loadedThreadCalls = 0
+  runtimeModeResolverCalls = 0
   dispatchedPrompts: Array<{ id: string; text: string }> = []
   private readonly defaultDir: string
 
@@ -148,15 +160,21 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   protected isRejectedError(error: unknown): boolean { return error instanceof FakeRejected }
   protected createUncertainError(message: string): Error { return new FakeUncertain(message) }
   protected async guardSessionAccess(id: string): Promise<void> { this.guardCalls.push(id) }
-  protected override persist(): Promise<void> {
+  protected override async persist(): Promise<void> {
+    if (this.persistGate) {
+      const gate = this.persistGate
+      this.persistGate = undefined
+      await gate()
+    }
     if (this.failPersistOnce) {
       this.failPersistOnce = false
-      return Promise.reject(new Error('disk full'))
+      throw new Error('disk full')
     }
     return super.persist()
   }
   protected async startProcess(): Promise<FakeConnection> {
     this.loadCount++
+    this.onStartProcessHook?.()
     if (this.failLoadWith) throw this.failLoadWith
     const rpc = new FakeRpc()
     this.processes.add(rpc)
@@ -165,27 +183,35 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   protected async attachLoadedSession(): Promise<void> {
     if (this.failAttachWith) throw this.failAttachWith
   }
-  protected finishLoadedSession(): void { /* no-op */ }
+  protected finishLoadedSession(id: string, _alias: FakeAlias, connection: FakeConnection): Promise<void> | void {
+    void _alias
+    return this.onFinishLoadHook?.(id, connection)
+  }
+  protected override onThreadLoaded(): void { this.loadedThreadCalls++ }
+  protected override onThreadCreated(): void { this.createdThreadCalls++ }
+  protected override restartsProcessOnModeChange(): boolean { return this.restartsOnModeChange }
   protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): 'approval-required' | 'full-access' {
+    this.runtimeModeResolverCalls++
     const mode = command.runtimeMode ?? 'approval-required'
     if (mode !== 'approval-required' && mode !== 'full-access') throw new Error('That permission mode is not supported by this provider.')
     return mode
   }
-  protected createAlias(base: AcpNewAliasBase): FakeAlias {
-    return { ...base, runtimeMode: this.runtimeModeOf(base), turns: 0, origins: [], answeredRequestIds: [] }
+  protected createAlias(base: AcpNewAliasBase<'approval-required' | 'full-access'>): FakeAlias {
+    return { ...base, turns: 0, origins: [], answeredRequestIds: [] }
   }
-  protected async createNewSession(_id: string, alias: FakeAlias, _connection: FakeConnection, generation: number, watcherGuard?: () => void): Promise<void> {
-    void _id; void _connection
+  protected async createNewSession(id: string, alias: FakeAlias, connection: FakeConnection, generation: number, watcherGuard?: () => void): Promise<void> {
     this.assertGeneration(generation)
     watcherGuard?.()
     alias.sessionId = `sess-${alias.title}`
     await this.persist()
+    if (this.onCreateSessionHook) await this.onCreateSessionHook(id, connection)
     if (this.failCreateSessionWith) throw this.failCreateSessionWith
   }
   protected async prepareSend(
     command: Extract<AgentHostCommand, { type: 'send' }>,
     alias: FakeAlias,
   ): Promise<AcpPreparedSend<AcpOrigin, FakeTurn>> {
+    if (this.onPrepareSendHook) await this.onPrepareSendHook()
     const origin: AcpOrigin = {
       messageId: command.messageId,
       commandId: command.commandId,
@@ -197,6 +223,8 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
     return {
       origin,
       createTurn: () => activeAcpTurn(this.providerId, origin),
+      ownServer: () => ({ name: this.ownServerLabel, model: alias.modelId, host: 'local' }),
+      beforeCommit: () => this.onBeforeCommitHook?.(),
       dispatch: () => {
         this.dispatchedPrompts.push({ id: command.threadId, text: command.text })
         if (this.autoAcknowledgeSend) this.taken(command.threadId)
@@ -245,6 +273,10 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   bumpClientRevisionAndOutdate(id: string): void { this.clientRevision++; this.outdated.add(id); this.emit() }
   triggerOpenFailed(id: string, error: unknown): void { this.markOpenFailed(id, error) }
   hasConnection(id: string): boolean { return this.connections.has(id) }
+  dropConnection(id: string): void { this.connections.delete(id) }
+  isLoaded(id: string): boolean { return this.loaded.has(id) }
+  originCount(id: string): number { return this.aliases[id]?.origins.length ?? 0 }
+  turnCount(id: string): number { return this.aliases[id]?.turns ?? 0 }
   emitSnapshot(): void { this.emit(false) }
   streamAppend(id: string, text: string): void {
     this.thread(id)
@@ -540,11 +572,15 @@ describe('AcpSessionHost', () => {
 
     // Configure model effort and runtime mode; mode change stops the session and reopens when observed.
     host.observeThreads(['t1'])
+    let reopened!: () => void
+    const reopenPromise = new Promise<void>(resolve => { reopened = resolve })
+    host.onStartProcessHook = () => reopened()
     const cfg = await host.execute({ type: 'configure-thread', commandId: 'cmd-cfg', threadId: 't1', reasoningEffort: 'high', runtimeMode: 'full-access' })
     expect(cfg.accepted).toBe(true)
     expect(cfg.snapshot?.threads.find(t => t.id === 't1')?.runtimeMode).toBe('full-access')
     expect(cfg.snapshot?.threads.find(t => t.id === 't1')?.reasoningEffort).toBe('high')
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await reopenPromise
+    host.onStartProcessHook = undefined
     expect(host.loadCount).toBeGreaterThan(loadsAfterCreate)
 
     // Send rolls back origin when watcherGuard fails, then succeeds cleanly on retry with the same commandId/messageId.
@@ -579,11 +615,109 @@ describe('AcpSessionHost', () => {
     host.addAlias('t-rej', 'sess-rej')
     host.failAttachWith = new FakeRejected('session gone')
     await expect(host.openForTest('t-rej')).rejects.toThrow(
-      'AntigravityTest could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.',
+      'AntigravityTest could not open this thread’s saved provider session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.',
     )
     host.failAttachWith = undefined
 
     host.disconnect()
     await host.closed()
+  })
+
+  it('guards post-await connection loss, lazy pre-commit/ownServer hooks, and configure guard parity', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-races-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir, 200, false, 'TestAcp')
+    await host.connect()
+    await host.execute({ type: 'create-project', commandId: 'cmd-p', projectId: 'p1', title: 'P', path: dir })
+
+    // 1. create resolves runtimeModeOf exactly once (not again after awaiting cwd lookup).
+    host.runtimeModeResolverCalls = 0
+    expect(await host.execute({ type: 'create-thread', commandId: 'cmd-t1', threadId: 't1', projectId: 'p1', title: 'T1', modelId: 'm1', runtimeMode: 'approval-required' }))
+      .toEqual({ accepted: true })
+    expect(host.runtimeModeResolverCalls).toBe(1)
+
+    // 2. Revocation/connection removal during final createNewSession step never marks the thread idle or loaded.
+    host.createdThreadCalls = 0
+    host.onCreateSessionHook = id => { host.dropConnection(id) }
+    expect(await host.execute({ type: 'create-thread', commandId: 'cmd-t2', threadId: 't2', projectId: 'p1', title: 'T2', modelId: 'm1', runtimeMode: 'approval-required' }))
+      .toEqual({ accepted: false, uncertain: true })
+    expect(host.isLoaded('t2')).toBe(false)
+    expect(host.createdThreadCalls).toBe(0)
+    expect((await host.snapshot()).threads.find(t => t.id === 't2')?.status).toBe('error')
+    host.onCreateSessionHook = undefined
+
+    // 3. Revocation/connection removal during finishLoadedSession never marks the thread idle or calls onThreadLoaded.
+    host.addAlias('t-load-revoked', 'sess-revoked')
+    host.loadedThreadCalls = 0
+    host.onFinishLoadHook = id => { host.dropConnection(id) }
+    await expect(host.openForTest('t-load-revoked')).rejects.toThrow('TestAcp’s connection changed while the thread was opening.')
+    expect(host.loadedThreadCalls).toBe(0)
+    expect(host.isLoaded('t-load-revoked')).toBe(false)
+    host.onFinishLoadHook = undefined
+
+    // 4. Connection loss right after prepareSend never adds a stranded origin or increments alias.turns.
+    host.onPrepareSendHook = () => { queueMicrotask(() => { host.dropConnection('t1') }) }
+    expect(await host.execute({ type: 'send', commandId: 'cmd-drop', threadId: 't1', messageId: 'u-drop', text: 'drop' }))
+      .toEqual({ accepted: false, uncertain: true })
+    expect(host.originCount('t1')).toBe(0)
+    expect(host.turnCount('t1')).toBe(0)
+    host.onPrepareSendHook = undefined
+
+    // 5. beforeCommit starts ONLY after persist() resolves and ownServer label is read after persist().
+    let releasePersist!: () => void
+    let persistStarted!: () => void
+    const persistStartedPromise = new Promise<void>(resolve => { persistStarted = resolve })
+    host.persistGate = () => { persistStarted(); return new Promise<void>(resolve => { releasePersist = resolve }) }
+    let beforeCommitStarted = false
+    host.onBeforeCommitHook = () => { beforeCommitStarted = true; return Promise.resolve() }
+    const sending = host.execute({ type: 'send', commandId: 'cmd-order', threadId: 't1', messageId: 'u-order', text: 'ordered' })
+    await persistStartedPromise
+    expect(beforeCommitStarted).toBe(false)
+    host.ownServerLabel = 'Renamed During Write'
+    releasePersist()
+    expect(await sending).toEqual({ accepted: true })
+    expect(beforeCommitStarted).toBe(true)
+    const turnActivity = (await host.snapshot()).threads.find(t => t.id === 't1')?.activities?.find(a => a.kind === 'turn')
+    expect(turnActivity?.ownServer?.name).toBe('Renamed During Write')
+    host.onBeforeCommitHook = undefined
+
+    // 6. configure invokes watcherGuard twice when restartsProcessOnModeChange() is true (even on effort-only change),
+    //    and once when restartsProcessOnModeChange() is false; refusing on the 2nd call leaves alias unchanged.
+    let guardCalls = 0
+    await expect(host.executeFromWatcher(
+      { type: 'configure-thread', commandId: 'cmd-cfg-guard', threadId: 't1', reasoningEffort: 'low' },
+      () => { guardCalls++; if (guardCalls === 2) throw new Error('second guard refused') },
+    )).rejects.toThrow('second guard refused')
+    expect(guardCalls).toBe(2)
+    expect((await host.snapshot()).threads.find(t => t.id === 't1')?.reasoningEffort).toBe('medium')
+
+    host.restartsOnModeChange = false
+    let agyGuardCalls = 0
+    expect(await host.executeFromWatcher(
+      { type: 'configure-thread', commandId: 'cmd-cfg-once', threadId: 't1', reasoningEffort: 'low' },
+      () => { agyGuardCalls++ },
+    )).toMatchObject({ accepted: true })
+    expect(agyGuardCalls).toBe(1)
+
+    // 7. Real AntigravityAcpHost checks connected before steer/compact and syncs manualCompactionSupported from early commands.
+    const agyDir = await mkdtemp(join(tmpdir(), 'sotto-agy-order-'))
+    dirs.push(agyDir)
+    const agy = new AntigravityAcpHost(agyDir)
+    await expect(agy.execute({ type: 'steer', commandId: 'cmd-agy-s', threadId: 'x', messageId: 'm-x', text: 'hi' }))
+      .rejects.toThrow('Connect Antigravity before managing threads.')
+    await expect(agy.execute({ type: 'compact-thread', commandId: 'cmd-agy-c', threadId: 'x' }))
+      .rejects.toThrow('Connect Antigravity before managing threads.')
+    const fakeThread: AgentThread = { id: 'x', projectId: 'p', title: 'T', workingDirectory: agyDir, modelId: 'm', runtimeMode: 'approval-required', status: 'idle', messages: [], requests: [] }
+    ;(agy as unknown as { onThreadLoaded(t: AgentThread, c: { commands?: Array<{ name: string }> }): void })
+      .onThreadLoaded(fakeThread, { commands: [{ name: 'help' }] })
+    expect(fakeThread.manualCompactionSupported).toBe(false)
+    ;(agy as unknown as { onThreadCreated(t: AgentThread, a: unknown, cmd: unknown, c: { commands?: Array<{ name: string }> }): void })
+      .onThreadCreated(fakeThread, {}, {}, { commands: [{ name: 'compact' }] })
+    expect(fakeThread.manualCompactionSupported).toBe(true)
+
+    host.disconnect()
+    await host.closed()
+    agy.disconnect()
+    await agy.closed()
   })
 })

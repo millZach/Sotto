@@ -526,12 +526,12 @@ export abstract class OwnServerAcpHost<
 
   // ---- Commands ------------------------------------------------------------------------------------------------------
 
-  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AgentRuntimeMode {
+  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): Alias['runtimeMode'] {
     const mode = command.runtimeMode ?? this.own.defaultRuntimeMode
     if (!this.own.supportedRuntimeModes.includes(mode)) throw new Error('That permission mode is not supported by this provider.')
-    return mode
+    return mode as Alias['runtimeMode']
   }
-  protected createAlias(base: AcpNewAliasBase): Alias {
+  protected createAlias(base: AcpNewAliasBase<Alias['runtimeMode']>): Alias {
     return { ...base, turns: 0, origins: [], answeredRequestIds: [] } as unknown as Alias
   }
   protected deferToolsUntilSessionLoad(alias: Alias, mcpServers: readonly ThreadMcpServer[]): boolean {
@@ -608,12 +608,11 @@ export abstract class OwnServerAcpHost<
     current()
     const origin: AcpOrigin = { messageId: command.messageId, commandId: command.commandId, digest: digest(nativeText), createdAt: new Date().toISOString(), turn: alias.turns,
       attachments: attachmentReferences(attachments) }
-    const preCommit = this.beforeSendCommit(alias)
     return {
       origin,
       createTurn: () => activeAcpTurn(this.own.providerId, origin),
-      ownServer: this.ownServerTurn(alias),
-      ...(preCommit ? { beforeCommit: () => preCommit } : {}),
+      ownServer: () => this.ownServerTurn(alias),
+      beforeCommit: () => this.beforeSendCommit(alias),
       assertReady: () => this.assertSendReady(alias),
       rollbackOnConnectionChange: this.own.rollbackOriginOnSendConnectionChange,
       dispatch: turn => {

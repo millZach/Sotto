@@ -172,7 +172,8 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     return this.indexOf(id, alias).containsDigest(digest(words))
   }
   protected override afterEndTurn(id: string): void { this.watchBackground(id) }
-  protected override handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected override steerSupport(): 'direct' { return 'direct' }
+  protected override steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
     return this.steer(command, generation, watcherGuard)
   }
 

@@ -29,14 +29,14 @@ export interface AcpAliasRecord {
   turns: number
 }
 
-export interface AcpNewAliasBase {
+export interface AcpNewAliasBase<Mode extends AgentRuntimeMode = AgentRuntimeMode> {
   readonly projectId: string
   readonly cwd: string
   readonly title: string
   readonly createdAt: string
   readonly modelId: string
   readonly reasoningEffort?: string | undefined
-  readonly runtimeMode: AgentRuntimeMode
+  readonly runtimeMode: Mode
 }
 
 export interface AcpConfigureChange {
@@ -57,8 +57,8 @@ export interface AcpThreadIndexLike<Alias, Origin extends AcpOrigin = AcpOrigin>
 export interface AcpPreparedSend<Origin extends AcpOrigin, Turn extends AcpLiveTurn<Origin>> {
   readonly origin: Origin
   readonly createTurn: () => Turn
-  readonly ownServer?: OwnServerTurn | undefined
-  readonly beforeCommit?: (() => Promise<unknown> | void) | undefined
+  readonly ownServer?: (() => OwnServerTurn | undefined) | undefined
+  readonly beforeCommit?: (() => Promise<unknown> | undefined) | undefined
   readonly assertReady?: (() => void) | undefined
   readonly rollbackOnConnectionChange?: boolean | undefined
   readonly dispatch: (turn: Turn) => void
@@ -171,8 +171,8 @@ export abstract class AcpSessionHost<
   protected abstract startProcess(id: string, alias: Alias, cwd: string, access: Access): Promise<Connection>
   protected abstract attachLoadedSession(id: string, alias: Alias, sessionId: string, connection: Connection, generation: number): Promise<void>
   protected abstract finishLoadedSession(id: string, alias: Alias, connection: Connection): Promise<void> | void
-  protected abstract runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AgentRuntimeMode
-  protected abstract createAlias(base: AcpNewAliasBase): Alias
+  protected abstract runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): Alias['runtimeMode']
+  protected abstract createAlias(base: AcpNewAliasBase<Alias['runtimeMode']>): Alias
   protected abstract createNewSession(id: string, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<void>
   protected abstract prepareSend(command: Extract<AgentHostCommand, { type: 'send' }>, alias: Alias, sessionId: string, connection: Connection, generation: number, access: Access, checkCurrent: () => void): Promise<AcpPreparedSend<Origin, Turn>>
   protected abstract answerPending(pending: Pending, command: Extract<AgentHostCommand, { type: 'answer' }>): unknown
@@ -190,20 +190,15 @@ export abstract class AcpSessionHost<
   protected restartsProcessOnModeChange(): boolean { return true }
   protected get busySendMessage(): string { return `${this.state.name} is still working on this thread. Queue this follow-up.` }
   protected assertCanSend(id: string): void { void id }
-  protected onThreadCreated(thread: AgentThread, alias: Alias, command: Extract<AgentHostCommand, { type: 'create-thread' }>): void { void thread; void alias; void command }
+  protected onThreadLoaded(thread: AgentThread, connection: Connection): void { void thread; void connection }
+  protected onThreadCreated(thread: AgentThread, alias: Alias, command: Extract<AgentHostCommand, { type: 'create-thread' }>, connection: Connection): void {
+    void thread; void alias; void command; void connection
+  }
   protected onThreadConfigured(thread: AgentThread, command: Extract<AgentHostCommand, { type: 'configure-thread' }>): void { void thread; void command }
-  protected dispatchesCommand(command: AgentHostCommand): boolean { return command.type === 'send' || command.type === 'create-thread' }
-  protected handleSteer(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
+  protected steerSupport(): 'none' | 'direct' | 'connected' { return 'none' }
+  protected compactSupport(): boolean { return false }
+  protected steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
     void command; void generation; void watcherGuard
-    throw new Error(`${this.state.name} takes no message while it works. Queue this follow-up instead.`)
-  }
-  protected beforeConnectedCommand(command: AgentHostCommand, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> | undefined {
-    if (command.type === 'steer') return this.handleSteer(command, generation, watcherGuard)
-    if (command.type === 'compact-thread') throw new Error(`${this.state.name} cannot compact a thread.`)
-    return undefined
-  }
-  protected steerSession(command: Extract<AgentHostCommand, { type: 'steer' }>, alias: Alias, generation: number, access: Access, watcherGuard?: () => void): Promise<AgentHostResult> {
-    void command; void alias; void generation; void access; void watcherGuard
     throw new Error(`${this.state.name} does not take that action.`)
   }
   protected compactSession(command: Extract<AgentHostCommand, { type: 'compact-thread' }>, alias: Alias, connection: Connection, generation: number, watcherGuard?: () => void): Promise<AgentHostResult> {
@@ -327,14 +322,16 @@ export abstract class AcpSessionHost<
       if (generation !== this.generation || this.connections.get(id) !== connection) throw this.createUncertainError(`${this.state.name}’s connection changed while the thread was opening.`)
       const finished = this.finishLoadedSession(id, alias, connection)
       if (finished) await finished
+      if (generation !== this.generation || this.connections.get(id) !== connection) throw this.createUncertainError(`${this.state.name}’s connection changed while the thread was opening.`)
       this.log.pin(id); this.reaper.touch(id)
       const thread = this.thread(id)
       if (!this.turns.get(id) || this.turns.get(id)!.ended) thread.status = 'idle'
+      this.onThreadLoaded(thread, connection)
       return connection
     } catch (error) {
       if (this.connections.get(id) === connection) this.connections.delete(id)
       this.close(connection)
-      if (this.isRejectedError(error)) throw new Error(`${this.state.name} could not open this thread’s saved session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.`, { cause: error })
+      if (this.isRejectedError(error)) throw new Error(`${this.state.name} could not open this thread’s saved provider session. Your Sotto history is kept. Start a new thread to carry on; Sotto will not resend earlier work.`, { cause: error })
       throw error
     }
   }
@@ -477,31 +474,47 @@ export abstract class AcpSessionHost<
 
   protected async executeGuarded(command: AgentHostCommand, watcherGuard?: () => void): Promise<AgentHostResult> {
     const generation = this.generation
-    let access = undefined as Access
-    if ('threadId' in command && this.shouldGuardCommand(command)) {
-      try { access = await this.guardSessionAccess(command.threadId) }
-      catch (error) { if (this.isUncertainError(error)) return { accepted: false, uncertain: true }; throw error }
-      this.assertGeneration(generation)
-      this.assertCommandAccess(command, access)
+    if (!('threadId' in command)) {
+      if (!this.state.connected) throw new Error(`Connect ${this.state.name} before managing threads.`)
+      return this.createProject(command)
     }
-    const early = this.beforeConnectedCommand(command, generation, watcherGuard)
-    if (early) return early
+    if (!this.shouldGuardCommand(command)) {
+      if (!this.state.connected) throw new Error(`Connect ${this.state.name} before managing threads.`)
+      const alias = this.aliases[command.threadId]
+      if (!alias || !this.sessionIdOf(alias)) throw new Error(`${this.state.name} did not confirm this thread’s session. Your thread is kept. Do not repeat its creation automatically.`)
+      if (command.type === 'interrupt') {
+        try { return await this.interrupt(command.threadId, alias, watcherGuard) }
+        catch (error) { if (this.isUncertainError(error)) return { accepted: false, uncertain: true }; throw error }
+      }
+      throw new Error(`${this.state.name} does not take that action.`)
+    }
+    let access: Access
+    try { access = await this.guardSessionAccess(command.threadId) }
+    catch (error) { if (this.isUncertainError(error)) return { accepted: false, uncertain: true }; throw error }
+    this.assertGeneration(generation)
+    this.assertCommandAccess(command, access)
+    if (command.type === 'steer') {
+      const support = this.steerSupport()
+      if (support === 'none') throw new Error(`${this.state.name} takes no message while it works. Queue this follow-up instead.`)
+      if (support === 'direct') return this.steerSession(command, generation, watcherGuard)
+    }
+    if (command.type === 'compact-thread' && !this.compactSupport()) throw new Error(`${this.state.name} cannot compact a thread.`)
     if (!this.state.connected) throw new Error(`Connect ${this.state.name} before managing threads.`)
-    if (!('threadId' in command) || !this.dispatchesCommand(command)) return this.run(command, generation, access, watcherGuard)
+    const dispatched = command.type === 'send' || command.type === 'create-thread' || (command.type === 'compact-thread' && this.compactSupport())
+    if (!dispatched) return this.run(command, generation, access, watcherGuard)
     if (this.dispatching.has(command.threadId)) throw new Error(`${this.state.name} is already receiving work for this thread. Wait for its delivery result.`)
     this.dispatching.add(command.threadId)
     try { return await this.run(command, generation, access, watcherGuard) } finally { this.dispatching.delete(command.threadId); this.stopOutdated() }
   }
 
-  private async run(command: AgentHostCommand, generation: number, access: Access, watcherGuard?: () => void): Promise<AgentHostResult> {
+  private async run(command: AgentHostCommand & { threadId: string }, generation: number, access: Access, watcherGuard?: () => void): Promise<AgentHostResult> {
     try {
-      if (command.type === 'create-project') return await this.createProject(command)
       if (command.type === 'create-thread') return await this.create(command, generation, access, watcherGuard)
       if (command.type === 'configure-thread') return await this.configure(command, generation, watcherGuard)
       const id = command.threadId, alias = this.aliases[id]
       if (!alias || !this.sessionIdOf(alias)) throw new Error(`${this.state.name} did not confirm this thread’s session. Your thread is kept. Do not repeat its creation automatically.`)
       if (command.type === 'interrupt') return await this.interrupt(id, alias, watcherGuard)
-      if (command.type === 'steer') return await this.steerSession(command, alias, generation, access, watcherGuard)
+      if (command.type === 'steer') return await this.steerSession(command, generation, watcherGuard)
       const connection = await this.open(id)
       if (generation !== this.generation || this.connections.get(id) !== connection) throw this.createUncertainError(`${this.state.name}’s connection changed.`)
       this.reaper.touch(id)
@@ -543,6 +556,7 @@ export abstract class AcpSessionHost<
     try {
       this.aliases[command.threadId] = alias; await this.persist()
       await this.createNewSession(command.threadId, alias, connection, generation, watcherGuard)
+      if (generation !== this.generation || this.connections.get(command.threadId) !== connection) throw this.createUncertainError(`${this.state.name}’s connection changed.`)
     } catch (error) {
       if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
       this.close(connection)
@@ -552,7 +566,7 @@ export abstract class AcpSessionHost<
     const thread = this.thread(command.threadId)
     thread.status = 'idle'; thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
     if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort
-    this.onThreadCreated(thread, alias, command)
+    this.onThreadCreated(thread, alias, command, connection)
     this.loaded.add(command.threadId); this.log.pin(command.threadId); this.reaper.touch(command.threadId)
     this.emit(); return { accepted: true }
   }
@@ -571,13 +585,15 @@ export abstract class AcpSessionHost<
     validateThreadOptions(this.state, { modelId, ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}), ...(runtimeMode ? { runtimeMode } : {}) }, alias.modelId)
     const modeChanges = runtimeMode !== undefined && runtimeMode !== alias.runtimeMode
     const settingsChange = modelId !== alias.modelId || reasoningEffort !== alias.reasoningEffort
-    // A change Watcher's room or a phone asked for is checked before anything changes, and again after any wait (ADR-0073).
+    // A change Watcher's room or a phone asked for is checked before anything changes, and again at the write (ADR-0073).
     watcherGuard?.()
-    if (modeChanges && this.restartsProcessOnModeChange()) {
-      await this.loading.get(id)?.catch(() => undefined)
-      await this.stopping.get(id)
-      this.assertGeneration(generation)
-      if (this.busy(id)) throw new Error(`${this.state.name} is working on this thread. Its permission mode is unchanged. Change it once the thread is idle.`)
+    if (this.restartsProcessOnModeChange()) {
+      if (modeChanges) {
+        await this.loading.get(id)?.catch(() => undefined)
+        await this.stopping.get(id)
+        this.assertGeneration(generation)
+        if (this.busy(id)) throw new Error(`${this.state.name} is working on this thread. Its permission mode is unchanged. Change it once the thread is idle.`)
+      }
       watcherGuard?.()
     }
     alias.modelId = modelId
@@ -628,13 +644,15 @@ export abstract class AcpSessionHost<
     this.assertCanSend(id)
     if (this.thread(id).requests.length) throw new Error(`Answer ${this.state.name}’s pending request before sending another message.`)
     const prepared = await this.prepareSend(command, alias, sessionId, connection, generation, access, current)
+    current()
     const { origin } = prepared
     index.add(origin); alias.turns++
     // A record that cannot be written takes the origin back out, so the same command can be sent again.
     try { await this.persist() } catch (error) { index.remove(origin); alias.turns--; throw error }
     const rollback = async (): Promise<void> => { index.remove(origin); alias.turns--; await this.persist() }
-    if (prepared.beforeCommit) {
-      try { await prepared.beforeCommit(); prepared.assertReady?.(); current(); watcherGuard?.() } catch (error) { await rollback(); throw error }
+    const preCommit = prepared.beforeCommit?.()
+    if (preCommit) {
+      try { await preCommit; prepared.assertReady?.(); current(); watcherGuard?.() } catch (error) { await rollback(); throw error }
     } else if (prepared.rollbackOnConnectionChange) {
       try { prepared.assertReady?.(); current(); watcherGuard?.() } catch (error) { await rollback(); throw error }
     } else {
@@ -647,8 +665,9 @@ export abstract class AcpSessionHost<
     this.turns.set(id, turn)
     // Running goes out before the prompt's own message so the coordinator never settles the send idle (#765).
     thread.status = 'running'; thread.lastTurn = { id: origin.messageId, status: 'running' }
+    const ownServer = prepared.ownServer?.()
     thread.activities = markTurnActivity(thread.activities, { provider: this.providerId, turnId: origin.messageId, status: 'running', afterMessageId: origin.messageId,
-      ...(prepared.ownServer ? { ownServer: prepared.ownServer } : {}) })
+      ...(ownServer ? { ownServer } : {}) })
     this.emit()
     this.log.add(id, { id: origin.messageId, role: 'user', text: command.text, commandId: origin.commandId, createdAt: origin.createdAt,
       ...(origin.attachments.length ? { attachments: origin.attachments.map(ref => ({ ...ref })) } : {}) })
