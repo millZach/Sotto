@@ -314,6 +314,8 @@ export interface NativeRuntimeDependencies {
   readonly installProtocols?: () => () => void
   readonly registerIpc: () => () => void
   readonly publishIdleWidgetState?: (settings: AppSettings) => Promise<void>
+  /** Runs once the main window has loaded (and shown unless `startMinimized`), right before widget startup (#995). */
+  readonly onMainWindowReady?: () => void
   readonly dictationCommands?: { start(): Promise<void>; dispose(): void }
   /** Extra press and hold shortcuts; startup applies them leniently, skipping any that fail. */
   readonly dictationShortcuts?: {
@@ -492,6 +494,7 @@ export class NativeRuntimeController implements RuntimeController {
       await this.dependencies.windows.showMain()
       this.assertRunning()
     }
+    this.dependencies.onMainWindowReady?.()
     if (isDictationOn()) {
       await this.dependencies.windows.createWidgetWindow()
       this.assertRunning()

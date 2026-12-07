@@ -16,7 +16,10 @@ export class NativeMessageDelivery {
   } | null = null
   private widgetDrain: Promise<void> | null = null
 
-  constructor(private readonly windows: RecoverableWindowMessaging) {}
+  constructor(
+    private readonly windows: RecoverableWindowMessaging,
+    private readonly canDeliverWidget: () => boolean = () => true,
+  ) {}
 
   async sendToMain(channel: string, payload: unknown): Promise<boolean> {
     if (this.trySend(() => this.windows.sendToMain(channel, payload))) {
@@ -76,6 +79,7 @@ export class NativeMessageDelivery {
     reveal: boolean
     resolves: Array<(result: boolean) => void>
   }): Promise<boolean> {
+    if (!this.canDeliverWidget()) return true
     const { channel, payload, reveal } = publication
     const delivered = this.trySend(() => this.windows.sendToWidget(channel, payload))
     if (delivered) {
@@ -87,6 +91,7 @@ export class NativeMessageDelivery {
     } catch {
       return false
     }
+    if (!this.canDeliverWidget()) return true
     if (this.pendingWidget !== null) {
       this.pendingWidget.resolves.unshift(...publication.resolves)
       publication.resolves.length = 0
@@ -107,6 +112,7 @@ export class NativeMessageDelivery {
   }
 
   private async revealWidget(): Promise<boolean> {
+    if (!this.canDeliverWidget()) return true
     try {
       await this.windows.showWidget()
       return true

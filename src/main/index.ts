@@ -1473,7 +1473,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   // Sotto unable to show a window.
   nativeAutoUpdater.on('before-quit-for-update', () => { if (updates.restarting()) windows.beginQuit() })
 
-  const messageDelivery = new NativeMessageDelivery(windows)
+  const messageDelivery = new NativeMessageDelivery(windows, () => dictationActive)
   let currentTrayState: TrayState = { dictating: false, autoPaste: true }
   let dictationTimingStartPending = false
   const dispatchDictation = (command: DictationCommand, receivedAt?: number): void => {
@@ -1798,6 +1798,9 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     },
   }
 
+  // Hold idle widget delivery until main has loaded and shown so a returning user's
+  // initial idle announcement cannot construct the widget ahead of `showMain()` (#995).
+  let mainWindowReady = false
   const dictationLifecycle = new NativeDictationLifecycle({
     // Off, nothing reaches the widget, so nothing shows or makes it; turning on re-seeds the resting sliver.
     delivery: { sendToWidget: (channel, payload, reveal) => dictationActive ? messageDelivery.sendToWidget(channel, payload, reveal) : Promise.resolve(true) },
@@ -1814,6 +1817,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
       return syncEscapeForWidgetSnapshot(hotkeys, state)
     },
     showWidgetWhenIdle: () => showWidgetWhenIdle,
+    deferIdleDelivery: () => !mainWindowReady,
     presentation: () => widgetPresentation,
     log: logOperational,
   })
@@ -1937,6 +1941,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     startup,
     settings,
     publishIdleWidgetState,
+    onMainWindowReady: () => { mainWindowReady = true },
     dictationOn: () => dictationActive,
     installPermissions: () =>
       installSessionPermissionPolicy(

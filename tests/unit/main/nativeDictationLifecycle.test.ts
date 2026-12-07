@@ -167,6 +167,37 @@ describe('NativeDictationLifecycle idle reporting', () => {
     expect(sendToWidget).toHaveBeenCalledTimes(2)
     expect(lifecycle.isIdle()).toBe(false)
   })
+
+  it('defers idle widget delivery until main is shown while still delivering active startup dictation (#995)', async () => {
+    let mainReady = false
+    const sendToWidget = vi.fn(async () => true)
+    const publishShellState = vi.fn()
+    const lifecycle = new NativeDictationLifecycle({
+      delivery: { sendToWidget },
+      publishShellState,
+      getTrayState: () => ({ dictating: false, autoPaste: true }),
+      updateTray: vi.fn(),
+      syncEscape: vi.fn(),
+      showWidgetWhenIdle: () => true,
+      deferIdleDelivery: () => !mainReady,
+      log: vi.fn(),
+    })
+    const idleSeed = snapshot({ status: 'idle' }) as Extract<WidgetSnapshot, { status: 'idle' }>
+
+    // Returning user's renderer announces idle before showMain() finishes: do not create/deliver to widget yet.
+    await expect(lifecycle.publish(idleSeed)).resolves.toBe(true)
+    expect(sendToWidget).not.toHaveBeenCalled()
+    expect(publishShellState).toHaveBeenCalledTimes(1)
+
+    // An actual hotkey press during startup still delivers immediately to the widget.
+    await expect(lifecycle.publish(listening())).resolves.toBe(true)
+    expect(sendToWidget).toHaveBeenCalledTimes(1)
+
+    // Once main has shown and dictation returns to idle, idle seeding delivers normally.
+    mainReady = true
+    await expect(lifecycle.publish(idleSeed)).resolves.toBe(true)
+    expect(sendToWidget).toHaveBeenCalledTimes(2)
+  })
 })
 
 describe('NativeDictationLifecycle theme presentation', () => {

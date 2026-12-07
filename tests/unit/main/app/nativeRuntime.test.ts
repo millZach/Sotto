@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   NativeRuntimeController
 } from '../../../../src/main/app/bootstrap'
+import { NativeMessageDelivery } from '../../../../src/main/app/nativeMessageDelivery'
+import { WIDGET_STATE } from '../../../../src/shared/channels'
 import {
   registerIpc
 } from '../../../../src/main/ipc/registerIpc'
@@ -681,6 +683,7 @@ describe('NativeRuntimeController', () => {
     widgetLoad?: ReturnType<typeof createDeferred<void>>
     dictationCommands?: { start(): Promise<void>; dispose(): void }
     dictationOn?: () => boolean
+    onMainWindowReady?: () => void
   } = {}) => {
     const order = options.order ?? []
     const publishIdleWidgetState = vi.fn(async () => { order.push('publish-idle-widget') })
@@ -718,6 +721,7 @@ describe('NativeRuntimeController', () => {
       registerIpc: () => vi.fn(),
       ...(options.dictationCommands ? { dictationCommands: options.dictationCommands } : {}),
       ...(options.dictationOn ? { dictationOn: options.dictationOn } : {}),
+      ...(options.onMainWindowReady ? { onMainWindowReady: options.onMainWindowReady } : {}),
       publishIdleWidgetState,
       log: vi.fn(),
     })
@@ -735,6 +739,7 @@ describe('NativeRuntimeController', () => {
       order,
       widgetLoad,
       dictationCommands,
+      onMainWindowReady: () => { order.push('main-ready') },
     })
 
     const starting = runtime.start()
@@ -744,7 +749,7 @@ describe('NativeRuntimeController', () => {
     expect(windows.showMain).toHaveBeenCalledOnce()
     expect(windows.showWidget).not.toHaveBeenCalled()
     expect(publishIdleWidgetState).not.toHaveBeenCalled()
-    expect(order).toStrictEqual(['create-main', 'dictation-commands', 'show-main', 'create-widget:start'])
+    expect(order).toStrictEqual(['create-main', 'dictation-commands', 'show-main', 'main-ready', 'create-widget:start'])
 
     widgetLoad.resolve()
     await starting
@@ -753,6 +758,7 @@ describe('NativeRuntimeController', () => {
       'create-main',
       'dictation-commands',
       'show-main',
+      'main-ready',
       'create-widget:start',
       'create-widget:done',
       'show-widget',
@@ -778,15 +784,33 @@ describe('NativeRuntimeController', () => {
       widgetLoad,
       dictationOn: () => dictationEnabled,
     })
+    let widgetLoaded = false
+    const delivery = new NativeMessageDelivery(
+      {
+        sendToMain: vi.fn(() => true),
+        sendToWidget: vi.fn(() => widgetLoaded),
+        createMainWindow: windows.createMainWindow,
+        createWidgetWindow: async () => {
+          await widgetLoad.promise
+          widgetLoaded = true
+        },
+        showWidget: windows.showWidget,
+        hideWidget: vi.fn(),
+      },
+      () => dictationEnabled,
+    )
 
     const starting = runtime.start()
     await vi.waitFor(() => expect(windows.createWidgetWindow).toHaveBeenCalledOnce())
     expect(windows.showMain).toHaveBeenCalledOnce()
 
+    // A renderer idle update accepted while dictation is still on waits for widget creation.
+    const pendingDelivery = delivery.sendToWidget(WIDGET_STATE, { status: 'idle' }, true)
+
     // User turns dictation off in Settings before the widget finishes loading.
     dictationEnabled = false
     widgetLoad.resolve()
-    await starting
+    await Promise.all([starting, pendingDelivery])
 
     expect(windows.showWidget).not.toHaveBeenCalled()
     runtime.dispose()
