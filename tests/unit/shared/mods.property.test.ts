@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   MOD_CSS_BYTES_MAX,
   MOD_ID_PATTERN,
+  modIdRequestSchema,
   modListedSchema,
   modLookReachesOutside,
   modManifestSchema,
@@ -141,11 +142,12 @@ describe('mods security and schema properties', () => {
     expect(seen.size).toBe(attackModes.length)
   })
 
-  it('admits benign styles, data: and #fragment URLs, hyphenated -src() identifiers, and commented-out external loads', () => {
+  it('admits benign styles, data: and #fragment URLs (including CSS escapes), hyphenated -src() identifiers, and commented-out external loads', () => {
     const benignModes = [
       'plain-tokens',
       'data-url',
       'fragment-url',
+      'escaped-benign-url',
       'hyphenated-src',
       'underscored-src',
       'commented-out-attack',
@@ -175,6 +177,15 @@ describe('mods security and schema properties', () => {
           const frag = rng.pick(BENIGN_URLS.filter(u => u.startsWith('#')))
           return { mode, css: `[data-part="${part}"] { mask: url(${ws}${quote}${ws}${frag}${quote}${ws}); }` }
         }
+        if (mode === 'escaped-benign-url') {
+          // Escaped spellings of benign `url(data:...)` and `url(#...)` must still be admitted (never blanket-rejecting backslashes).
+          const benign = rng.pick(BENIGN_URLS)
+          const escapedUrlFn = obfuscateCssIdent(rng, 'url')
+          const escapedTarget = benign.startsWith('#')
+            ? `\\23 ${benign.slice(1)}`
+            : `${obfuscateCssIdent(rng, 'data')}${benign.slice(4)}`
+          return { mode, css: `[data-part="${part}"] { background: ${escapedUrlFn}(${quote}${escapedTarget}${quote}); }` }
+        }
         if (mode === 'hyphenated-src') {
           return { mode, css: `[data-part="${part}"] { --custom: my-src("local"); color: var(--tt-accent); }` }
         }
@@ -195,43 +206,71 @@ describe('mods security and schema properties', () => {
     expect(seen.size).toBe(benignModes.length)
   })
 
-  it('enforces MOD_ID_PATTERN, modManifestSchema trimming, and MOD_CSS_BYTES_MAX bounds', () => {
+  it('enforces MOD_ID_PATTERN, modIdRequestSchema, modManifestSchema bounds, and MOD_CSS_BYTES_MAX independently', () => {
     const idChars = 'abcdefghijklmnopqrstuvwxyz0123456789-'.split('')
     const idLeadChars = 'abcdefghijklmnopqrstuvwxyz0123456789'.split('')
+    const badIds = ['', '-leading-hyphen', 'UpperCase', 'has_underscore', 'has space', '../escape', 'a/b', 'a'.repeat(49)] as const
 
-    assertProperty<{ readonly id: string; readonly validId: boolean; readonly cssLen: number }>({
-      name: 'mod ID pattern and listing schema boundary checks',
+    interface SchemaCase {
+      readonly id: string
+      readonly validId: boolean
+      readonly cssLen: number
+      readonly nameRaw: string
+      readonly descriptionRaw: string | undefined
+    }
+
+    assertProperty<SchemaCase>({
+      name: 'independent mod ID, manifest, and CSS size schema bounds',
       seed: 0x708b2203,
-      trials: 120,
+      trials: 140,
       generate: rng => {
-        const makeValid = rng.bool(0.5)
-        if (makeValid) {
-          const len = rng.int(1, 48)
-          const id = rng.pick(idLeadChars) + (len > 1 ? rng.stringFrom(idChars, len - 1, len - 1) : '')
-          return { id, validId: true, cssLen: rng.pick([0, 64, MOD_CSS_BYTES_MAX]) }
-        }
-        const badId = rng.pick([
-          '',
-          '-leading-hyphen',
-          'UpperCase',
-          'has_underscore',
-          'has space',
-          '../escape',
-          'a/b',
-          'a'.repeat(49),
-        ])
-        return { id: badId, validId: false, cssLen: MOD_CSS_BYTES_MAX + 1 }
-      },
-      check: ({ id, validId, cssLen }) => {
-        expect(MOD_ID_PATTERN.test(id)).toBe(validId)
+        const validId = rng.bool(0.55)
+        const id = validId
+          ? (() => {
+              const len = rng.int(1, 48)
+              return rng.pick(idLeadChars) + (len > 1 ? rng.stringFrom(idChars, len - 1, len - 1) : '')
+            })()
+          : rng.pick(badIds)
+        // Vary CSS length independently from ID validity so validId + oversized CSS and invalidId + valid CSS both run.
+        const cssLen = rng.pick([0, 64, MOD_CSS_BYTES_MAX, MOD_CSS_BYTES_MAX + 1])
 
-        const manifestOk = modManifestSchema.safeParse({ name: '  Quiet Look  ', description: '  Subtle contrast  ' })
-        expect(manifestOk.success).toBe(true)
-        if (manifestOk.success) {
-          expect(manifestOk.data.name).toBe('Quiet Look')
-          expect(manifestOk.data.description).toBe('Subtle contrast')
+        const nameKind = rng.pick(['valid', 'padded', 'blank', 'too-long'] as const)
+        const nameRaw = nameKind === 'valid'
+          ? 'm'.repeat(rng.int(1, 60))
+          : nameKind === 'padded'
+            ? `  ${'q'.repeat(rng.int(1, 60))}  `
+            : nameKind === 'blank'
+              ? rng.stringFrom([' ', '\t'], 0, 5)
+              : 'n'.repeat(61)
+
+        const descKind = rng.pick(['omitted', 'empty', 'valid', 'too-long'] as const)
+        const descriptionRaw = descKind === 'omitted'
+          ? undefined
+          : descKind === 'empty'
+            ? '   '
+            : descKind === 'valid'
+              ? ` ${'d'.repeat(rng.int(1, 200))} `
+              : 'd'.repeat(201)
+
+        return { id, validId, cssLen, nameRaw, descriptionRaw }
+      },
+      check: ({ id, validId, cssLen, nameRaw, descriptionRaw }) => {
+        expect(MOD_ID_PATTERN.test(id)).toBe(validId)
+        expect(modIdRequestSchema.safeParse({ id }).success).toBe(validId)
+
+        const trimmedName = nameRaw.trim()
+        const trimmedDesc = descriptionRaw?.trim()
+        const expectManifestValid = trimmedName.length >= 1
+          && trimmedName.length <= 60
+          && (trimmedDesc === undefined || trimmedDesc.length <= 200)
+        const manifest = modManifestSchema.safeParse(
+          descriptionRaw === undefined ? { name: nameRaw } : { name: nameRaw, description: descriptionRaw },
+        )
+        expect(manifest.success).toBe(expectManifestValid)
+        if (manifest.success) {
+          expect(manifest.data.name).toBe(trimmedName)
+          expect(manifest.data.description).toBe(trimmedDesc)
         }
-        expect(modManifestSchema.safeParse({ name: '   ' }).success).toBe(false)
 
         const listed = modListedSchema.safeParse({
           id,

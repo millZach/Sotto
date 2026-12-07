@@ -84,6 +84,22 @@ function varyCaseAndPad(rng: SeededRng, lang: string): string {
   return rng.bool(0.4) ? ` ${cased} ` : cased
 }
 
+function buildTranscript(
+  rng: SeededRng,
+  promptPrefix: string,
+  extraOutput: readonly string[],
+  leadWithExtra: boolean,
+): { readonly code: string; readonly expected: string } {
+  const cmds = Array.from({ length: rng.int(1, 3) }, () => rng.pick(SAFE_COMMANDS))
+  const lines: string[] = leadWithExtra ? [...extraOutput] : []
+  for (const cmd of cmds) {
+    lines.push(`${promptPrefix}${cmd}`)
+    lines.push(...extraOutput)
+    lines.push(rng.pick(SAFE_OUTPUT_LINES))
+  }
+  return { code: lines.join('\n'), expected: cmds.join('\n') }
+}
+
 describe('runnableCommand security and parsing properties', () => {
   it('rejects every class of forbidden control, invisible, bidi, and separator character at any position', () => {
     const seenClass = new Set<ForbiddenClass>()
@@ -92,6 +108,7 @@ describe('runnableCommand security and parsing properties', () => {
     interface ControlCase {
       readonly base: string
       readonly injected: string
+      readonly transcriptWithBadOutput: string
       readonly lang: string
     }
 
@@ -109,16 +126,19 @@ describe('runnableCommand security and parsing properties', () => {
           : pos === 'trailing'
             ? `${base}${bad}`
             : `${base.slice(0, 3)}${bad}${base.slice(3)}`
+        // Control characters inside discarded transcript output lines must still reject the entire block.
+        const transcriptWithBadOutput = `$ ${base}\noutput ${bad} line`
         const lang = rng.pick([...RUNNABLE_LANGUAGES])
-        return { base, injected, lang }
+        return { base, injected, transcriptWithBadOutput, lang }
       },
-      check: ({ base, injected, lang }) => {
+      check: ({ base, injected, transcriptWithBadOutput, lang }) => {
         expect(hasForbiddenControl(base)).toBe(false)
         expect(hasForbiddenControl(`${base}\n${base}`)).toBe(false)
 
         expect(hasForbiddenControl(injected)).toBe(true)
         expect(runnableInline(injected)).toBeNull()
         expect(runnableBlock(injected, lang)).toBeNull()
+        expect(runnableBlock(transcriptWithBadOutput, lang)).toBeNull()
       },
     })
     expect(seenClass.size).toBe(FORBIDDEN_CLASSES.length)
@@ -178,46 +198,34 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'dollar-transcript-drops-gt') {
-          const cmds = Array.from({ length: rng.int(1, 3) }, () => rng.pick(SAFE_COMMANDS))
-          const lines: string[] = []
-          for (const cmd of cmds) {
-            lines.push(`$ ${cmd}`)
-            // npm-style `> ` header lines must be discarded when `$ ` prompts are present.
-            lines.push(`> sotto@1.0.0 ${rng.pick(['test', 'lint', 'build'])}`)
-            lines.push(rng.pick(SAFE_OUTPUT_LINES))
-          }
+          // Place a `> ` npm header line before the first `$ ` prompt too, so choosing whichever prompt appears first fails.
+          const { code, expected } = buildTranscript(
+            rng,
+            '$ ',
+            [`> sotto@1.0.0 ${rng.pick(['test', 'lint', 'build'])}`],
+            true,
+          )
           return {
-            code: lines.join('\n'),
+            code,
             language: varyCaseAndPad(rng, rng.pick([...SHELL_LANGS, ...TRANSCRIPT_LANGS, ...POWERSHELL_LANGS])),
-            expected: cmds.join('\n'),
+            expected,
           }
         }
         if (mode === 'ps-transcript-drops-gt') {
-          const cmds = Array.from({ length: rng.int(1, 3) }, () => rng.pick(SAFE_COMMANDS))
           const promptPrefix = rng.bool() ? 'PS> ' : `PS C:\\work\\${rng.pick(['repo', 'app'])}> `
-          const lines: string[] = []
-          for (const cmd of cmds) {
-            lines.push(`${promptPrefix}${cmd}`)
-            lines.push('> npm run sub-step')
-            lines.push(rng.pick(SAFE_OUTPUT_LINES))
-          }
+          const { code, expected } = buildTranscript(rng, promptPrefix, ['> npm run sub-step'], true)
           return {
-            code: lines.join('\n'),
+            code,
             language: varyCaseAndPad(rng, rng.pick(POWERSHELL_LANGS)),
-            expected: cmds.join('\n'),
+            expected,
           }
         }
         if (mode === 'gt-only-transcript') {
-          const cmds = Array.from({ length: rng.int(1, 3) }, () => rng.pick(SAFE_COMMANDS))
-          const lines: string[] = []
-          for (const cmd of cmds) {
-            lines.push(`> ${cmd}`)
-            lines.push(rng.pick(SAFE_OUTPUT_LINES))
-          }
+          const { code, expected } = buildTranscript(rng, '> ', [], false)
           return {
-            code: lines.join('\n'),
+            code,
             language: varyCaseAndPad(rng, rng.pick([...SHELL_LANGS, ...TRANSCRIPT_LANGS, ...POWERSHELL_LANGS])),
-            expected: cmds.join('\n'),
+            expected,
           }
         }
         if (mode === 'unprompted-transcript-null') {

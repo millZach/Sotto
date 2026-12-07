@@ -54,11 +54,17 @@ function minInsertDeleteDistance(a: readonly string[], b: readonly string[]): nu
   return prev[m]!
 }
 
+interface AppliedHunk {
+  readonly header: string
+  readonly leadingContext: readonly string[]
+  readonly trailingContext: readonly string[]
+}
+
 interface AppliedPatch {
   readonly text: string
   readonly additions: number
   readonly deletions: number
-  readonly hunkHeaders: readonly string[]
+  readonly hunks: readonly AppliedHunk[]
 }
 
 /**
@@ -69,7 +75,7 @@ interface AppliedPatch {
 function applyUnifiedPatch(path: string, before: string | null, after: string | null, patch: string): AppliedPatch {
   const srcLines = splitFileLines(before ?? '')
   if (patch === '') {
-    return { text: before ?? '', additions: 0, deletions: 0, hunkHeaders: [] }
+    return { text: before ?? '', additions: 0, deletions: 0, hunks: [] }
   }
   expect(patch.endsWith('\n')).toBe(true)
   const rawLines = patch.slice(0, -1).split('\n')
@@ -85,14 +91,13 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
   expect(rawLines[cursor++]).toBe(after === null ? '+++ /dev/null' : `+++ b/${path}`)
 
   const out: FileLine[] = []
-  const hunkHeaders: string[] = []
+  const hunks: AppliedHunk[] = []
   let srcIndex = 0
   let additions = 0
   let deletions = 0
 
   while (cursor < rawLines.length) {
     const header = rawLines[cursor++]!
-    hunkHeaders.push(header)
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/u.exec(header)
     expect(match, `Invalid hunk header: ${header}`).not.toBeNull()
     const oldStart = Number(match![1])
@@ -111,11 +116,13 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
 
     let seenOld = 0
     let seenNew = 0
+    const hunkLines: { readonly prefix: string; readonly body: string }[] = []
     while (seenOld < oldCount || seenNew < newCount) {
       expect(cursor).toBeLessThan(rawLines.length)
       const line = rawLines[cursor++]!
-      const prefix = line[0]
+      const prefix = line[0]!
       const body = line.slice(1)
+      hunkLines.push({ prefix, body })
       let hasNewline = true
       if (cursor < rawLines.length && rawLines[cursor] === '\\ No newline at end of file') {
         hasNewline = false
@@ -145,10 +152,22 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
     }
     expect(seenOld).toBe(oldCount)
     expect(seenNew).toBe(newCount)
+    const leadingContext: string[] = []
+    for (const entry of hunkLines) {
+      if (entry.prefix !== ' ') break
+      leadingContext.push(entry.body)
+    }
+    const trailingContext: string[] = []
+    for (let idx = hunkLines.length - 1; idx >= 0; idx--) {
+      const entry = hunkLines[idx]!
+      if (entry.prefix !== ' ') break
+      trailingContext.unshift(entry.body)
+    }
+    hunks.push({ header, leadingContext, trailingContext })
   }
 
   while (srcIndex < srcLines.length) out.push(srcLines[srcIndex++]!)
-  return { text: joinFileLines(out), additions, deletions, hunkHeaders }
+  return { text: joinFileLines(out), additions, deletions, hunks }
 }
 
 const LINE_ALPHABET = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', ''] as const
@@ -281,12 +300,16 @@ describe('turnDiff properties', () => {
           return { mode, path, before: buildText(base, beforeNl), after: buildText(base, !beforeNl), context }
         }
         if (mode === 'multi-hunk') {
-          // Two changes separated by > 2 * context + 1 unchanged lines must produce two distinct hunks.
+          // Two changes separated by > 2 * context + 1 unchanged lines (with >= context lines before first and after second)
+          // must emit two distinct hunks carrying exact leading and trailing context lines.
+          const lead = context + 1
           const gap = context * 2 + 3
-          const base = Array.from({ length: gap + 6 }, (_, i) => `stable-${i}`)
+          const tail = context + 1
+          const total = lead + 1 + gap + 1 + tail
+          const base = Array.from({ length: total }, (_, i) => `stable-${i}`)
           const next = [...base]
-          next[1] = 'changed-top'
-          next[1 + gap + 1] = 'changed-bottom'
+          next[lead] = 'changed-top'
+          next[lead + 1 + gap] = 'changed-bottom'
           return { mode, path, before: buildText(base, true), after: buildText(next, true), context }
         }
         const beforeLines = generateLines(rng, 0, 14)
@@ -314,7 +337,14 @@ describe('turnDiff properties', () => {
         expect(result.deletions).toBe(applied.deletions)
 
         if (mode === 'multi-hunk') {
-          expect(applied.hunkHeaders).toHaveLength(2)
+          expect(applied.hunks).toHaveLength(2)
+          const lead = context + 1
+          const gap = context * 2 + 3
+          const secondChange = lead + 1 + gap
+          expect(applied.hunks[0]!.leadingContext).toEqual(Array.from({ length: context }, (_, i) => `stable-${lead - context + i}`))
+          expect(applied.hunks[0]!.trailingContext).toEqual(Array.from({ length: context }, (_, i) => `stable-${lead + 1 + i}`))
+          expect(applied.hunks[1]!.leadingContext).toEqual(Array.from({ length: context }, (_, i) => `stable-${secondChange - context + i}`))
+          expect(applied.hunks[1]!.trailingContext).toEqual(Array.from({ length: context }, (_, i) => `stable-${secondChange + 1 + i}`))
         }
         if (mode === 'eof-newline-flip') {
           expect(result.patch).toContain('\\ No newline at end of file')
@@ -324,39 +354,39 @@ describe('turnDiff properties', () => {
     expect(seen.size).toBe(modes.length)
   })
 
-  it('ignores whitespace-only changes when ignoreWhitespace is true and stays byte-exact past the 1,000-edit fallback', () => {
-    interface ExtraCase {
+  it('ignores both edge and interior whitespace-only changes when ignoreWhitespace is true', () => {
+    interface WhitespaceCase {
       readonly lines: readonly string[]
-      readonly spacesBefore: readonly string[]
-      readonly spacesAfter: readonly string[]
+      readonly edgeBefore: readonly string[]
+      readonly edgeAfter: readonly string[]
+      readonly innerBefore: readonly string[]
+      readonly innerAfter: readonly string[]
       readonly mutateIndex: number
       readonly mutateReal: boolean
-      readonly sharedPrefix: number
-      readonly sharedSuffix: number
     }
 
-    assertProperty<ExtraCase>({
-      name: 'turnPatch ignoreWhitespace invariance and MAX_EDITS fallback round-trip',
+    assertProperty<WhitespaceCase>({
+      name: 'turnPatch ignoreWhitespace invariance across edge and interior whitespace',
       seed: 0x708a1103,
-      trials: 50,
+      trials: 90,
       generate: rng => {
         const count = rng.int(3, 12)
         const padChoices = ['', ' ', '  ', '\t', ' \t '] as const
         return {
           lines: Array.from({ length: count }, (_, i) => `token_${i}`),
-          spacesBefore: Array.from({ length: count }, () => rng.pick(padChoices)),
-          spacesAfter: Array.from({ length: count }, () => rng.pick(padChoices)),
+          edgeBefore: Array.from({ length: count }, () => rng.pick(padChoices)),
+          edgeAfter: Array.from({ length: count }, () => rng.pick(padChoices)),
+          innerBefore: Array.from({ length: count }, () => rng.pick(padChoices)),
+          innerAfter: Array.from({ length: count }, () => rng.pick(padChoices)),
           mutateIndex: rng.int(0, count - 1),
           mutateReal: rng.bool(),
-          sharedPrefix: rng.int(0, 4),
-          sharedSuffix: rng.int(0, 4),
         }
       },
-      check: ({ lines, spacesBefore, spacesAfter, mutateIndex, mutateReal, sharedPrefix, sharedSuffix }) => {
-        const beforeLines = lines.map((line, i) => `${spacesBefore[i]}${line}${spacesBefore[i]}`)
+      check: ({ lines, edgeBefore, edgeAfter, innerBefore, innerAfter, mutateIndex, mutateReal }) => {
+        const beforeLines = lines.map((line, i) => `${edgeBefore[i]}${line}${innerBefore[i]}part${edgeBefore[i]}`)
         const afterLines = lines.map((line, i) => {
           const core = mutateReal && i === mutateIndex ? `${line}_changed` : line
-          return `${spacesAfter[i]}${core}${spacesAfter[i]}`
+          return `${edgeAfter[i]}${core}${innerAfter[i]}part${edgeAfter[i]}`
         })
         const beforeText = buildText(beforeLines, true)
         const afterText = buildText(afterLines, true)
@@ -371,23 +401,62 @@ describe('turnDiff properties', () => {
           expect(ignored.patch).toContain(`+${afterLines[mutateIndex]}`)
         }
 
-        // Exact-mode patch still round-trips even when whitespace changed.
         const exact = turnPatch('ws.ts', beforeText, afterText, false)
         expect(applyUnifiedPatch('ws.ts', beforeText, afterText, exact.patch).text).toBe(afterText)
+      },
+    })
+  })
 
-        // Fallback past MAX_EDITS (1000): 520 distinct removed + 520 distinct added = 1040 > 1000.
-        // Shared prefix and suffix must remain unchanged while the middle replaces cleanly and round-trips.
-        if (sharedPrefix + sharedSuffix <= 2) {
-          const prefix = Array.from({ length: sharedPrefix }, (_, i) => `head-${i}`)
-          const suffix = Array.from({ length: sharedSuffix }, (_, i) => `tail-${i}`)
-          const midOld = Array.from({ length: 520 }, (_, i) => `old-${i}`)
-          const midNew = Array.from({ length: 520 }, (_, i) => `new-${i}`)
-          const bigBefore = buildText([...prefix, ...midOld, ...suffix], true)
-          const bigAfter = buildText([...prefix, ...midNew, ...suffix], true)
-          const big = turnPatch('big.ts', bigBefore, bigAfter, false, 1)
-          expect(big.additions).toBe(520)
-          expect(big.deletions).toBe(520)
-          expect(applyUnifiedPatch('big.ts', bigBefore, bigAfter, big.patch).text).toBe(bigAfter)
+  it('switches to wholesale block replacement past the 1,000-edit limit while keeping shared prefix/suffix and round-tripping', () => {
+    interface FallbackCase {
+      readonly sharedPrefix: number
+      readonly sharedSuffix: number
+      readonly exceedLimit: boolean
+    }
+
+    assertProperty<FallbackCase>({
+      name: 'turnPatch MAX_EDITS (1000) alignment vs wholesale fallback with interior anchor',
+      seed: 0x708a1104,
+      trials: 12,
+      generate: rng => ({
+        sharedPrefix: rng.int(0, 3),
+        sharedSuffix: rng.int(0, 3),
+        exceedLimit: rng.bool(),
+      }),
+      check: ({ sharedPrefix, sharedSuffix, exceedLimit }) => {
+        const prefix = Array.from({ length: sharedPrefix }, (_, i) => `head-${i}`)
+        const suffix = Array.from({ length: sharedSuffix }, (_, i) => `tail-${i}`)
+        // Half-size 260 -> 260*2*2 = 1040 edits > 1000 (triggers fallback: interior anchor is removed+re-added).
+        // Half-size 120 -> 120*2*2 = 480 edits <= 1000 (Myers aligns interior anchor as an unchanged line).
+        const half = exceedLimit ? 260 : 120
+        const oldBlock = [
+          ...Array.from({ length: half }, (_, i) => `old-top-${i}`),
+          'shared-interior-anchor',
+          ...Array.from({ length: half }, (_, i) => `old-bot-${i}`),
+        ]
+        const newBlock = [
+          ...Array.from({ length: half }, (_, i) => `new-top-${i}`),
+          'shared-interior-anchor',
+          ...Array.from({ length: half }, (_, i) => `new-bot-${i}`),
+        ]
+        const beforeText = buildText([...prefix, ...oldBlock, ...suffix], true)
+        const afterText = buildText([...prefix, ...newBlock, ...suffix], true)
+
+        const result = turnPatch('big.ts', beforeText, afterText, false, 1)
+        const applied = applyUnifiedPatch('big.ts', beforeText, afterText, result.patch)
+        expect(applied.text).toBe(afterText)
+
+        if (exceedLimit) {
+          // Past 1,000 edits, alignment gives up so the interior anchor is replaced with the whole middle block.
+          expect(result.additions).toBe(half * 2 + 1)
+          expect(result.deletions).toBe(half * 2 + 1)
+          expect(result.patch).toContain('-shared-interior-anchor\n')
+          expect(result.patch).toContain('+shared-interior-anchor\n')
+        } else {
+          // Within 1,000 edits, Myers aligns the interior anchor as context instead of deleting and re-adding it.
+          expect(result.additions).toBe(half * 2)
+          expect(result.deletions).toBe(half * 2)
+          expect(result.patch).toContain(' shared-interior-anchor\n')
         }
       },
     })
