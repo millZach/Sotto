@@ -2,6 +2,7 @@
 // its listener descriptor (recording a launch script's or a boot unit's start the way the real host does) and answers the
 // administration flags the launch script uses. A test's cleanup stops it by asking it, by its instance, over that listener.
 import fs from 'node:fs/promises'
+import { appendFileSync } from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
@@ -15,9 +16,11 @@ if (args.includes('--version')) {
 const data = args[args.indexOf('--data') + 1]
 const descriptorPath = path.join(data, 'host-listener.json')
 const lockPath = path.join(data, 'host-listener.lock')
+const exitRecordPath = path.join(data, 'host-exits.jsonl')
 const hostId = '11111111-1111-4111-8111-111111111111'
 const fixture = 'sotto-fake-ssh-host'
 const instance = randomUUID()
+const recordExit = () => { try { appendFileSync(exitRecordPath, JSON.stringify({ pid: process.pid, fixture, instance }) + '\n') } catch { /* ignore */ } }
 const alive = pid => { try { process.kill(pid, 0); return true } catch (error) { return error.code === 'EPERM' } }
 async function lock() {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -64,7 +67,7 @@ async function main() {
     // A test's cleanup asks this start to stop itself, as SIGTERM would, rather than signal a PID that may name another
     // process by then (#1002). Only a request naming this start's instance stops it.
     if (request.method === 'POST' && request.url === `/stop?instance=${instance}`) {
-      void fs.rm(lockPath, { force: true }).finally(() => response.end(JSON.stringify({ v: 1, stopping: true, pid: process.pid, fixture, instance }), () => process.exit(0)))
+      void fs.rm(lockPath, { force: true }).finally(() => response.end(JSON.stringify({ v: 1, stopping: true, pid: process.pid, fixture, instance }), () => { recordExit(); process.exit(0) }))
       return
     }
     response.end(JSON.stringify({ v: 1, status: 'ready', hostId, pid: process.pid, port: server.address().port, fixture, instance }))
@@ -79,6 +82,6 @@ async function main() {
     // The address Tailscale Serve carries the host's tailnet listener at, which the real host records once Serve is on.
     ...(process.env.FAKE_HOST_TAILNET_ADDRESS ? { tailnetAddress: process.env.FAKE_HOST_TAILNET_ADDRESS } : {}) }
   await publishDescriptor(descriptor)
-  process.on('SIGTERM', () => server.close(async () => { await fs.rm(lockPath, { force: true }); process.exit(0) }))
+  process.on('SIGTERM', () => server.close(async () => { await fs.rm(lockPath, { force: true }); recordExit(); process.exit(0) }))
 }
 main().catch(() => { process.exitCode = 1 })

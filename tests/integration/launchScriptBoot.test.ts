@@ -15,18 +15,36 @@ import { stopFakeSshHost } from '../fixtures/fakeSshHostCleanup'
 const HOST_ID = '11111111-1111-4111-8111-111111111111'
 // Each case runs several launch script operations, each a Node start and a fake systemctl call per step.
 vi.setConfig({ testTimeout: 60_000 })
-const directories: string[] = [], children: ChildProcess[] = []
+const directories: string[] = [], children: Array<{ child: ChildProcess; closed: Promise<void> }> = []
 let systemd: FakeSystemd | undefined
 const ownedFixtureHosts: Array<{ dataDirectory: string; pid: number; instance: string }> = []
+const trackChild = (child: ChildProcess): void => {
+  const closed = child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise<void>(resolve => { child.once('close', () => resolve()) })
+  children.push({ child, closed })
+}
 afterEach(async () => {
   // Recovery errors omit the new PID from their result. Stop only an identity still served by this owned fixture.
   for (const owned of ownedFixtureHosts.splice(0).reverse()) await stopFakeSshHost(owned.dataDirectory, start => start.pid === owned.pid && start.instance === owned.instance)
-  for (const child of children.splice(0)) if (child.exitCode === null) child.kill()
+  const closing: Promise<void>[] = []
+  for (const { child, closed } of children.splice(0)) {
+    if (child.exitCode === null && child.signalCode === null) child.kill()
+    closing.push(closed)
+  }
+  if (closing.length) await Promise.all(closing)
   systemd = undefined
-  await new Promise(resolve => setTimeout(resolve, 100))
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 })
-const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
+const alive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ESRCH') return false
+    if (code === 'EPERM') return true
+    throw error
+  }
+}
 
 async function fixture(state: FakeSystemdState = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'sotto-launch-boot-')); directories.push(directory)
@@ -45,7 +63,7 @@ const failureReason = (result: Record<string, unknown>) => [result.reason, resul
 /** One operation the way the desktop sends it, under the fakes. */
 async function run(configuration: Configuration, operation: LaunchOperation | Record<string, unknown>, env: NodeJS.ProcessEnv = {}): Promise<Outcome> {
   const { systemd: fake, ...settings } = configuration
-  const child = launchScriptChild({ ...settings, ...operation }, { ...fake.env, ...env }, child => children.push(child))
+  const child = launchScriptChild({ ...settings, ...operation }, { ...fake.env, ...env }, trackChild)
   let output = ''
   child.stdout.on('data', chunk => { output += String(chunk) })
   await new Promise(resolve => child.once('close', resolve))
@@ -57,26 +75,43 @@ async function run(configuration: Configuration, operation: LaunchOperation | Re
   } catch { /* an operation that starts no host can leave no descriptor */ }
   return { messages, result }
 }
-const descriptor = async (configuration: Configuration) => JSON.parse(await readFile(join(configuration.dataDirectory, 'host-listener.json'), 'utf8')) as { pid: number; startedBy?: string; instance: string }
+const descriptor = async (configuration: Configuration) => JSON.parse(await readFile(join(configuration.dataDirectory, 'host-listener.json'), 'utf8')) as { pid: number; port: number; startedBy?: string; instance: string }
+/** Whether the fixture recorded an observed exit for this exact host start (immune to Windows PID reuse, #1424). */
+async function hostExited(configuration: Configuration, host: { pid: number; instance: string }): Promise<boolean> {
+  try {
+    const lines = (await readFile(join(configuration.dataDirectory, 'host-exits.jsonl'), 'utf8')).trim().split('\n').filter(Boolean)
+    return lines.some(line => {
+      const entry = JSON.parse(line) as { pid?: number; instance?: string; fixture?: string }
+      return entry.fixture === 'sotto-fake-ssh-host' && entry.pid === host.pid && entry.instance === host.instance
+    })
+  } catch { return false }
+}
 /**
- * Whether the host first started has gone and another took its place. Windows can hand the new host the old one's PID
- * straight back, so a PID still alive counts as gone when the host there now is another start of it.
+ * Whether the host first started has gone and another took its place. Windows can immediately recycle the stopped host's
+ * PID to the new host or to an unrelated process (#1424), so fixture-owned exit evidence also confirms exit.
  */
-const replaced = (first: { pid: number; instance: string }, now: { pid: number; instance: string }): boolean =>
-  now.instance !== first.instance && (now.pid === first.pid || !alive(first.pid))
+async function replaced(configuration: Configuration, first: { pid: number; instance: string }, now: { pid: number; instance: string }): Promise<boolean> {
+  return now.instance !== first.instance && (now.pid === first.pid || await hostExited(configuration, first) || !alive(first.pid))
+}
 /** A host the owner started by hand in the same folder: Sotto did not start it. */
 async function startedByHand(configuration: Configuration, env: NodeJS.ProcessEnv = {}): Promise<ChildProcess> {
   const child = spawn(process.execPath, [join(configuration.installPath, 'host/index.js'), '--data', configuration.dataDirectory, '--port', '0'], { shell: false, windowsHide: true, env: { ...process.env, ...env } })
-  children.push(child)
+  trackChild(child)
   await vi.waitFor(async () => expect((await descriptor(configuration)).pid).toBe(child.pid), { timeout: 10_000 })
   return child
 }
-/** Start at boot installed over a host the launch script started, as Start at boot leaves it. */
-async function installed(state: FakeSystemdState = {}) {
+/** Start at boot installed and enabled with no host running, avoiding a throwaway host spawn and stop. */
+async function installedStopped(state: FakeSystemdState = {}) {
   const configuration = await fixture({ linger: true, ...state })
-  await run(configuration, { op: 'launch' })
   const install = await run(configuration, { op: 'boot-install', hostId: HOST_ID })
-  expect(install.result, failureReason(install.result)).toEqual(expect.objectContaining({ type: 'boot-installed', installed: true, stopped: true }))
+  expect(install.result, failureReason(install.result)).toEqual(expect.objectContaining({ type: 'boot-installed', installed: true, stopped: false }))
+  return configuration
+}
+/** Start at boot installed and enabled with one host running under the unit, as Start at boot leaves it. */
+async function installed(state: FakeSystemdState = {}) {
+  const configuration = await installedStopped(state)
+  const launched = await run(configuration, { op: 'launch' })
+  expect(launched.result, failureReason(launched.result)).toEqual(expect.objectContaining({ type: 'ready', owned: true }))
   return configuration
 }
 /** The calls since `from`, without the state reads, which say nothing about what the script changed. */
@@ -152,7 +187,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     await expect(readFile(configuration.systemd.unitPath)).rejects.toMatchObject({ code: 'ENOENT' })
     expect((await systemd!.state()).enabled).toBe(false)
     const restarted = await descriptor(configuration)
-    expect(replaced(first, restarted)).toBe(true)
+    expect(await replaced(configuration, first, restarted)).toBe(true)
     expect(restarted).toMatchObject({ startedBy: 'launch-script' })
     expect(alive(restarted.pid)).toBe(true)
   })
@@ -184,7 +219,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     expect(install.result).toMatchObject({ type: 'boot-installed', installed: true, stopped: true, bootStart: { supported: true, installed: true, enabled: true, active: true, linger: true, nodeDrift: false } })
     const handed = await descriptor(configuration)
     expect(handed).toMatchObject({ pid: install.result.pid, startedBy: 'boot' })
-    expect(replaced(first, handed)).toBe(true)
+    expect(await replaced(configuration, first, handed)).toBe(true)
     expect(await changes(before)).toEqual(['systemctl daemon-reload', 'systemctl enable sotto-host', 'systemctl reset-failed sotto-host', 'systemctl start sotto-host'])
     const unit = (await readFile(configuration.systemd.unitPath, 'utf8')).split('\n')
     // The start limit belongs to [Unit]: systemd ignores it under [Service].
@@ -254,8 +289,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     })
 
     it('uses a host Sotto did not start that holds the folder, and starts nothing', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       const byHand = await startedByHand(configuration)
       const before = (await systemd!.calls()).length
       const launch = await run(configuration, { op: 'launch' })
@@ -264,8 +298,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     })
 
     it('clears a start limit the unit hit before it asks for a start', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       await systemd!.set({ unit: { ActiveState: 'failed', SubState: 'failed', Result: 'start-limit-hit', NRestarts: '0', ExecMainStatus: '1' } })
       const before = (await systemd!.calls()).length
       expect((await run(configuration, { op: 'launch' })).result).toMatchObject({ type: 'ready', owned: true })
@@ -273,32 +306,28 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     })
 
     it('reports a start the user manager refuses at once, rather than waiting for a host', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       await systemd!.set({ startExit: 1 })
       const launch = await run(configuration, { op: 'launch' })
       expect(launch.result).toEqual({ type: 'error', reason: 'boot-start-refused' })
     })
 
     it('reports a unit that lands failed after a start that returned 0 at once', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       await systemd!.set({ afterStart: 'failed' })
       const launch = await run(configuration, { op: 'launch' })
       expect(launch.result).toEqual({ type: 'error', reason: 'boot-unit-failed' })
     })
 
     it('reports a unit that keeps restarting with its runs failing well before the host is given up on', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       await systemd!.set({ afterStart: 'crash-loop' })
       const launch = await run(configuration, { op: 'launch' })
       expect(launch.result).toEqual({ type: 'error', reason: 'boot-unit-failed' })
     })
 
     it('waits through a single restart, such as a moment\'s lock contention, and uses the host the unit then runs', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       await systemd!.set({ afterStart: 'retry-once' })
       const launch = await run(configuration, { op: 'launch' })
       expect(launch.result).toMatchObject({ type: 'ready', owned: true })
@@ -306,9 +335,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     })
 
     it('waits for and uses a host that took the lock while the unit started, rather than calling the unit failed', async () => {
-      const configuration = await installed()
-      const stopped = await run(configuration, { op: 'stop-host', hostId: HOST_ID })
-      expect(stopped.result, failureReason(stopped.result)).toMatchObject({ type: 'host-stopped', stopped: true })
+      const configuration = await installedStopped()
       await systemd!.set({ afterStart: 'lost-lock' })
       // A new lock file can exist before its lease is written. Exit 75 requires that live lease;
       // the other host then holds it for a while before listening, so the launcher must wait for it.
@@ -383,8 +410,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
 
   describe('boot-remove', () => {
     it('disables the unit, removes its files and clears its failed state, and starts nothing for a host that is switched off', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       const before = (await systemd!.calls()).length, hosts = (await systemd!.spawned()).length
       const remove = await run(configuration, { op: 'boot-remove', restart: false })
       expect(remove.result).toMatchObject({ type: 'boot-removed', stopped: false, bootStart: { installed: false, enabled: false } })
@@ -421,8 +447,7 @@ describe.skipIf(process.platform === 'darwin')("start at boot in the launch scri
     })
 
     it('says so when Forget’s admin connection finds the host stopped and cannot take the unit away', async () => {
-      const configuration = await installed()
-      await run(configuration, { op: 'stop-host', hostId: HOST_ID })
+      const configuration = await installedStopped()
       // Another update or change holds the installation, so the unit cannot be taken away now.
       await mkdir(join(configuration.installPath, 'versions', '.update-lock'), { recursive: true })
       await writeFile(join(configuration.installPath, 'versions', '.update-lock', 'pid'), String(process.pid))
@@ -508,7 +533,7 @@ await import('./fake.mjs')\n`)
       const lock = join(configuration.dataDirectory, 'host-listener.lock'), lease = await readFile(lock, 'utf8')
       const second = spawn(process.execPath, [join(configuration.installPath, 'host/index.js'), '--data', configuration.dataDirectory, '--port', '0'],
         { shell: false, windowsHide: true })
-      children.push(second)
+      trackChild(second)
       const code = await new Promise<number | null>(resolve => second.once('close', resolve))
       expect(code).toBe(75)
       expect(alive(first.pid!)).toBe(true)
@@ -574,13 +599,14 @@ await import('./fake.mjs')
       const newHost = join(configuration.installPath, 'versions', '1.1.0', 'host')
       await copyFile(join(newHost, 'index.js'), join(newHost, 'fake.mjs'))
       await writeFile(join(newHost, 'index.js'), "process.env.FAKE_HOST_START_DELAY_MS = '600000'\nawait import('./fake.mjs')\n")
-      const before = (await systemd!.calls()).length, hosts = (await systemd!.spawned()).length
+      const initialHost = (await descriptor(configuration)).pid
+      const before = (await systemd!.calls()).length, hosts = (await systemd!.spawned()).length, stopsBefore = (await systemd!.stops()).length
       const outcome = await run({ ...configuration, readyTimeoutMs: 8000 }, { op: 'update-restart', hostId: HOST_ID, version: '1.1.0' })
       expect(outcome.result).toEqual({ type: 'error', reason: 'update-start-failed', restarted: true, cause: 'host-timeout' })
       expect(await changes(before)).toEqual(['systemctl stop sotto-host', 'systemctl reset-failed sotto-host', 'systemctl start sotto-host',
         'systemctl stop sotto-host', 'systemctl reset-failed sotto-host', 'systemctl start sotto-host'])
       const [hung] = (await systemd!.spawned()).slice(hosts)
-      expect(alive(hung!)).toBe(false)
+      expect((await configuration.systemd.stops()).slice(stopsBefore)).toEqual([{ pid: initialHost, exited: true }, { pid: hung!, exited: true }])
       expect(await readFile(join(configuration.installPath, 'current'), 'utf8')).toBe('1.0.0\n')
       expect(await descriptor(configuration)).toMatchObject({ startedBy: 'boot', entry: expect.stringContaining('1.0.0') })
     }, 60_000)

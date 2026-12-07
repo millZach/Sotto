@@ -504,9 +504,13 @@ it('counts a large request that names event pages against the message budget bef
   const closed = new Promise<void>(resolve => peer.frames.onClose(resolve))
   const checked = vi.spyOn(hostRequestSchema, 'safeParse')
   onTestFinished(() => checked.mockRestore())
-  // Only a small request can be an event page; this one is paced like any other and refused by its id.
-  const padding = Object.fromEntries(Array.from({ length: 5_000 }, (_, index) => [`field-${index}`, 0]))
-  for (let index = 0; index < 150; index++) peer.frames.send({ v: 1, id: `pages-${index}`, session, op: 'events', afterSeq: 0, ...padding })
+  // Hold the budget clock fixed during the burst so a scheduling pause >1 s on a loaded runner cannot reset the window (#2506).
+  vi.useFakeTimers({ toFake: ['Date'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  // Only a small request (<= 32 KiB) can be an event page; a single oversized string triggers the same budget check
+  // without spending >1 s parsing 5,000 keys × 100 frames on loaded Windows runners (#2506).
+  const padding = 'x'.repeat(33 * 1024)
+  for (let index = 0; index < 150; index++) peer.frames.send({ v: 1, id: `pages-${index}`, session, op: 'events', afterSeq: 0, padding })
   await closed
   expect(checked).toHaveBeenCalledTimes(100)
 })

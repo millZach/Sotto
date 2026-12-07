@@ -34,12 +34,14 @@ afterEach(async () => {
 const configuration = { target: 'user@forge', installPath: '/opt/sotto release', dataDirectory: '/data/sotto' }
 const SCRIPT_SHA = createHash('sha256').update(LAUNCH_SCRIPT_SOURCE).digest('hex')
 interface Spawned { type: string; args: string[]; tunnel: boolean; resolve: boolean; op?: string; removeBoot?: boolean; stdinSha256: string; askpass: boolean }
-async function fixture(mode = 'started', options: { authenticationTimeoutMs?: number; approvalTimeoutMs?: number; startMs?: number; holdMs?: number; version?: string; platform?: NodeJS.Platform; readyTimeoutMs?: number; env?: NodeJS.ProcessEnv } = {}) {
+async function fixture(mode = 'started', options: { authenticationTimeoutMs?: number; approvalTimeoutMs?: number; startMs?: number; holdMs?: number; version?: string; platform?: NodeJS.Platform; readyTimeoutMs?: number; env?: NodeJS.ProcessEnv; waitStart?: boolean; explicitDrop?: boolean } = {}) {
   const path = await mkdtemp(join(tmpdir(), 'sotto-ssh-')); directories.push(path)
   const record = join(path, 'ssh.jsonl')
+  const startWaitFile = options.waitStart ? join(path, 'start-ready') : ''
+  const dropFile = options.explicitDrop ? join(path, 'drop-now') : ''
   const spawner: SpawnSsh = (_file, args, spawnOptions) => spawn(process.execPath, [resolve('tests/fixtures/fakeSsh.mjs'), ...args],
     { shell: false, windowsHide: true, stdio: [spawnOptions.stdin, 'pipe', 'pipe'],
-      env: { ...spawnOptions.env, ...options.env, FAKE_SSH_MODE: mode, FAKE_SSH_RECORD: record, FAKE_SSH_ROOT: path, FAKE_SSH_START_MS: String(options.startMs ?? 0), FAKE_SSH_HOLD_MS: String(options.holdMs ?? 200), FAKE_SSH_VERSION: options.version ?? '' } })
+      env: { ...spawnOptions.env, ...options.env, FAKE_SSH_MODE: mode, FAKE_SSH_RECORD: record, FAKE_SSH_ROOT: path, FAKE_SSH_START_MS: String(options.startMs ?? 0), FAKE_SSH_HOLD_MS: String(options.holdMs ?? 200), FAKE_SSH_VERSION: options.version ?? '', ...(startWaitFile ? { FAKE_SSH_START_WAIT_FILE: startWaitFile } : {}), ...(dropFile ? { FAKE_SSH_DROP_FILE: dropFile } : {}) } })
   // Ordinary connection tests use production budgets; only deadline tests shorten them deliberately.
   const launcher = new SshHostLauncher({ spawn: spawner,
     ...(options.authenticationTimeoutMs !== undefined ? { authenticationTimeoutMs: options.authenticationTimeoutMs } : {}),
@@ -278,19 +280,60 @@ it('lets OpenSSH 8.4 through', async () => {
 it('gives the host its own time to start however long signing in took', async () => {
   // Sign-in has 4 s and the host 5 s. A password answered after 1 s and a host that then needs 4 s to
   // start take longer than sign-in's budget together, and still connect.
-  const { launcher } = await fixture('password', { authenticationTimeoutMs: 4000, readyTimeoutMs: 5000, startMs: 4000 })
-  const status: string[] = []
-  const connection = await launcher.connect(configuration, { onStatus: value => status.push(value),
-    onPrompt: prompt => { if (prompt) setTimeout(() => launcher.answerPrompt(prompt.id, 'test-secret'), 1000) } })
-  expect(status).toEqual(['connecting', 'starting', 'forwarding', 'ready'])
-  await connection.close()
+  const promptShown = deferred<SshPrompt>()
+  const startingStatus = deferred<void>()
+  void promptShown.promise.catch(() => undefined)
+  void startingStatus.promise.catch(() => undefined)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  let activeLauncher: SshHostLauncher | undefined
+  let connecting: Promise<Awaited<ReturnType<SshHostLauncher['connect']>>> | undefined
+  try {
+    const { launcher, path } = await fixture('password', { authenticationTimeoutMs: 4000, readyTimeoutMs: 5000, waitStart: true })
+    activeLauncher = launcher
+    const status: string[] = []
+    connecting = launcher.connect(configuration, {
+      onStatus: value => { status.push(value); if (value === 'starting') startingStatus.resolve() },
+      onPrompt: prompt => { if (prompt) promptShown.resolve(prompt) },
+    })
+    void connecting.catch(error => { promptShown.reject(error); startingStatus.reject(error) })
+    const prompt = await promptShown.promise
+    vi.advanceTimersByTime(1000)
+    launcher.answerPrompt(prompt.id, 'test-secret')
+    await startingStatus.promise
+    vi.advanceTimersByTime(4000)
+    vi.useRealTimers()
+    await writeFile(join(path, 'start-ready'), '')
+    const connection = await connecting
+    expect(status).toEqual(['connecting', 'starting', 'forwarding', 'ready'])
+    await connection.close()
+  } finally {
+    vi.useRealTimers()
+    await activeLauncher?.disconnect()
+    await connecting?.catch(() => undefined)
+  }
 })
 it('stops with prompt-unanswered when nobody answers', async () => {
-  const { launcher } = await fixture('password', { authenticationTimeoutMs: 3000 })
-  let shown = false
-  const error = await failure(launcher.connect(configuration, { onPrompt: prompt => { if (prompt) shown = true } }))
-  expect(shown).toBe(true)
-  expect(error.code).toBe('prompt-unanswered')
+  const promptShown = deferred<void>()
+  void promptShown.promise.catch(() => undefined)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  let activeLauncher: SshHostLauncher | undefined
+  let connecting: Promise<unknown> | undefined
+  try {
+    const { launcher } = await fixture('password', { authenticationTimeoutMs: 3000 })
+    activeLauncher = launcher
+    let shown = false
+    connecting = launcher.connect(configuration, { onPrompt: prompt => { if (prompt) { shown = true; promptShown.resolve() } } })
+    void connecting.catch(error => promptShown.reject(error))
+    await promptShown.promise
+    vi.advanceTimersByTime(3000)
+    const error = await failure(connecting)
+    expect(shown).toBe(true)
+    expect(error.code).toBe('prompt-unanswered')
+  } finally {
+    vi.useRealTimers()
+    await activeLauncher?.disconnect()
+    await connecting?.catch(() => undefined)
+  }
 })
 it('reads past what a login profile prints and lines it cannot parse', async () => {
   const { launcher } = await fixture('noisy')
@@ -298,9 +341,10 @@ it('reads past what a login profile prints and lines it cannot parse', async () 
   expect(await connection.showHostPairingCode()).toMatchObject({ code: 'ABC123' })
 })
 it('reports a dropped forward once connected', async () => {
-  const { launcher } = await fixture('drop')
+  const { launcher, path } = await fixture('drop', { explicitDrop: true })
   const dropped: string[] = []
   await launcher.connect(configuration, { onDisconnected: message => dropped.push(message) })
+  await writeFile(join(path, 'drop-now'), '')
   await vi.waitFor(() => expect(dropped).toHaveLength(1))
   expect(dropped[0]).toContain('could not reach the host')
 })
@@ -391,7 +435,7 @@ it('waits while Tailscale SSH holds the connection for approval, hands over the 
   const connection = await launcher.connect(configuration, { onStep: step => steps.push(step), onApproval: approval => {
     approvals.push(approval)
     // The user approves in the browser a moment after the page opens.
-    if (approval?.url) setTimeout(() => void writeFile(join(path, 'approved'), ''), 300)
+    if (approval?.url) setTimeout(() => void writeFile(join(path, 'approved'), ''), 40)
   } })
   expect(steps).toEqual(['reach', 'tailscale', 'install', 'start'])
   expect(approvals.at(-2)).toEqual({ url: 'https://login.tailscale.com/a/l1fixture2b3c' })
@@ -405,18 +449,42 @@ it('waits while Tailscale SSH holds the connection for approval, hands over the 
   await connection.close()
 })
 it('stops with tailscale-unapproved when nobody approves within the approval budget', async () => {
-  const { launcher } = await fixture('started+tailscale', { approvalTimeoutMs: 2500, authenticationTimeoutMs: 1500 })
-  const steps: string[] = [], approvals: (SshApproval | null)[] = []
-  const started = Date.now()
-  let heldAt = 0
-  const error = await failure(launcher.connect(configuration, { onStep: step => steps.push(step), onApproval: approval => { approvals.push(approval); if (approval && !heldAt) heldAt = Date.now() } }))
-  // The approval budget, counted from Tailscale's request, replaced the shorter sign-in budget.
-  expect(Date.now() - heldAt).toBeGreaterThanOrEqual(2400)
-  expect(Date.now() - started).toBeGreaterThan(1500)
-  expect(error.code).toBe('tailscale-unapproved')
-  expect(error.message).toBe('Tailscale SSH asked you to approve this connection, and no approval came within 5 minutes, so Sotto stopped connecting. Approve it in your browser when Sotto asks, then reconnect.')
-  expect(steps).toEqual(['reach', 'tailscale'])
-  expect(approvals.at(-1)).toBeNull()
+  const held = deferred<void>()
+  void held.promise.catch(() => undefined)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  let activeLauncher: SshHostLauncher | undefined
+  let connecting: Promise<unknown> | undefined
+  try {
+    const { launcher } = await fixture('started+tailscale', { approvalTimeoutMs: 2500, authenticationTimeoutMs: 1500 })
+    activeLauncher = launcher
+    const steps: string[] = [], approvals: (SshApproval | null)[] = []
+    const started = Date.now()
+    let heldAt = 0
+    connecting = launcher.connect(configuration, {
+      onStep: step => steps.push(step),
+      onApproval: approval => { approvals.push(approval); if (approval && !heldAt) { heldAt = Date.now(); held.resolve() } },
+    })
+    void connecting.catch(error => held.reject(error))
+    await held.promise
+    // Approval must remain visible right up to the 2,500 ms boundary (past the 1,500 ms sign-in budget), then clear on the next millisecond.
+    vi.advanceTimersByTime(2499)
+    await Promise.resolve()
+    expect(approvals.at(-1)).toEqual({ url: 'https://login.tailscale.com/a/l1fixture2b3c' })
+    vi.advanceTimersByTime(1)
+    expect(approvals.at(-1)).toBeNull()
+    const error = await failure(connecting)
+    // The approval budget, counted from Tailscale's request, replaced the shorter sign-in budget.
+    expect(Date.now() - heldAt).toBeGreaterThanOrEqual(2400)
+    expect(Date.now() - started).toBeGreaterThan(1500)
+    expect(error.code).toBe('tailscale-unapproved')
+    expect(error.message).toBe('Tailscale SSH asked you to approve this connection, and no approval came within 5 minutes, so Sotto stopped connecting. Approve it in your browser when Sotto asks, then reconnect.')
+    expect(steps).toEqual(['reach', 'tailscale'])
+    expect(approvals.at(-1)).toBeNull()
+  } finally {
+    vi.useRealTimers()
+    await activeLauncher?.disconnect()
+    await connecting?.catch(() => undefined)
+  }
 })
 it("reads OpenSSH's own timeout on a connection Tailscale held as the approval not coming", async () => {
   const { launcher } = await fixture('started+tailscale-timeout')
@@ -434,14 +502,15 @@ it('shows an approval Tailscale asks of the port forward, and says it ended afte
   expect(error.message).toBe('Tailscale SSH asked you to approve the port forward as well, and closed it after 30 seconds without an approval. Try again, and approve it in your browser when Sotto asks.')
 })
 it('connects once a held port forward is approved, and reads its later drop as a dropped connection', async () => {
-  const { launcher, path } = await fixture('drop+tailscale-forward', { holdMs: 10_000 })
+  const { launcher, path } = await fixture('drop+tailscale-forward', { holdMs: 10_000, explicitDrop: true })
   const approvals: (SshApproval | null)[] = []
-  const dropped = new Promise<string>(resolve => {
-    void launcher.connect(configuration, { onDisconnected: resolve, onApproval: approval => {
-      approvals.push(approval)
-      if (approval?.url) setTimeout(() => void writeFile(join(path, 'approved'), ''), 200)
-    } })
-  })
+  let resolveDrop!: (message: string) => void
+  const dropped = new Promise<string>(resolve => { resolveDrop = resolve })
+  await launcher.connect(configuration, { onDisconnected: resolveDrop, onApproval: approval => {
+    approvals.push(approval)
+    if (approval?.url) setTimeout(() => void writeFile(join(path, 'approved'), ''), 40)
+  } })
+  await writeFile(join(path, 'drop-now'), '')
   expect(await dropped).toBe('SSH could not reach the host. Check the host name and your network, then reconnect.')
   expect(approvals).toEqual([{ url: 'https://login.tailscale.com/a/l1fixture2b3c' }, null])
 })
@@ -522,14 +591,13 @@ it('ends the ssh of an update step when the update is cancelled, and keeps the c
   await installedFlat(path)
   const connection = await launcher.connect(configuration)
   hosts.push(await runningHost(path))
-  // A releases page that never answers, so the download waits until it is cancelled.
-  const silent = createServer(() => undefined)
+  // A releases page that never answers, so the download waits until it is cancelled once the request arrives.
+  const cancel = new AbortController()
+  const silent = createServer(() => cancel.abort())
   await new Promise<void>(done => silent.listen(0, '127.0.0.1', done))
   const address = silent.address() as { port: number }
   try {
-    const cancel = new AbortController()
     const pending = connection.updateHost({ op: 'update-fetch', version: '9.9.9', releasesUrl: `http://127.0.0.1:${address.port}` }, { signal: cancel.signal })
-    setTimeout(() => cancel.abort(), 300)
     expect((await failure(pending)).code).toBe('cancelled')
     expect(await connection.showHostPairingCode()).toMatchObject({ code: 'ABC123' })
   } finally { silent.closeAllConnections(); await new Promise(done => silent.close(done)) }

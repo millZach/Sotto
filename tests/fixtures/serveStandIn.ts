@@ -24,6 +24,7 @@ export async function serveStandIn(upstream: () => number | undefined, peer = '1
   const headers = (incoming: IncomingMessage) => ({ ...incoming.headers, 'x-forwarded-for': peer })
   let held: Promise<void> | undefined
   let cutting: ((bytes: Buffer) => boolean) | undefined
+  let cutGeneration = 0
   const server = createServer((incoming, response) => {
     requests.push(`${incoming.method ?? ''} ${incoming.url ?? ''}`)
     const gate = incoming.url === '/v1/health' ? held : undefined
@@ -56,8 +57,15 @@ export async function serveStandIn(upstream: () => number | undefined, peer = '1
       host.write(lines.join('\r\n') + '\r\n\r\n')
       if (head.length) host.write(head)
       // What the host sends goes through a check that can cut the socket before any of it arrives.
+      // Keep a short rolling tail across chunks so a match split across two TCP packets still triggers,
+      // resetting the tail whenever a new predicate is armed so previously delivered bytes never match it.
+      let tail: Buffer = Buffer.alloc(0)
+      let armedGeneration = cutGeneration
       const check = new Transform({ transform(chunk: Buffer, _encoding, done) {
-        if (cutting?.(chunk)) { cutting = undefined; client.destroy(); host.destroy(); done(); return }
+        if (cutGeneration !== armedGeneration) { tail = Buffer.alloc(0); armedGeneration = cutGeneration }
+        const combined = tail.length ? Buffer.concat([tail, chunk]) : chunk
+        if (cutting?.(combined)) { cutting = undefined; cutGeneration++; armedGeneration = cutGeneration; tail = Buffer.alloc(0); client.destroy(); host.destroy(); done(); return }
+        tail = combined.length > 4096 ? combined.subarray(combined.length - 4096) : combined
         done(null, chunk)
       } })
       client.pipe(host).pipe(check).pipe(client)
@@ -80,7 +88,7 @@ export async function serveStandIn(upstream: () => number | undefined, peer = '1
     /** Keeps health requests from now on waiting until `gate` settles, or none with no gate. */
     hold(gate: Promise<void> | undefined): void { held = gate },
     /** Ends the next socket whose host sends bytes `bytes` says yes to, before those bytes reach the desktop. */
-    cutWhen(bytes: ((bytes: Buffer) => boolean) | undefined): void { cutting = bytes },
+    cutWhen(bytes: ((bytes: Buffer) => boolean) | undefined): void { cutting = bytes; cutGeneration++ },
     /** Ends every connection it carries now. */
     cut(): void { for (const socket of open) socket.destroy() },
     close: async (): Promise<void> => {

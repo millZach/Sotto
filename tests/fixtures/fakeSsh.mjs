@@ -102,7 +102,7 @@ async function tailscaleCheck() {
   const until = tailscale === 'tailscale' ? Infinity : Date.now() + Number(process.env.FAKE_SSH_HOLD_MS ?? 200)
   while (!existsSync(approved)) {
     if (Date.now() > until) { process.stderr.write('Connection to 100.106.126.4 port 22 timed out\r\n'); exit(255); return false }
-    await new Promise(resolve => setTimeout(resolve, 50))
+    await new Promise(resolve => setTimeout(resolve, 10))
   }
   record({ type: 'tailscale-approved' })
   process.stderr.write('# Authentication checked with Tailscale SSH.\r\n')
@@ -150,8 +150,17 @@ function forward() {
     ? createNetServer(socket => { const upstream = connect(destination, '127.0.0.1'); socket.pipe(upstream).pipe(socket); socket.on('error', () => upstream.destroy()); upstream.on('error', () => socket.destroy()) })
     : createHttpServer((_request, response) => {
       response.setHeader('content-type', 'application/json'); response.end(JSON.stringify(health()))
-      // The network goes away once the launcher has seen the forward work.
-      if (mode === 'drop') response.on('finish', () => setTimeout(() => { process.stderr.write('client_loop: send disconnect: Connection reset\n'); process.exit(255) }, 50))
+      // The network goes away once the launcher has seen the forward work (explicit trigger file when provided, else 50 ms fallback).
+      if (mode === 'drop') {
+        const dropFile = process.env.FAKE_SSH_DROP_FILE
+        response.on('finish', () => {
+          const disconnect = () => { process.stderr.write('client_loop: send disconnect: Connection reset\n'); process.exit(255) }
+          if (dropFile) {
+            const wait = () => { if (existsSync(dropFile)) disconnect(); else setTimeout(wait, 10) }
+            wait()
+          } else setTimeout(disconnect, 50)
+        })
+      }
     })
   server.listen(localPort, '127.0.0.1', () => record({ type: 'forward-ready', localPort }))
 }
@@ -182,7 +191,9 @@ async function control(script) {
     // Output a login profile prints, a line cut short and an event this launcher does not know are all read past.
     if (mode === 'noisy') process.stdout.write('Welcome to forge!\n{"type":"pairing-co\n{"type":"progress","percent":50}\n')
     if (mode !== 'discovered') say({ type: 'starting' })
-    // A host that takes this long to start after SSH has signed in.
+    // A host that takes this long (or waits on a test barrier) to start after SSH has signed in.
+    const startWaitFile = process.env.FAKE_SSH_START_WAIT_FILE
+    if (startWaitFile) while (!existsSync(startWaitFile)) await new Promise(resolve => setTimeout(resolve, 10))
     const starting = Number(process.env.FAKE_SSH_START_MS ?? 0)
     if (starting > 0) await new Promise(resolve => setTimeout(resolve, starting))
     say({ type: 'ready', ...health(), owned: mode !== 'discovered' })

@@ -9,6 +9,7 @@ export function fakeHostKill(dataDirectory, nativeKill, platform = process.platf
   if (platform !== 'win32') return nativeKill
   const lockPath = path.join(dataDirectory, 'host-listener.lock')
   const descriptorPath = path.join(dataDirectory, 'host-listener.json')
+  const exitRecordPath = path.join(dataDirectory, 'host-exits.jsonl')
   const pending = new Map()
   const owner = pid => {
     try {
@@ -30,6 +31,7 @@ export function fakeHostKill(dataDirectory, nativeKill, platform = process.platf
         const stopped = pending.get(pid)
         pending.delete(pid)
         if (stopped) {
+          try { fs.appendFileSync(exitRecordPath, JSON.stringify({ pid, fixture: FAKE_HOST_MARKER, instance: stopped.instance }) + '\n') } catch { /* ignore */ }
           const current = owner(pid)
           if (current?.text === stopped.text && current.instance === stopped.instance) {
             try { fs.rmSync(lockPath) } catch { /* Cleanup failure does not replace the caller's native signal error. */ }
