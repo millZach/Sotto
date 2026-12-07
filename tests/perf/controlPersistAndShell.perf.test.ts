@@ -51,7 +51,7 @@ type ControlInternals = {
   persist(closing?: boolean): Promise<void>
   publish(feedback?: { receivedAt: number; threadId: string; draftId: string }): void
   acceptSnapshot(snapshot: AgentHostSnapshot): void
-  outbox: Array<{ id: string; type: string; threadId?: string; options?: Record<string, unknown> }>
+  outbox: Array<{ id: string; type: string; threadId?: string; messageId?: string; options?: Record<string, unknown> }>
   settledSettings: Set<string>
   dormantThreadIds: Set<string>
   queuedWrite: unknown
@@ -173,9 +173,10 @@ async function createOwnerScaleControl(options: {
   )
   const snoozeCount = Math.max(1, Math.round(5 * ledgerScale))
   const snoozeStart = Math.min(120, Math.max(1, threadIds.length - snoozeCount))
+  const snoozeUntil = new Date(Date.now() + 86_400_000).toISOString()
   inside.threadSnoozes.restore(
     Object.fromEntries(
-      threadIds.slice(snoozeStart, snoozeStart + snoozeCount).map(id => [id, '2027-01-01T00:00:00.000Z']),
+      threadIds.slice(snoozeStart, snoozeStart + snoozeCount).map(id => [id, snoozeUntil]),
     ),
   )
   inside.prototypeReady.restore(
@@ -407,12 +408,16 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
       expect(watcherDisk.watcher.wakeEventIds).toContain('wake-slice7-test')
     })
 
-    // 8. Settled settings optimization refreshes queuedWrite refs so steady streaming still skips persist(),
-    // while closed() (persist(true)) flushes the clean outbox to disk.
-    inside.outbox = [{ id: 'cfg-settled', type: 'configure-thread', threadId: 'thread-1', options: { modelId: 'fake' } }]
+    // 8. Settled settings optimization refreshes queuedWrite refs even while another send stays in outbox,
+    // so steady streaming skips persist() in O(1) without walking outbox entries, while closed() flushes the clean outbox.
+    const pendingSend = { id: 'send-still-pending', type: 'send', threadId: 'thread-1', messageId: 'unseen-msg-id' }
+    inside.outbox = [
+      { id: 'cfg-settled', type: 'configure-thread', threadId: 'thread-1', options: { modelId: 'fake' } },
+      pendingSend,
+    ]
     await inside.persist()
     inside.settledSettings.add('cfg-settled')
-    inside.outbox = []
+    inside.outbox = [pendingSend]
     await inside.persist()
     persistSpy.mockClear()
     const streamThreads = withoutActive.slice()
@@ -424,9 +429,9 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
     await flushMicrotasks()
     expect(persistSpy).toHaveBeenCalledTimes(0)
     await control.closed()
-    const afterClose = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { outbox: unknown[] }
-    expect(afterClose.outbox).toEqual([])
-    // 9. In-place edits to configuration or outbox are detected by persistedMatchesQueued() so connected snapshots persist them.
+    const afterClose = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { outbox: Array<{ id: string }> }
+    expect(afterClose.outbox.map(item => item.id)).toEqual(['send-still-pending'])
+    // 9. In-place configuration edit and replaced outbox entry are detected so connected snapshots persist them.
     inside.state.configuration.enabled = !inside.state.configuration.enabled
     const expectedEnabled = inside.state.configuration.enabled
     inside.acceptSnapshot({ ...snapshot, threads: streamThreads })
@@ -434,12 +439,75 @@ describe('AgentControl.persist() and shellOf() work-count and parity guards', ()
       const afterConfig = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { configuration: { enabled: boolean } }
       expect(afterConfig.configuration.enabled).toBe(expectedEnabled)
     })
-    inside.outbox.push({ id: 'in-place-outbox', type: 'send', threadId: 'thread-1', messageId: 'unseen-msg-id' } as never)
+    inside.outbox = [...inside.outbox, { id: 'in-place-outbox', type: 'send', threadId: 'thread-1', messageId: 'unseen-msg-id-2' }]
     inside.acceptSnapshot({ ...snapshot, threads: streamThreads })
     await vi.waitFor(async () => {
       const afterOutbox = JSON.parse(await readFile(join(root, 'agents.json'), 'utf8')) as { outbox: Array<{ id: string }> }
       expect(afterOutbox.outbox.some(item => item.id === 'in-place-outbox')).toBe(true)
     })
+  })
+
+  it('skips persist() during streaming with dormant drafts, history-off Watcher, parked legacy attachments, and multi-entry outbox', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-dormant-history-off-'))
+    roots.push(root)
+    const credentials = await testCredentials(root, { mode: 'unavailable' })
+    const host = new E2EAgentHost()
+    const control = createAgentControl({
+      directory: root,
+      host,
+      credentials,
+      reasoner: e2eAgentReasoner,
+      schedule: immediatePublishScheduler,
+      watcherEnabled: true,
+      historyEnabled: () => false,
+    })
+    controls.push(control)
+    await control.start()
+    const inside = control as unknown as ControlInternals & {
+      dormantLegacyDraft: unknown
+      dormantThreadDrafts: Map<string, AgentThreadDraft>
+    }
+    const threads = buildOwnerThreads(10)
+    const snapshot: AgentHostSnapshot = { ...inside.state.host, connected: true, threads }
+    inside.state.host = snapshot
+    const liveDraft: AgentThreadDraft = {
+      threadId: 'thread-1', draftId: randomUUID(), text: 'Live draft', attachments: [], requestId: null, updatedAt: AT,
+    }
+    inside.state.threadDrafts = [liveDraft]
+    inside.dormantThreadDrafts.set('thread-1', { ...liveDraft, text: 'Dormant copy' })
+    let dataUrlReads = 0
+    const attachment: Record<string, unknown> = { id: 'a1', name: 'big.png', mimeType: 'image/png' }
+    Object.defineProperty(attachment, 'dataUrl', {
+      enumerable: true,
+      get() { dataUrlReads++; return 'data:image/png;base64,AAAA' },
+    })
+    const parked = {
+      draft: 'Parked', draftThreadId: 'thread-9', draftRequestId: null,
+      draftAttachments: [attachment], manualDraftId: randomUUID(), composing: true,
+    }
+    freezePlainData(parked)
+    inside.dormantLegacyDraft = parked
+    inside.state.draftThreadId = 'thread-9'
+    inside.outbox = Array.from({ length: 10 }, (_, index) => ({
+      id: `pending-${index}`, type: 'send', threadId: 'thread-1', messageId: `unseen-${index}`,
+    }))
+    await inside.persist()
+    inside.acceptSnapshot(snapshot)
+    await flushMicrotasks()
+
+    const persistSpy = vi.spyOn(inside, 'persist')
+    dataUrlReads = 0
+    for (let chunk = 0; chunk < 20; chunk++) {
+      const nextThreads = snapshot.threads.slice()
+      nextThreads[0] = {
+        ...nextThreads[0]!,
+        messages: [nextThreads[0]!.messages[0]!, { ...nextThreads[0]!.messages[1]!, text: `Chunk ${chunk}` }],
+      }
+      inside.acceptSnapshot({ ...snapshot, threads: nextThreads })
+      await flushMicrotasks()
+    }
+    expect(persistSpy).toHaveBeenCalledTimes(0)
+    expect(dataUrlReads).toBe(0)
   })
 
   it('keeps broadcastShell() and replyShell() free of JSON.stringify and flat with ledger size', async () => {

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { AgentState } from '../../shared/agents'
 import { freezePlainData, isFrozenPlainData } from './cloneHostSnapshot'
-import { samePlainValue } from './hiddenWakeUpDisplay'
 
 /**
  * The sections of `agents.json` that are only ever replaced, never edited in place: the receipt ledgers, deliveries,
@@ -250,23 +249,24 @@ export interface PersistedRefs {
 }
 
 export function samePersistedRefs(live: PersistedRefs, queued: PersistedRefs): boolean {
-  // Mutable arrays (`threadDrafts`, `deliveries`) may only be matched by reference once deeply frozen by `SavedTextCache`.
+  // Replaced arrays (`threadDrafts`, `deliveries`, `outbox`) may only be matched by reference once deeply frozen by `persist()`.
   if (live.threadDrafts && live.threadDrafts.length > 0 && !isFrozenPlainData(live.threadDrafts)) return false
   if (live.deliveries && live.deliveries.length > 0 && !isFrozenPlainData(live.deliveries)) return false
-  if (live.configurationDigest !== queued.configurationDigest || live.draftAttachmentsDigest !== queued.draftAttachmentsDigest
-    || live.providerUpgrade !== queued.providerUpgrade || live.savedDormant !== queued.savedDormant
-    || live.activeThreadId !== queued.activeThreadId || live.activeProjectId !== queued.activeProjectId
-    || live.draft !== queued.draft || live.draftThreadId !== queued.draftThreadId || live.draftRequestId !== queued.draftRequestId
-    || live.dormantLegacyDraft !== queued.dormantLegacyDraft || live.dormantThreadDraftsSize !== queued.dormantThreadDraftsSize
-    || live.composing !== queued.composing || live.manualDraftId !== queued.manualDraftId
-    || live.deliveredDrafts !== queued.deliveredDrafts || live.obsoleteDrafts !== queued.obsoleteDrafts
-    || live.finishedUnread !== queued.finishedUnread || live.threadSnoozes !== queued.threadSnoozes
-    || live.prototypeRevision !== queued.prototypeRevision || live.failuresSeen !== queued.failuresSeen
-    || live.moveFencesVersion !== queued.moveFencesVersion || live.deliveredPromptDigests !== queued.deliveredPromptDigests
-    || live.answeredRequests !== queued.answeredRequests || live.threadDrafts !== queued.threadDrafts
-    || live.deliveries !== queued.deliveries || live.pendingSetAsideSize !== 0 || queued.pendingSetAsideSize !== 0
-    || live.historyOff !== queued.historyOff) return false
-  return live.outbox.length === queued.outbox.length && (live.outbox.length === 0 || samePlainValue(live.outbox, queued.outbox))
+  if (live.outbox.length > 0 && !isFrozenPlainData(live.outbox)) return false
+  return live.outbox === queued.outbox
+    && live.configurationDigest === queued.configurationDigest && live.draftAttachmentsDigest === queued.draftAttachmentsDigest
+    && live.providerUpgrade === queued.providerUpgrade && live.savedDormant === queued.savedDormant
+    && live.activeThreadId === queued.activeThreadId && live.activeProjectId === queued.activeProjectId
+    && live.draft === queued.draft && live.draftThreadId === queued.draftThreadId && live.draftRequestId === queued.draftRequestId
+    && live.dormantLegacyDraft === queued.dormantLegacyDraft && live.dormantThreadDraftsSize === queued.dormantThreadDraftsSize
+    && live.composing === queued.composing && live.manualDraftId === queued.manualDraftId
+    && live.deliveredDrafts === queued.deliveredDrafts && live.obsoleteDrafts === queued.obsoleteDrafts
+    && live.finishedUnread === queued.finishedUnread && live.threadSnoozes === queued.threadSnoozes
+    && live.prototypeRevision === queued.prototypeRevision && live.failuresSeen === queued.failuresSeen
+    && live.moveFencesVersion === queued.moveFencesVersion && live.deliveredPromptDigests === queued.deliveredPromptDigests
+    && live.answeredRequests === queued.answeredRequests && live.threadDrafts === queued.threadDrafts
+    && live.deliveries === queued.deliveries && live.pendingSetAsideSize === 0 && queued.pendingSetAsideSize === 0
+    && live.historyOff === queued.historyOff
 }
 
 export interface SignedDraftLike {
