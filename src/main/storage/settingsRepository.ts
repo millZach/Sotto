@@ -153,26 +153,35 @@ export class SettingsRepository {
 
   /**
    * Single-pass startup read and migration: strips retired keys and repairs former client-keyed local project
-   * working-copy overrides, writing to disk only when an existing file actually changed.
+   * working-copy overrides, writing to disk only when an existing file actually changed (or after corrupt-file
+   * recovery so returning profiles stay marked as existing). Files with a pending plaintext `llmApiKey` are left
+   * untouched for `migrateDesktopKey()` to secure first.
    */
   migrateStartup(localHostId: string, onCanonicalWriteFailed?: () => void): Promise<AppSettings> {
     return this.enqueueMutation(async () => {
       const read = await this.store.readWithRaw()
-      if (read.status !== 'valid') return this.present(read.value)
+      if (read.status === 'missing') return this.present(read.value)
+      if (read.status === 'recovered') {
+        try {
+          await this.writeSettings(read.value)
+        } catch {
+          onCanonicalWriteFailed?.()
+        }
+        return this.present(read.value)
+      }
+      // Never rewrite a file while a legacy plaintext OpenRouter key is still pending vault migration.
+      if (read.value.llmApiKey) return this.present(read.value)
       const migrated = this.migrateLocalWorkingCopyDefaults(read.value, localHostId)
       if (migrated.changed) {
         await this.writeSettings(migrated.settings)
         return this.present(migrated.settings)
       }
-      // Leave files with a pending plaintext llmApiKey to migrateDesktopKey(), which writes canonical settings after clearing it.
-      if (!migrated.settings.llmApiKey) {
-        const serialized = JSON.stringify(migrated.settings, null, 2)
-        if (read.raw !== `${serialized}\n`) {
-          try {
-            await this.store.writeSerialized(serialized)
-          } catch {
-            onCanonicalWriteFailed?.()
-          }
+      const serialized = this.store.serialize(migrated.settings)
+      if (!this.store.matchesFileContents(read.raw, serialized)) {
+        try {
+          await this.store.writeSerialized(serialized)
+        } catch {
+          onCanonicalWriteFailed?.()
         }
       }
       return this.present(migrated.settings)

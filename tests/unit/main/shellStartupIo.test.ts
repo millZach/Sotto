@@ -131,30 +131,35 @@ describe('shell startup I/O guards', () => {
     await repository.migrateStartup(local)
     expect(writeSerialized).not.toHaveBeenCalled()
 
-    // A file carrying a legacy plaintext llmApiKey plus a retired key is left for migrateDesktopKey()
-    // so migrateStartup never writes plaintext credentials back to disk.
+    // A file carrying BOTH a legacy plaintext llmApiKey and a host-prefixed local project default
+    // is left untouched until migrateDesktopKey() secures the key, so plaintext is never rewritten.
     await writeFile(filePath, JSON.stringify({
       ...DEFAULT_SETTINGS,
       llmApiKey: 'sk-legacy-plaintext',
       voiceCoordinatorEnabled: true,
+      projectThreadWorkingCopyDefaults: {
+        [hostEntityKey(local, 'one')]: 'independent',
+      },
     }), 'utf8')
     writeSerialized.mockClear()
     const plain = await repository.migrateStartup(local)
     expect(plain.llmApiKey).toBe('sk-legacy-plaintext')
     expect(writeSerialized).not.toHaveBeenCalled()
 
-    // SecureSettings.migrate clears llmApiKey and strips retired keys in one write.
+    // SecureSettings.migrate clears llmApiKey first, then a follow-up migrateStartup repairs the local default.
     const credentials = new AgentCredentials(dir, noopEncryption)
     await credentials.load()
     const secure = new SecureSettings(repository, credentials)
     await secure.migrate()
+    const migratedAfterKey = await repository.migrateStartup(local)
+    expect(migratedAfterKey.projectThreadWorkingCopyDefaults).toEqual({ one: 'independent' })
     const after = JSON.parse(await readFile(filePath, 'utf8')) as Record<string, unknown>
     expect(after.llmApiKey).toBe('')
     expect(after).not.toHaveProperty('voiceCoordinatorEnabled')
-    expect(secure.redact(await repository.get()).llmApiKey).not.toBe('')
+    expect(secure.redact(migratedAfterKey).llmApiKey).not.toBe('')
   })
 
-  it('migrateStartup invokes onCanonicalWriteFailed without throwing and recovers corrupt settings without writing', async () => {
+  it('migrateStartup invokes onCanonicalWriteFailed without throwing and persists recovered defaults for corrupt settings', async () => {
     const dir = await createTempDir('sotto-startup-io-errors-')
     const filePath = join(dir, 'settings.json')
     await writeFile(filePath, JSON.stringify({ ...DEFAULT_SETTINGS, voiceCoordinatorEnabled: true }), 'utf8')
@@ -167,7 +172,8 @@ describe('shell startup I/O guards', () => {
     expect(result).toEqual(DEFAULT_SETTINGS)
     expect(onFailed).toHaveBeenCalledOnce()
 
-    // Corrupt settings trigger recovery and zero writes.
+    // Corrupt settings back up the bad file, fire recovery, and persist canonical defaults so
+    // returning profiles (including Omarchy) are not misclassified as fresh installs on next launch.
     const corruptDir = await createTempDir('sotto-startup-io-corrupt-')
     const corruptPath = join(corruptDir, 'settings.json')
     await writeFile(corruptPath, '{not valid json', 'utf8')
@@ -175,10 +181,10 @@ describe('shell startup I/O guards', () => {
     const corruptRepo = new SettingsRepository(corruptPath, { onRecovery: recovered })
     expect(await corruptRepo.migrateStartup('11111111-1111-4111-8111-111111111111')).toEqual(DEFAULT_SETTINGS)
     expect(recovered).toHaveBeenCalledWith({ code: 'SETTINGS_RECOVERED' })
-    expect(await corruptRepo.exists()).toBe(false)
+    expect(await corruptRepo.exists()).toBe(true)
   })
 
-  it('removeRetiredVoiceCache never reads agents.json when no retired Supertonic cache exists', async () => {
+  it('removeRetiredVoiceCache never reads agents.json when no retired Supertonic cache directory exists', async () => {
     const dir = await createTempDir('sotto-startup-io-voice-cache-')
     // Make agents.json a directory: any attempt to readFile('agents.json') fails with EISDIR and bumps `failed`.
     await mkdir(join(dir, 'agents.json'))
@@ -193,8 +199,9 @@ describe('shell startup I/O guards', () => {
     expect(await removeRetiredVoiceCache(dir)).toEqual({ removed: 0, retained: 0, failed: 0 })
     expect(warn).not.toHaveBeenCalled()
 
-    // Case 3: models/onnx-community/ exists with unrelated models only.
+    // Case 3: models/onnx-community/ exists with unrelated models and a regular file sharing the cache name.
     await mkdir(join(dir, 'models', 'onnx-community', 'Another-model'), { recursive: true })
+    await writeFile(join(dir, 'models', 'onnx-community', 'Supertonic-TTS-ONNX'), 'not a directory', 'utf8')
     expect(await removeRetiredVoiceCache(dir)).toEqual({ removed: 0, retained: 0, failed: 0 })
     expect(warn).not.toHaveBeenCalled()
   })
@@ -241,10 +248,11 @@ describe('shell startup I/O guards', () => {
     ts.forEachChild(sourceFile, visit)
     expect(createRuntimeBody).toBeDefined()
 
-    let migrateStartupCalls = 0
+    let topLevelMigrateStartupCalls = 0
     let plainSettingsSaveCalls = 0
     let initialSettingsPassed = false
     const topLevelSettingsGetAwaitLines: number[] = []
+    const topLevelRefreshTransparencyLines: number[] = []
     const readWindowsTransparencyCallSites: { line: number; gatedBySeeThroughOrDeferred: boolean }[] = []
 
     const walk = (node: ts.Node, inNestedFunction: boolean): void => {
@@ -253,10 +261,7 @@ describe('shell startup I/O guards', () => {
         if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
           const obj = node.expression.expression.text
           const prop = node.expression.name.text
-          if (obj === 'plainSettings' && prop === 'migrateStartup') migrateStartupCalls += 1
-          if (obj === 'plainSettings' && prop === 'save') plainSettingsSaveCalls += 1
-          if (!inNestedFunction && obj === 'settings' && prop === 'get') {
-            // Only allow the conditional settings.get() inside the legacy llmApiKey migration `if` block.
+          if (obj === 'plainSettings' && prop === 'migrateStartup' && !inNestedFunction) {
             let insideLlmKeyBranch = false
             let cursor: ts.Node | undefined = node.parent
             while (cursor && cursor !== createRuntimeBody) {
@@ -266,12 +271,17 @@ describe('shell startup I/O guards', () => {
               }
               cursor = cursor.parent
             }
-            if (!insideLlmKeyBranch) {
-              topLevelSettingsGetAwaitLines.push(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1)
-            }
+            if (!insideLlmKeyBranch) topLevelMigrateStartupCalls += 1
+          }
+          if (obj === 'plainSettings' && prop === 'save') plainSettingsSaveCalls += 1
+          if (!inNestedFunction && obj === 'settings' && prop === 'get') {
+            topLevelSettingsGetAwaitLines.push(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1)
           }
         }
         const calleeText = node.expression.getText(sourceFile).replace(/!$/u, '')
+        if (calleeText === 'refreshWindowsTransparency' && !inNestedFunction) {
+          topLevelRefreshTransparencyLines.push(sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1)
+        }
         if (calleeText === 'readWindowsTransparency') {
           let gated = false
           let cursor: ts.Node | undefined = node.parent
@@ -299,10 +309,11 @@ describe('shell startup I/O guards', () => {
     }
     ts.forEachChild(createRuntimeBody!, child => walk(child, false))
 
-    expect(migrateStartupCalls).toBe(1)
+    expect(topLevelMigrateStartupCalls).toBe(1)
     expect(plainSettingsSaveCalls).toBe(0)
     expect(initialSettingsPassed).toBe(true)
     expect(topLevelSettingsGetAwaitLines).toEqual([])
+    expect(topLevelRefreshTransparencyLines).toEqual([])
     expect(readWindowsTransparencyCallSites.length).toBeGreaterThan(0)
     expect(readWindowsTransparencyCallSites.every(site => site.gatedBySeeThroughOrDeferred)).toBe(true)
 

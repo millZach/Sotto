@@ -186,8 +186,14 @@ export class AtomicJsonStore<T> {
     }
   }
 
-  private serialize(value: T): string {
+  /** Formats a value using this store's layout, without the trailing newline `writeImmediately` appends. */
+  serialize(value: T): string {
     return this.format === 'compact' ? JSON.stringify(value) : JSON.stringify(value, null, 2)
+  }
+
+  /** Whether on-disk text already matches what `writeSerialized(serialized)` would write. */
+  matchesFileContents(raw: string, serialized: string): boolean {
+    return raw === `${serialized}\n`
   }
 
   private async writeImmediately(serialized: string | readonly Uint8Array[]): Promise<void> {

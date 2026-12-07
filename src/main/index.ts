@@ -774,14 +774,12 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     loadHostIdentity(userDataPath),
     initializeOmarchySelection(platform, omarchyTheme.get(), plainSettings),
   ])
-  const initialPlain = await plainSettings.migrateStartup(localHostId, () => console.warn('retired-voice-settings-save-failed'))
-  let startupSettings: AppSettings
+  let initialPlain = await plainSettings.migrateStartup(localHostId, () => console.warn('retired-voice-settings-save-failed'))
   if (initialPlain.llmApiKey) {
     await migrateDesktopKey(settings, recoveryNotices, logOperational)
-    startupSettings = await settings.get()
-  } else {
-    startupSettings = settings.redact(initialPlain)
+    initialPlain = await plainSettings.migrateStartup(localHostId, () => console.warn('retired-voice-settings-save-failed'))
   }
+  const startupSettings = settings.redact(initialPlain)
   // Keep main up to date (ADR-0142): this computer's projects only, so only where the local host runs, and never in a
   // design capture, whose fixture folders must look the same on every run.
   const keepMainCurrentEnabled = owlFeatures['keep-main-current'] && startupSettings.localHostEnabled && process.env['SOTTO_DESIGN_CAPTURE'] !== '1'
@@ -834,7 +832,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     const dark = dockSettings.appearance === 'dark' || (dockSettings.appearance === 'system' && nativeTheme.shouldUseDarkColors)
     return (dark ? dockSettings.darkTheme : dockSettings.lightTheme) === GLASS_THEME_ID && !nativeTheme.prefersReducedTransparency
   }
-  let windowsTransparencyChecked = false
+  let windowsTransparencyReadStarted = false
   const windows = new WindowManager({
     title: buildName,
     ...(glassThemeEnabled ? { glassWindow: {
@@ -907,7 +905,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   let windowsTransparencyReadId = 0
   const refreshWindowsTransparency = (): void => {
     if (readWindowsTransparency === null) return
-    windowsTransparencyChecked = true
+    windowsTransparencyReadStarted = true
     const readId = ++windowsTransparencyReadId
     void readWindowsTransparency().then(on => {
       if (readId === windowsTransparencyReadId) windows.setGlassMaterialAvailable(on)
@@ -996,20 +994,35 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   // startup I/O (dictation history, cloud usage ledger, widget placement, Dock coverage, Omarchy resources,
   // interface language catalog, and Glass transparency when active at start) with engine startup.
   const checkWindowsTransparencyAtStart = readWindowsTransparency !== null && seeThroughAtStart()
-  if (checkWindowsTransparencyAtStart) windowsTransparencyChecked = true
+  let initialTransparencyReadId = 0
+  if (readWindowsTransparency !== null) {
+    if (checkWindowsTransparencyAtStart) {
+      windowsTransparencyReadStarted = true
+      initialTransparencyReadId = ++windowsTransparencyReadId
+    } else {
+      // Keep the window solid until the deferred Transparency effects check resolves, so selecting Glass early
+      // while Transparency effects are disabled never briefly drops Glass's in-app backdrop (ADR-0150).
+      windows.setGlassMaterialAvailable(false)
+    }
+    // Register before starting the initial read so a theme change during engine startup is never missed.
+    nativeTheme.on('updated', refreshWindowsTransparency)
+  }
   const startEngine = async (): Promise<DesktopEngine> => {
     const started = owlFeatures['out-of-process-engine']
       ? await startOutOfProcessEngine(engineOptions, engineShellBridge)
       : await (await import('./engine/createDesktopEngine')).createDesktopEngine(engineOptions, engineShellBridge)
     desktopEngine = started
-    quitHandles.localRuntime = {
-      close: () => started.close(),
-      prepareForShutdown: () => { started.prepareForShutdown(); return Promise.resolve() },
-    }
     return started
   }
+  const enginePromise = startEngine()
+  // Register the quit-drain handle synchronously before awaiting Wave 2 so a sibling startup rejection still
+  // waits for any in-flight engine startup to settle and close cleanly (ADR-0210).
+  quitHandles.localRuntime = {
+    close: () => enginePromise.then(started => started.close(), () => undefined),
+    prepareForShutdown: () => { desktopEngine?.prepareForShutdown(); return Promise.resolve() },
+  }
   const [engine, , , initialWidgetPlacement, dockCoverage, omarchyResources, , transparencyAtStart] = await Promise.all([
-    startEngine(),
+    enginePromise,
     history.initialize(),
     cloudIphoneLedger.load(),
     widgetPlacementStore.get(),
@@ -1040,10 +1053,8 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
   paintDock = () => paintDockFor?.({ ...dockSettings, glass: glassThemeEnabled }, nativeTheme.shouldUseDarkColors)
   paintDock()
   if (dockCoverage !== null) nativeTheme.on('updated', paintDock)
-  if (readWindowsTransparency !== null) {
-    if (checkWindowsTransparencyAtStart) windows.setGlassMaterialAvailable(transparencyAtStart)
-    // Windows announces a change to its colour settings, Transparency effects among them, as a theme update.
-    nativeTheme.on('updated', refreshWindowsTransparency)
+  if (checkWindowsTransparencyAtStart && initialTransparencyReadId === windowsTransparencyReadId) {
+    windows.setGlassMaterialAvailable(transparencyAtStart)
   }
 
   // The window's panes show their threads only while it has the focus (ADR-0046), and T3's background Git reads
@@ -1980,7 +1991,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
     publishIdleWidgetState,
     onMainWindowReady: () => {
       mainWindowReady = true
-      if (!windowsTransparencyChecked) refreshWindowsTransparency()
+      if (!windowsTransparencyReadStarted) refreshWindowsTransparency()
     },
     dictationOn: () => dictationActive,
     installPermissions: () =>
@@ -2020,7 +2031,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
         threadSwitchTimings(userDataPath))
       // The see-through window (ADR-0150): only while Glass's Owl feature is on, so stable registers nothing.
       const cleanupGlassWindow = registerGlassWindowIpc(ipcMain, glassThemeEnabled ? on => {
-        if (on && !windowsTransparencyChecked) refreshWindowsTransparency()
+        if (on && !windowsTransparencyReadStarted) refreshWindowsTransparency()
         return windows.setMainWindowSeeThrough(on)
       } : null, () => windows.getTrustedRenderers())
       browserService = new BrowserService({ files: shellFiles,

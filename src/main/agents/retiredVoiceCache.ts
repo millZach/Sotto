@@ -45,7 +45,9 @@ export async function removeRetiredVoiceCache(directory: string): Promise<{ remo
     await safeDirectory(boundary)
     await safeDirectory(models)
     await safeDirectory(parent)
-    candidates = (await readdir(parent)).filter(name => name === CACHE || temporaryName.test(name))
+    candidates = (await readdir(parent, { withFileTypes: true }))
+      .filter(entry => (entry.isDirectory() || entry.isSymbolicLink()) && (entry.name === CACHE || temporaryName.test(entry.name)))
+      .map(entry => entry.name)
     if (candidates.length === 0) return result
     const saved = JSON.parse(await readFile(join(boundary, 'agents.json'), 'utf8')) as { configuration?: Record<string, unknown> }
     const configuration = saved.configuration

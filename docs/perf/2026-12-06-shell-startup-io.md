@@ -79,7 +79,6 @@ one warm-up launch; `mark:` rows are milliseconds since main's clock started.
 |---|---:|---:|---:|
 | `mark:app-ready` | 339.2 ms (310.6–380.7) | 327.1 ms (279.4–353.7) | 0.96 (-12.1 ms) |
 | **`mark:runtime-created`** | **989.6 ms** (859.5–1,229.7) | **873.0 ms** (820.9–1,308.8) | **0.88 (-116.6 ms)** |
-| **`createRuntime()` (`runtime-created - app-ready`)** | **650.4 ms** | **545.9 ms** | **0.84 (-104.5 ms)** |
 | **`askedToPageStartMs`** | **1,065.6 ms** (937.0–1,375.8) | **952.7 ms** (894.7–1,384.3) | **0.89 (-112.9 ms)** |
 | `mark:main-window-shown` | 1,354.5 ms (1,208.7–1,692.0) | 1,265.1 ms (1,147.2–1,719.2) | 0.93 (-89.4 ms) |
 | `askedToFirstPaintMs` | 1,501.6 ms (1,353.0–1,887.8) | 1,420.7 ms (1,286.7–1,868.3) | 0.95 (-80.9 ms) |
@@ -91,7 +90,6 @@ one warm-up launch; `mark:` rows are milliseconds since main's clock started.
 |---|---:|---:|---:|
 | `mark:app-ready` | 352.5 ms (294.2–402.3) | 319.4 ms (262.2–352.1) | 0.91 (-33.1 ms) |
 | **`mark:runtime-created`** | **885.7 ms** (707.6–1,319.8) | **648.1 ms** (599.5–711.7) | **0.73 (-237.6 ms)** |
-| **`createRuntime()` (`runtime-created - app-ready`)** | **533.2 ms** | **328.7 ms** | **0.62 (-204.5 ms)** |
 | **`askedToPageStartMs`** | **1,008.3 ms** (782.0–1,410.6) | **720.2 ms** (670.0–788.8) | **0.71 (-288.1 ms)** |
 | **`mark:main-window-shown`** | **1,314.3 ms** (1,075.0–1,813.4) | **1,024.4 ms** (991.1–1,078.1) | **0.78 (-289.9 ms)** |
 | **`askedToFirstPaintMs`** | **1,518.3 ms** (1,234.0–1,990.6) | **1,178.3 ms** (1,126.7–1,230.0) | **0.78 (-340.0 ms)** |
