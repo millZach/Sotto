@@ -61,6 +61,7 @@ interface AppliedHunk {
 
 interface AppliedPatch {
   readonly text: string
+  readonly lines: readonly FileLine[]
   readonly additions: number
   readonly deletions: number
   readonly hunks: readonly AppliedHunk[]
@@ -74,7 +75,7 @@ interface AppliedPatch {
 function applyUnifiedPatch(path: string, before: string | null, after: string | null, patch: string): AppliedPatch {
   const srcLines = splitFileLines(before ?? '')
   if (patch === '') {
-    return { text: before ?? '', additions: 0, deletions: 0, hunks: [] }
+    return { text: before ?? '', lines: srcLines, additions: 0, deletions: 0, hunks: [] }
   }
   expect(patch.endsWith('\n')).toBe(true)
   const rawLines = patch.slice(0, -1).split('\n')
@@ -128,19 +129,17 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
         cursor++
       }
 
-      if (prefix === ' ') {
-        const expected = srcLines[srcIndex++]!
-        expect(expected.text).toBe(body)
-        expect(expected.newline).toBe(hasNewline)
-        out.push(expected)
-        seenOld++
-        seenNew++
-      } else if (prefix === '-') {
+      if (prefix === ' ' || prefix === '-') {
         const expected = srcLines[srcIndex++]!
         expect(expected.text).toBe(body)
         expect(expected.newline).toBe(hasNewline)
         seenOld++
-        deletions++
+        if (prefix === ' ') {
+          out.push(expected)
+          seenNew++
+        } else {
+          deletions++
+        }
       } else if (prefix === '+') {
         out.push({ text: body, newline: hasNewline })
         seenNew++
@@ -166,7 +165,9 @@ function applyUnifiedPatch(path: string, before: string | null, after: string | 
   }
 
   while (srcIndex < srcLines.length) out.push(srcLines[srcIndex++]!)
-  return { text: joinFileLines(out), additions, deletions, hunks }
+  // Compare line records before joining so misplaced `\ No newline at end of file` markers on non-final lines fail.
+  expect(out).toEqual(splitFileLines(after ?? ''))
+  return { text: joinFileLines(out), lines: out, additions, deletions, hunks }
 }
 
 const LINE_ALPHABET = ['alpha', 'beta', 'gamma', 'delta', 'epsilon\r', 'café', '東京', '🦉 owl', '🧪 test', ''] as const

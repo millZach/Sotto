@@ -89,10 +89,9 @@ function buildTranscript(
   rng: SeededRng,
   promptPrefixes: readonly string[],
   extraOutput: readonly string[],
-  leadWithExtra: boolean,
 ): { readonly code: string; readonly expected: string } {
   const cmds = Array.from({ length: Math.max(promptPrefixes.length, rng.int(2, 3)) }, () => rng.pick(SAFE_COMMANDS))
-  const lines: string[] = leadWithExtra ? [...extraOutput] : []
+  const lines: string[] = [...extraOutput]
   for (let index = 0; index < cmds.length; index++) {
     const prefix = promptPrefixes[index % promptPrefixes.length]!
     lines.push(`${prefix}${cmds[index]!}`)
@@ -100,6 +99,12 @@ function buildTranscript(
     lines.push(rng.pick(SAFE_OUTPUT_LINES))
   }
   return { code: lines.join('\n'), expected: cmds.join('\n') }
+}
+
+function injectAtPosition(text: string, bad: string, pos: InsertPosition): string {
+  if (pos === 'leading') return `${bad}${text}`
+  if (pos === 'trailing') return `${text}${bad}`
+  return `${text.slice(0, 3)}${bad}${text.slice(3)}`
 }
 
 const FORBIDDEN_PAIRS: readonly { readonly cls: ForbiddenClass; readonly pos: InsertPosition }[] =
@@ -124,13 +129,10 @@ describe('runnableCommand security and parsing properties', () => {
         const pair = pickCoveringAll(rng, FORBIDDEN_PAIRS, seenPairs)
         const bad = rng.pick(FORBIDDEN_SAMPLES[pair.cls])
         const base = rng.pick(SAFE_COMMANDS)
-        const injected = pair.pos === 'leading'
-          ? `${bad}${base}`
-          : pair.pos === 'trailing'
-            ? `${base}${bad}`
-            : `${base.slice(0, 3)}${bad}${base.slice(3)}`
-        // Control characters inside discarded transcript output lines must still reject the entire block.
-        const transcriptWithBadOutput = `$ ${base}\noutput ${bad} line`
+        const injected = injectAtPosition(base, bad, pair.pos)
+        // Exercise the same class x position pair inside discarded transcript output lines as well.
+        const badOutputLine = injectAtPosition('output line', bad, pair.pos)
+        const transcriptWithBadOutput = `$ ${base}\n${badOutputLine}`
         const lang = rng.pick([...RUNNABLE_LANGUAGES])
         return { base, injected, transcriptWithBadOutput, lang }
       },
@@ -206,7 +208,6 @@ describe('runnableCommand security and parsing properties', () => {
             rng,
             ['$ '],
             [`> sotto@1.0.0 ${rng.pick(['test', 'lint', 'build'])}`],
-            true,
           )
           return {
             code,
@@ -217,7 +218,7 @@ describe('runnableCommand security and parsing properties', () => {
         if (mode === 'ps-transcript-drops-gt') {
           // Mix both `$ ` and `PS>` / `PS C:\>` / `PS C:\work\repo>` prompts in one PowerShell transcript since POWERSHELL_PROMPTS[0] accepts both together.
           const psPrefix = rng.pick(['PS> ', 'PS C:\\> ', `PS C:\\work\\${rng.pick(['repo', 'app'])}> `])
-          const { code, expected } = buildTranscript(rng, [psPrefix, '$ '], ['> npm run sub-step'], true)
+          const { code, expected } = buildTranscript(rng, [psPrefix, '$ '], ['> npm run sub-step'])
           return {
             code,
             language: varyCaseAndPad(rng, rng.pick(POWERSHELL_LANGS)),
@@ -225,7 +226,7 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'gt-only-transcript') {
-          const { code, expected } = buildTranscript(rng, ['> '], [], false)
+          const { code, expected } = buildTranscript(rng, ['> '], [])
           return {
             code,
             language: varyCaseAndPad(rng, rng.pick([...SHELL_LANGS, ...TRANSCRIPT_LANGS, ...POWERSHELL_LANGS])),
@@ -338,7 +339,10 @@ describe('runnableCommand security and parsing properties', () => {
         if (mode === 'bad-cmdlet-casing-rejected') {
           return { input: rng.pick(['Get-childitem', 'GET-DATE', 'Mode | Lockdown', 'Settings General']), expected: null }
         }
-        return { input: rng.stringFrom([' ', '  '], 0, 4), expected: null }
+        if (mode === 'blank-rejected') {
+          return { input: rng.stringFrom([' ', '  '], 0, 4), expected: null }
+        }
+        throw new Error(`Unhandled inline mode: ${mode}`)
       },
       check: ({ input, expected }) => {
         expect(runnableInline(input)).toBe(expected)

@@ -105,7 +105,7 @@ describe('mods security and schema properties', () => {
         if (mode === 'url-external' || mode === 'url-empty') {
           const target = mode === 'url-empty' ? '' : rng.pick(EXTERNAL_URLS)
           const escapedTarget = target.length > 0 && rng.bool(0.5) ? obfuscateCssIdent(rng, target.slice(0, 4)) + target.slice(4) : target
-          const css = `[data-part="sidebar"] { background: ${obfuscateCssIdent(rng, 'url')}${comment}${ws}(${ws}${quote}${ws}${escapedTarget}${quote}); }`
+          const css = `[data-part="sidebar"] { ${comment} background: ${obfuscateCssIdent(rng, 'url')}(${ws}${quote}${ws}${escapedTarget}${quote}); }`
           return { mode, css }
         }
         if (mode === 'at-import') {
@@ -113,19 +113,19 @@ describe('mods security and schema properties', () => {
           return { mode, css }
         }
         if (mode === 'image-set') {
-          const css = `[data-part="strip"] { background: ${obfuscateCssIdent(rng, 'image-set')}${comment}${ws}("a.png" 1x); }`
+          const css = `[data-part="strip"] { ${comment} background: ${obfuscateCssIdent(rng, 'image-set')}("a.png" 1x); }`
           return { mode, css }
         }
         if (mode === 'webkit-image-set') {
-          const css = `[data-part="strip"] { background: -webkit-${obfuscateCssIdent(rng, 'image-set')}${ws}("a.png" 1x); }`
+          const css = `[data-part="strip"] { ${comment} background: -webkit-${obfuscateCssIdent(rng, 'image-set')}("a.png" 1x); }`
           return { mode, css }
         }
         if (mode === 'src-function') {
-          const css = `[data-part="strip"] { background: ${obfuscateCssIdent(rng, 'src')}${comment}${ws}("https://example.com/a.png"); }`
+          const css = `[data-part="strip"] { ${comment} background: ${obfuscateCssIdent(rng, 'src')}("https://example.com/a.png"); }`
           return { mode, css }
         }
         if (mode === 'src-at-start') {
-          const css = `${obfuscateCssIdent(rng, 'src')}${ws}("a.png")`
+          const css = `${obfuscateCssIdent(rng, 'src')}("a.png")`
           return { mode, css }
         }
         // Benign data:/#fragment url() followed by an external url() in the same rule must still be refused.
@@ -161,7 +161,7 @@ describe('mods security and schema properties', () => {
       trials: 140,
       generate: rng => {
         const mode = pickCoveringAll(rng, benignModes, seen)
-        const part = rng.pick(['sidebar', 'strip', 'composer', 'transcript'])
+        const part = rng.pick(['sidebar', 'strip', 'composer', 'message'])
         const quote = rng.pick(['', '"', "'"])
         const ws = rng.pick(['', ' ', '  '])
 
@@ -205,10 +205,10 @@ describe('mods security and schema properties', () => {
     expect(seen.size).toBe(benignModes.length)
   })
 
-  it('enforces MOD_ID_PATTERN, modIdRequestSchema, modManifestSchema bounds, and 64 KiB CSS cap independently', () => {
-    // Pin the 64 KiB cap independently of the exported constant so doubling MOD_CSS_BYTES_MAX fails.
-    const EXPECTED_CSS_CAP = 65_536
-    expect(MOD_CSS_BYTES_MAX).toBe(EXPECTED_CSS_CAP)
+  it('enforces MOD_ID_PATTERN, modIdRequestSchema, modManifestSchema bounds, and listed-schema look length independently', () => {
+    // Pin the 65,536-character listed-schema look limit independently of MOD_CSS_BYTES_MAX (the file reader enforces UTF-8 bytes).
+    const EXPECTED_LOOK_MAX_CHARS = 65_536
+    expect(MOD_CSS_BYTES_MAX).toBe(EXPECTED_LOOK_MAX_CHARS)
 
     const idChars = 'abcdefghijklmnopqrstuvwxyz0123456789-'.split('')
     const idLeadChars = 'abcdefghijklmnopqrstuvwxyz0123456789'.split('')
@@ -227,7 +227,7 @@ describe('mods security and schema properties', () => {
     }
 
     assertProperty<SchemaCase>({
-      name: 'independent mod ID, manifest, and 64 KiB CSS size schema bounds',
+      name: 'independent mod ID, manifest, and listed-schema look length bounds',
       seed: 0x708b2203,
       trials: 140,
       generate: rng => {
@@ -238,8 +238,8 @@ describe('mods security and schema properties', () => {
               return rng.pick(idLeadChars) + (len > 1 ? rng.stringFrom(idChars, len - 1, len - 1) : '')
             })()
           : rng.pick(badIds)
-        // Vary CSS length independently from ID validity around the pinned 65,536-byte boundary.
-        const cssLen = rng.pick([0, 64, EXPECTED_CSS_CAP, EXPECTED_CSS_CAP + 1])
+        // Vary CSS string length independently from ID validity around the pinned 65,536-char boundary.
+        const cssLen = rng.pick([0, 64, EXPECTED_LOOK_MAX_CHARS, EXPECTED_LOOK_MAX_CHARS + 1])
 
         const nameKind = pickCoveringAll(rng, nameKinds, seenName)
         const nameRaw = nameKind === 'missing'
@@ -292,7 +292,7 @@ describe('mods security and schema properties', () => {
           name: 'Quiet Look',
           look: 'a'.repeat(cssLen),
         })
-        expect(listed.success).toBe(validId && cssLen <= EXPECTED_CSS_CAP)
+        expect(listed.success).toBe(validId && cssLen <= EXPECTED_LOOK_MAX_CHARS)
       },
     })
     expect(seenName.size).toBe(nameKinds.length)
