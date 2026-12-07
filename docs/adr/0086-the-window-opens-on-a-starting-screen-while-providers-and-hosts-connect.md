@@ -26,7 +26,7 @@ End-to-end runs show the screen only when the spec launches with `SOTTO_E2E_STAR
 
 ## Relation to issue #995
 
-[#995](https://github.com/millZach/Sotto/issues/995) asks for the window to appear sooner at launch. This decision is about what the window shows once it appears, and changes nothing about when. Main still shows the window once the main and widget renderers have loaded. The starting screen is what #995's "the renderer's first calls wait for readiness without painting misleading empty states" asks for. When #995 moves the window earlier, the window will show the starting screen sooner, rather than a Threads page that cannot be used yet.
+[#995](https://github.com/millZach/Sotto/issues/995) asks for the window to appear sooner at launch. This decision is about what the window shows once it appears, and changed nothing about when at the time it was accepted. As of December 6, 2026 (#995's fourth change), main shows the main window as soon as its own page loads (after the Linux dictation command socket starts) instead of waiting for the floating widget to be created and loaded. The starting screen is what #995's "the renderer's first calls wait for readiness without painting misleading empty states" asks for, and now appears earlier without waiting on the widget.
 
 ## Considered Options
 

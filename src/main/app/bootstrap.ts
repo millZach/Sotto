@@ -477,24 +477,26 @@ export class NativeRuntimeController implements RuntimeController {
       'native-ipc-cleanup-failed',
     )
     this.assertRunning()
-    const dictationEnabled = this.dependencies.dictationOn?.() !== false
+    const isDictationOn = (): boolean => this.dependencies.dictationOn?.() !== false
     await this.dependencies.windows.createMainWindow()
     this.assertRunning()
-    if (!settings.startMinimized) {
-      await this.dependencies.windows.showMain()
-      this.assertRunning()
-    }
-    if (dictationEnabled) {
-      await this.dependencies.windows.createWidgetWindow()
-      this.assertRunning()
-    }
     if (this.dependencies.dictationCommands !== undefined) {
+      // Open the Linux compositor command socket before showing the window so a
+      // dictation shortcut pressed on the starting screen still reaches Sotto (ADR-0086).
       try { await this.dependencies.dictationCommands.start() } catch {
         this.dependencies.log('native-dictation-command-start-failed')
       }
       this.assertRunning()
     }
-    if (settings.onboardingComplete && settings.showWidgetWhenIdle && dictationEnabled) {
+    if (!settings.startMinimized) {
+      await this.dependencies.windows.showMain()
+      this.assertRunning()
+    }
+    if (isDictationOn()) {
+      await this.dependencies.windows.createWidgetWindow()
+      this.assertRunning()
+    }
+    if (settings.onboardingComplete && settings.showWidgetWhenIdle && isDictationOn()) {
       // The dictation widget rests as a persistent sliver once setup is done,
       // unless the user turned the idle sliver off in Settings.
       await this.dependencies.windows.showWidget()

@@ -10,9 +10,10 @@ while the widget window was constructed and loaded.
 
 - **Show the main window once its page loads (`src/main/app/bootstrap.ts`).** `NativeRuntimeWindowService` now splits
   `createMainWindow()` and `createWidgetWindow()` instead of bundling both behind `createWindows()`. `startOnce()`
-  creates and loads the main window, immediately calls `showMain()` when `startMinimized` is off, and only then creates
-  the floating widget window (when dictation is on), starts `dictationCommands` (Linux), shows the resting widget sliver
-  and seeds its idle state.
+  creates and loads the main window, starts Linux's `dictationCommands` socket so Omarchy dictation shortcuts work as
+  soon as the window is visible (ADR-0086), immediately calls `showMain()` when `startMinimized` is off, and only then
+  creates the floating widget window (re-checking the live `dictationOn()` gate before both creation and reveal per
+  ADR-0107), shows the resting widget sliver and seeds its idle state.
 - **Keep startup dictation safe (`src/main/app/nativeDictationLifecycle.ts`, `src/main/index.ts`).** Because the main
   window is now visible and interactive while the widget finishes loading, `NativeDictationLifecycle.publishIdle()` skips
   cold-launch idle seeding if a dictation session has already started, so a hotkey press during startup cannot be
@@ -21,9 +22,10 @@ while the widget window was constructed and loaded.
   immediately after `main-window-loaded` and ahead of `widget-created` and `widget-loaded`.
 - **Deterministic CI guards (`tests/unit/main/app/nativeRuntime.test.ts`, `tests/unit/main/startupMarks.test.ts`,
   `tests/unit/main/nativeDictationLifecycle.test.ts`).** Unit tests pin the exact call ordering (`createMainWindow` →
-  `showMain` → `createWidgetWindow` → `dictationCommands` → `showWidget` → `publishIdleWidgetState`), assert zero
+  `dictationCommands` → `showMain` → `createWidgetWindow` → `showWidget` → `publishIdleWidgetState`), assert zero
   widget `BrowserWindow`s exist when `main.show()` runs on a real `WindowManager`, verify `startMinimized`,
-  dictation-off and mid-widget disposal containment, and verify `publishIdle()` leaves an active recording intact.
+  dictation-off (including disabling dictation mid-launch while the widget loads) and mid-widget disposal containment,
+  and verify `publishIdle()` leaves an active recording intact.
 
 ## Paired launch measurement on Windows
 
@@ -50,8 +52,9 @@ The structural step this change targets — the wait between `main-window-loaded
 **209.7 ms** to **4.8 ms** (-97.7%), and `pageStartToFirstPaintMs` dropped from **572 ms** (528–644) to **408 ms**
 (388–456) with non-overlapping ranges across all 7 launches. Resting process count and memory are unchanged.
 
-These numbers are local paired developer-laptop measurements (empty profile); packaged Windows/macOS comparisons can be
-run on hosted runners via `.github/workflows/launch-time.yml`.
+These numbers are local paired developer-laptop measurements on Windows (empty profile, warm disk cache); no macOS
+machine is available locally. Unpackaged built-app comparisons (`npm run build` launching `out/main/index.js` through
+Playwright) on hosted Windows and macOS runners can be run via `.github/workflows/launch-time.yml`.
 
 ## Re-run
 

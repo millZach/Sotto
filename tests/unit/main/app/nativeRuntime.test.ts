@@ -675,20 +675,25 @@ describe('NativeRuntimeController', () => {
     },
   )
 
-  it('shows the main window before creating the floating widget or starting dictation commands (#995)', async () => {
-    const order: string[] = []
-    const widgetLoad = createDeferred<void>()
-    const dictationCommands = {
-      start: vi.fn(async () => { order.push('dictation-commands') }),
-      dispose: vi.fn(),
-    }
+  const createLaunchScenario = (options: {
+    settings?: Partial<typeof DEFAULT_SETTINGS>
+    order?: string[]
+    widgetLoad?: ReturnType<typeof createDeferred<void>>
+    dictationCommands?: { start(): Promise<void>; dispose(): void }
+    dictationOn?: () => boolean
+  } = {}) => {
+    const order = options.order ?? []
     const publishIdleWidgetState = vi.fn(async () => { order.push('publish-idle-widget') })
     const windows = {
       createMainWindow: vi.fn(async () => { order.push('create-main') }),
       createWidgetWindow: vi.fn(async () => {
-        order.push('create-widget:start')
-        await widgetLoad.promise
-        order.push('create-widget:done')
+        if (options.widgetLoad) {
+          order.push('create-widget:start')
+          await options.widgetLoad.promise
+          order.push('create-widget:done')
+          return
+        }
+        order.push('create-widget')
       }),
       showMain: vi.fn(async () => { order.push('show-main') }),
       showWidget: vi.fn(async () => { order.push('show-widget') }),
@@ -700,32 +705,56 @@ describe('NativeRuntimeController', () => {
       hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
       tray: { update: vi.fn(), dispose: vi.fn() },
       startup: { set: vi.fn() },
-      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: false, onboardingComplete: true, showWidgetWhenIdle: true }) },
+      settings: {
+        get: async () => ({
+          ...DEFAULT_SETTINGS,
+          startMinimized: false,
+          onboardingComplete: true,
+          showWidgetWhenIdle: true,
+          ...options.settings,
+        }),
+      },
       installPermissions: () => vi.fn(),
       registerIpc: () => vi.fn(),
-      dictationCommands,
+      ...(options.dictationCommands ? { dictationCommands: options.dictationCommands } : {}),
+      ...(options.dictationOn ? { dictationOn: options.dictationOn } : {}),
       publishIdleWidgetState,
       log: vi.fn(),
+    })
+    return { runtime, windows, order, publishIdleWidgetState }
+  }
+
+  it('starts dictation commands and shows the main window before creating the floating widget (#995)', async () => {
+    const order: string[] = []
+    const widgetLoad = createDeferred<void>()
+    const dictationCommands = {
+      start: vi.fn(async () => { order.push('dictation-commands') }),
+      dispose: vi.fn(),
+    }
+    const { runtime, windows, publishIdleWidgetState } = createLaunchScenario({
+      order,
+      widgetLoad,
+      dictationCommands,
     })
 
     const starting = runtime.start()
     await vi.waitFor(() => expect(windows.createWidgetWindow).toHaveBeenCalledOnce())
-    // Main is already visible while the widget page is still loading.
+    // Dictation commands are live and main is already visible while the widget page is still loading.
+    expect(dictationCommands.start).toHaveBeenCalledOnce()
     expect(windows.showMain).toHaveBeenCalledOnce()
-    expect(dictationCommands.start).not.toHaveBeenCalled()
     expect(windows.showWidget).not.toHaveBeenCalled()
     expect(publishIdleWidgetState).not.toHaveBeenCalled()
-    expect(order).toStrictEqual(['create-main', 'show-main', 'create-widget:start'])
+    expect(order).toStrictEqual(['create-main', 'dictation-commands', 'show-main', 'create-widget:start'])
 
     widgetLoad.resolve()
     await starting
 
     expect(order).toStrictEqual([
       'create-main',
+      'dictation-commands',
       'show-main',
       'create-widget:start',
       'create-widget:done',
-      'dictation-commands',
       'show-widget',
       'publish-idle-widget',
     ])
@@ -733,27 +762,7 @@ describe('NativeRuntimeController', () => {
   })
 
   it('skips showMain when startMinimized is on while still creating and seeding the widget', async () => {
-    const order: string[] = []
-    const windows = {
-      createMainWindow: vi.fn(async () => { order.push('create-main') }),
-      createWidgetWindow: vi.fn(async () => { order.push('create-widget') }),
-      showMain: vi.fn(async () => { order.push('show-main') }),
-      showWidget: vi.fn(async () => { order.push('show-widget') }),
-      beginQuit: vi.fn(),
-      dispose: vi.fn(),
-    }
-    const publishIdleWidgetState = vi.fn(async () => { order.push('publish-idle-widget') })
-    const runtime = new NativeRuntimeController({
-      windows,
-      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
-      tray: { update: vi.fn(), dispose: vi.fn() },
-      startup: { set: vi.fn() },
-      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: true, onboardingComplete: true, showWidgetWhenIdle: true }) },
-      installPermissions: () => vi.fn(),
-      registerIpc: () => vi.fn(),
-      publishIdleWidgetState,
-      log: vi.fn(),
-    })
+    const { runtime, windows, order } = createLaunchScenario({ settings: { startMinimized: true } })
 
     await runtime.start()
 
@@ -762,29 +771,33 @@ describe('NativeRuntimeController', () => {
     runtime.dispose()
   })
 
+  it('does not reveal the widget if dictation is turned off while the widget loads during startup (ADR-0107)', async () => {
+    let dictationEnabled = true
+    const widgetLoad = createDeferred<void>()
+    const { runtime, windows } = createLaunchScenario({
+      widgetLoad,
+      dictationOn: () => dictationEnabled,
+    })
+
+    const starting = runtime.start()
+    await vi.waitFor(() => expect(windows.createWidgetWindow).toHaveBeenCalledOnce())
+    expect(windows.showMain).toHaveBeenCalledOnce()
+
+    // User turns dictation off in Settings before the widget finishes loading.
+    dictationEnabled = false
+    widgetLoad.resolve()
+    await starting
+
+    expect(windows.showWidget).not.toHaveBeenCalled()
+    runtime.dispose()
+  })
+
   it('halts startup when disposal wins while the floating widget is loading after main is shown', async () => {
     const widgetLoad = createDeferred<void>()
     const dictationCommands = { start: vi.fn(async () => undefined), dispose: vi.fn() }
-    const publishIdleWidgetState = vi.fn(async () => undefined)
-    const windows = {
-      createMainWindow: vi.fn(async () => undefined),
-      createWidgetWindow: vi.fn(() => widgetLoad.promise),
-      showMain: vi.fn(async () => undefined),
-      showWidget: vi.fn(async () => undefined),
-      beginQuit: vi.fn(),
-      dispose: vi.fn(),
-    }
-    const runtime = new NativeRuntimeController({
-      windows,
-      hotkeys: { replace: vi.fn(() => ({ ok: true as const })), dispose: vi.fn() },
-      tray: { update: vi.fn(), dispose: vi.fn() },
-      startup: { set: vi.fn() },
-      settings: { get: async () => ({ ...DEFAULT_SETTINGS, startMinimized: false, onboardingComplete: true, showWidgetWhenIdle: true }) },
-      installPermissions: () => vi.fn(),
-      registerIpc: () => vi.fn(),
+    const { runtime, windows, publishIdleWidgetState } = createLaunchScenario({
+      widgetLoad,
       dictationCommands,
-      publishIdleWidgetState,
-      log: vi.fn(),
     })
 
     const startupAttempt = runtime.start()
@@ -798,7 +811,6 @@ describe('NativeRuntimeController', () => {
       name: 'NativeRuntimeStoppedError',
       code: 'NATIVE_RUNTIME_STOPPED',
     })
-    expect(dictationCommands.start).not.toHaveBeenCalled()
     expect(windows.showWidget).not.toHaveBeenCalled()
     expect(publishIdleWidgetState).not.toHaveBeenCalled()
     expect(dictationCommands.dispose).toHaveBeenCalledOnce()
