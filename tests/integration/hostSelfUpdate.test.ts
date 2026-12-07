@@ -70,7 +70,7 @@ async function connect(data: string, token: string) {
   const update = async (request: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const id = `update-${++calls}`
     peer.frames.send({ v: 1, id, session, op: 'host-update', ...request })
-    await vi.waitFor(() => expect(peer.messages.some(message => message.id === id)).toBe(true), { timeout: HOST_STOP_DRAIN_MS + 2 * HOST_READY_TIMEOUT_MS, interval: 50 })
+    await vi.waitFor(() => expect(peer.messages.some(message => message.id === id)).toBe(true), { timeout: HOST_STOP_DRAIN_MS + 2 * HOST_READY_TIMEOUT_MS, interval: 20 })
     const reply = peer.messages.find(message => message.id === id)!
     expect(reply, JSON.stringify(reply)).toMatchObject({ ok: true })
     return reply.result as Record<string, unknown>
@@ -85,7 +85,7 @@ async function nextHost(data: string, pid: number): Promise<{ pid: number; port:
     expect(descriptor.pid).not.toBe(pid)
     found = await (await fetch(`http://127.0.0.1:${descriptor.port}/v1/health`)).json() as { pid: number; port: number; sottoVersion: string }
     expect(found.pid).toBe(descriptor.pid)
-  }, { timeout: HOST_STOP_DRAIN_MS + 2 * HOST_READY_TIMEOUT_MS, interval: 200 })
+  }, { timeout: HOST_STOP_DRAIN_MS + 2 * HOST_READY_TIMEOUT_MS, interval: 40 })
   return found!
 }
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch { return false } }
@@ -180,7 +180,7 @@ it('ends a download when the desktop that asked for it goes, and refuses a secon
   expect(await staying.update({ action: 'cancel' })).toEqual({ type: 'update-cancelled', cancelled: false })
   leaving.frames.close()
   // The held download was ended with its desktop's socket: the next one is not refused as busy, and finishes.
-  await vi.waitFor(async () => expect(await staying.update({ action: 'fetch', version: NEW })).toMatchObject({ type: 'update-fetched', file: FILE }), { timeout: 20_000, interval: 250 })
+  await vi.waitFor(async () => expect(await staying.update({ action: 'fetch', version: NEW })).toMatchObject({ type: 'update-fetched', file: FILE }), { timeout: 20_000, interval: 50 })
 })
 
 it('finishes an install whose desktop went partway', async () => {
@@ -190,7 +190,7 @@ it('finishes an install whose desktop went partway', async () => {
   const fetched = await desktop.update({ action: 'fetch', version: NEW })
   desktop.frames.send({ v: 1, id: 'install', session: desktop.session, op: 'host-update', action: 'install', version: NEW, file: fetched.file, sha256: fetched.sha256 })
   desktop.frames.close()
-  await vi.waitFor(async () => expect(JSON.parse(await readFile(join(host.install, 'versions', NEW, 'package.json'), 'utf8'))).toMatchObject({ version: NEW }), { timeout: 30_000, interval: 200 })
+  await vi.waitFor(async () => expect(JSON.parse(await readFile(join(host.install, 'versions', NEW, 'package.json'), 'utf8'))).toMatchObject({ version: NEW }), { timeout: 30_000, interval: 40 })
   await vi.waitFor(async () => expect(await readdir(join(host.install, 'versions'))).toEqual(expect.not.arrayContaining(['.update-lock', `${NEW}.partial`])))
   // The host is free for the next step, and still runs the old version until it is restarted.
   const again = await connect(host.data, host.paired.token)

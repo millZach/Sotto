@@ -146,7 +146,7 @@ async function scene(options: { readonly entry?: string; readonly hostReachesRel
   const open = async (): Promise<void> => {
     router = new DesktopHostRouter(emptyDesktopState)
     manager = new DesktopHosts({ directory: desktopDirectory, credentials, router, localHostRunning: false, localHostEnabled: () => false, restart: () => undefined,
-      clientVersion: NEW, launcher: () => new ChildSsh(), retryDelayMs: () => 250, tailnetReturnMs: 60_000, now: () => Date.now() + ahead,
+      clientVersion: NEW, launcher: () => new ChildSsh(), retryDelayMs: () => 50, tailnetReturnMs: 60_000, now: () => Date.now() + ahead,
       // MagicDNS and Serve's certificate cannot run here: forge's name goes to the stand-in on loopback.
       resolveTailnet: address => new URL(address).hostname === DNS ? stand.url : address })
     const opened = { manager, router }
@@ -157,7 +157,7 @@ async function scene(options: { readonly entry?: string; readonly hostReachesRel
   // The saved folders are forge's own, which the SSH stand-in above runs against wherever this test laid them out.
   const remote = { id: randomUUID(), name: 'forge', target: 'forge', identityFile: '', installPath: '/opt/sotto', dataDirectory: '/data/sotto' }
   await manager.command({ type: 'add', host: remote })
-  const onTailnet = () => vi.waitFor(() => expect(manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet' }), { timeout: 30_000, interval: 100 })
+  const onTailnet = (version?: string) => vi.waitFor(() => expect(manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', ...(version ? { version } : {}) }), { timeout: 30_000, interval: 25 })
   await onTailnet()
   // Add host's SSH connection paired and recorded this computer, then closed once the socket moved to the tailnet.
   expect(connects).toEqual(['ssh'])
@@ -174,7 +174,7 @@ async function scene(options: { readonly entry?: string; readonly hostReachesRel
     const run = async (): Promise<HostUpdateState> => {
       expect(one()).toMatchObject({ from: OLD, to: NEW, phase: 'needs' })
       await updates.command(remote.id, 'update')
-      await vi.waitFor(() => expect(['done', 'failed']).toContain(one().phase), { timeout: HOST_UPDATE_RESTART_BUDGET_MS + 60_000, interval: 200 })
+      await vi.waitFor(() => expect(['done', 'failed']).toContain(one().phase), { timeout: HOST_UPDATE_RESTART_BUDGET_MS + 60_000, interval: 25 })
       return one()
     }
     return { updates, steps, one, run }
@@ -198,13 +198,14 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     expect(await panel.run()).toMatchObject({ phase: 'done', from: NEW, route: 'host' })
     // The host's own steps, as its pushes said them, in the panel's order.
     expect(panel.steps).toEqual(['download', 'check', 'install', 'restart'])
+    await s.onTailnet(NEW)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
+    expect(s.manager.get().hosts[0]!.error).toBeUndefined()
     // No SSH connection opened and no launch script ran over one, on this computer; and none was used on the host.
     expect(s.connects).toEqual(['ssh'])
     expect(s.operations).toEqual([])
     await expect(readFile(s.sshUsed)).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(readFile(s.opencodeUsed)).rejects.toMatchObject({ code: 'ENOENT' })
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
-    expect(s.manager.get().hosts[0]!.error).toBeUndefined()
     expect((await readFile(join(s.install, 'current'), 'utf8')).trim()).toBe(NEW)
   })
 
@@ -220,17 +221,18 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     })
     const panel = s.updatePanel()
     const done = panel.run()
-    await vi.waitFor(() => expect(cut).toBe(true), { timeout: 60_000, interval: 100 })
+    await vi.waitFor(() => expect(cut).toBe(true), { timeout: 60_000, interval: 25 })
     const health = (): number => s.stand.requests.filter(request => request === 'GET /v1/health').length
     const tried = health()
-    await vi.waitFor(() => expect(health()).toBeGreaterThanOrEqual(tried + 3), { timeout: 60_000, interval: 100 })
+    await vi.waitFor(() => expect(health()).toBeGreaterThanOrEqual(tried + 3), { timeout: 60_000, interval: 25 })
     // Within the restart's budget only the tailnet is tried, so Tailscale SSH is asked nothing.
     expect(s.connects).toEqual(['ssh'])
     s.stand.answer('proxy')
     expect(await done).toMatchObject({ phase: 'done', from: NEW })
+    await s.onTailnet(NEW)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
     expect(s.connects).toEqual(['ssh'])
     expect(s.operations).toEqual([])
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
   })
 
   it('reads a rollback after losing the restart answer and the first outcome connection', async () => {
@@ -250,21 +252,23 @@ describe('a host update over the tailnet (ADR-0088)', () => {
       message: `${NEW} installed on forge, but its host did not start, so Sotto started ${OLD} again.` } })
     expect(cut).toBe(true)
     expect(outcomeCut).toBe(true)
+    await s.onTailnet(OLD)
     expect(s.connects).toEqual(['ssh'])
     expect(s.operations).toEqual([])
   })
 
   it('downloads over SSH when the tailnet drops during the host’s own download, then installs and restarts over the socket', async () => {
     // SSH's download waits for the tailnet to be back, so the steps after it find the socket there.
-    const s: Awaited<ReturnType<typeof scene>> = await scene({ holdFirstDownload: true, beforeSsh: () => vi.waitFor(() => expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet' }), { timeout: 30_000, interval: 100 }) })
+    const s: Awaited<ReturnType<typeof scene>> = await scene({ holdFirstDownload: true, beforeSsh: () => vi.waitFor(() => expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet' }), { timeout: 30_000, interval: 25 }) })
     const panel = s.updatePanel()
     const done = panel.run()
     await vi.waitFor(() => expect(s.page.requests).toContain(`/v${NEW}/${FILE}`))
     s.stand.cut()
     expect(await done).toMatchObject({ phase: 'done', from: NEW, route: 'host' })
+    await s.onTailnet(NEW)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
     expect(s.operations).toEqual(['admin update-fetch'])
     expect(s.connects).toEqual(['ssh', 'admin'])
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
   })
 
   it('ends the try as a lost connection when the install’s answer is lost, with nothing sent over SSH', async () => {
@@ -274,9 +278,9 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     const panel = s.updatePanel()
     expect(await panel.run()).toMatchObject({ phase: 'failed', failure: { step: 'install', message: 'The connection to forge closed during the update, before anything was switched.' } })
     expect(cut).toBe(true)
+    await s.onTailnet()
     expect(s.operations).toEqual([])
     expect(s.connects).toEqual(['ssh'])
-    await s.onTailnet()
   })
 
   it('says the old version was started again when the new one would not start, over the socket alone', async () => {
@@ -284,9 +288,10 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     const panel = s.updatePanel()
     expect(await panel.run()).toMatchObject({ phase: 'failed', failure: { step: 'restart',
       message: `${NEW} installed on forge, but its host did not start, so Sotto started ${OLD} again.`, kept: 'forge\'s threads are back. Nothing was lost.' } })
+    await s.onTailnet(OLD)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: OLD })
     expect(s.connects).toEqual(['ssh'])
     expect(s.operations).toEqual([])
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: OLD })
   })
 
   it('cancels a download over the socket with nothing over SSH, and Try again waits for the host to have stopped it', async () => {
@@ -299,8 +304,9 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     expect(panel.one()).toMatchObject({ phase: 'needs' })
     // At once: the host is still ending the download it was asked to cancel, and would refuse a second as busy.
     await panel.updates.command(s.remote.id, 'update')
-    await vi.waitFor(() => expect(['done', 'failed']).toContain(panel.one().phase), { timeout: HOST_UPDATE_RESTART_BUDGET_MS + 60_000, interval: 200 })
+    await vi.waitFor(() => expect(['done', 'failed']).toContain(panel.one().phase), { timeout: HOST_UPDATE_RESTART_BUDGET_MS + 60_000, interval: 25 })
     expect(panel.one()).toMatchObject({ phase: 'done', from: NEW })
+    await s.onTailnet(NEW)
     expect(s.page.requests.filter(path => path.endsWith('.tar.gz'))).toHaveLength(2)
     expect(s.connects).toEqual(['ssh'])
     expect(s.operations).toEqual([])
@@ -311,9 +317,10 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     const panel = s.updatePanel()
     expect(await panel.run()).toMatchObject({ phase: 'done', from: NEW, route: 'desktop' })
     // The copy is SSH's alone, through an admin connection; nothing else went over it.
+    await s.onTailnet(NEW)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
     expect(s.connects).toEqual(['ssh', 'admin'])
     expect(s.operations).toEqual(['admin update-receive'])
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
   })
 
   it('updates over SSH, as before, a host whose hello does not offer the route', async () => {
@@ -327,12 +334,12 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     expect(s.connects).toEqual(['ssh'])
     const panel = s.updatePanel()
     expect(await panel.run()).toMatchObject({ phase: 'done', from: NEW, route: 'host' })
-    expect(s.operations).toEqual(['admin update-fetch', 'admin update-install', 'admin update-restart'])
-    expect(s.connects).toEqual(['ssh', 'admin'])
     expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connecting', via: 'tailnet' })
     s.stand.answer('proxy')
-    await s.onTailnet()
+    await s.onTailnet(NEW)
     expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
+    expect(s.operations).toEqual(['admin update-fetch', 'admin update-install', 'admin update-restart'])
+    expect(s.connects).toEqual(['ssh', 'admin'])
   })
 
   it('goes over SSH when the host refuses the route it offered, as after --deny-answers', async () => {
@@ -341,9 +348,9 @@ describe('a host update over the tailnet (ADR-0088)', () => {
     await deny(s)
     const panel = s.updatePanel()
     expect(await panel.run()).toMatchObject({ phase: 'done', from: NEW, route: 'host' })
+    await s.onTailnet(NEW)
+    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
     expect(s.operations).toEqual(['admin update-fetch', 'admin update-install', 'admin update-restart'])
     expect(s.connects).toEqual(['ssh', 'admin'])
-    await s.onTailnet()
-    expect(s.manager.get().hosts[0]).toMatchObject({ phase: 'connected', via: 'tailnet', version: NEW })
   })
 })

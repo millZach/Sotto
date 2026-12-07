@@ -57,9 +57,10 @@ async function stopUnit(state) {
       writeFileSync(lock, JSON.stringify(state.stopLeaseReplacement))
       delete state.stopLeaseReplacement
     }
-    for (let tries = 0; tries < 200 && alive(pid); tries++) await delay(50)
-    // What a test reads instead of probing the PID afterwards, which Windows may already have handed to another process.
-    record({ stopped: pid, exited: !alive(pid) })
+    let exited = !alive(pid)
+    for (let tries = 0; tries < 1000 && !exited; tries++) { await delay(10); exited = !alive(pid) }
+    // Record the exit observed in the loop without re-probing the PID, which Windows may already have recycled.
+    record({ stopped: pid, exited })
   }
   Object.assign(state, { mainPid: 0, unit: { ActiveState: 'inactive', SubState: 'dead', Result: 'success', NRestarts: '0', ExecMainStatus: '0' } })
 }
