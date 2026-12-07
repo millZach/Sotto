@@ -1752,6 +1752,7 @@ export class WatcherWakeUp {
       && this.lastRecordScan.seenDeleteVersion === this.seenDeleteVersion
       && this.lastRecordScan.toldReceiptsVersion === this.toldReceiptsVersion
     if (!scanUnchanged) {
+      const scanSeenDeletesBefore = this.seenDeleteVersion
       for (const { participant, key } of this.takenOverWorkers()) this.event('taken-over', participant.target, participant.takeover, {}, key)
       // A receipt for Watcher's own send wakes it only when the send did not plainly go: failed, refused or uncertain.
       // A receipt a tool's answer already gave Watcher, a refusal included, is no news to it (#1190).
@@ -1759,7 +1760,7 @@ export class WatcherWakeUp {
         if (this.toldReceipts.get(operation.id) === revision) continue
         this.event('delivery-changed', operation.target, [operation.id, revision], { operationId: operation.id, revision })
       }
-      this.lastRecordScan = immutableRecord
+      this.lastRecordScan = immutableRecord && this.seenDeleteVersion === scanSeenDeletesBefore
         ? { record, delegatedOwner: muted, seenDeleteVersion: this.seenDeleteVersion, toldReceiptsVersion: this.toldReceiptsVersion }
         : undefined
     }
@@ -1844,6 +1845,7 @@ export class WatcherWakeUp {
     }
     const fingerprint = externalProgress ?? watcherProgressFingerprint(thread)
     const changedProgress = !previous || previous.fingerprint !== fingerprint
+    const seenDeletesBefore = this.seenDeleteVersion, owedBefore = this.owedWorkSettledVersion
     const now = this.now(), nowIso = now === this.observedAt ? stamp : new Date(now).toISOString()
     const progress: Progress = previous ?? { fingerprint, connected, connectedAt: now, connectedAtIso: nowIso, progressAt: now, progressAtIso: nowIso, quiet: false }
     if (connected && !progress.connected) { progress.connectedAt = now; progress.connectedAtIso = nowIso; progress.progressAt = now; progress.progressAtIso = nowIso; progress.quiet = false }
@@ -1940,7 +1942,8 @@ export class WatcherWakeUp {
     let atRestNow = false
     if (told) { atRestNow = this.atRest(snapshot, thread, target, key); this.restCheck(snapshot, thread, target, key, progress, false, atRestNow) }
     else { progress.rest?.(); delete progress.rest }
-    if (isImmutableWatcherRecord(record)) {
+    // Only cache steady state when this pass did not immediately withdraw/re-owe an event it just observed.
+    if (isImmutableWatcherRecord(record) && this.seenDeleteVersion === seenDeletesBefore && this.owedWorkSettledVersion === owedBefore) {
       progress.lastSteady = { thread, record, fresh, settled, reportsWork, parked, swarmPending, told, atRest: atRestNow, quietEligible: eligible,
         fromExternalProgress: externalProgress !== undefined, hasFinishedTurn: finishedTurn(thread) !== undefined,
         evidenceVersion: this.evidence.threadVersion(key), seenDeleteVersion: this.seenDeleteVersion, owedVersion: this.owedWorkSettledVersion, answersVersion: this.answersVersion }

@@ -828,6 +828,54 @@ describe('WatcherService.observe() & WatcherWakeUp.due() / observeSoon() / obser
       } finally {
         wakesReconnect.close()
       }
+
+      // Settled request-watched thread with an open card withdraws needs-user inside observeWatched():
+      // changes path must not cache lastSteady across that withdrawal and must match whole-path recent timestamps.
+      const settledRec = watcherRecordFixture()
+      settledRec.watches = []
+      settledRec.operations = []
+      const settledTarget = settledRec.requests[0]!.participants[0]!.target
+      freezePlainData(settledRec)
+      const settledThreads: AgentThread[] = [
+        { id: settledRec.current!.target.threadId, hostId: centerHostId, kind: 'watcher', providerId: 'codex', projectId: 'project', modelId: 'model', title: 'Watcher', status: 'idle', clientConnected: true, requests: [], messages: [] },
+        {
+          id: settledTarget.threadId, hostId: centerHostId, providerId: 'codex', projectId: 'project', modelId: 'model', title: 'Settled worker',
+          status: 'idle', clientConnected: true, settledAt: iso(1), requests: [{ id: 'card-settled', kind: 'question', text: 'Continue?', options: [{ id: 'yes', label: 'Yes' }] }],
+          messages: [{ id: 'ms1', role: 'assistant', text: 'Done', createdAt: iso(1) }],
+        },
+      ]
+      const settledSnap: AgentHostSnapshot = {
+        ...structuredClone(EMPTY_AGENT_HOST), connected: true, hostId: centerHostId,
+        capabilities: { ...EMPTY_AGENT_HOST.capabilities, observe: true },
+        projects: [{ id: 'project', title: 'P', path: 'p' }],
+        threads: Object.freeze(settledThreads.slice()) as AgentThread[],
+      }
+      const settledIdx = buildLocalIndex(settledSnap.threads, centerHostId)
+      const settledHosts = new WatcherHosts({ local: () => settledSnap, localThreads: s => (s === settledSnap ? settledIdx : undefined), remote: () => undefined })
+      let settledClock = BASE_MS
+      const indexedSettled = new WatcherWakeUp({
+        now: () => settledClock, snapshot: () => settledHosts.snapshot(), hosts: settledHosts, record: () => settledRec, progress: () => undefined,
+        prune: async () => undefined, schedule: () => () => undefined, deliver: async () => undefined, remember: async () => undefined, canDeliver: () => false,
+      })
+      const wholeSettled = new WatcherWakeUp({
+        now: () => settledClock, snapshot: () => settledSnap, record: () => settledRec, progress: () => undefined,
+        prune: async () => undefined, schedule: () => () => undefined, deliver: async () => undefined, remember: async () => undefined, canDeliver: () => false,
+      })
+      try {
+        indexedSettled.start()
+        wholeSettled.start()
+        for (let step = 0; step < 3; step++) {
+          settledClock += 1_000
+          indexedSettled.observe()
+          wholeSettled.observe()
+        }
+        const indexedRecent = (indexedSettled as unknown as { recent: readonly { kind: string; observedAt: string }[] }).recent
+        const wholeRecent = (wholeSettled as unknown as { recent: readonly { kind: string; observedAt: string }[] }).recent
+        expect(indexedRecent).toEqual(wholeRecent)
+      } finally {
+        indexedSettled.close()
+        wholeSettled.close()
+      }
     } finally {
       wakes2.close()
     }
