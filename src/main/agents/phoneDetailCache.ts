@@ -46,7 +46,8 @@ interface CachedPhoneDetail {
 }
 
 export function isVisiblePhoneMessage(message: AgentMessage): boolean {
-  return !(message.role === 'assistant' && !message.attachments?.length && (message.text === '' || isWatcherSilentReply(message.text)))
+  return !(message.role === 'assistant' && !message.attachments?.length
+    && (message.text === '' || (!message.watcherOwnChange && isWatcherSilentReply(message.text))))
 }
 
 function copyForDecoration(message: AgentMessage): AgentMessage {

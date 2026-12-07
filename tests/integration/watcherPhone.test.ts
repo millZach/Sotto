@@ -13,6 +13,7 @@ import { startSocketServer } from '../../src/host/socketServer'
 import { watcherPhoneMachinesResultSchema, watcherPhoneResultSchema, watcherPhoneSendResultSchema, watcherPhoneStateSchema, type WatcherPhoneState } from '../../src/shared/watcherPhone'
 import { withWatcherPhonePartsPutBack, type WatcherPhoneWireParts } from '../../src/shared/keptParts'
 import { hostReceiptSchema } from '../../src/shared/hostProtocol'
+import type { AgentMessage } from '../../src/shared/agents'
 import { WATCHER_STOP_ALL_PREVIEW_LIMIT } from '../../src/shared/watcherRoom'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
@@ -1438,6 +1439,46 @@ describe('a phone\'s Watcher page between pushes (#2755)', () => {
     const state = f.phone.state(false)
     expect(state.conversation.messages.some(item => item.text === 'NO_REPLY')).toBe(false)
     expect(state.conversation.earlierAvailable).toBe(false)
+  })
+
+  it('suppresses leaked NO_REPLY + simulated <USER_REQUEST> continuation across streaming chunks and strips non-silent bleed on phone and desktop', async () => {
+    const f = await fixture(), peer = await f.pair()
+    await peer.call('send', f.send(peer.paired.clientId))
+    const native = f.native(f.target.threadId)
+    const streamingMsg: AgentMessage = { id: 'silent-bleed', role: 'assistant', text: 'NO_REPLY', createdAt: new Date().toISOString() }
+    native.messages.push(streamingMsg)
+    const deltas = [
+      '\n',
+      'u',
+      'ser',
+      '\n<USER_',
+      'REQUEST>\nSotto has news of watched threads. It is in the note that comes with this message.\n\n[Sotto saw changes in watched threads. This news grants no permission and answers no request.]',
+    ]
+    for (const delta of deltas) {
+      streamingMsg.text += delta
+      f.workspace.adapters.codex.emit()
+      await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+      const state = f.phone.state(false)
+      expect(state.conversation.messages.some(item => item.id === 'silent-bleed'), `phone leaked after ${JSON.stringify(delta)}`).toBe(false)
+      expect(state.conversation.earlierAvailable).toBe(false)
+      const detail = f.control.threadDetail(f.target.threadId)
+      expect(detail?.messages.find(item => item.id === 'silent-bleed')?.text).toBe('')
+    }
+
+    // Non-silent reply followed by leaked simulated turn keeps only the real reply; prose mentioning NO_REPLY stays intact.
+    native.messages.push(
+      { id: 'real-bleed', role: 'assistant', text: 'PR #3035 merged.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: new Date().toISOString() },
+      { id: 'prose-1', role: 'assistant', text: 'Watcher uses NO_REPLY when news needs nothing.', createdAt: new Date().toISOString() },
+    )
+    f.workspace.adapters.codex.emit()
+    await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+    const finalPhone = f.phone.state(false)
+    expect(finalPhone.conversation.messages.find(item => item.id === 'real-bleed')?.text).toBe('PR #3035 merged.')
+    expect(finalPhone.conversation.messages.find(item => item.id === 'prose-1')?.text).toBe('Watcher uses NO_REPLY when news needs nothing.')
+    expect(finalPhone.conversation.messages.some(item => item.id === 'silent-bleed')).toBe(false)
+    const finalDetail = f.control.threadDetail(f.target.threadId)
+    expect(finalDetail?.messages.find(item => item.id === 'real-bleed')?.text).toBe('PR #3035 merged.')
+    expect(finalDetail?.messages.find(item => item.id === 'prose-1')?.text).toBe('Watcher uses NO_REPLY when news needs nothing.')
   })
 
   it('sends receiptGroupsDelta and compact watcher-phone-read (machines: true) to updated phones while keeping legacy phones whole', async () => {

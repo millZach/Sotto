@@ -320,17 +320,153 @@ export function isWatchedRow(row: WatcherRoomRow, requests: WatcherRoomState['re
 }
 /** Exact single-token reply a Watcher provider that rejects empty turns emits for a no-op news turn. */
 export const WATCHER_SILENT_REPLY = 'NO_REPLY'
-/** Whether a Watcher assistant reply is the silent no-op sentinel and carries nothing for the user. */
-export const isWatcherSilentReply = (text: string): boolean => text.trim() === WATCHER_SILENT_REPLY
+/** Role headers a model may emit on their own line when it fails to stop at EOS and simulates the next turn. */
+const WATCHER_LEAKED_ROLE_LINES = ['user', 'model', 'assistant', 'thought', 'system'] as const
+/** Payload openings of a simulated Watcher turn (Antigravity / Gemini ACP prompt tags or Sotto wake-up/request notes). */
+const WATCHER_LEAKED_PAYLOAD_PREFIXES = [
+  '<USER_REQUEST>',
+  '<ADDITIONAL_METADATA>',
+  '<SYSTEM_MESSAGE>',
+  '<USER_SETTINGS_CHANGE>',
+  '[Sotto saw changes in watched threads',
+  '[Sotto Watcher request:',
+  'Sotto has news of watched threads.',
+  'Sotto saw changes in watched threads.',
+] as const
+/** Additional turn-control markers a provider may emit directly after `NO_REPLY` when failing to stop at EOS. */
+const WATCHER_LEAKED_SILENT_PREFIXES = [
+  ...WATCHER_LEAKED_PAYLOAD_PREFIXES,
+  '<start_of_turn>',
+  '<end_of_turn>',
+  '<|turn|>',
+] as const
+const WATCHER_LEAKED_SOTTO_NOTES = [
+  'Sotto has news of watched threads.',
+  '[Sotto saw changes in watched threads',
+  '[Sotto Watcher request:',
+] as const
+
+const isAsciiOrUnicodeSpace = (text: string, index: number): boolean => {
+  const code = text.charCodeAt(index)
+  return code === 32 || (code >= 9 && code <= 13) || (code >= 0x80 && /^\s/u.test(text[index]!))
+}
+const isHorizontalSpace = (text: string, index: number): boolean => {
+  const code = text.charCodeAt(index)
+  return code === 32 || code === 9 || (code >= 0x80 && code !== 0x2028 && code !== 0x2029 && /^\s/u.test(text[index]!))
+}
+
+function isLeakedTurnContinuation(rest: string): boolean {
+  for (const prefix of WATCHER_LEAKED_SILENT_PREFIXES) {
+    if (rest.startsWith(prefix) || prefix.startsWith(rest)) return true
+  }
+  let lineEnd = 0
+  while (lineEnd < rest.length) {
+    const code = rest.charCodeAt(lineEnd)
+    if (code === 10 || code === 13) break
+    lineEnd++
+  }
+  const hasNewline = lineEnd < rest.length
+  const firstLine = rest.slice(0, lineEnd).trimEnd()
+  for (const role of WATCHER_LEAKED_ROLE_LINES) {
+    if (firstLine === role) return true
+    if (!hasNewline && role.startsWith(rest)) return true
+  }
+  return false
+}
+
+/**
+ * Whether a Watcher assistant reply is the silent no-op sentinel (`NO_REPLY`) and carries nothing for the user:
+ * exact `NO_REPLY` (ignoring surrounding whitespace), or `NO_REPLY` alone on its first non-empty line followed by
+ * leaked turn/prompt continuation (including mid-stream partial prefixes so streaming never flashes leaked turns).
+ */
+export function isWatcherSilentReply(text: string): boolean {
+  let cursor = 0
+  const len = text.length
+  while (cursor < len) {
+    while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) cursor++
+    if (!text.startsWith(WATCHER_SILENT_REPLY, cursor)) return false
+    cursor += WATCHER_SILENT_REPLY.length
+    while (cursor < len && isHorizontalSpace(text, cursor)) cursor++
+    if (cursor === len) return true
+    const code = text.charCodeAt(cursor)
+    if (code !== 10 && code !== 13) return false
+    while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) cursor++
+    if (cursor === len) return true
+    const rest = text.slice(cursor)
+    if (rest.startsWith(WATCHER_SILENT_REPLY)) {
+      if (rest.length === WATCHER_SILENT_REPLY.length || isAsciiOrUnicodeSpace(rest, WATCHER_SILENT_REPLY.length)) continue
+    }
+    if (WATCHER_SILENT_REPLY.startsWith(rest)) return true
+    return isLeakedTurnContinuation(rest)
+  }
+  return false
+}
+
+/** Fast zero-allocation precheck for whether a Watcher reply could contain a leaked simulated turn boundary. */
+export function mayContainWatcherLeakedTurn(text: string): boolean {
+  for (const marker of WATCHER_LEAKED_PAYLOAD_PREFIXES) {
+    if (text.includes(marker)) return true
+  }
+  return false
+}
+
+/**
+ * Strips an unambiguous simulated next-turn bleed (e.g. `\nuser\n<USER_REQUEST>\nSotto has news...`) outside
+ * fenced code blocks from a Watcher assistant reply, leaving legitimate prose and fenced examples intact.
+ */
+export function stripWatcherLeakedTurn(text: string): string {
+  if (!mayContainWatcherLeakedTurn(text)) return text
+  const lines: { readonly start: number; readonly text: string }[] = []
+  let start = 0
+  for (let index = 0; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    if (code === 10 || code === 13) {
+      lines.push({ start, text: text.slice(start, index) })
+      if (code === 13 && index + 1 < text.length && text.charCodeAt(index + 1) === 10) index++
+      start = index + 1
+    }
+  }
+  lines.push({ start, text: text.slice(start) })
+
+  let fence: { character: string; length: number } | undefined
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.text
+    const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
+    if (marker) {
+      if (!fence) fence = { character: marker[0]!, length: marker.length }
+      else if (marker[0] === fence.character && marker.length >= fence.length) fence = undefined
+      continue
+    }
+    if (fence) continue
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const isRoleLine = trimmed === 'user' || trimmed === 'model' || trimmed === 'assistant' || trimmed === 'system'
+    const isTagLine = trimmed === '<USER_REQUEST>'
+    if (!isRoleLine && !isTagLine) continue
+    let nextTrimmed = ''
+    for (let j = i + 1; j < lines.length; j++) {
+      const candidate = lines[j]!.text.trim()
+      if (candidate.length > 0) { nextTrimmed = candidate; break }
+    }
+    if (!nextTrimmed) continue
+    if (isRoleLine && WATCHER_LEAKED_PAYLOAD_PREFIXES.some(prefix => nextTrimmed.startsWith(prefix))) {
+      return text.slice(0, lines[i]!.start).trimEnd()
+    }
+    if (isTagLine && WATCHER_LEAKED_SOTTO_NOTES.some(prefix => nextTrimmed.startsWith(prefix))) {
+      return text.slice(0, lines[i]!.start).trimEnd()
+    }
+  }
+  return text
+}
 
 /**
  * A Watcher reply the transcript draws: an assistant message with words or attachments, never a visual (the
  * transcript's own rule for what it draws) and never the silent no-op sentinel (`NO_REPLY`). Main places receipt cards by it
  * and the window places takeover lines by it, so both mean the same reply.
  */
-export function isShownReply(message: Pick<AgentMessage, 'id' | 'role' | 'text' | 'attachments' | 'visual'>): boolean {
+export function isShownReply(message: Pick<AgentMessage, 'id' | 'role' | 'text' | 'attachments' | 'visual'> & { readonly watcherOwnChange?: AgentMessage['watcherOwnChange'] }): boolean {
   return message.role === 'assistant' && !isVisualMessage(message)
-    && ((message.text.length > 0 && !isWatcherSilentReply(message.text)) || Boolean(message.attachments?.length))
+    && ((message.text.length > 0 && (Boolean(message.watcherOwnChange) || !isWatcherSilentReply(message.text))) || Boolean(message.attachments?.length))
 }
 
 /** One takeover line (CONTEXT.md): the user sent in a thread the current Watcher was driving, and when. */

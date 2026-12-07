@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown } from '../../../src/main/agents/watcherOwnChanges'
+import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown, watcherSummaryAsShown } from '../../../src/main/agents/watcherOwnChanges'
 import { WATCHER_MARKDOWN_LINKS_PROMPT, WATCHER_PULL_REQUEST_NEWS_PROMPT, WATCHER_ROLES_PROMPT, WATCHER_SYSTEM_PROMPT, watcherSystemPrompt } from '../../../src/main/agents/watcherPrompt'
 import { questionInstructions } from '../../../src/main/agents/questionInstructions'
 import { CodexActivityProjection, codexItemSchema } from '../../../src/main/agents/providers/codex/codexActivity'
@@ -395,15 +395,56 @@ describe('Watcher own changes', () => {
     expect(t.messages[1]!.text).toBe('I fixed it.\nWatcher change reason: Needed.')
   })
 
-  it('hides NO_REPLY silent no-op acks on Watcher conversations alone', () => {
-    const w = { ...thread(), messages: [message('user', 'user', 'news'), message('reply', 'assistant', 'NO_REPLY')] }
+  it('hides NO_REPLY silent no-op acks and leaked simulated-turn bleed on Watcher conversations alone', () => {
+    const leaked = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads. It is in the note that comes with this message.\n\n[Sotto saw changes in watched threads.]'
+    const midStream = 'NO_REPLY\nuser\n<USER_'
+    const realWithBleed = 'CI passed on #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
+    const prose = 'Watcher uses NO_REPLY when news needs nothing, even when prompts contain <USER_REQUEST>.'
+    const fenced = 'Repro:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```'
+    const withAttachment: AgentMessage = { ...message('att', 'assistant', leaked), attachments: [{ id: 'a1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 12 }] }
+    const withOwnChange: AgentMessage = { ...message('own', 'assistant', 'I fixed it.\nWatcher change reason: Needed.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'),
+      watcherOwnChange: { replyMessageId: 'own', turnId: 'turn-1', files: ['/project/src/a.ts'], fileCount: 1, reason: 'Needed.', source: 'provider-file-change' } }
+    const w = { ...thread(), messages: [
+      message('user', 'user', 'news'),
+      message('reply', 'assistant', 'NO_REPLY'),
+      message('leaked', 'assistant', leaked),
+      message('mid', 'assistant', midStream),
+      message('real', 'assistant', realWithBleed),
+      message('prose', 'assistant', prose),
+      message('fenced', 'assistant', fenced),
+      withAttachment,
+      withOwnChange,
+    ] }
+    const history: AgentThread = { ...w, id: 'watcher-hist', kind: 'watcher-history' }
     const ordinary: AgentThread = { ...w, id: 'worker', kind: 'project' }
     const dynamic: AgentThread = { ...w, id: 'dynamic', kind: 'project', dynamic: true }
     expect(watcherReplyAsShown(w.messages[1]!)).toBe('')
-    const shown = watcherRepliesAsShown({ threads: [w, ordinary, dynamic] } as unknown as AgentHostSnapshot, true)
-    expect(shown.threads[0]!.messages[1]!.text).toBe('')
-    expect(shown.threads[1]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(watcherReplyAsShown(w.messages[2]!)).toBe('')
+    expect(watcherReplyAsShown(w.messages[3]!)).toBe('')
+    expect(watcherReplyAsShown(w.messages[4]!)).toBe('CI passed on #3035.')
+    expect(watcherReplyAsShown(w.messages[5]!)).toBe(prose)
+    expect(watcherReplyAsShown(w.messages[6]!)).toBe(fenced)
+    expect(watcherReplyAsShown(withAttachment)).toBe('NO_REPLY')
+    expect(watcherReplyAsShown(withOwnChange)).toBe('I fixed it.')
+    const shown = watcherRepliesAsShown({ threads: [w, history, ordinary, dynamic] } as unknown as AgentHostSnapshot, true)
+    expect(shown.threads[0]!.messages.map(item => item.text)).toEqual(['news', '', '', '', 'CI passed on #3035.', prose, fenced, 'NO_REPLY', 'I fixed it.'])
+    expect(shown.threads[1]!.messages.map(item => item.text)).toEqual(['news', '', '', '', 'CI passed on #3035.', prose, fenced, 'NO_REPLY', 'I fixed it.'])
+    // Non-Watcher threads (ordinary and Dynamic) keep NO_REPLY and <USER_REQUEST> untouched.
     expect(shown.threads[2]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(shown.threads[2]!.messages[2]!.text).toBe(leaked)
+    expect(shown.threads[2]!.messages[4]!.text).toBe(realWithBleed)
+    expect(shown.threads[3]!.messages[1]!.text).toBe('NO_REPLY')
+    expect(shown.threads[3]!.messages[2]!.text).toBe(leaked)
+    expect(shown.threads[3]!.messages[4]!.text).toBe(realWithBleed)
+  })
+
+  it('cleans silent NO_REPLY bleed and leaked turns from Watcher thread summaries without copying clean ones', () => {
+    const clean = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a1', text: 'Watcher uses NO_REPLY when idle.', createdAt: at } }
+    expect(watcherSummaryAsShown(clean)).toBe(clean)
+    const silent = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a2', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
+    expect(watcherSummaryAsShown(silent).lastAssistant).toBeUndefined()
+    const bleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a3', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
+    expect(watcherSummaryAsShown(bleed).lastAssistant?.text).toBe('Merged #3035.')
   })
 
   it('describes the reason line exactly as Sotto reads it', () => {
