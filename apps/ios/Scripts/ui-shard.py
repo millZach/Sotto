@@ -189,8 +189,34 @@ def _consume_string_literal(source: str, start: int, hashes: int, out: list[str]
     return i
 
 
+def _raw_regex_hashes(source: str, pos: int) -> int:
+    """Return the count of leading `#` characters if `source[pos:]` starts an extended Swift regex `#/.../#`."""
+    j = pos
+    n = len(source)
+    while j < n and source[j] == "#":
+        j += 1
+    if j > pos and j < n and source[j] == "/":
+        return j - pos
+    return 0
+
+
+def _consume_extended_regex(source: str, start: int, hashes: int, out: list[str]) -> int:
+    """Replace an extended Swift regex literal `#/.../#` with spaces, preserving newlines."""
+    n = len(source)
+    i = start + hashes + 1
+    out.extend(" " * (hashes + 1))
+    closing = "/" + ("#" * hashes)
+    while i < n:
+        if source.startswith(closing, i):
+            out.extend(" " * len(closing))
+            return i + len(closing)
+        out.append("\n" if source[i] == "\n" else " ")
+        i += 1
+    return i
+
+
 def strip_swift_comments_and_strings(source: str) -> str:
-    """Replace Swift comments and string literals with spaces while keeping newlines."""
+    """Replace Swift comments, strings and extended `#/.../#` regex literals with spaces while keeping newlines."""
     out: list[str] = []
     i = 0
     n = len(source)
@@ -224,9 +250,17 @@ def strip_swift_comments_and_strings(source: str) -> str:
             out.extend((" ", " "))
             i += 2
             continue
-        raw_hashes = _raw_string_hashes(source, i) if ch == "#" else 0
-        if ch == '"' or raw_hashes > 0:
-            i = _consume_string_literal(source, i, raw_hashes, out)
+        if ch == "#":
+            raw_hashes = _raw_string_hashes(source, i)
+            if raw_hashes > 0:
+                i = _consume_string_literal(source, i, raw_hashes, out)
+                continue
+            regex_hashes = _raw_regex_hashes(source, i)
+            if regex_hashes > 0:
+                i = _consume_extended_regex(source, i, regex_hashes, out)
+                continue
+        if ch == '"':
+            i = _consume_string_literal(source, i, 0, out)
             continue
         out.append(ch)
         i += 1
@@ -235,60 +269,102 @@ def strip_swift_comments_and_strings(source: str) -> str:
 
 CLASS_RE = re.compile(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^{]+)")
 EXTENSION_RE = re.compile(r"\bextension\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+BASE_IDENT_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)")
 TEST_FUNC_RE = re.compile(
     r"^(?!.*\b(?:private|fileprivate)\b).*\bfunc\s+(test[A-Za-z0-9_]*)\s*\(\s*\)(?:\s*(?:async|throws))*\s*(?:\{|$)"
 )
 
 
+def _resolve_xctest_classes(cleaned_files: list[tuple[Path, str]]) -> set[str]:
+    """Return every class that inherits from XCTestCase directly or through a custom subclass."""
+    parents: dict[str, set[str]] = {}
+    for _path, cleaned in cleaned_files:
+        for match in CLASS_RE.finditer(cleaned):
+            class_name, bases_clause = match.group(1), match.group(2)
+            # Stop before any generic `where` clause.
+            bases_part = re.split(r"\bwhere\b", bases_clause, maxsplit=1)[0]
+            bases = set()
+            for raw_base in bases_part.split(","):
+                ident = BASE_IDENT_RE.search(raw_base)
+                if ident:
+                    bases.add(ident.group(1))
+            parents.setdefault(class_name, set()).update(bases)
+
+    xctest_classes: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for class_name, bases in parents.items():
+            if class_name in xctest_classes:
+                continue
+            if "XCTestCase" in bases or (bases & xctest_classes):
+                xctest_classes.add(class_name)
+                changed = True
+    return xctest_classes
+
+
+def _type_from_header(header: str, xctest_classes: set[str]) -> str | None:
+    """Return the XCTestCase subclass name from an accumulated top-level header before `{`."""
+    matches: list[tuple[int, str]] = []
+    for match in CLASS_RE.finditer(header):
+        matches.append((match.start(), match.group(1)))
+    for match in EXTENSION_RE.finditer(header):
+        matches.append((match.start(), match.group(1)))
+    if not matches:
+        return None
+    _, name = max(matches, key=lambda item: item[0])
+    return name if name in xctest_classes else None
+
+
 def discover_tests(tests_dir: Path) -> list[str]:
     """Return sorted <Class>/<method> identifiers for all active UI tests."""
     cleaned_files: list[tuple[Path, str]] = []
-    xctest_classes: set[str] = set()
-
     for path in sorted(tests_dir.glob("*.swift")):
         cleaned = strip_swift_comments_and_strings(path.read_text(encoding="utf-8"))
         cleaned_files.append((path, cleaned))
-        for match in CLASS_RE.finditer(cleaned):
-            class_name, bases = match.group(1), match.group(2)
-            if re.search(r"\bXCTestCase\b", bases):
-                xctest_classes.add(class_name)
 
+    xctest_classes = _resolve_xctest_classes(cleaned_files)
     discovered: set[str] = set()
-    for _path, cleaned in cleaned_files:
+
+    for path, cleaned in cleaned_files:
         brace_depth = 0
         current_type: str | None = None
         type_depth: int | None = None
-        pending_type: str | None = None
+        header_buf: list[str] = []
 
         for line in cleaned.splitlines():
             stripped = line.strip()
-            if brace_depth == 0:
-                class_match = CLASS_RE.search(stripped)
-                ext_match = EXTENSION_RE.search(stripped) if not class_match else None
-                if class_match:
-                    name = class_match.group(1)
-                    pending_type = name if name in xctest_classes else None
-                elif ext_match:
-                    name = ext_match.group(1)
-                    pending_type = name if name in xctest_classes else None
-            elif current_type is not None and brace_depth == type_depth:
-                if current_type not in SKIPPED_CLASS_SET:
-                    func_match = TEST_FUNC_RE.match(stripped)
-                    if func_match:
-                        discovered.add(f"{current_type}/{func_match.group(1)}")
+            if current_type is not None and brace_depth == type_depth and current_type not in SKIPPED_CLASS_SET:
+                func_match = TEST_FUNC_RE.match(stripped)
+                if func_match:
+                    discovered.add(f"{current_type}/{func_match.group(1)}")
 
             for ch in line:
                 if ch == "{":
+                    if brace_depth == 0:
+                        current_type = _type_from_header("".join(header_buf), xctest_classes)
+                        type_depth = 1 if current_type is not None else None
+                        header_buf.clear()
                     brace_depth += 1
-                    if pending_type is not None and current_type is None:
-                        current_type = pending_type
-                        type_depth = brace_depth
-                        pending_type = None
                 elif ch == "}":
-                    brace_depth = max(0, brace_depth - 1)
+                    brace_depth -= 1
+                    if brace_depth < 0:
+                        raise ValueError(f"{path}: unexpected closing brace while scanning UI tests")
                     if type_depth is not None and brace_depth < type_depth:
                         current_type = None
                         type_depth = None
+                    if brace_depth == 0:
+                        header_buf.clear()
+                elif brace_depth == 0:
+                    if ch == ";":
+                        header_buf.clear()
+                    else:
+                        header_buf.append(ch)
+            if brace_depth == 0:
+                header_buf.append("\n")
+
+        if brace_depth != 0:
+            raise ValueError(f"{path}: unbalanced braces (depth {brace_depth}) while scanning UI tests")
 
     return sorted(discovered)
 
