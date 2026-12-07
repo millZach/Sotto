@@ -103,13 +103,21 @@ const shownReplies = new WeakMap<AgentMessage, ShownReplyCacheEntry>()
 /**
  * Per-Watcher-thread latest assistant guard knowledge (IDs and boolean only, never text, ADR-0073): remembers whether
  * a thread's newest non-visual assistant message carried `attachments` or `watcherOwnChange` so `unloadWindow` clearing
- * `messages` keeps the exact guard without evicting across long conversations, while cold-restarted unloaded summaries
- * never drop a potentially attachment/ownChange-bearing `NO_REPLY`.
+ * `messages` and cold restarts reading summaries from `ThreadStore` keep the exact guard.
  */
 const summaryGuardByThread = new Map<string, { readonly id: string; readonly guarded: boolean }>()
 
+/** Records a Watcher thread's summary guard from its stored newest assistant message (used by `workspace.ts` on load/summary). */
+export function rememberWatcherSummaryGuard(threadId: string, assistant: AgentMessage | undefined): void {
+  if (assistant === undefined) { summaryGuardByThread.delete(threadId); return }
+  summaryGuardByThread.set(threadId, { id: assistant.id, guarded: Boolean(assistant.attachments?.length || assistant.watcherOwnChange) })
+}
+
 const isWatcherConversation = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
-/** Cached window projection: 0 reads for frozen unchanged arrays, O(1) tail-checked hit for unchanged mutable arrays. */
+const isAssistantTextMessage = (message: AgentMessage | undefined): message is AgentMessage =>
+  message !== undefined && message.role === 'assistant' && !isVisualMessage(message)
+
+/** Cached window projection: 0 reads for frozen unchanged arrays, O(1) incremental updates for mutable tail/steer edits. */
 interface TailFingerprint {
   readonly ref: AgentMessage | undefined
   readonly text: string | undefined
@@ -124,8 +132,11 @@ interface WindowProjectionCacheEntry {
   readonly running: boolean
   readonly frozen: boolean
   readonly length: number
+  readonly lastAssistantIndex: number
   readonly tail1: TailFingerprint
   readonly tail2: TailFingerprint
+  readonly lastAssistant: TailFingerprint
+  readonly dirtyCount: number
   readonly projected: readonly AgentMessage[]
 }
 const windowProjectionCache = new WeakMap<readonly AgentMessage[], WindowProjectionCacheEntry>()
@@ -182,54 +193,147 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
 }
 
 /**
- * Single-pass projection for one thread's messages: 0 element reads for frozen unchanged arrays, O(1) (at most 2 reads)
- * for unchanged mutable windows, zero allocations when clean, and strictly 1 read per element when a streaming silent
- * or leaked tail changes.
+ * Single-pass projection for one thread's messages: 0 element reads for frozen unchanged arrays, O(1) (at most 3 reads)
+ * for unchanged or incrementally-mutated tail/active-assistant windows (including behind user steers and single appends),
+ * and strictly 1 read per element on a brand-new window.
  */
 function projectThreadMessages(threadId: string, messages: readonly AgentMessage[], prefix: string, isWatcher: boolean, running: boolean): readonly AgentMessage[] {
-  const isFrozen = Object.isFrozen(messages)
-  const kept = windowProjectionCache.get(messages)
-  if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher && kept.running === running) {
-    if (kept.frozen && isFrozen) return kept.projected
-    const len = messages.length
-    if (kept.length === len
-      && sameFingerprint(kept.tail1, len > 0 ? messages[len - 1] : undefined)
-      && sameFingerprint(kept.tail2, len > 1 ? messages[len - 2] : undefined)) {
-      return kept.projected
-    }
-  }
   const len = messages.length
   if (len === 0) return messages
+  const isFrozen = Object.isFrozen(messages)
+  const kept = windowProjectionCache.get(messages)
+  if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher) {
+    if (kept.frozen && isFrozen && kept.running === running) return kept.projected
+    if (kept.length === len) {
+      const tailIndex = len - 1
+      const tail = messages[tailIndex]!
+      const prev = len > 1 ? messages[len - 2] : undefined
+      const lastAsstIndex = kept.lastAssistantIndex
+      const trackLastAsst = lastAsstIndex >= 0 && lastAsstIndex < len - 2
+      const lastAsst = trackLastAsst ? messages[lastAsstIndex] : undefined
+      const tailSame = sameFingerprint(kept.tail1, tail)
+      const prevSame = sameFingerprint(kept.tail2, prev)
+      const lastAsstSame = !trackLastAsst || sameFingerprint(kept.lastAssistant, lastAsst)
+      if (tailSame && prevSame && lastAsstSame && kept.running === running) return kept.projected
+      const roleChanged = isAssistantTextMessage(kept.tail1.ref) !== isAssistantTextMessage(tail)
+        || isAssistantTextMessage(kept.tail2.ref) !== isAssistantTextMessage(prev)
+        || (trackLastAsst && isAssistantTextMessage(kept.lastAssistant.ref) !== isAssistantTextMessage(lastAsst))
+      if (!roleChanged) {
+        const tailStreaming = running && isWatcher && isAssistantTextMessage(tail)
+        let dirtyCount = kept.dirtyCount
+        const updates: { readonly index: number; readonly next: AgentMessage }[] = []
+        const planSlot = (index: number, message: AgentMessage, prevRef: AgentMessage | undefined, streaming: boolean): void => {
+          const next = shownReply(message, prefix, isWatcher, streaming)
+          const wasDirty = kept.projected !== messages && kept.projected[index] !== prevRef
+          const isDirty = next !== message
+          if (wasDirty !== isDirty) dirtyCount += isDirty ? 1 : -1
+          updates.push({ index, next })
+        }
+        if (!tailSame || kept.running !== running) planSlot(tailIndex, tail, kept.tail1.ref, tailStreaming)
+        if (prev !== undefined && !prevSame) planSlot(len - 2, prev, kept.tail2.ref, false)
+        if (lastAsst !== undefined && !lastAsstSame) planSlot(lastAsstIndex, lastAsst, kept.lastAssistant.ref, false)
+        let result: readonly AgentMessage[]
+        if (dirtyCount === 0) {
+          result = messages
+        } else {
+          let out: AgentMessage[] | undefined
+          for (const { index, next } of updates) {
+            if (kept.projected === messages || next !== kept.projected[index]) {
+              out ??= kept.projected === messages ? messages.slice() : kept.projected.slice()
+              out[index] = next
+            }
+          }
+          result = out ?? kept.projected
+        }
+        const effectiveLastAsst = lastAsstIndex === tailIndex ? tail : lastAsstIndex === len - 2 ? prev : lastAsst
+        if (isWatcher && effectiveLastAsst !== undefined) rememberWatcherSummaryGuard(threadId, effectiveLastAsst)
+        windowProjectionCache.set(messages, {
+          prefix, isWatcher, running, frozen: false, length: len, lastAssistantIndex: lastAsstIndex,
+          tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(effectiveLastAsst),
+          dirtyCount, projected: result,
+        })
+        return result
+      }
+    } else if (kept.length === len - 1 && len >= 2) {
+      const tailIndex = len - 1
+      const tail = messages[tailIndex]!
+      const prev = messages[len - 2]!
+      const prevSame = sameFingerprint(kept.tail1, prev)
+      const lastAsstIndex = kept.lastAssistantIndex
+      const trackLastAsst = lastAsstIndex >= 0 && lastAsstIndex < len - 2
+      const lastAsst = trackLastAsst ? messages[lastAsstIndex] : undefined
+      const lastAsstSame = !trackLastAsst || sameFingerprint(kept.lastAssistant, lastAsst)
+      const roleChanged = isAssistantTextMessage(kept.tail1.ref) !== isAssistantTextMessage(prev)
+        || (trackLastAsst && isAssistantTextMessage(kept.lastAssistant.ref) !== isAssistantTextMessage(lastAsst))
+      if (!roleChanged) {
+        const tailStreaming = running && isWatcher && isAssistantTextMessage(tail)
+        let dirtyCount = kept.dirtyCount
+        const prevUpdates: { readonly index: number; readonly next: AgentMessage }[] = []
+        const planExisting = (index: number, message: AgentMessage, prevRef: AgentMessage | undefined): void => {
+          const next = shownReply(message, prefix, isWatcher, false)
+          const wasDirty = kept.projected !== messages && kept.projected[index] !== prevRef
+          const isDirty = next !== message
+          if (wasDirty !== isDirty) dirtyCount += isDirty ? 1 : -1
+          prevUpdates.push({ index, next })
+        }
+        if (!prevSame || kept.running) planExisting(len - 2, prev, kept.tail1.ref)
+        if (lastAsst !== undefined && !lastAsstSame) planExisting(lastAsstIndex, lastAsst, kept.lastAssistant.ref)
+        const tailNext = shownReply(tail, prefix, isWatcher, tailStreaming)
+        if (tailNext !== tail) dirtyCount++
+        let result: readonly AgentMessage[]
+        if (dirtyCount === 0) {
+          result = messages
+        } else {
+          const out = kept.projected === messages ? messages.slice() : [...kept.projected, tailNext]
+          for (const { index, next } of prevUpdates) out[index] = next
+          out[tailIndex] = tailNext
+          result = out
+        }
+        const nextLastAsstIndex = isAssistantTextMessage(tail) ? tailIndex : lastAsstIndex
+        const nextLastAsst = nextLastAsstIndex === tailIndex ? tail : nextLastAsstIndex === len - 2 ? prev : lastAsst
+        if (isWatcher && nextLastAsst !== undefined) rememberWatcherSummaryGuard(threadId, nextLastAsst)
+        windowProjectionCache.set(messages, {
+          prefix, isWatcher, running, frozen: false, length: len, lastAssistantIndex: nextLastAsstIndex,
+          tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(nextLastAsst),
+          dirtyCount, projected: result,
+        })
+        return result
+      }
+    }
+  }
   const tailIndex = len - 1
   const tail = messages[tailIndex]!
-  const prev = len > 1 ? messages[len - 2] : undefined
+  let prev: AgentMessage | undefined
   // Only a non-visual assistant message at the very end of a running turn is actively streaming.
-  const tailStreaming = running && isWatcher && tail.role === 'assistant' && !isVisualMessage(tail)
+  const tailStreaming = running && isWatcher && isAssistantTextMessage(tail)
   const tailNext = shownReply(tail, prefix, isWatcher, tailStreaming)
-  let lastAssistant: AgentMessage | undefined = tail.role === 'assistant' && !isVisualMessage(tail) ? tail : undefined
+  let lastAssistantIndex = isAssistantTextMessage(tail) ? tailIndex : -1
+  let lastAssistant: AgentMessage | undefined = lastAssistantIndex === tailIndex ? tail : undefined
   const trackLastAssistant = lastAssistant === undefined
   let allFrozen = isFrozen && Object.isFrozen(tail) && (tail.attachments === undefined || Object.isFrozen(tail.attachments))
-  let out: AgentMessage[] | undefined = tailNext !== tail ? new Array<AgentMessage>(len) : undefined
-  const visit = (message: AgentMessage, index: number): void => {
-    if (trackLastAssistant && message.role === 'assistant' && !isVisualMessage(message)) lastAssistant = message
+  let dirtyCount = tailNext !== tail ? 1 : 0
+  let out: AgentMessage[] | undefined = dirtyCount > 0 ? new Array<AgentMessage>(len) : undefined
+  for (let i = 0; i < tailIndex; i++) {
+    const message = messages[i]!
+    if (i === len - 2) prev = message
+    if (trackLastAssistant && isAssistantTextMessage(message)) { lastAssistantIndex = i; lastAssistant = message }
     if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
     const next = shownReply(message, prefix, isWatcher, false)
+    if (next !== message) dirtyCount++
     if (out !== undefined) {
-      out[index] = next
+      out[i] = next
     } else if (next !== message) {
-      out = messages.slice(0, index)
+      out = messages.slice(0, i)
       out.push(next)
     }
   }
-  for (let i = 0; i < tailIndex; i++) visit(messages[i]!, i)
   if (out !== undefined) out[tailIndex] = tailNext
-  if (isWatcher && lastAssistant !== undefined) {
-    summaryGuardByThread.set(threadId, { id: lastAssistant.id, guarded: Boolean(lastAssistant.attachments?.length || lastAssistant.watcherOwnChange) })
-  }
+  if (isWatcher && lastAssistant !== undefined) rememberWatcherSummaryGuard(threadId, lastAssistant)
   const result = out ?? messages
   windowProjectionCache.set(messages, {
-    prefix, isWatcher, running, frozen: allFrozen, length: len,
-    tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), projected: result,
+    prefix, isWatcher, running, frozen: allFrozen, length: len, lastAssistantIndex,
+    tail1: fingerprintOf(tail), tail2: fingerprintOf(prev), lastAssistant: fingerprintOf(lastAssistant),
+    dirtyCount, projected: result,
   })
   return result
 }
@@ -281,9 +385,9 @@ export function watcherSummaryAsShown(
         const remembered = summaryGuardByThread.get(threadId)
         if (remembered?.id === lastAssistant.id) guarded = remembered.guarded
       }
-      // On a cold restart with an unloaded window (`messages` empty and no remembered guard), never drop a standalone
-      // `NO_REPLY` that could have carried attachments or `watcherOwnChange`; still strip any leaked simulated-turn tail.
-      const effectiveGuarded = guarded ?? (messages !== undefined && messages.length === 0)
+      // Unknown guards default to false so cold unloaded silent replies (including `NO_REPLY\n<ADDITIONAL_METADATA>`)
+      // never leak into the sidebar; `workspace.ts` records the true guard from `ThreadStore` whenever it builds a summary.
+      const effectiveGuarded = guarded ?? false
       if (silentCandidate && !effectiveGuarded) {
         assistantSilent = true
       } else if (leakStripped || effectiveGuarded) {

@@ -101,6 +101,8 @@ describe('a shown reply', () => {
     expect(isWatcherSilentReply('NO_REPLY\nSotto has news of watched threads. It is in the note.')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news')).toBe(true)
     expect(isWatcherSilentReply('NO_REPLY\n<end_of_turn>\n<start_of_turn>user\n<USER_REQUEST>')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nuser\n<U')).toBe(true)
+    expect(isWatcherSilentReply('NO_REPLY\nuser\n<')).toBe(true)
     // Mid-stream character-by-character prefixes (starting at split-token `NO_`) never flash visible while streaming.
     for (const full of [
       leakedFull,
@@ -146,10 +148,17 @@ describe('a shown reply', () => {
     expect(stripWatcherLeakedTurn('PR #3035 merged cleanly.\r\n\r\n<USER_REQUEST>\r\nSotto has news of watched threads.')).toBe('PR #3035 merged cleanly.')
     expect(stripWatcherLeakedTurn('Done.\nthought\n<ADDITIONAL_METADATA>\nTime')).toBe('Done.')
     expect(stripWatcherLeakedTurn('Done.\nuser\n<USER_')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<USE')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n<US')).toBe('Done.')
+    expect(stripWatcherLeakedTurn('Done.\nuser\n[Sotto')).toBe('Done.')
     const fencedBackticks = 'Example of the bug:\n```\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nFixed now.'
     expect(stripWatcherLeakedTurn(fencedBackticks)).toBe(fencedBackticks)
+    const fencedWithQuotedTicks = 'Example:\n```\n> ```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nConclusion stays.'
+    expect(stripWatcherLeakedTurn(fencedWithQuotedTicks)).toBe(fencedWithQuotedTicks)
     const fencedTildes = 'Example:\n~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nDone.'
     expect(stripWatcherLeakedTurn(fencedTildes)).toBe(fencedTildes)
+    const fencedWithListTildes = 'Example:\n~~~\n- ~~~\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nConclusion stays.'
+    expect(stripWatcherLeakedTurn(fencedWithListTildes)).toBe(fencedWithListTildes)
     const nestedFenceInfo = 'Example:\n~~~markdown\n~~~js\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n~~~\nTrailing prose stays.'
     expect(stripWatcherLeakedTurn(nestedFenceInfo)).toBe(nestedFenceInfo)
     const listOpenedFence = '- ```\n  first\n  ```\n\n```\nuser\n<USER_REQUEST>\nSotto has news of watched threads.\n```\nTrailing prose stays.'
