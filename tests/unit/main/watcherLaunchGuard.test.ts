@@ -2,10 +2,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AgentHostSnapshot, AgentThread } from '../../../src/shared/agents'
+import type { AgentHostSnapshot, AgentRuntimeMode, AgentThread } from '../../../src/shared/agents'
 import { AtomicJsonStore } from '../../../src/main/storage/atomicJsonStore'
-import type { AcpLiveTurn, AcpOriginLike } from '../../../src/main/agents/acpAdapterState'
-import type { AcpAliasRecord, AcpPendingRequest, AcpRpcHandle, AcpSessionConnection } from '../../../src/main/agents/acpSessionHost'
+import { AcpThreadIndex, type AcpLiveTurn, type AcpOrigin } from '../../../src/main/agents/acpAdapterState'
+import type { AcpAliasRecord, AcpNewAliasBase, AcpPendingRequest, AcpPreparedSend, AcpRpcHandle, AcpSessionConnection } from '../../../src/main/agents/acpSessionHost'
 import { AntigravityAcpHost } from '../../../src/main/agents/antigravity'
 import { AntigravityUncertain } from '../../../src/main/agents/antigravityRpc'
 import { CursorAcpHost } from '../../../src/main/agents/cursor'
@@ -14,7 +14,7 @@ import { DeepSeekAcpHost } from '../../../src/main/agents/deepseek'
 import { GrokAcpHost } from '../../../src/main/agents/grok'
 import { GrokUncertain } from '../../../src/main/agents/grokRpc'
 import { HermesAcpHost } from '../../../src/main/agents/hermes'
-import type { AgentHostResult, ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
+import type { AgentHostCommand, ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
 import { MuseMspHost } from '../../../src/main/agents/muse'
 import { MuseUncertain } from '../../../src/main/agents/museRpc'
 import {
@@ -82,17 +82,24 @@ interface AdapterGuardSurface {
   checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined>
 }
 
-interface TestAlias extends AcpAliasRecord { sessionId?: string }
+interface TestAlias extends AcpAliasRecord {
+  sessionId?: string
+  origins: AcpOrigin[]
+  answeredRequestIds: string[]
+}
 interface TestConnection extends AcpSessionConnection<AcpRpcHandle> { readonly watcher: boolean }
+class TestWatcherUncertain extends Error {}
+class TestWatcherRejected extends Error {}
 
 class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   TestAlias,
-  { readonly alias: TestAlias },
+  AcpThreadIndex<AcpOrigin, TestAlias>,
   AcpRpcHandle,
   TestConnection,
-  AcpLiveTurn<AcpOriginLike>,
+  AcpLiveTurn<AcpOrigin>,
   AcpPendingRequest<TestConnection>
 > {
+  protected readonly providerId = 'test-watcher-acp'
   readonly closedRpcs: AcpRpcHandle[] = []
   private rpcSeq = 0
 
@@ -120,13 +127,22 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   }
 
   protected sessionIdOf(alias: TestAlias): string | undefined { return alias.sessionId }
-  protected createIndex(alias: TestAlias) { return { alias } }
-  protected assertGeneration(generation: number): void {
-    if (generation !== this.generation) throw new Error('TestWatcherAcp generation changed')
+  protected createIndex(alias: TestAlias): AcpThreadIndex<AcpOrigin, TestAlias> { return new AcpThreadIndex<AcpOrigin, TestAlias>(alias) }
+  protected isUncertainError(error: unknown): boolean { return error instanceof TestWatcherUncertain }
+  protected isRejectedError(error: unknown): boolean { return error instanceof TestWatcherRejected }
+  protected createUncertainError(message: string): Error { return new TestWatcherUncertain(message) }
+  protected async startProcess(): Promise<TestConnection> { throw new Error('unused') }
+  protected async attachLoadedSession(): Promise<void> { /* no-op */ }
+  protected finishLoadedSession(): void { /* no-op */ }
+  protected runtimeModeOf(command: { runtimeMode?: AgentRuntimeMode | undefined }): AgentRuntimeMode { return command.runtimeMode ?? 'approval-required' }
+  protected createAlias(base: AcpNewAliasBase): TestAlias { return { ...base, turns: 0, origins: [], answeredRequestIds: [] } }
+  protected async createNewSession(): Promise<void> { /* no-op */ }
+  protected async prepareSend(): Promise<AcpPreparedSend<AcpOrigin, AcpLiveTurn<AcpOrigin>>> { throw new Error('unused') }
+  protected answerPending(_pending: AcpPendingRequest<TestConnection>, _command: Extract<AgentHostCommand, { type: 'answer' }>): unknown {
+    void _pending; void _command
+    return { outcome: { outcome: 'selected', optionId: 'allow' } }
   }
-  protected override profileCheckChanged(): Error { return new Error('TestWatcherAcp profile check changed') }
-  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
-  protected async load(id: string): Promise<TestConnection> {
+  protected override async load(id: string): Promise<TestConnection> {
     const rpc: AcpRpcHandle = {
       pid: ++this.rpcSeq,
       closed: Promise.resolve(),
@@ -142,10 +158,9 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   }
   protected endTurn(): void { /* no-op */ }
   protected declinePending(): unknown { return { outcome: { outcome: 'cancelled' } } }
-  protected async executeGuarded(): Promise<AgentHostResult> { return { accepted: true } }
 
   seedWatcherThread(id: string, profile: WatcherLaunchProfile): void {
-    this.aliases[id] = { projectId: 'p-1', cwd: '/repo', title: 'Watcher', modelId: 'm-1', runtimeMode: 'approval-required', sessionId: `sess-${id}` }
+    this.aliases[id] = { projectId: 'p-1', cwd: '/repo', title: 'Watcher', modelId: 'm-1', runtimeMode: 'approval-required', turns: 0, origins: [], answeredRequestIds: [], sessionId: `sess-${id}` }
     this.thread(id)
     this.knownLaunchProfiles.set(id, profile)
   }
@@ -153,6 +168,10 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   async startSession(id: string): Promise<TestConnection> { return this.load(id) }
   liveConnection(id: string): TestConnection | undefined { return this.connections.get(id) }
   currentGeneration(): number { return this.generation }
+  seedPending(id: string, request: AgentThread['requests'][number], connection: TestConnection): void {
+    this.pending.set(request.id, { threadId: id, wireId: 9, request, connection, answering: false })
+    this.thread(id).requests.push(request)
+  }
 }
 
 const tempDirs: string[] = []
@@ -499,5 +518,32 @@ describe('watcherLaunchGuard', () => {
       emit: () => directOrder.push('emit'),
     })).toThrow('revoke boom')
     expect(directOrder).toEqual(['close', 'revoke', 'emit'])
+  })
+
+  it('enforces Watcher permission-mode and remembered-choice guards through WatcherAcpSessionHost', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-acp-guard-'))
+    tempDirs.push(dir)
+    const host = new FakeWatcherAcpHost(dir)
+    host.useLaunchProfiles({ profileFor: vi.fn(async () => VALID_PROFILE) })
+    await host.connect()
+    host.seedWatcherThread('w-1', VALID_PROFILE)
+    const conn = await host.startSession('w-1')
+
+    // Watcher threads refuse provider-specific permission modes through WatcherAcpSessionHost.assertCommandAccess.
+    await expect(host.execute({
+      type: 'configure-thread', commandId: 'cmd-w-mode', threadId: 'w-1', providerMode: 'custom-mode',
+    })).rejects.toThrow('Choose one of Watcher’s ordinary permission modes.')
+
+    // Watcher threads refuse remembered permission choices through WatcherAcpSessionHost.assertAnswerAccess.
+    host.seedPending('w-1', {
+      id: 'req-w1', kind: 'permission', text: 'Run?', options: [],
+      permissionChoices: [{ id: 'always', label: 'Always allow', kind: 'allow-session' }],
+    }, conn)
+    await expect(host.execute({
+      type: 'answer', commandId: 'cmd-w-ans', threadId: 'w-1', requestId: 'req-w1', answer: '', approved: true, permissionChoice: 'always',
+    })).rejects.toThrow('Watcher cannot remember this permission grant. Allow this request once, or deny it.')
+
+    host.disconnect()
+    await host.closed()
   })
 })

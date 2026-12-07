@@ -5,10 +5,12 @@ import {
   type AcpPendingRequest,
   type AcpRpcHandle,
   type AcpSessionConnection,
+  type AcpThreadIndexLike,
 } from './acpSessionHost'
-import type { AcpLiveTurn, AcpOriginLike } from './acpAdapterState'
-import type { ThreadLaunchProfiles, WatcherLaunchProfile } from './host'
+import type { AcpLiveTurn, AcpOrigin } from './acpAdapterState'
+import type { AgentHostCommand, ThreadLaunchProfiles, WatcherLaunchProfile } from './host'
 import { validateWatcherProfile, WatcherProfileRefusal } from './watcherProfile'
+import { assertWatcherPermission, assertWatcherPermissionChoice } from './watcherProviderTools'
 
 /** Live process/connection entry checked by Watcher launch-profile guards. */
 export interface WatcherLaunchEntry<Rpc> {
@@ -101,17 +103,32 @@ export function finishWatcherProfileRevocation(teardown: WatcherProfileRevocatio
 /** Shared Watcher launch-profile guard and revocation for ACP hosts that can run Watcher (`AntigravityAcpHost`, `CursorAcpHost`). */
 export abstract class WatcherAcpSessionHost<
   Alias extends AcpAliasRecord,
-  Index extends { readonly alias: Alias },
+  Index extends AcpThreadIndexLike<Alias, Origin>,
   Rpc extends AcpRpcHandle,
   Connection extends AcpSessionConnection<Rpc> & { readonly watcher: boolean },
-  Turn extends AcpLiveTurn<AcpOriginLike>,
+  Turn extends AcpLiveTurn<Origin>,
   Pending extends AcpPendingRequest<Connection>,
-> extends AcpSessionHost<Alias, Index, Rpc, Connection, Turn, Pending> {
+  Origin extends AcpOrigin = AcpOrigin,
+> extends AcpSessionHost<Alias, Index, Rpc, Connection, Turn, Pending, WatcherLaunchProfile | undefined, Origin> {
   protected readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
 
-  protected abstract profileCheckChanged(): Error
+  protected profileCheckChanged(): Error {
+    return this.createUncertainError(`${this.state.name}’s connection changed while the thread’s profile was checked.`)
+  }
   protected get missingWatcherToolsMessage(): string {
     return `This ${this.state.name} process started without Watcher’s tools. Nothing was sent. Reopen Watcher.`
+  }
+  protected guardSessionAccess(id: string): Promise<WatcherLaunchProfile | undefined> { return this.checkLaunchProfile(id) }
+  protected override guardLoadAccess(id: string): Promise<WatcherLaunchProfile | undefined> { return this.launchProfile(id) }
+  protected override assertCommandAccess(command: AgentHostCommand & { threadId: string }, profile: WatcherLaunchProfile | undefined): void {
+    if (profile) assertWatcherPermission(command)
+  }
+  protected override assertAnswerAccess(
+    pending: Pending,
+    command: Extract<AgentHostCommand, { type: 'answer' }>,
+    profile: WatcherLaunchProfile | undefined,
+  ): void {
+    if (profile) assertWatcherPermissionChoice(pending.request, command.permissionChoice)
   }
 
   private watcherLaunchContext(): WatcherLaunchContext<Rpc> {
