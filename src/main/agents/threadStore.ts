@@ -28,6 +28,8 @@ export interface RecordedUserMessageIdentity { readonly threadId: string; readon
  * over anyway and waits for the lock as any write on main does.
  */
 const TAKE_OVER_PATIENCE_MS = 10_000
+/** Shared zero slot for bounded synchronous waits when shutdown finishes a deferred worker takeover. */
+const TAKE_OVER_SLEEP = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
 
 /**
  * A read on main this long or longer is reported (`onSlowRead`). Every read of a pane is a few milliseconds even at the
@@ -160,7 +162,34 @@ const migrations = [{
   // without scanning wide message rows (#2733).
   version: 11,
   sql: 'CREATE INDEX IF NOT EXISTS messages_thread_role_position ON messages(thread_id, role, position);',
+}, {
+  // Exact per-worker-run write receipts and committed write watermark committed inside each transaction/savepoint so
+  // main's read snapshots and crash recovery identify committed writes by ID without serializing payloads on main.
+  version: 12,
+  sql: `
+    CREATE TABLE IF NOT EXISTS event_write_receipts (
+      thread_id TEXT NOT NULL,
+      run_id TEXT NOT NULL,
+      write_id INTEGER NOT NULL,
+      detail INTEGER NOT NULL DEFAULT 0,
+      anonymized INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (thread_id, run_id, write_id, anonymized)
+    );
+    CREATE INDEX IF NOT EXISTS event_write_receipts_run_write ON event_write_receipts(run_id, write_id);
+    CREATE TABLE IF NOT EXISTS worker_write_state (
+      run_id TEXT PRIMARY KEY NOT NULL,
+      last_write_id INTEGER NOT NULL
+    );
+  `,
 }]
+
+/** Worker write identity committed atomically beside a thread's events inside the same SQLite transaction/savepoint. */
+export interface EventWriteReceipt {
+  readonly runId: string
+  readonly writeId: number
+  /** Receipts strictly older than this write ID have already been confirmed on main and may be pruned for this thread. */
+  readonly pruneBefore?: number | undefined
+}
 
 /** One visual as the store keeps it: the visual, when it arrived, and where in the thread it was drawn. */
 export interface StoredVisual {
@@ -218,6 +247,11 @@ function activityIdentityHash(threadId: string, activityId: string): string {
   return createHash('sha256').update(`${threadId.length}:`).update(threadId).update(activityId).digest('hex')
 }
 
+/** Per-worker-run salted SHA-256 hex hash replacing cleartext thread IDs in `event_write_receipts` across `history-off` redaction. */
+export function anonReceiptThread(runId: string, threadId: string): string {
+  return createHash('sha256').update(`${runId.length}:`).update(runId).update(threadId).digest('hex')
+}
+
 /** One window of a thread's history, newest first in the store's own order (oldest to newest here). */
 export interface ThreadMessageWindow {
   readonly messages: AgentMessage[]
@@ -238,6 +272,85 @@ export interface ThreadWindowOptions {
 }
 
 export const EMPTY_WINDOW: ThreadMessageWindow = { messages: [], earlierAvailable: false, firstPosition: -1, lastPosition: -1 }
+
+/** One deferred alias-free hidden-row update tagged with its monotonic overlay sequence number. */
+export interface DeferredHiddenOp {
+  readonly seq: number
+  readonly event: ThreadEvent
+}
+
+/** Append-only versioned log of deferred alias-free hidden updates: O(1) append with zero older-entry copies on linear chains. */
+export interface DeferredHiddenLog {
+  readonly entries: Map<string, { readonly version: number; readonly barrier: number; readonly op: DeferredHiddenOp }[]>
+  version: number
+}
+
+/** Immutable point-in-time snapshot into a `DeferredHiddenLog`. */
+export interface DeferredHiddenSnapshot {
+  readonly log: DeferredHiddenLog
+  readonly version: number
+}
+
+/** Hidden/outside message mutation stamped with the deferred sequence it supersedes. */
+export interface HiddenMessageEntry {
+  readonly message: AgentMessage | undefined
+  readonly seq: number
+}
+
+/** Append-only versioned log of mutated hidden/outside entries so linear chains are O(1) with zero copies and branches stay immutable. */
+export interface HiddenStateLog {
+  readonly entries: Map<string, { readonly version: number; readonly entry: HiddenMessageEntry }[]>
+  version: number
+}
+
+/** Immutable point-in-time snapshot into a `HiddenStateLog`. */
+export interface HiddenStateSnapshot {
+  readonly log: HiddenStateLog
+  readonly version: number
+}
+
+/** Newest surviving hidden row strictly before `boundaryPosition`, cached until its `messageId` is deleted. */
+export interface WindowFloorEntry {
+  readonly position: number
+  readonly messageId: string | null
+}
+
+/** Lazy position and hidden-row lookups attached to sparse or partial windows so ordinary reads allocate no position arrays. */
+export interface WindowPositionSource {
+  readonly positions: () => readonly number[]
+  readonly lastBefore: (beforePosition: number, deletedIds?: ReadonlySet<string>) => number
+  /** Base SQLite `lastBefore` kept flat so chained overlays never nest `lastBefore` closures. */
+  readonly baseLastBefore?: ((beforePosition: number, deletedIds?: ReadonlySet<string>) => number) | undefined
+  /** SQLite floor-row lookup returning both position and messageId so unrelated deletions reuse `cachedFloor` in O(1). */
+  readonly lastBeforeEntry?: ((beforePosition: number, deletedIds?: ReadonlySet<string>) => WindowFloorEntry) | undefined
+  readonly cachedFloor?: WindowFloorEntry | undefined
+  readonly oldestBefore?: ((messageId: string, beforePosition: number) => AgentMessage | undefined) | undefined
+  /** Original firstPosition boundary preserved across chained overlays even if the visible window empties. */
+  readonly boundaryPosition?: number | undefined
+  /** Persistent versioned map of mutated outside/hidden message entries (deleted -> undefined, or updated) carried across chained overlays. */
+  readonly hiddenState?: HiddenStateSnapshot | undefined
+  /** Append-only versioned snapshot of deferred alias-free hidden updates (O(1) append on linear chains, immutable on branch). */
+  readonly pendingHiddenState?: DeferredHiddenSnapshot | undefined
+  readonly pendingHiddenSeq?: number | undefined
+  /** Base sparse positions loader and accumulated tail additions kept flat so chained overlays never nest closures. */
+  readonly basePositions?: (() => readonly number[]) | undefined
+  readonly baseCount?: number | undefined
+  readonly baseLastPosition?: number | undefined
+  readonly addedCount?: number | undefined
+  readonly firstAddedPosition?: number | undefined
+}
+
+const windowPositionSources = new WeakMap<ThreadMessageWindow, WindowPositionSource>()
+
+/** Lazy position source attached to a sparse or partial window without altering `ThreadMessageWindow`'s shape. */
+export function windowPositionSource(window: ThreadMessageWindow): WindowPositionSource | undefined {
+  return windowPositionSources.get(window)
+}
+
+/** Records a lazy position source for a derived window without altering `ThreadMessageWindow`'s shape. */
+export function noteWindowPositionSource(window: ThreadMessageWindow, source: WindowPositionSource): void {
+  windowPositionSources.set(window, source)
+}
 
 /** How many messages a thread holds, and its newest user and assistant messages: what its summary is made from. */
 export interface ThreadSummaryMessages {
@@ -312,6 +425,13 @@ export class ThreadStore {
    * connection only reads. Absent, this connection writes and SQLite checkpoints in the save.
    */
   private worker: StoreWorker | undefined
+  /** Deferred takeover after a gone worker still held SQLite's write lock, so shutdown can wait for it within budget. */
+  private pendingTakeOver: { readonly worker: StoreWorker; readonly unanswered: readonly UnansweredWrite[]; timer: ReturnType<typeof setTimeout> | undefined } | undefined
+  /** Set when `writeOnMain` failed to reload `activity_redactions`, so writes stay `query_only=ON` and retry takeover on next write. */
+  private mainWritePending = false
+  /** Tracks whether a durable receipt deletion in memory mode still needs its WAL scrub retried, or the durable file is known receipt-free. */
+  private durableScrubPending = false
+  private durableReceiptsClean = false
   /** Whether a read transaction is open on this connection (`reading`). */
   private inRead = false
   /** Hears every write the worker went without answering, in order, once this connection writes again. */
@@ -372,21 +492,47 @@ export class ThreadStore {
    * goes without being stopped hands both back (`writeOnMain`).
    */
   private startWorker(db: DatabaseSync): void {
-    const worker = StoreWorker.start(this.path, this.storeWorker, unanswered => {
+    const worker = StoreWorker.start(this.path, this.storeWorker, (unanswered, deadline) => {
       const since = Date.now()
       // A worker that goes can still hold the write lock while it ends. Main never waits for it on its own thread, where
       // a busy wait for each write it finishes would hold the window for seconds: it looks without waiting, and while
       // the lock is held looks again shortly. The writes stay unanswered, so nothing posted after them goes first.
-      const takeOver = (wait: number): void => {
-        if (this.worker !== worker || this.db === undefined) return
-        if (unanswered.length && Date.now() - since < TAKE_OVER_PATIENCE_MS && !this.writeLockFree(this.db)) {
-          setTimeout(() => { takeOver(Math.min(wait * 2, 200)) }, wait).unref?.()
-          return
+      const takeOver = (wait: number, budgetDeadline?: number): boolean => {
+        if (worker === undefined || this.worker !== worker || this.db === undefined) return true
+        if (budgetDeadline !== undefined && performance.now() >= budgetDeadline) {
+          this.pendingTakeOver = { worker, unanswered, timer: undefined }
+          return false
         }
-        this.writeOnMain()
+        if (unanswered.length && Date.now() - since < TAKE_OVER_PATIENCE_MS && !this.writeLockFree(this.db)) {
+          if (budgetDeadline !== undefined && performance.now() >= budgetDeadline) {
+            this.pendingTakeOver = { worker, unanswered, timer: undefined }
+            return false
+          }
+          const timer = setTimeout(() => { takeOver(Math.min(wait * 2, 200)) }, wait)
+          timer.unref?.()
+          this.pendingTakeOver = { worker, unanswered, timer }
+          return true
+        }
+        if (budgetDeadline !== undefined && performance.now() >= budgetDeadline) {
+          this.pendingTakeOver = { worker, unanswered, timer: undefined }
+          return false
+        }
+        const active = this.pendingTakeOver
+        if (active?.worker === worker) {
+          if (active.timer !== undefined) clearTimeout(active.timer)
+          this.pendingTakeOver = undefined
+        }
+        try {
+          this.writeOnMain()
+        } catch {
+          // During a bounded shutdown drain, report takeover failure so `drain` abandons immediately without retrying writes.
+          if (budgetDeadline !== undefined) return false
+          // Outside drain, keep `query_only=ON` retryable while the listener settles unanswered writes cleanly.
+        }
         this.unansweredListener?.(unanswered)
+        return true
       }
-      takeOver(5)
+      return takeOver(5, deadline)
     })
     if (worker === undefined) return
     try { db.exec('PRAGMA query_only=ON; PRAGMA wal_autocheckpoint=0') } catch (error) { worker.stop(); throw error }
@@ -398,6 +544,39 @@ export class ThreadStore {
 
   /** Hears the writes the store worker went without answering, once this connection has taken over writing. */
   onUnanswered(listener: ((unanswered: readonly UnansweredWrite[]) => void) | undefined): void { this.unansweredListener = listener }
+
+  /**
+   * Completes a deferred worker takeover synchronously during shutdown, waiting up to `limitMs` (or `TAKE_OVER_PATIENCE_MS`
+   * when unbounded) for a gone worker's write lock to clear so recoverable writes are not abandoned. When a bounded
+   * budget expires while the lock is still held, returns false rather than falling through into blocked replays.
+   */
+  finishTakeOver(limitMs?: number): boolean {
+    const pending = this.pendingTakeOver
+    if (!pending || this.worker !== pending.worker || this.db === undefined) return false
+    const waitLimit = limitMs === undefined ? TAKE_OVER_PATIENCE_MS : Math.max(0, limitMs)
+    if (limitMs !== undefined && waitLimit === 0) return false
+    const deadline = performance.now() + waitLimit
+    for (;;) {
+      if (limitMs !== undefined && performance.now() >= deadline) return false
+      if (this.writeLockFree(this.db)) break
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) {
+        if (limitMs !== undefined) return false
+        break
+      }
+      Atomics.wait(TAKE_OVER_SLEEP, 0, 0, Math.min(25, Math.ceil(remaining)))
+    }
+    if (limitMs !== undefined && performance.now() >= deadline) return false
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    this.pendingTakeOver = undefined
+    try {
+      this.writeOnMain()
+    } catch {
+      return false
+    }
+    this.unansweredListener?.(pending.unanswered)
+    return true
+  }
 
   /** Whether the write lock is free now, asked without waiting for it and without writing anything. */
   private writeLockFree(db: DatabaseSync): boolean {
@@ -421,9 +600,22 @@ export class ThreadStore {
     this.worker = undefined
     const db = this.db
     if (db === undefined) return
-    db.exec('PRAGMA query_only=OFF; PRAGMA wal_autocheckpoint=1000')
     this.forgetHeld()
-    for (const row of this.statement('SELECT identity_hash FROM activity_redactions').all()) this.activityRedactions.add(String(row.identity_hash))
+    this.mainWritePending = true
+    this.ensureMainWritable()
+  }
+
+  /** Completes deferred main-thread write enablement by reloading `activity_redactions` before unlocking `query_only=OFF`. */
+  private ensureMainWritable(): void {
+    if (!this.mainWritePending) return
+    const db = this.db
+    if (db === undefined) { this.mainWritePending = false; return }
+    const rows = this.statement('SELECT identity_hash FROM activity_redactions').all()
+    for (const row of rows) this.activityRedactions.add(String(row.identity_hash))
+    this.redactionRevision++
+    this.redactionChecks.clear()
+    db.exec('PRAGMA query_only=OFF; PRAGMA wal_autocheckpoint=1000')
+    this.mainWritePending = false
   }
 
   /** Lets go of what this connection holds of these threads, or of every thread, as when another connection wrote. */
@@ -465,15 +657,49 @@ export class ThreadStore {
     }
   }
 
-  /** The newest event sequence this thread holds, or 0: the events of the next write posted for it come after it. */
-  eventFrontier(threadId: string): number {
-    const row = this.statement('SELECT MAX(seq) AS seq FROM events WHERE thread_id = ?').get(threadId)
-    return row?.seq === null || row?.seq === undefined ? 0 : Number(row.seq)
+  /** Newest worker write ID whose transaction has committed for `runId` in this read snapshot, or 0. */
+  lastCommittedWriteId(runId: string): number {
+    const row = this.statement('SELECT last_write_id FROM worker_write_state WHERE run_id = ?').get(runId)
+    return row?.last_write_id === null || row?.last_write_id === undefined ? 0 : Number(row.last_write_id)
   }
 
-  /** How many events this thread holds after `seq`: only those posted since, so it reads no more than they are. */
-  eventsAfterFrontier(threadId: string, seq: number): number {
-    return Number(this.statement('SELECT COUNT(*) AS count FROM events WHERE thread_id = ? AND seq > ?').get(threadId, seq)!.count)
+  /** Committed worker write IDs and their integer detail values for this thread in this read snapshot, from `minWriteId` up. */
+  committedWriteReceipts(threadId: string, runId: string, minWriteId: number, anonymized = false): Map<number, number> {
+    const rows = this.statement('SELECT write_id, detail FROM event_write_receipts WHERE thread_id = ? AND run_id = ? AND write_id >= ? AND anonymized = ?')
+      .all(threadId, runId, minWriteId, anonymized ? 1 : 0)
+    const receipts = new Map<number, number>()
+    for (const row of rows) receipts.set(Number(row.write_id), Number(row.detail))
+    return receipts
+  }
+
+  /** Which worker event writes for this thread have committed in this read snapshot, from `minWriteId` up. */
+  committedWriteIds(threadId: string, runId: string, minWriteId: number, anonymized = false): Set<number> {
+    return new Set(this.committedWriteReceipts(threadId, runId, minWriteId, anonymized).keys())
+  }
+
+  /** Integer detail stored alongside a committed receipt (such as the visual deletion count), or 0. */
+  committedWriteDetail(threadId: string, runId: string, writeId: number, anonymized = false): number {
+    const row = this.statement('SELECT detail FROM event_write_receipts WHERE thread_id = ? AND run_id = ? AND write_id = ? AND anonymized = ?')
+      .get(threadId, runId, writeId, anonymized ? 1 : 0)
+    return row?.detail === null || row?.detail === undefined ? 0 : Number(row.detail)
+  }
+
+  /** Newest `history-off` redaction write ID committed for `runId` (0 when none), read once per recovery pass. */
+  lastRedactionWriteId(runId: string): number {
+    const row = this.statement("SELECT MAX(write_id) AS last FROM event_write_receipts WHERE thread_id = '' AND run_id = ? AND detail = -1 AND anonymized = 0")
+      .get(runId)
+    return row?.last === null || row?.last === undefined ? 0 : Number(row.last)
+  }
+
+  /** Drops receipts and watermarks from earlier worker runs, called when a store worker opens the file. */
+  pruneWriteReceipts(keepRunId: string): void {
+    this.statement('DELETE FROM event_write_receipts WHERE run_id != ?').run(keepRunId)
+    this.statement('DELETE FROM worker_write_state WHERE run_id != ?').run(keepRunId)
+  }
+
+  /** Drops receipts already confirmed on main for `runId` so idle threads leave no receipt accumulation. */
+  pruneConfirmedWriteReceipts(runId: string, beforeWriteId: number): void {
+    this.statement('DELETE FROM event_write_receipts WHERE run_id = ? AND write_id < ?').run(runId, beforeWriteId)
   }
 
   /** Whether the thread holds this visual. */
@@ -492,10 +718,12 @@ export class ThreadStore {
    * Keep local history turned off, and the store worker took the file's words out and closed it: this run goes on in
    * memory without a second pass over the file. The identities the file keeps are read before it closes.
    */
-  enterMemory(): void {
+  enterMemory(limitMs?: number): void {
     if (this.memory) return
+    if (limitMs !== undefined && limitMs <= 0) throw new Error('Thread history could not be saved')
+    const deadline = limitMs === undefined ? undefined : performance.now() + limitMs
     const redactions = this.db === undefined ? [] : this.statement('SELECT identity_hash FROM activity_redactions').all().map(row => String(row.identity_hash))
-    this.close()
+    this.close(deadline === undefined ? undefined : Math.max(0, deadline - performance.now()))
     this.open({ ephemeral: true, redacted: redactions })
   }
 
@@ -543,11 +771,16 @@ export class ThreadStore {
     this.hiddenWakeUpCache.clear()
     // The worker's connection closes first, so main's close is the file's last and checkpoints the log as it always did; it
     // may write again for that, since a connection that only reads leaves the log behind.
+    if (this.pendingTakeOver?.timer !== undefined) clearTimeout(this.pendingTakeOver.timer)
+    this.pendingTakeOver = undefined
     if (this.worker) {
       this.worker.stop(limitMs)
       try { this.db?.exec('PRAGMA query_only=OFF') } catch { /* The connection is going either way. */ }
     }
     this.worker = undefined
+    this.mainWritePending = false
+    this.durableScrubPending = false
+    this.durableReceiptsClean = false
     this.inRead = false
     this.db?.close()
     this.db = undefined
@@ -593,7 +826,7 @@ export class ThreadStore {
       }
       this.durableRedactions.rememberActivityRedactions(added)
     } else {
-      const db = this.requireOpen()
+      const db = this.requireWritable()
       // A redaction a power cut undid would let a provider replay bring the record back.
       flushedCommits(db, () => {
         db.exec('BEGIN IMMEDIATE')
@@ -612,6 +845,11 @@ export class ThreadStore {
   redactActivityIdentities(threadId: string, activityIds: readonly string[]): void {
     this.requireOpen()
     this.rememberActivityRedactions(activityIds.map(id => activityIdentityHash(threadId, id)))
+  }
+
+  /** Read-only check used by crash recovery to skip redacted activities when reconstructing deterministic validation errors. */
+  isActivityRedacted(threadId: string, activityId: string): boolean {
+    return this.activityWasRedacted(threadId, activityId)
   }
 
   private activityWasRedacted(threadId: string, activityId: string): boolean {
@@ -676,7 +914,7 @@ export class ThreadStore {
   }
 
   markSubagentWordsMoved(): void {
-    writeMeta(this.requireOpen(), 'subagentWordsMoved', '1')
+    writeMeta(this.requireWritable(), 'subagentWordsMoved', '1')
   }
 
   /** Usage's history import (ADR-0083): each user message's identity, instant and wake-up mark. Reads no text. */
@@ -752,8 +990,8 @@ export class ThreadStore {
   }
 
   /** Persists the bounded authoritative list, encoding only records whose values changed. */
-  syncActivities(threadId: string, activities: readonly AgentActivity[], epoch?: string): void {
-    this.syncActivitiesMany([{ threadId, activities, epoch }])
+  syncActivities(threadId: string, activities: readonly AgentActivity[], epoch?: string, receipt?: EventWriteReceipt): void {
+    this.syncActivitiesMany([{ threadId, activities, epoch }], receipt)
   }
 
   /**
@@ -761,35 +999,69 @@ export class ThreadStore {
    * per thread. A savepoint per thread keeps one thread's failure from undoing the others: they commit, and the first
    * failure is thrown after them. A thread whose write failed keeps its earlier state, so the next save retries it.
    */
-  syncActivitiesMany(entries: readonly { threadId: string; activities: readonly AgentActivity[]; epoch?: string | undefined }[]): void {
-    const db = this.requireOpen()
+  syncActivitiesMany(
+    entries: readonly { threadId: string; activities: readonly AgentActivity[]; epoch?: string | undefined }[],
+    receipt?: EventWriteReceipt,
+    failed?: Set<string>,
+  ): void {
+    const db = this.requireWritable()
     let failure: unknown
     const plans: ActivitySyncPlan[] = []
+    const unchanged: string[] = []
     for (const entry of entries) {
       try {
         const plan = this.planActivitySync(entry.threadId, entry.activities, entry.epoch)
         if (plan) plans.push(plan)
-      } catch (error) { failure ??= error }
+        else unchanged.push(entry.threadId)
+      } catch (error) { failed?.add(entry.threadId); failure ??= error }
     }
-    if (plans.length) {
+    if (plans.length || (receipt !== undefined && unchanged.length > 0)) {
       const written: ActivitySyncPlan[] = []
-      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.exec('BEGIN IMMEDIATE')
+      } catch (error) {
+        failed?.clear()
+        throw error
+      }
       try {
         for (const plan of plans) {
           db.exec('SAVEPOINT activity_sync')
           try {
             this.writeActivityPlan(plan)
+            if (receipt !== undefined) {
+              this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+                .run(plan.threadId, receipt.runId, receipt.writeId)
+            }
             db.exec('RELEASE SAVEPOINT activity_sync')
             written.push(plan)
           } catch (error) {
             db.exec('ROLLBACK TO SAVEPOINT activity_sync')
             db.exec('RELEASE SAVEPOINT activity_sync')
+            failed?.add(plan.threadId)
             failure ??= error
           }
+        }
+        if (receipt !== undefined) {
+          // Record receipts for unchanged threads inside per-thread savepoints so one thread's failure never undoes another's.
+          for (const threadId of unchanged) {
+            db.exec('SAVEPOINT activity_sync')
+            try {
+              this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+                .run(threadId, receipt.runId, receipt.writeId)
+              db.exec('RELEASE SAVEPOINT activity_sync')
+            } catch (error) {
+              db.exec('ROLLBACK TO SAVEPOINT activity_sync')
+              db.exec('RELEASE SAVEPOINT activity_sync')
+              failed?.add(threadId)
+              failure ??= error
+            }
+          }
+          this.recordWriteState(receipt)
         }
         db.exec('COMMIT')
       } catch (error) {
         try { db.exec('ROLLBACK') } catch { /* The commit's own failure is the one to report. */ }
+        failed?.clear()
         throw error
       }
       // Only a committed revision can suppress the next save. A failed transaction keeps its retry.
@@ -886,15 +1158,16 @@ export class ThreadStore {
 
   /** The same for a run of events, so a publish costs one transaction. Returns the last sequence written. */
   /** A reset waits for the disk: whatever it took out, a rewind's turns among them, a power cut must not bring back. */
-  appendMany(threadId: string, events: readonly ThreadEvent[]): number {
-    return resets(events) ? flushedCommits(this.requireOpen(), () => this.appendManyNow(threadId, events)) : this.appendManyNow(threadId, events)
+  appendMany(threadId: string, events: readonly ThreadEvent[], receipt?: EventWriteReceipt): number {
+    return resets(events) ? flushedCommits(this.requireWritable(), () => this.appendManyNow(threadId, events, receipt)) : this.appendManyNow(threadId, events, receipt)
   }
-  private appendManyNow(threadId: string, events: readonly ThreadEvent[]): number {
-    const db = this.requireOpen()
+  private appendManyNow(threadId: string, events: readonly ThreadEvent[], receipt?: EventWriteReceipt): number {
+    const db = this.requireWritable()
     if (events.length === 0) return this.latestSeq()
     db.exec('BEGIN IMMEDIATE')
     try {
-      const seq = this.insertEvents(db, threadId, events)
+      const seq = this.insertEvents(db, threadId, events, receipt)
+      if (receipt !== undefined) this.recordWriteState(receipt)
       db.exec('COMMIT')
       return seq
     } catch (error) {
@@ -910,11 +1183,11 @@ export class ThreadStore {
    * while the others commit. A failure of the commit itself throws, with nothing written.
    */
   /** A window that carries a reset commits waiting for the disk, as `appendMany` does. */
-  appendBatches(batches: ReadonlyMap<string, readonly ThreadEvent[]>): { failed: Set<string> } {
-    return [...batches.values()].some(resets) ? flushedCommits(this.requireOpen(), () => this.appendBatchesNow(batches)) : this.appendBatchesNow(batches)
+  appendBatches(batches: ReadonlyMap<string, readonly ThreadEvent[]>, receipt?: EventWriteReceipt): { failed: Set<string> } {
+    return [...batches.values()].some(resets) ? flushedCommits(this.requireWritable(), () => this.appendBatchesNow(batches, receipt)) : this.appendBatchesNow(batches, receipt)
   }
-  private appendBatchesNow(batches: ReadonlyMap<string, readonly ThreadEvent[]>): { failed: Set<string> } {
-    const db = this.requireOpen()
+  private appendBatchesNow(batches: ReadonlyMap<string, readonly ThreadEvent[]>, receipt?: EventWriteReceipt): { failed: Set<string> } {
+    const db = this.requireWritable()
     const due = [...batches].filter(([, events]) => events.length > 0)
     const failed = new Set<string>()
     if (due.length === 0) return { failed }
@@ -923,7 +1196,7 @@ export class ThreadStore {
       for (const [threadId, events] of due) {
         db.exec('SAVEPOINT thread_batch')
         try {
-          this.insertEvents(db, threadId, events)
+          this.insertEvents(db, threadId, events, receipt)
           db.exec('RELEASE SAVEPOINT thread_batch')
         } catch {
           try {
@@ -936,6 +1209,7 @@ export class ThreadStore {
           failed.add(threadId)
         }
       }
+      if (receipt !== undefined) this.recordWriteState(receipt)
       db.exec('COMMIT')
     } catch (error) {
       try { db.exec('ROLLBACK') } catch { /* The commit's own failure is the one to report. */ }
@@ -944,8 +1218,18 @@ export class ThreadStore {
     return { failed }
   }
 
+  /** Updates the run's committed write watermark and prunes confirmed receipts inside the caller's transaction. */
+  private recordWriteState(receipt: EventWriteReceipt): void {
+    if (receipt.pruneBefore !== undefined) {
+      this.statement('DELETE FROM event_write_receipts WHERE run_id = ? AND write_id < ?')
+        .run(receipt.runId, receipt.pruneBefore)
+    }
+    this.statement('INSERT INTO worker_write_state (run_id, last_write_id) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET last_write_id = MAX(last_write_id, excluded.last_write_id)')
+      .run(receipt.runId, receipt.writeId)
+  }
+
   /** One thread's events into the log and the projection, inside the caller's transaction. */
-  private insertEvents(db: DatabaseSync, threadId: string, events: readonly ThreadEvent[]): number {
+  private insertEvents(db: DatabaseSync, threadId: string, events: readonly ThreadEvent[], receipt?: EventWriteReceipt): number {
     let seq = 0
     for (const event of events) {
       const parsed = threadEventSchema.parse(event)
@@ -953,6 +1237,10 @@ export class ThreadStore {
         .run(threadId, parsed.kind, parsed.at, JSON.stringify(parsed))
       seq = Number(this.statement('SELECT last_insert_rowid() AS seq').get()!.seq)
       applyEvent(db, threadId, parsed, sql => this.statement(sql))
+    }
+    if (receipt !== undefined) {
+      this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+        .run(threadId, receipt.runId, receipt.writeId)
     }
     return seq
   }
@@ -979,7 +1267,60 @@ export class ThreadStore {
     }
     const rows = this.statement('SELECT * FROM messages WHERE thread_id = ? AND position BETWEEN ? AND ? ORDER BY position')
       .all(threadId, firstPosition, lastPosition)
-    return { messages: rows.map(messageOf), earlierAvailable: firstPosition > 0, firstPosition, lastPosition }
+    const messages = rows.map(messageOf)
+    const earlierAvailable = firstPosition > 0
+    const window: ThreadMessageWindow = { messages, earlierAvailable, firstPosition, lastPosition }
+    const sparse = messages.length > 0 && lastPosition - firstPosition + 1 !== messages.length
+    if (sparse || earlierAvailable) {
+      // Lazy index-only lookups so ordinary streaming reads allocate no per-row position arrays.
+      windowPositionSources.set(window, {
+        positions: () => (this.db === undefined ? [] : this.messagePositions(threadId, firstPosition, lastPosition)),
+        lastBefore: (beforePosition, deletedIds) => (this.db === undefined ? (beforePosition > 0 ? beforePosition - 1 : -1) : this.lastPositionBefore(threadId, beforePosition, deletedIds)),
+        lastBeforeEntry: (beforePosition, deletedIds) => (this.db === undefined ? { position: beforePosition > 0 ? beforePosition - 1 : -1, messageId: null } : this.lastPositionEntryBefore(threadId, beforePosition, deletedIds)),
+        oldestBefore: (messageId, beforePosition) => (this.db === undefined ? undefined : this.messageBefore(threadId, messageId, beforePosition)),
+        boundaryPosition: firstPosition,
+      })
+    }
+    return window
+  }
+
+  /** Covering primary-key scan for a sparse window's row positions, called only when an overlay applies an alias. */
+  private messagePositions(threadId: string, firstPosition: number, lastPosition: number): number[] {
+    return this.statement('SELECT position FROM messages WHERE thread_id = ? AND position BETWEEN ? AND ? ORDER BY position')
+      .all(threadId, firstPosition, lastPosition)
+      .map(row => Number(row.position))
+  }
+
+  /** Oldest row for `messageId` strictly before `beforePosition`, reading at most 1 row via `messages_thread_message`. */
+  private messageBefore(threadId: string, messageId: string, beforePosition: number): AgentMessage | undefined {
+    // `messages_thread_message (thread_id, message_id)` is ordered by insertion rowid (= ascending position), so the
+    // very first row is the oldest: checking its position in JS reads at most 1 row even with thousands of duplicates.
+    const row = this.statement('SELECT * FROM messages WHERE thread_id = ? AND message_id = ? LIMIT 1')
+      .get(threadId, messageId)
+    return row !== undefined && Number(row.position) < beforePosition ? messageOf(row) : undefined
+  }
+
+  /** The newest surviving message position and ID strictly before `beforePosition`, skipping `deletedIds`. */
+  lastPositionEntryBefore(threadId: string, beforePosition: number, deletedIds?: ReadonlySet<string>): WindowFloorEntry {
+    if (!deletedIds || deletedIds.size === 0) {
+      const row = this.statement('SELECT position, message_id FROM messages WHERE thread_id = ? AND position < ? ORDER BY position DESC LIMIT 1')
+        .get(threadId, beforePosition)
+      return row === undefined ? { position: -1, messageId: null } : { position: Number(row.position), messageId: String(row.message_id) }
+    }
+    if (deletedIds.size === 1) {
+      const [only] = deletedIds
+      const row = this.statement('SELECT position, message_id FROM messages WHERE thread_id = ? AND position < ? AND message_id != ? ORDER BY position DESC LIMIT 1')
+        .get(threadId, beforePosition, only!)
+      return row === undefined ? { position: -1, messageId: null } : { position: Number(row.position), messageId: String(row.message_id) }
+    }
+    const row = this.statement('SELECT position, message_id FROM messages WHERE thread_id = ? AND position < ? AND message_id NOT IN (SELECT value FROM json_each(?)) ORDER BY position DESC LIMIT 1')
+      .get(threadId, beforePosition, JSON.stringify([...deletedIds]))
+    return row === undefined ? { position: -1, messageId: null } : { position: Number(row.position), messageId: String(row.message_id) }
+  }
+
+  /** The newest surviving message position strictly before `beforePosition`, skipping `deletedIds`, or -1 when none exists. */
+  lastPositionBefore(threadId: string, beforePosition: number, deletedIds?: ReadonlySet<string>): number {
+    return this.lastPositionEntryBefore(threadId, beforePosition, deletedIds).position
   }
 
   /** Forward positions for automation; this never moves a pane's backwards history window. */
@@ -1160,26 +1501,44 @@ export class ThreadStore {
    * The same for several threads at once, as clearing settled threads asks (ADR-0140): one transaction, one commit that
    * waits for the disk, and one scrub, however many threads go.
    */
-  forgetMany(threadIds: readonly string[]): void {
+  forgetMany(threadIds: readonly string[], receipt?: EventWriteReceipt): void {
     const ids = [...new Set(threadIds)]
     if (!ids.length) return
-    flushedCommits(this.requireOpen(), () => this.forgetFlushed(ids))
+    flushedCommits(this.requireWritable(), () => this.forgetFlushed(ids, receipt))
   }
 
-  private forgetFlushed(threadIds: readonly string[]): void {
-    const db = this.requireOpen()
+  private forgetFlushed(threadIds: readonly string[], receipt?: EventWriteReceipt): void {
+    const db = this.requireWritable()
     const hashes = threadIds.flatMap(threadId => this.activityIdentityHashes(threadId))
     db.exec('BEGIN IMMEDIATE')
     try {
+      const anonRuns = this.statement('SELECT DISTINCT run_id FROM event_write_receipts WHERE anonymized = 1')
+        .all().map(row => String(row.run_id))
       for (const threadId of threadIds) {
         this.statement('DELETE FROM messages WHERE thread_id = ?').run(threadId)
         this.statement('DELETE FROM activities WHERE thread_id = ?').run(threadId)
         this.statement('DELETE FROM activity_epochs WHERE thread_id = ?').run(threadId)
         this.statement('DELETE FROM visuals WHERE thread_id = ?').run(threadId)
         this.statement('DELETE FROM wake_ups WHERE thread_id = ?').run(threadId)
+        this.statement("UPDATE OR IGNORE event_write_receipts SET thread_id = '' WHERE thread_id = ? AND anonymized = 0 AND detail > 0").run(threadId)
+        this.statement('DELETE FROM event_write_receipts WHERE thread_id = ? AND anonymized = 0').run(threadId)
+        for (const runId of anonRuns) {
+          const anonThread = anonReceiptThread(runId, threadId)
+          this.statement("UPDATE OR IGNORE event_write_receipts SET thread_id = '', anonymized = 0 WHERE thread_id = ? AND run_id = ? AND anonymized = 1 AND detail > 0")
+            .run(anonThread, runId)
+          this.statement('DELETE FROM event_write_receipts WHERE thread_id = ? AND run_id = ? AND anonymized = 1')
+            .run(anonThread, runId)
+        }
         redactEvents(db, threadId)
       }
       for (const hash of hashes) this.statement('INSERT OR IGNORE INTO activity_redactions (identity_hash) VALUES (?)').run(hash)
+      if (receipt !== undefined) {
+        // Record a thread-free forget receipt (`thread_id = ''`) atomically inside the deletion transaction so crash
+        // recovery distinguishes a committed forget (requiring only the scrub) from one that rolled back.
+        this.statement("INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES ('', ?, ?)")
+          .run(receipt.runId, receipt.writeId)
+        this.recordWriteState(receipt)
+      }
       db.exec('COMMIT')
     } catch (error) {
       db.exec('ROLLBACK')
@@ -1197,30 +1556,131 @@ export class ThreadStore {
     this.redactionRevision++
     this.redactionChecks.clear()
     scrub(db)
+    if (this.memory) this.forgetDurableReceipts(threadIds)
+  }
+
+  /**
+   * Erases cleartext and salted receipts for `threadIds` left on the durable file when `forgetMany` runs in memory mode,
+   * using a lightweight direct SQLite handle (skipping migrations) and retrying any interrupted WAL scrub on subsequent calls.
+   */
+  private forgetDurableReceipts(threadIds: readonly string[]): void {
+    if (!this.memory || !existsSync(this.path)) return
+    if (this.durableReceiptsClean && !this.durableScrubPending) return
+    const existing = this.durableRedactions
+    const db = existing !== undefined ? existing.connection() : new DatabaseSync(this.path, { timeout: this.busyTimeoutMs })
+    try {
+      const hasTable = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'event_write_receipts' LIMIT 1").get() !== undefined
+      if (!hasTable) {
+        this.durableReceiptsClean = true
+        return
+      }
+      const anyThreadReceipts = db.prepare("SELECT 1 AS found FROM event_write_receipts WHERE thread_id != '' LIMIT 1").get() !== undefined
+      if (!anyThreadReceipts) {
+        if (this.durableScrubPending) {
+          flushedCommits(db, () => {
+            scrub(db)
+            this.durableScrubPending = false
+          })
+        }
+        this.durableReceiptsClean = true
+        return
+      }
+      const anonRuns = db.prepare('SELECT DISTINCT run_id FROM event_write_receipts WHERE anonymized = 1')
+        .all().map(row => String(row.run_id))
+      let hasMatches = false
+      const findClear = db.prepare('SELECT 1 AS found FROM event_write_receipts WHERE thread_id = ? AND anonymized = 0 LIMIT 1')
+      const findAnon = db.prepare('SELECT 1 AS found FROM event_write_receipts WHERE thread_id = ? AND run_id = ? AND anonymized = 1 LIMIT 1')
+      for (const threadId of threadIds) {
+        if (findClear.get(threadId) !== undefined) { hasMatches = true; break }
+        for (const runId of anonRuns) {
+          if (findAnon.get(anonReceiptThread(runId, threadId), runId) !== undefined) { hasMatches = true; break }
+        }
+        if (hasMatches) break
+      }
+      if (!hasMatches) {
+        if (this.durableScrubPending) {
+          flushedCommits(db, () => {
+            scrub(db)
+            this.durableScrubPending = false
+          })
+        }
+        return
+      }
+      flushedCommits(db, () => {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          const moveClear = db.prepare("UPDATE OR IGNORE event_write_receipts SET thread_id = '' WHERE thread_id = ? AND anonymized = 0 AND detail > 0")
+          const delClear = db.prepare('DELETE FROM event_write_receipts WHERE thread_id = ? AND anonymized = 0')
+          const moveAnon = db.prepare("UPDATE OR IGNORE event_write_receipts SET thread_id = '', anonymized = 0 WHERE thread_id = ? AND run_id = ? AND anonymized = 1 AND detail > 0")
+          const delAnon = db.prepare('DELETE FROM event_write_receipts WHERE thread_id = ? AND run_id = ? AND anonymized = 1')
+          for (const threadId of threadIds) {
+            moveClear.run(threadId)
+            delClear.run(threadId)
+            for (const runId of anonRuns) {
+              const anonThread = anonReceiptThread(runId, threadId)
+              moveAnon.run(anonThread, runId)
+              delAnon.run(anonThread, runId)
+            }
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          db.exec('ROLLBACK')
+          throw error
+        }
+        // Mark the scrub pending before running it so a retry after a busy checkpoint still finishes the scrub.
+        this.durableScrubPending = true
+        scrub(db)
+        this.durableScrubPending = false
+      })
+    } finally {
+      if (existing === undefined) db.close()
+    }
   }
 
   /** The same for every thread: what Keep local history turning off asks of the file. */
-  redactAll(): void {
-    flushedCommits(this.requireOpen(), () => this.redactAllFlushed())
+  redactAll(receipt?: EventWriteReceipt): void {
+    flushedCommits(this.requireWritable(), () => this.redactAllFlushed(receipt))
   }
 
-  private redactAllFlushed(): void {
-    const db = this.requireOpen()
+  private redactAllFlushed(receipt?: EventWriteReceipt): void {
+    const db = this.requireWritable()
     // A release gate can keep dormant threads outside this runtime's privacy ownership.
-    const threadIds = this.preserveThread ? this.statement('SELECT thread_id FROM events UNION SELECT thread_id FROM messages UNION SELECT thread_id FROM activities UNION SELECT thread_id FROM activity_epochs UNION SELECT thread_id FROM visuals').all().map(row => String(row.thread_id)) : undefined
+    const threadIds = this.preserveThread ? this.statement("SELECT thread_id FROM events UNION SELECT thread_id FROM messages UNION SELECT thread_id FROM activities UNION SELECT thread_id FROM activity_epochs UNION SELECT thread_id FROM visuals UNION SELECT thread_id FROM event_write_receipts WHERE thread_id != '' AND anonymized = 0").all().map(row => String(row.thread_id)) : undefined
     const selected = threadIds?.some(id => this.preserveThread!(id)) ? threadIds.filter(id => !this.preserveThread!(id)) : undefined
     const hashes = selected ? selected.flatMap(id => this.activityIdentityHashes(id)) : this.activityIdentityHashes()
+    const anonymizeReceipts = (rows: readonly Record<string, unknown>[]): void => {
+      for (const row of rows) {
+        const tid = String(row.thread_id)
+        const runId = String(row.run_id)
+        const writeId = Number(row.write_id)
+        const detail = Number(row.detail)
+        this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id, detail, anonymized) VALUES (?, ?, ?, ?, 1)')
+          .run(anonReceiptThread(runId, tid), runId, writeId, detail)
+      }
+    }
     db.exec('BEGIN IMMEDIATE')
     try {
       for (const hash of hashes) this.statement('INSERT OR IGNORE INTO activity_redactions (identity_hash) VALUES (?)').run(hash)
       if (selected) {
+        // Anonymize every cleartext receipt (including preserved dormant threads) so zero cleartext thread IDs remain in
+        // `event_write_receipts` after redaction while keeping dormant history rows intact and recovery outcomes readable.
+        anonymizeReceipts(this.statement("SELECT thread_id, run_id, write_id, detail FROM event_write_receipts WHERE thread_id != '' AND anonymized = 0").all())
+        this.statement("DELETE FROM event_write_receipts WHERE thread_id != '' AND anonymized = 0").run()
         for (const id of selected) {
           for (const table of ['messages', 'activities', 'activity_epochs', 'visuals']) this.statement('DELETE FROM ' + table + ' WHERE thread_id = ?').run(id)
           redactEvents(db, id)
         }
       } else {
-        db.exec('DELETE FROM messages; DELETE FROM activities; DELETE FROM activity_epochs; DELETE FROM visuals;')
+        anonymizeReceipts(this.statement("SELECT thread_id, run_id, write_id, detail FROM event_write_receipts WHERE thread_id != '' AND anonymized = 0").all())
+        db.exec("DELETE FROM messages; DELETE FROM activities; DELETE FROM activity_epochs; DELETE FROM visuals; DELETE FROM event_write_receipts WHERE thread_id != '' AND anonymized = 0;")
         redactEvents(db)
+      }
+      // Keep `worker_write_state` and thread-free receipts (ephemeral runId + writeId only, never thread IDs or words),
+      // and mark this redaction with detail = -1 so recovery never replays an earlier rolled-back forget over retained wake-ups.
+      if (receipt !== undefined) {
+        this.statement("INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id, detail) VALUES ('', ?, ?, -1)")
+          .run(receipt.runId, receipt.writeId)
+        this.recordWriteState(receipt)
       }
       db.exec('COMMIT')
     } catch (error) {
@@ -1295,82 +1755,133 @@ export class ThreadStore {
     this.hiddenWakeUpCache.set(threadId, ids)
     return ids
   }
-  /** Marks these of a thread's wake-ups as ones no one is shown, keeping each as a wake-up too. Throws when the store refuses them. */
-  private markHidden(threadId: string, messageIds: readonly string[]): void {
-    const before = this.hiddenWakeUps(threadId)
-    const added = [...new Set(messageIds)].filter(id => !before.has(id))
-    if (!added.length) return
-    for (const id of added) this.statement('INSERT INTO wake_ups (thread_id, message_id, hidden) VALUES (?, ?, 1) ON CONFLICT (thread_id, message_id) DO UPDATE SET hidden = 1').run(threadId, id)
-    this.hiddenWakeUpCache.set(threadId, new Set([...before, ...added]))
-    const wakeUps = this.wakeUps(threadId)
-    if (added.some(id => !wakeUps.has(id))) this.wakeUpCache.set(threadId, new Set([...wakeUps, ...added]))
-  }
 
   /**
    * Keeps a wake-up's message ID with its thread, and, for a Watcher wake-up, the requests its news said waited on the
    * user; `hidden` marks one that carried only delegation news. Throws when the store refuses it.
    */
-  addWakeUp(threadId: string, messageId: string, asks?: readonly WatcherAsk[], hidden = false): void {
-    if (hidden) this.markHidden(threadId, [messageId])
+  addWakeUp(threadId: string, messageId: string, asks?: readonly WatcherAsk[], hidden = false, receipt?: EventWriteReceipt): void {
+    const beforeHidden = hidden ? this.hiddenWakeUps(threadId) : undefined
+    const needsHidden = hidden && !beforeHidden!.has(messageId)
     const before = this.wakeUps(threadId)
     const beforeAsks = asks?.length ? this.wakeUpAsks(threadId) : undefined
-    if (before.has(messageId) && (beforeAsks === undefined || beforeAsks.has(messageId))) return
-    if (beforeAsks === undefined) this.statement('INSERT OR IGNORE INTO wake_ups (thread_id, message_id) VALUES (?, ?)').run(threadId, messageId)
-    else this.statement('INSERT INTO wake_ups (thread_id, message_id, watcher_asks) VALUES (?, ?, ?) ON CONFLICT (thread_id, message_id) DO UPDATE SET watcher_asks = excluded.watcher_asks')
-      .run(threadId, messageId, JSON.stringify(asks))
-    this.wakeUpCache.set(threadId, new Set([...before, messageId]))
-    if (beforeAsks !== undefined) this.wakeUpAskCache.set(threadId, new Map([...beforeAsks, [messageId, [...asks!]]]))
+    const needsWakeUp = !before.has(messageId) || (beforeAsks !== undefined && !beforeAsks.has(messageId))
+    if (!needsHidden && !needsWakeUp && receipt === undefined) return
+    const writeRows = (): void => {
+      if (needsHidden) {
+        this.statement('INSERT INTO wake_ups (thread_id, message_id, hidden) VALUES (?, ?, 1) ON CONFLICT (thread_id, message_id) DO UPDATE SET hidden = 1').run(threadId, messageId)
+      }
+      if (needsWakeUp) {
+        if (beforeAsks === undefined) this.statement('INSERT OR IGNORE INTO wake_ups (thread_id, message_id) VALUES (?, ?)').run(threadId, messageId)
+        else this.statement('INSERT INTO wake_ups (thread_id, message_id, watcher_asks) VALUES (?, ?, ?) ON CONFLICT (thread_id, message_id) DO UPDATE SET watcher_asks = excluded.watcher_asks')
+          .run(threadId, messageId, JSON.stringify(asks))
+      }
+    }
+    if (receipt !== undefined || (needsHidden && needsWakeUp)) {
+      const db = this.requireWritable()
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        writeRows()
+        if (receipt !== undefined) {
+          this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+            .run(threadId, receipt.runId, receipt.writeId)
+          this.recordWriteState(receipt)
+        }
+        db.exec('COMMIT')
+      } catch (error) { db.exec('ROLLBACK'); throw error }
+    } else {
+      this.requireWritable()
+      writeRows()
+    }
+    if (needsHidden) this.hiddenWakeUpCache.set(threadId, new Set([...beforeHidden!, messageId]))
+    if (needsHidden || needsWakeUp) this.wakeUpCache.set(threadId, new Set([...before, messageId]))
+    if (needsWakeUp && beforeAsks !== undefined) this.wakeUpAskCache.set(threadId, new Map([...beforeAsks, [messageId, [...asks!]]]))
   }
 
   /**
    * Keeps every one of these wake-up message IDs with its thread, with the asks of those that have them, in one
    * transaction. Throws when the store refuses them.
    */
-  addWakeUps(threadId: string, messageIds: readonly string[], asks?: ReadonlyMap<string, readonly WatcherAsk[]>, hidden: readonly string[] = []): void {
-    if (hidden.length) this.markHidden(threadId, hidden)
+  addWakeUps(threadId: string, messageIds: readonly string[], asks?: ReadonlyMap<string, readonly WatcherAsk[]>, hidden: readonly string[] = [], receipt?: EventWriteReceipt): void {
+    const beforeHidden = hidden.length ? this.hiddenWakeUps(threadId) : undefined
+    const addedHidden = hidden.length ? [...new Set(hidden)].filter(id => !beforeHidden!.has(id)) : []
     const before = this.wakeUps(threadId)
     const beforeAsks = asks?.size ? this.wakeUpAsks(threadId) : new Map<string, readonly WatcherAsk[]>()
     const added = [...new Set(messageIds)].filter(id => !before.has(id) || asks?.has(id) && !beforeAsks.has(id))
-    if (!added.length) return
-    const db = this.requireOpen()
+    if (!addedHidden.length && !added.length && receipt === undefined) return
+    const db = this.requireWritable()
     db.exec('BEGIN IMMEDIATE')
     try {
+      for (const id of addedHidden) {
+        this.statement('INSERT INTO wake_ups (thread_id, message_id, hidden) VALUES (?, ?, 1) ON CONFLICT (thread_id, message_id) DO UPDATE SET hidden = 1').run(threadId, id)
+      }
       for (const id of added) {
         const kept = asks?.get(id)
         if (kept?.length) this.statement('INSERT INTO wake_ups (thread_id, message_id, watcher_asks) VALUES (?, ?, ?) ON CONFLICT (thread_id, message_id) DO UPDATE SET watcher_asks = excluded.watcher_asks')
           .run(threadId, id, JSON.stringify(kept))
         else this.statement('INSERT OR IGNORE INTO wake_ups (thread_id, message_id) VALUES (?, ?)').run(threadId, id)
       }
+      if (receipt !== undefined) {
+        this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+          .run(threadId, receipt.runId, receipt.writeId)
+        this.recordWriteState(receipt)
+      }
       db.exec('COMMIT')
     } catch (error) { db.exec('ROLLBACK'); throw error }
-    this.wakeUpCache.set(threadId, new Set([...before, ...added]))
-    if (asks?.size) this.wakeUpAskCache.set(threadId, new Map([...beforeAsks, ...added.flatMap(id => asks.get(id)?.length ? [[id, asks.get(id)!] as const] : [])]))
+    if (addedHidden.length) this.hiddenWakeUpCache.set(threadId, new Set([...beforeHidden!, ...addedHidden]))
+    if (addedHidden.length || added.length) this.wakeUpCache.set(threadId, new Set([...before, ...addedHidden, ...added]))
+    if (added.length && asks?.size) this.wakeUpAskCache.set(threadId, new Map([...beforeAsks, ...added.flatMap(id => asks.get(id)?.length ? [[id, asks.get(id)!] as const] : [])]))
   }
 
   /** Keeps one visual with its thread. Throws when the store refuses it, so nothing is shown that was not kept. */
-  addVisual(threadId: string, stored: StoredVisual): void {
+  addVisual(threadId: string, stored: StoredVisual, receipt?: EventWriteReceipt): void {
     const visual = agentVisualSchema.parse(stored.visual)
     const before = this.readVisuals(threadId)
-    this.statement('INSERT INTO visuals (thread_id, visual_id, created_at, anchor_message_id, anchor_user_message_id, payload) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(threadId, visual.id, stored.createdAt, stored.anchorMessageId, stored.anchorUserMessageId, JSON.stringify(visual))
+    if (receipt !== undefined) {
+      const db = this.requireWritable()
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        this.statement('INSERT INTO visuals (thread_id, visual_id, created_at, anchor_message_id, anchor_user_message_id, payload) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(threadId, visual.id, stored.createdAt, stored.anchorMessageId, stored.anchorUserMessageId, JSON.stringify(visual))
+        this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id) VALUES (?, ?, ?)')
+          .run(threadId, receipt.runId, receipt.writeId)
+        this.recordWriteState(receipt)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+    } else {
+      this.requireWritable()
+      this.statement('INSERT INTO visuals (thread_id, visual_id, created_at, anchor_message_id, anchor_user_message_id, payload) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(threadId, visual.id, stored.createdAt, stored.anchorMessageId, stored.anchorUserMessageId, JSON.stringify(visual))
+    }
     this.visualCache.set(threadId, [...before, { ...stored, visual }])
   }
 
   /** Removes the visuals drawn in these turns, named by their user messages: a confirmed rewind took the turns back. */
-  deleteVisualsForTurns(threadId: string, userMessageIds: readonly string[]): number {
+  deleteVisualsForTurns(threadId: string, userMessageIds: readonly string[], receipt?: EventWriteReceipt): number {
     const doomed = new Set(userMessageIds)
     const before = this.readVisuals(threadId)
     const removed = before.filter(stored => stored.anchorUserMessageId !== null && doomed.has(stored.anchorUserMessageId))
-    if (removed.length === 0) return 0
-    const db = this.requireOpen()
-    flushedCommits(db, () => {
+    if (removed.length === 0 && receipt === undefined) return 0
+    const db = this.requireWritable()
+    const run = (): void => {
       db.exec('BEGIN IMMEDIATE')
       try {
         for (const stored of removed) this.statement('DELETE FROM visuals WHERE thread_id = ? AND visual_id = ?').run(threadId, stored.visual.id)
+        if (receipt !== undefined) {
+          // Encode `removed.length + 1` (>= 1) so committed zero-removal deletes stay distinguishable from absent receipts after forget/redaction.
+          this.statement('INSERT OR IGNORE INTO event_write_receipts (thread_id, run_id, write_id, detail) VALUES (?, ?, ?, ?)')
+            .run(threadId, receipt.runId, receipt.writeId, removed.length + 1)
+          this.recordWriteState(receipt)
+        }
         db.exec('COMMIT')
       } catch (error) { db.exec('ROLLBACK'); throw error }
-    })
-    this.visualCache.set(threadId, before.filter(stored => !removed.includes(stored)))
+    }
+    if (removed.length > 0) flushedCommits(db, run)
+    else run()
+    if (removed.length > 0) this.visualCache.set(threadId, before.filter(stored => !removed.includes(stored)))
     return removed.length
   }
 
@@ -1383,11 +1894,23 @@ export class ThreadStore {
     this.appendMany(threadId, replacementEvents(messages, historyEpoch))
   }
 
+  /** Runs a flushed WAL truncate checkpoint and VACUUM: what crash recovery finishes when a committed forget's scrub was interrupted. */
+  scrubLog(): void {
+    const db = this.requireWritable()
+    flushedCommits(db, () => { scrub(db) })
+  }
+
   /** Runs `work` with its commits waiting for the disk (`flushedCommits`), for a caller outside the store. */
-  flushed<T>(work: () => T): T { return flushedCommits(this.requireOpen(), work) }
+  flushed<T>(work: () => T): T { return flushedCommits(this.requireWritable(), work) }
 
   /** Rebuilds every projection from the log; the log is the record, the projection only reads faster. */
-  rebuild(): void { rebuildProjection(this.requireOpen()) }
+  rebuild(): void { rebuildProjection(this.requireWritable()) }
+
+  private requireWritable(): DatabaseSync {
+    const db = this.requireOpen()
+    if (this.mainWritePending) this.ensureMainWritable()
+    return db
+  }
 
   private requireOpen(): DatabaseSync {
     if (this.db === undefined) throw new Error('Thread store is not open')

@@ -9,7 +9,7 @@ import { workerData } from 'node:worker_threads'
 import type { AgentActivity } from '../../shared/agentActivity'
 import { immutableActivities, ownBuiltActivity } from './activitySnapshots'
 import { CHECKPOINT, CONTROL, LIFE, READ_PIECE_RECORDS, type StoreWorkerData, type WireActivityEntry, type WireWrite, type WorkerAnswer, type WorkerPromptsAnswer, type WorkerReadAnswer, type WorkerWindowAnswer, type WorkerWordsAnswer, type WorkerRequest } from './storeWorkerProtocol'
-import { ThreadStore } from './threadStore'
+import { ThreadStore, type EventWriteReceipt } from './threadStore'
 import { applyWrite, writeThreads, type ActivityListEntry, type ThreadStoreWrite, type ThreadStoreWriteOutcome } from './threadStoreWriter'
 
 const { STATE, RESTARTS, RESTARTS_BUSY, APPLYING, DONE } = CONTROL
@@ -83,13 +83,13 @@ function activityWrite(entries: readonly WireActivityEntry[], write: (entries: r
  * the records back, then the file's words are taken out, waiting for the disk, and the log cleared. The worker then
  * closes the file, and main carries on in memory.
  */
-function historyOff(write: Extract<WireWrite, { kind: 'history-off' }>): ThreadStoreWriteOutcome & { memory?: true } {
+function historyOff(write: Extract<WireWrite, { kind: 'history-off' }>, receipt: EventWriteReceipt): ThreadStoreWriteOutcome & { memory?: true } {
   preserved = new Set(write.preserved)
   let error: unknown
   try {
     for (const thread of write.threads) store.redactActivityIdentities(thread.threadId, thread.activityIds ?? store.activityIds(thread.threadId))
   } catch (failure) { error = failure }
-  try { store.redactAll() } catch (failure) {
+  try { store.redactAll(receipt) } catch (failure) {
     // The file still holds words: the worker keeps writing it, and Keep local history's maintenance asks again.
     return { failed: new Set(writeThreads(write)), error: failure }
   } finally { preserved = new Set() }
@@ -98,14 +98,14 @@ function historyOff(write: Extract<WireWrite, { kind: 'history-off' }>): ThreadS
   return error === undefined ? { failed: new Set(), memory: true } : { failed: new Set(writeThreads(write)), error, memory: true }
 }
 
-function apply(write: WireWrite): ThreadStoreWriteOutcome & { memory?: true } {
+function apply(write: WireWrite, receipt: EventWriteReceipt): ThreadStoreWriteOutcome & { memory?: true } {
   switch (write.kind) {
-    case 'activities': return activityWrite(write.entries, entries => applyWrite(store, { kind: 'activities', entries }))
-    case 'activity-list': return activityWrite([write.entry], ([entry]) => applyWrite(store, { kind: 'activity-list', flushed: write.flushed, ...entry! }))
-    case 'history-off': return historyOff(write)
+    case 'activities': return activityWrite(write.entries, entries => applyWrite(store, { kind: 'activities', entries }, receipt))
+    case 'activity-list': return activityWrite([write.entry], ([entry]) => applyWrite(store, { kind: 'activity-list', flushed: write.flushed, ...entry! }, receipt))
+    case 'history-off': return historyOff(write, receipt)
     case 'activities-released': lists.delete(write.threadId); return applyWrite(store, write)
-    case 'forget': for (const threadId of write.threadIds) lists.delete(threadId); return applyWrite(store, write)
-    default: return applyWrite(store, write as ThreadStoreWrite)
+    case 'forget': for (const threadId of write.threadIds) lists.delete(threadId); return applyWrite(store, write, receipt)
+    default: return applyWrite(store, write as ThreadStoreWrite, receipt)
   }
 }
 
@@ -180,6 +180,7 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
     store.open({ onMain: true, busyTimeoutMs: data.busyTimeoutMs })
     // The worker checkpoints the log itself, between its writes.
     store.connection().exec(`PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=${data.synchronous}`)
+    store.pruneWriteReceipts(data.runId)
   } catch (error) {
     finish()
     throw error
@@ -198,11 +199,20 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
   }
   let timer: ReturnType<typeof setTimeout> | undefined
   let open = true
+  let lastPrunedBefore = 0
+  const pruneConfirmed = (): void => {
+    const confirmedBefore = Atomics.load(control, CONTROL.CONFIRMED)
+    if (confirmedBefore > lastPrunedBefore) {
+      store.pruneConfirmedWriteReceipts(data.runId, confirmedBefore)
+      lastPrunedBefore = confirmedBefore
+    }
+  }
   const pass = (): void => {
     if (!open || Atomics.load(control, CONTROL.LIFE) !== OPEN) return
     let next = data.intervalMs
     Atomics.store(control, STATE, RUNNING)
     try {
+      pruneConfirmed()
       const done = passive.get()
       if (Number(done?.log ?? 0) >= data.restartPages) {
         Atomics.store(control, STATE, RESTARTING)
@@ -225,6 +235,7 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
   const stop = (): void => {
     open = false
     clearTimeout(timer)
+    try { pruneConfirmed() } catch { /* The connection is closing either way. */ }
     try { store.close() } finally { port.close(); finish() }
   }
   port.on('message', (request: WorkerRequest) => {
@@ -237,8 +248,17 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
     if (request.kind === 'read-words') { port.postMessage(wordsRead(request)); return }
     if (request.kind === 'read-window') { port.postMessage(windowRead(request)); return }
     Atomics.store(control, APPLYING, request.id)
+    const pruneBefore = Math.max(request.pruneBefore ?? 0, Atomics.load(control, CONTROL.CONFIRMED))
+    const receipt: EventWriteReceipt = {
+      runId: data.runId,
+      writeId: request.id,
+      ...(pruneBefore > lastPrunedBefore ? { pruneBefore } : {}),
+    }
     let outcome: ThreadStoreWriteOutcome & { memory?: true }
-    try { outcome = apply(request.write) } catch (error) { outcome = { failed: new Set(writeThreads(request.write as ThreadStoreWrite)), error } }
+    try { outcome = apply(request.write, receipt) } catch (error) { outcome = { failed: new Set(writeThreads(request.write as ThreadStoreWrite)), error } }
+    if (receipt.pruneBefore !== undefined && outcome.error === undefined && (request.write.kind === 'event-batches' || request.write.kind === 'events' || request.write.kind === 'forget' || request.write.kind === 'activities' || request.write.kind === 'activity-list' || request.write.kind === 'visual' || request.write.kind === 'visuals-removed' || request.write.kind === 'wake-up' || request.write.kind === 'wake-ups')) {
+      lastPrunedBefore = receipt.pruneBefore
+    }
     port.postMessage(answer(request.id, outcome))
     Atomics.store(control, DONE, request.id)
     Atomics.notify(control, DONE)
