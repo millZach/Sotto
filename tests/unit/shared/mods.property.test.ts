@@ -33,7 +33,6 @@ const EXTERNAL_URLS = [
   'ftp://host.invalid/x',
   '../secret.css',
   'images/bg.png',
-  '',
 ] as const
 
 const BENIGN_URLS = [
@@ -104,7 +103,7 @@ describe('mods security and schema properties', () => {
         const comment = randomComment(rng)
 
         if (mode === 'url-external' || mode === 'url-empty') {
-          const target = mode === 'url-empty' ? '' : rng.pick(EXTERNAL_URLS.filter(u => u !== ''))
+          const target = mode === 'url-empty' ? '' : rng.pick(EXTERNAL_URLS)
           const escapedTarget = target.length > 0 && rng.bool(0.5) ? obfuscateCssIdent(rng, target.slice(0, 4)) + target.slice(4) : target
           const css = `[data-part="sidebar"] { background: ${obfuscateCssIdent(rng, 'url')}${comment}${ws}(${ws}${quote}${ws}${escapedTarget}${quote}); }`
           return { mode, css }
@@ -131,7 +130,7 @@ describe('mods security and schema properties', () => {
         }
         // Benign data:/#fragment url() followed by an external url() in the same rule must still be refused.
         const benign = rng.pick(BENIGN_URLS)
-        const evil = rng.pick(EXTERNAL_URLS.filter(u => u !== ''))
+        const evil = rng.pick(EXTERNAL_URLS)
         const css = `[data-part="composer"] { background: url("${benign}"), ${obfuscateCssIdent(rng, 'url')}(${quote}${evil}${quote}); }`
         return { mode, css }
       },
@@ -206,21 +205,29 @@ describe('mods security and schema properties', () => {
     expect(seen.size).toBe(benignModes.length)
   })
 
-  it('enforces MOD_ID_PATTERN, modIdRequestSchema, modManifestSchema bounds, and MOD_CSS_BYTES_MAX independently', () => {
+  it('enforces MOD_ID_PATTERN, modIdRequestSchema, modManifestSchema bounds, and 64 KiB CSS cap independently', () => {
+    // Pin the 64 KiB cap independently of the exported constant so doubling MOD_CSS_BYTES_MAX fails.
+    const EXPECTED_CSS_CAP = 65_536
+    expect(MOD_CSS_BYTES_MAX).toBe(EXPECTED_CSS_CAP)
+
     const idChars = 'abcdefghijklmnopqrstuvwxyz0123456789-'.split('')
     const idLeadChars = 'abcdefghijklmnopqrstuvwxyz0123456789'.split('')
     const badIds = ['', '-leading-hyphen', 'UpperCase', 'has_underscore', 'has space', '../escape', 'a/b', 'a'.repeat(49)] as const
+    const nameKinds = ['valid', 'max-60', 'padded', 'blank', 'too-long', 'missing'] as const
+    const descKinds = ['omitted', 'empty', 'valid', 'max-200', 'too-long'] as const
+    const seenName = new Set<(typeof nameKinds)[number]>()
+    const seenDesc = new Set<(typeof descKinds)[number]>()
 
     interface SchemaCase {
       readonly id: string
       readonly validId: boolean
       readonly cssLen: number
-      readonly nameRaw: string
+      readonly nameRaw: string | undefined
       readonly descriptionRaw: string | undefined
     }
 
     assertProperty<SchemaCase>({
-      name: 'independent mod ID, manifest, and CSS size schema bounds',
+      name: 'independent mod ID, manifest, and 64 KiB CSS size schema bounds',
       seed: 0x708b2203,
       trials: 140,
       generate: rng => {
@@ -231,26 +238,32 @@ describe('mods security and schema properties', () => {
               return rng.pick(idLeadChars) + (len > 1 ? rng.stringFrom(idChars, len - 1, len - 1) : '')
             })()
           : rng.pick(badIds)
-        // Vary CSS length independently from ID validity so validId + oversized CSS and invalidId + valid CSS both run.
-        const cssLen = rng.pick([0, 64, MOD_CSS_BYTES_MAX, MOD_CSS_BYTES_MAX + 1])
+        // Vary CSS length independently from ID validity around the pinned 65,536-byte boundary.
+        const cssLen = rng.pick([0, 64, EXPECTED_CSS_CAP, EXPECTED_CSS_CAP + 1])
 
-        const nameKind = rng.pick(['valid', 'padded', 'blank', 'too-long'] as const)
-        const nameRaw = nameKind === 'valid'
-          ? 'm'.repeat(rng.int(1, 60))
-          : nameKind === 'padded'
-            ? `  ${'q'.repeat(rng.int(1, 60))}  `
-            : nameKind === 'blank'
-              ? rng.stringFrom([' ', '\t'], 0, 5)
-              : 'n'.repeat(61)
+        const nameKind = pickCoveringAll(rng, nameKinds, seenName)
+        const nameRaw = nameKind === 'missing'
+          ? undefined
+          : nameKind === 'max-60'
+            ? 'm'.repeat(60)
+            : nameKind === 'valid'
+              ? 'm'.repeat(rng.int(1, 59))
+              : nameKind === 'padded'
+                ? `  ${'q'.repeat(rng.int(1, 60))}  `
+                : nameKind === 'blank'
+                  ? rng.stringFrom([' ', '\t'], 0, 5)
+                  : 'n'.repeat(61)
 
-        const descKind = rng.pick(['omitted', 'empty', 'valid', 'too-long'] as const)
+        const descKind = pickCoveringAll(rng, descKinds, seenDesc)
         const descriptionRaw = descKind === 'omitted'
           ? undefined
           : descKind === 'empty'
             ? '   '
-            : descKind === 'valid'
-              ? ` ${'d'.repeat(rng.int(1, 200))} `
-              : 'd'.repeat(201)
+            : descKind === 'max-200'
+              ? 'd'.repeat(200)
+              : descKind === 'valid'
+                ? ` ${'d'.repeat(rng.int(1, 199))} `
+                : 'd'.repeat(201)
 
         return { id, validId, cssLen, nameRaw, descriptionRaw }
       },
@@ -258,14 +271,16 @@ describe('mods security and schema properties', () => {
         expect(MOD_ID_PATTERN.test(id)).toBe(validId)
         expect(modIdRequestSchema.safeParse({ id }).success).toBe(validId)
 
-        const trimmedName = nameRaw.trim()
+        const trimmedName = nameRaw?.trim()
         const trimmedDesc = descriptionRaw?.trim()
-        const expectManifestValid = trimmedName.length >= 1
+        const expectManifestValid = trimmedName !== undefined
+          && trimmedName.length >= 1
           && trimmedName.length <= 60
           && (trimmedDesc === undefined || trimmedDesc.length <= 200)
-        const manifest = modManifestSchema.safeParse(
-          descriptionRaw === undefined ? { name: nameRaw } : { name: nameRaw, description: descriptionRaw },
-        )
+        const manifestInput: Record<string, string> = {}
+        if (nameRaw !== undefined) manifestInput['name'] = nameRaw
+        if (descriptionRaw !== undefined) manifestInput['description'] = descriptionRaw
+        const manifest = modManifestSchema.safeParse(manifestInput)
         expect(manifest.success).toBe(expectManifestValid)
         if (manifest.success) {
           expect(manifest.data.name).toBe(trimmedName)
@@ -277,8 +292,10 @@ describe('mods security and schema properties', () => {
           name: 'Quiet Look',
           look: 'a'.repeat(cssLen),
         })
-        expect(listed.success).toBe(validId && cssLen <= MOD_CSS_BYTES_MAX)
+        expect(listed.success).toBe(validId && cssLen <= EXPECTED_CSS_CAP)
       },
     })
+    expect(seenName.size).toBe(nameKinds.length)
+    expect(seenDesc.size).toBe(descKinds.length)
   })
 })

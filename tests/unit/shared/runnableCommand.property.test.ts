@@ -86,24 +86,27 @@ function varyCaseAndPad(rng: SeededRng, lang: string): string {
 
 function buildTranscript(
   rng: SeededRng,
-  promptPrefix: string,
+  promptPrefixes: readonly string[],
   extraOutput: readonly string[],
   leadWithExtra: boolean,
 ): { readonly code: string; readonly expected: string } {
-  const cmds = Array.from({ length: rng.int(1, 3) }, () => rng.pick(SAFE_COMMANDS))
+  const cmds = Array.from({ length: Math.max(promptPrefixes.length, rng.int(2, 3)) }, () => rng.pick(SAFE_COMMANDS))
   const lines: string[] = leadWithExtra ? [...extraOutput] : []
-  for (const cmd of cmds) {
-    lines.push(`${promptPrefix}${cmd}`)
+  for (let index = 0; index < cmds.length; index++) {
+    const prefix = promptPrefixes[index % promptPrefixes.length]!
+    lines.push(`${prefix}${cmds[index]!}`)
     lines.push(...extraOutput)
     lines.push(rng.pick(SAFE_OUTPUT_LINES))
   }
   return { code: lines.join('\n'), expected: cmds.join('\n') }
 }
 
+const FORBIDDEN_PAIRS: readonly { readonly cls: ForbiddenClass; readonly pos: InsertPosition }[] =
+  FORBIDDEN_CLASSES.flatMap(cls => POSITIONS.map(pos => ({ cls, pos })))
+
 describe('runnableCommand security and parsing properties', () => {
   it('rejects every class of forbidden control, invisible, bidi, and separator character at any position', () => {
-    const seenClass = new Set<ForbiddenClass>()
-    const seenPos = new Set<InsertPosition>()
+    const seenPairs = new Set<(typeof FORBIDDEN_PAIRS)[number]>()
 
     interface ControlCase {
       readonly base: string
@@ -113,17 +116,16 @@ describe('runnableCommand security and parsing properties', () => {
     }
 
     assertProperty<ControlCase>({
-      name: 'hasForbiddenControl, runnableBlock, and runnableInline refuse all forbidden character classes',
+      name: 'hasForbiddenControl, runnableBlock, and runnableInline refuse all 33 forbidden class x position pairs',
       seed: 0x708c3301,
       trials: 140,
       generate: rng => {
-        const cls = pickCoveringAll(rng, FORBIDDEN_CLASSES, seenClass)
-        const pos = pickCoveringAll(rng, POSITIONS, seenPos)
-        const bad = rng.pick(FORBIDDEN_SAMPLES[cls])
+        const pair = pickCoveringAll(rng, FORBIDDEN_PAIRS, seenPairs)
+        const bad = rng.pick(FORBIDDEN_SAMPLES[pair.cls])
         const base = rng.pick(SAFE_COMMANDS)
-        const injected = pos === 'leading'
+        const injected = pair.pos === 'leading'
           ? `${bad}${base}`
-          : pos === 'trailing'
+          : pair.pos === 'trailing'
             ? `${base}${bad}`
             : `${base.slice(0, 3)}${bad}${base.slice(3)}`
         // Control characters inside discarded transcript output lines must still reject the entire block.
@@ -141,8 +143,7 @@ describe('runnableCommand security and parsing properties', () => {
         expect(runnableBlock(transcriptWithBadOutput, lang)).toBeNull()
       },
     })
-    expect(seenClass.size).toBe(FORBIDDEN_CLASSES.length)
-    expect(seenPos.size).toBe(POSITIONS.length)
+    expect(seenPairs.size).toBe(FORBIDDEN_PAIRS.length)
   })
 
   it('extracts shell and transcript blocks with exact prompt precedence and round-trips through terminalInputFor', () => {
@@ -188,7 +189,8 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'script-plain') {
-          const cmds = Array.from({ length: rng.int(1, 4) }, () => rng.pick(SAFE_COMMANDS))
+          // Include indentation and an interior blank line so stripping either fails verbatim script preservation.
+          const cmds = ['if true; then', `  ${rng.pick(SAFE_COMMANDS)}`, '', `  ${rng.pick(SAFE_COMMANDS)}`, 'fi']
           const leadingBlank = rng.bool() ? '   \n' : ''
           const trailingBlank = rng.bool() ? '\n  ' : ''
           return {
@@ -201,7 +203,7 @@ describe('runnableCommand security and parsing properties', () => {
           // Place a `> ` npm header line before the first `$ ` prompt too, so choosing whichever prompt appears first fails.
           const { code, expected } = buildTranscript(
             rng,
-            '$ ',
+            ['$ '],
             [`> sotto@1.0.0 ${rng.pick(['test', 'lint', 'build'])}`],
             true,
           )
@@ -212,8 +214,9 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'ps-transcript-drops-gt') {
-          const promptPrefix = rng.bool() ? 'PS> ' : `PS C:\\work\\${rng.pick(['repo', 'app'])}> `
-          const { code, expected } = buildTranscript(rng, promptPrefix, ['> npm run sub-step'], true)
+          // Mix both `$ ` and `PS>` / `PS C:\work>` prompts in one PowerShell transcript since POWERSHELL_PROMPTS[0] accepts both together.
+          const psPrefix = rng.bool() ? 'PS> ' : `PS C:\\work\\${rng.pick(['repo', 'app'])}> `
+          const { code, expected } = buildTranscript(rng, [psPrefix, '$ '], ['> npm run sub-step'], true)
           return {
             code,
             language: varyCaseAndPad(rng, rng.pick(POWERSHELL_LANGS)),
@@ -221,7 +224,7 @@ describe('runnableCommand security and parsing properties', () => {
           }
         }
         if (mode === 'gt-only-transcript') {
-          const { code, expected } = buildTranscript(rng, '> ', [], false)
+          const { code, expected } = buildTranscript(rng, ['> '], [], false)
           return {
             code,
             language: varyCaseAndPad(rng, rng.pick([...SHELL_LANGS, ...TRANSCRIPT_LANGS, ...POWERSHELL_LANGS])),
@@ -289,6 +292,14 @@ describe('runnableCommand security and parsing properties', () => {
     const codeKeywords = ['const', 'let', 'var', 'return', 'await', 'async', 'if', 'else', 'for', 'while', 'do', 'switch',
       'case', 'function', 'class', 'import', 'export', 'from', 'new', 'typeof', 'def', 'print', 'yield'] as const
 
+    const acceptedPools: Readonly<Partial<Record<InlineMode, readonly string[]>>> = {
+      'multi-word-command': SAFE_COMMANDS,
+      'shell-subst-allowed': ['echo $(date)', 'kill $(lsof -t -i:3000)', 'git rev-parse $(echo HEAD)'],
+      'path-only-allowed': ['./build.sh', '../scripts/check.sh', '/usr/local/bin/sotto', '~/bin/setup.sh'],
+      'cmdlet-lone': ['Get-Date', 'Get-ChildItem', 'Clear-Host', 'Restart-Service'],
+      'cmdlet-with-args': ['Get-ChildItem -Recurse', 'Set-Location C:\\work', 'Invoke-WebRequest https://example.com'],
+    }
+
     assertProperty<{ readonly input: string; readonly expected: string | null }>({
       name: 'runnableInline classification invariants',
       seed: 0x708c3303,
@@ -298,24 +309,9 @@ describe('runnableCommand security and parsing properties', () => {
         const padL = rng.bool(0.4) ? '  ' : ''
         const padR = rng.bool(0.4) ? '  ' : ''
 
-        if (mode === 'multi-word-command') {
-          const cmd = rng.pick(SAFE_COMMANDS)
-          return { input: `${padL}${cmd}${padR}`, expected: cmd }
-        }
-        if (mode === 'shell-subst-allowed') {
-          const cmd = rng.pick(['echo $(date)', 'kill $(lsof -t -i:3000)', 'git rev-parse $(echo HEAD)'])
-          return { input: `${padL}${cmd}${padR}`, expected: cmd }
-        }
-        if (mode === 'path-only-allowed') {
-          const cmd = rng.pick(['./build.sh', '../scripts/check.sh', '/usr/local/bin/sotto', '~/bin/setup.sh'])
-          return { input: `${padL}${cmd}${padR}`, expected: cmd }
-        }
-        if (mode === 'cmdlet-lone') {
-          const cmd = rng.pick(['Get-Date', 'Get-ChildItem', 'Clear-Host', 'Restart-Service'])
-          return { input: `${padL}${cmd}${padR}`, expected: cmd }
-        }
-        if (mode === 'cmdlet-with-args') {
-          const cmd = rng.pick(['Get-ChildItem -Recurse', 'Set-Location C:\\work', 'Invoke-WebRequest https://example.com'])
+        const accepted = acceptedPools[mode]
+        if (accepted !== undefined) {
+          const cmd = rng.pick(accepted)
           return { input: `${padL}${cmd}${padR}`, expected: cmd }
         }
         if (mode === 'lone-word-rejected') {
