@@ -10,20 +10,26 @@ import type { AcpLiveTurn, AcpOriginLike } from './acpAdapterState'
 import type { ThreadLaunchProfiles, WatcherLaunchProfile } from './host'
 import { validateWatcherProfile, WatcherProfileRefusal } from './watcherProfile'
 
+/** Live process/connection entry checked by Watcher launch-profile guards. */
+export interface WatcherLaunchEntry<Rpc> {
+  readonly rpc: Rpc
+  readonly watcher: boolean
+}
+
 /** Shared Watcher launch-profile verification and refusal handling for per-thread provider hosts (ADR-0073, ADR-0079). */
-export interface WatcherLaunchContext<Entry extends { readonly rpc: Rpc; readonly watcher: boolean }, Rpc> {
+export interface WatcherLaunchContext<Rpc> {
   readonly generation: () => number
   readonly launchProfiles: () => ThreadLaunchProfiles | undefined
   readonly knownLaunchProfiles: Map<string, WatcherLaunchProfile>
-  readonly entryOf: (id: string) => Entry | undefined
+  readonly entryOf: (id: string) => WatcherLaunchEntry<Rpc> | undefined
   readonly revokeProfile: (id: string, profile: WatcherLaunchProfile | undefined, reason: string) => void
   readonly assertGeneration: (generation: number) => void
   readonly profileCheckChanged: () => Error
   readonly missingWatcherToolsMessage: string
 }
 
-export async function resolveWatcherLaunchProfile<Entry extends { readonly rpc: Rpc; readonly watcher: boolean }, Rpc>(
-  context: WatcherLaunchContext<Entry, Rpc>,
+export async function resolveWatcherLaunchProfile<Rpc>(
+  context: WatcherLaunchContext<Rpc>,
   id: string,
   rpc?: Rpc,
 ): Promise<WatcherLaunchProfile | undefined> {
@@ -45,24 +51,26 @@ export async function resolveWatcherLaunchProfile<Entry extends { readonly rpc: 
   }
 }
 
-export async function verifyWatcherLaunchProfile<Entry extends { readonly rpc: Rpc; readonly watcher: boolean }, Rpc>(
-  context: WatcherLaunchContext<Entry, Rpc>,
+export async function verifyWatcherLaunchProfile<Rpc>(
+  context: WatcherLaunchContext<Rpc>,
   id: string,
 ): Promise<WatcherLaunchProfile | undefined> {
-  const generation = context.generation()
+  const generation = context.generation(), resolver = context.launchProfiles(), entry = context.entryOf(id)
   const profile = await resolveWatcherLaunchProfile(context, id)
   context.assertGeneration(generation)
-  // Re-read the live entry after the async lookup so a stale check never revokes a replacement Watcher process (host.ts).
-  const entry = context.entryOf(id)
-  if (profile && entry && !entry.watcher) {
-    context.revokeProfile(id, profile, context.missingWatcherToolsMessage)
+  if (resolver !== context.launchProfiles()) throw context.profileCheckChanged()
+  const live = context.entryOf(id)
+  if (profile && live && !live.watcher) {
+    // A refusal cannot close a replacement process (host.ts); fail as uncertain if a different process appeared.
+    if (live !== entry) throw context.profileCheckChanged()
+    try { context.revokeProfile(id, profile, context.missingWatcherToolsMessage) } catch { /* Cleanup failure never hides WatcherProfileRefusal. */ }
     throw new WatcherProfileRefusal(context.missingWatcherToolsMessage)
   }
   return profile
 }
 
-export function createWatcherProfileRefusalHandler<Entry extends { readonly rpc: Rpc; readonly watcher: boolean }, Rpc>(
-  context: WatcherLaunchContext<Entry, Rpc>,
+export function createWatcherProfileRefusalHandler<Rpc>(
+  context: WatcherLaunchContext<Rpc>,
   id: string,
 ): ((reason: string) => void) | undefined {
   const generation = context.generation(), entry = context.entryOf(id)
@@ -72,15 +80,18 @@ export function createWatcherProfileRefusalHandler<Entry extends { readonly rpc:
   }
 }
 
+export interface WatcherProfileRevocationTeardown {
+  readonly thread: AgentThread | undefined
+  readonly reason: string
+  readonly changed: () => void
+  readonly closeProcess: () => void
+  readonly profile: WatcherLaunchProfile | undefined
+  readonly emit: () => void
+}
+
 /** Marks the thread errored, closes its process if present, revokes Watcher's tools, and emits even if closing throws (ADR-0079). */
-export function finishWatcherProfileRevocation(
-  thread: AgentThread | undefined,
-  reason: string,
-  changed: () => void,
-  closeProcess: () => void,
-  profile: WatcherLaunchProfile | undefined,
-  emit: () => void,
-): void {
+export function finishWatcherProfileRevocation(teardown: WatcherProfileRevocationTeardown): void {
+  const { thread, reason, changed, closeProcess, profile, emit } = teardown
   if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; changed() }
   try { closeProcess() } finally {
     try { profile?.revoke(reason) } finally { emit() }
@@ -103,7 +114,7 @@ export abstract class WatcherAcpSessionHost<
     return `This ${this.state.name} process started without Watcher’s tools. Nothing was sent. Reopen Watcher.`
   }
 
-  private watcherLaunchContext(): WatcherLaunchContext<Connection, Rpc> {
+  private watcherLaunchContext(): WatcherLaunchContext<Rpc> {
     return {
       generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
       entryOf: id => this.connections.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
@@ -132,6 +143,9 @@ export abstract class WatcherAcpSessionHost<
       this.pending.delete(requestId)
       if (!pending.answering) void pending.connection.rpc.reply(pending.wireId, this.declinePending(pending)).catch(() => undefined)
     }
-    finishWatcherProfileRevocation(this.threads.get(id), reason, () => this.changed(id), () => { if (connection) this.close(connection) }, profile, () => this.emit())
+    finishWatcherProfileRevocation({
+      thread: this.threads.get(id), reason, changed: () => this.changed(id),
+      closeProcess: () => { if (connection) this.close(connection) }, profile, emit: () => this.emit(),
+    })
   }
 }

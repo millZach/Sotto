@@ -345,7 +345,7 @@ const MUSE_LIMIT_KINDS: ReadonlySet<string> = new Set(['usageLimit', 'usageLimit
 export class MuseMspHost extends ProviderHostBase {
   /** The last profile main gave each Watcher thread: evidence for stopping it when main no longer resolves one, never a grant. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  private watcherLaunchContext(): WatcherLaunchContext<ThreadProcess, MuseRpc> {
+  private watcherLaunchContext(): WatcherLaunchContext<MuseRpc> {
     return {
       generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
       entryOf: id => this.processes.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
@@ -392,7 +392,10 @@ export class MuseMspHost extends ProviderHostBase {
     this.requestChanges.delete(id); this.requestReads.delete(id)
     this.activePrompts.delete(id); this.activeTurns.delete(id); this.turnTimes.delete(id); this.log.release(id)
     for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    finishWatcherProfileRevocation(this.threads.get(id), reason, () => this.changed(id), () => { if (entry) this.closeProcess(entry) }, profile, () => this.emit())
+    finishWatcherProfileRevocation({
+      thread: this.threads.get(id), reason, changed: () => this.changed(id),
+      closeProcess: () => { if (entry) this.closeProcess(entry) }, profile, emit: () => this.emit(),
+    })
   }
   /**
    * What the next `session/start` or `session/resume` on this host carries: Sotto's own tool servers for the thread

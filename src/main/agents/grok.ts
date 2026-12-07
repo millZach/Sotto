@@ -221,7 +221,7 @@ export class GrokAcpHost extends ProviderHostBase {
   private readonly usageEnabled: boolean
   /** Last supplied endpoint, used only to revoke when main can no longer resolve the profile. */
   private readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  private watcherLaunchContext(): WatcherLaunchContext<ThreadProcess, GrokRpc> {
+  private watcherLaunchContext(): WatcherLaunchContext<GrokRpc> {
     return {
       generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
       entryOf: id => this.processes.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
@@ -247,7 +247,10 @@ export class GrokAcpHost extends ProviderHostBase {
     this.processes.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.histories.delete(id); this.reaper.forget(id)
     this.activePrompts.delete(id); this.log.release(id)
     for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
-    finishWatcherProfileRevocation(this.threads.get(id), reason, () => this.changed(id), () => { if (entry) this.closeProcess(entry) }, profile, () => this.emit())
+    finishWatcherProfileRevocation({
+      thread: this.threads.get(id), reason, changed: () => this.changed(id),
+      closeProcess: () => { if (entry) this.closeProcess(entry) }, profile, emit: () => this.emit(),
+    })
   }
   /** Whether this Grok client takes HTTP MCP servers, which is how every one of Sotto's tool servers is reached. */
   private httpToolServers = false

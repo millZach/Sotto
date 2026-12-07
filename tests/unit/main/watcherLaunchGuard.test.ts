@@ -1,5 +1,11 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { AgentThread } from '../../../src/shared/agents'
+import type { AgentHostSnapshot, AgentThread } from '../../../src/shared/agents'
+import { AtomicJsonStore } from '../../../src/main/storage/atomicJsonStore'
+import type { AcpLiveTurn, AcpOriginLike } from '../../../src/main/agents/acpAdapterState'
+import type { AcpAliasRecord, AcpPendingRequest, AcpRpcHandle, AcpSessionConnection } from '../../../src/main/agents/acpSessionHost'
 import { AntigravityAcpHost } from '../../../src/main/agents/antigravity'
 import { AntigravityUncertain } from '../../../src/main/agents/antigravityRpc'
 import { CursorAcpHost } from '../../../src/main/agents/cursor'
@@ -8,17 +14,16 @@ import { DeepSeekAcpHost } from '../../../src/main/agents/deepseek'
 import { GrokAcpHost } from '../../../src/main/agents/grok'
 import { GrokUncertain } from '../../../src/main/agents/grokRpc'
 import { HermesAcpHost } from '../../../src/main/agents/hermes'
-import type { ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
+import type { AgentHostResult, ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
 import { MuseMspHost } from '../../../src/main/agents/muse'
 import { MuseUncertain } from '../../../src/main/agents/museRpc'
-import { SessionReaper } from '../../../src/main/agents/sessionReaper'
 import {
-  createWatcherProfileRefusalHandler,
   finishWatcherProfileRevocation,
   resolveWatcherLaunchProfile,
   verifyWatcherLaunchProfile,
   WatcherAcpSessionHost,
   type WatcherLaunchContext,
+  type WatcherLaunchEntry,
 } from '../../../src/main/agents/watcherLaunchGuard'
 import { WatcherProfileRefusal } from '../../../src/main/agents/watcherProfile'
 
@@ -30,20 +35,19 @@ const VALID_PROFILE: WatcherLaunchProfile = {
 }
 
 interface FakeRpc { readonly tag: string }
-interface FakeEntry { readonly rpc: FakeRpc; readonly watcher: boolean }
 
 function createHarness(initialProfile: WatcherLaunchProfile | undefined = VALID_PROFILE) {
   let generation = 1
   const profileFor = vi.fn<ThreadLaunchProfiles['profileFor']>().mockResolvedValue(initialProfile)
   let launchProfiles: ThreadLaunchProfiles | undefined = { profileFor }
   const knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
-  const entries = new Map<string, FakeEntry>()
+  const entries = new Map<string, WatcherLaunchEntry<FakeRpc>>()
   const revokeProfile = vi.fn()
   const assertGeneration = vi.fn((expected: number) => {
     if (expected !== generation) throw new Error('generation-changed')
   })
 
-  const context: WatcherLaunchContext<FakeEntry, FakeRpc> = {
+  const context: WatcherLaunchContext<FakeRpc> = {
     generation: () => generation,
     launchProfiles: () => launchProfiles,
     knownLaunchProfiles,
@@ -70,17 +74,93 @@ interface AdapterGuardSurface {
   generation: number
   launchProfiles: ThreadLaunchProfiles | undefined
   knownLaunchProfiles: Map<string, WatcherLaunchProfile>
-  connections?: Map<string, { readonly rpc: { readonly tag: string }; readonly watcher: boolean }>
-  processes?: Map<string, { readonly rpc: { readonly tag: string }; readonly watcher: boolean }>
+  connections?: Map<string, WatcherLaunchEntry<{ readonly tag: string }>>
+  processes?: Map<string, WatcherLaunchEntry<{ readonly tag: string }>>
   state: { readonly name: string }
   revokeProfile: ReturnType<typeof vi.fn>
   launchProfile(id: string, rpc?: unknown): Promise<WatcherLaunchProfile | undefined>
   checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined>
 }
 
+interface TestAlias extends AcpAliasRecord { sessionId?: string }
+interface TestConnection extends AcpSessionConnection<AcpRpcHandle> { readonly watcher: boolean }
+
+class FakeWatcherAcpHost extends WatcherAcpSessionHost<
+  TestAlias,
+  { readonly alias: TestAlias },
+  AcpRpcHandle,
+  TestConnection,
+  AcpLiveTurn<AcpOriginLike>,
+  AcpPendingRequest<TestConnection>
+> {
+  readonly closedRpcs: AcpRpcHandle[] = []
+  private rpcSeq = 0
+
+  constructor(dir: string) {
+    super({
+      state: {
+        connected: false, name: 'TestWatcherAcp', version: '1.0', projects: [], models: [], threads: [],
+        capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: false, skills: false },
+      },
+      aliasStore: new AtomicJsonStore(join(dir, 'aliases.json'), v => v as Record<string, TestAlias>, () => ({})),
+      projectStore: new AtomicJsonStore(join(dir, 'projects.json'), v => v as AgentHostSnapshot['projects'], () => []),
+      reaperSweepMs: 1_000,
+      sessionIdleMs: 5_000,
+      processLostMessage: 'lost',
+      openFailedMessage: 'open failed',
+    })
+  }
+
+  async connect(): Promise<AgentHostSnapshot> {
+    this.generation += 1
+    this.state.connected = true
+    this.reaper.start()
+    this.emit()
+    return this.current()
+  }
+
+  protected sessionIdOf(alias: TestAlias): string | undefined { return alias.sessionId }
+  protected createIndex(alias: TestAlias) { return { alias } }
+  protected assertGeneration(generation: number): void {
+    if (generation !== this.generation) throw new Error('TestWatcherAcp generation changed')
+  }
+  protected override profileCheckChanged(): Error { return new Error('TestWatcherAcp profile check changed') }
+  protected guardSessionAccess(id: string): Promise<unknown> { return this.checkLaunchProfile(id) }
+  protected async load(id: string): Promise<TestConnection> {
+    const rpc: AcpRpcHandle = {
+      pid: ++this.rpcSeq,
+      closed: Promise.resolve(),
+      close: () => { this.closedRpcs.push(rpc) },
+      write: () => undefined,
+      reply: async () => undefined,
+    }
+    const connection: TestConnection = { rpc, clientRevision: 0, closing: false, watcher: true }
+    this.processes.add(rpc)
+    this.connections.set(id, connection)
+    this.reaper.touch(id)
+    return connection
+  }
+  protected endTurn(): void { /* no-op */ }
+  protected declinePending(): unknown { return { outcome: { outcome: 'cancelled' } } }
+  protected async executeGuarded(): Promise<AgentHostResult> { return { accepted: true } }
+
+  seedWatcherThread(id: string, profile: WatcherLaunchProfile): void {
+    this.aliases[id] = { projectId: 'p-1', cwd: '/repo', title: 'Watcher', modelId: 'm-1', runtimeMode: 'approval-required', sessionId: `sess-${id}` }
+    this.thread(id)
+    this.knownLaunchProfiles.set(id, profile)
+  }
+
+  async startSession(id: string): Promise<TestConnection> { return this.load(id) }
+  liveConnection(id: string): TestConnection | undefined { return this.connections.get(id) }
+  currentGeneration(): number { return this.generation }
+}
+
+const tempDirs: string[] = []
+
 describe('watcherLaunchGuard', () => {
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers()
+    while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true })
   })
 
   it('validates and caches a valid Watcher launch profile and passes through ordinary threads', async () => {
@@ -97,17 +177,15 @@ describe('watcherLaunchGuard', () => {
 
   it('refuses and revokes on lost admission or invalid profile, and leaves a replaced entry untouched on rejection without rpc', async () => {
     const h = createHarness(VALID_PROFILE)
-    const entry1: FakeEntry = { rpc: { tag: 'rpc-1' }, watcher: true }
+    const entry1: WatcherLaunchEntry<FakeRpc> = { rpc: { tag: 'rpc-1' }, watcher: true }
     h.entries.set('w-1', entry1)
     await resolveWatcherLaunchProfile(h.context, 'w-1')
 
-    // Admission revoked -> throws WatcherProfileRefusal and revokes running entry
     h.profileFor.mockResolvedValueOnce(undefined)
     await expect(resolveWatcherLaunchProfile(h.context, 'w-1')).rejects.toBeInstanceOf(WatcherProfileRefusal)
     expect(h.revokeProfile).toHaveBeenCalledTimes(1)
     expect(h.revokeProfile).toHaveBeenCalledWith('w-1', VALID_PROFILE, 'Watcher’s tools are no longer admitted. Its session was stopped. Reopen Watcher to recover.')
 
-    // Invalid profile URL -> throws WatcherProfileRefusal and revokes
     h.revokeProfile.mockClear()
     h.profileFor.mockResolvedValueOnce({
       ...VALID_PROFILE,
@@ -116,9 +194,9 @@ describe('watcherLaunchGuard', () => {
     await expect(resolveWatcherLaunchProfile(h.context, 'w-1')).rejects.toBeInstanceOf(WatcherProfileRefusal)
     expect(h.revokeProfile).toHaveBeenCalledTimes(1)
 
-    // Lookup rejection when entry was replaced (without passing rpc) -> refuses caller but leaves replacement alive
+    // Lookup rejection when entry was replaced (without passing rpc) -> refuses caller but leaves replacement alive.
     h.revokeProfile.mockClear()
-    const entry2: FakeEntry = { rpc: { tag: 'rpc-2' }, watcher: true }
+    const entry2: WatcherLaunchEntry<FakeRpc> = { rpc: { tag: 'rpc-2' }, watcher: true }
     h.profileFor.mockImplementationOnce(async () => {
       h.entries.set('w-1', entry2)
       throw new Error('store offline')
@@ -130,7 +208,7 @@ describe('watcherLaunchGuard', () => {
 
   it('throws profileCheckChanged without revoking across a reconnect, resolver swap, or replaced RPC', async () => {
     const h1 = createHarness(VALID_PROFILE)
-    const entry1: FakeEntry = { rpc: { tag: 'rpc-1' }, watcher: true }
+    const entry1: WatcherLaunchEntry<FakeRpc> = { rpc: { tag: 'rpc-1' }, watcher: true }
     h1.entries.set('w-1', entry1)
     h1.profileFor.mockImplementationOnce(async () => {
       h1.bumpGeneration()
@@ -158,47 +236,94 @@ describe('watcherLaunchGuard', () => {
     expect(h3.revokeProfile).not.toHaveBeenCalled()
   })
 
-  it('stops a live non-Watcher process during verifyWatcherLaunchProfile, but never revokes a replacement Watcher process', async () => {
+  it('stops a live non-Watcher process during verifyWatcherLaunchProfile, preserves WatcherProfileRefusal if revoke throws, and never revokes a replacement process or stale resolver', async () => {
+    // 1. Original ordinary process -> revoked, and WatcherProfileRefusal still wins even when revokeProfile throws.
     const h = createHarness(VALID_PROFILE)
     h.entries.set('w-1', { rpc: { tag: 'rpc-ordinary' }, watcher: false })
-
+    h.revokeProfile.mockImplementationOnce(() => { throw new Error('close boom') })
     await expect(verifyWatcherLaunchProfile(h.context, 'w-1')).rejects.toThrow('Started without Watcher tools.')
     expect(h.revokeProfile).toHaveBeenCalledWith('w-1', VALID_PROFILE, 'Started without Watcher tools.')
 
-    // If an ordinary process was replaced by a genuine Watcher process before profileFor settled, the replacement survives.
+    // 2. Ordinary process replaced by a genuine Watcher process before lookup settled -> replacement survives.
     h.revokeProfile.mockClear()
-    const replacement: FakeEntry = { rpc: { tag: 'rpc-watcher' }, watcher: true }
+    const watcherReplacement: WatcherLaunchEntry<FakeRpc> = { rpc: { tag: 'rpc-watcher' }, watcher: true }
     h.profileFor.mockImplementationOnce(async () => {
-      h.entries.set('w-1', replacement)
+      h.entries.set('w-1', watcherReplacement)
       return VALID_PROFILE
     })
     await expect(verifyWatcherLaunchProfile(h.context, 'w-1')).resolves.toBe(VALID_PROFILE)
     expect(h.revokeProfile).not.toHaveBeenCalled()
-    expect(h.entries.get('w-1')).toBe(replacement)
+    expect(h.entries.get('w-1')).toBe(watcherReplacement)
+
+    // 3. Watcher process replaced by a different ordinary process while lookup was pending -> fail uncertain without revoking replacement.
+    h.revokeProfile.mockClear()
+    const ordinaryReplacement: WatcherLaunchEntry<FakeRpc> = { rpc: { tag: 'rpc-ordinary-2' }, watcher: false }
+    h.profileFor.mockImplementationOnce(async () => {
+      h.entries.set('w-1', ordinaryReplacement)
+      return VALID_PROFILE
+    })
+    await expect(verifyWatcherLaunchProfile(h.context, 'w-1')).rejects.toThrow('profile-check-changed')
+    expect(h.revokeProfile).not.toHaveBeenCalled()
+    expect(h.entries.get('w-1')).toBe(ordinaryReplacement)
+
+    // 4. Resolver replaced between inner lookup resolution and outer verify continuation -> throws profileCheckChanged.
+    const hSwap = createHarness(VALID_PROFILE)
+    let resolveLookup!: (value: WatcherLaunchProfile | undefined) => void
+    hSwap.profileFor.mockImplementationOnce(() => new Promise(resolve => { resolveLookup = resolve }))
+    const verifying = verifyWatcherLaunchProfile(hSwap.context, 'w-1')
+    resolveLookup(VALID_PROFILE)
+    // Queue a microtask right after the inner `await resolver.profileFor(id)` resumes, before outer `verify` resumes.
+    queueMicrotask(() => { hSwap.setLaunchProfiles({ profileFor: vi.fn() }) })
+    await expect(verifying).rejects.toThrow('profile-check-changed')
+    expect(hSwap.revokeProfile).not.toHaveBeenCalled()
   })
 
-  it('preserves exact microtask settlement order without extra awaits on adapter launchProfile', async () => {
-    let resolveProfile!: (value: WatcherLaunchProfile | undefined) => void
-    const pending = new Promise<WatcherLaunchProfile | undefined>(resolve => { resolveProfile = resolve })
-    const host = Object.assign(Object.create(CursorAcpHost.prototype) as AdapterGuardSurface, {
-      generation: 1,
-      launchProfiles: { profileFor: () => pending },
-      knownLaunchProfiles: new Map<string, WatcherLaunchProfile>(),
-      connections: new Map(),
-      state: { name: 'Cursor' },
-      revokeProfile: vi.fn(),
-    })
+  it('preserves exact microtask settlement count for both launchProfile and checkLaunchProfile across all four adapters', async () => {
+    const adapters = [
+      { name: 'Antigravity', prototype: AntigravityAcpHost.prototype, mapField: 'connections' as const },
+      { name: 'Cursor', prototype: CursorAcpHost.prototype, mapField: 'connections' as const },
+      { name: 'Grok', prototype: GrokAcpHost.prototype, mapField: 'processes' as const },
+      { name: 'Muse', prototype: MuseMspHost.prototype, mapField: 'processes' as const },
+    ]
 
-    const order: string[] = []
-    const check = host.launchProfile('w-1').then(() => { order.push('launchProfile-settled') })
-    resolveProfile(VALID_PROFILE)
-    // One microtask after resolveProfile settles `await resolver?.profileFor(id)`; a second microtask runs `.then`.
-    queueMicrotask(() => {
-      order.push('microtask-1')
-      queueMicrotask(() => { order.push('microtask-2') })
-    })
-    await check
-    expect(order.indexOf('launchProfile-settled')).toBeLessThan(order.indexOf('microtask-2'))
+    for (const adapter of adapters) {
+      for (const method of ['launchProfile', 'checkLaunchProfile'] as const) {
+        let resolveProfile!: (value: WatcherLaunchProfile | undefined) => void
+        const pending = new Promise<WatcherLaunchProfile | undefined>(resolve => { resolveProfile = resolve })
+        const host = Object.assign(Object.create(adapter.prototype) as AdapterGuardSurface, {
+          generation: 1,
+          launchProfiles: { profileFor: () => pending },
+          knownLaunchProfiles: new Map<string, WatcherLaunchProfile>(),
+          [adapter.mapField]: new Map(),
+          state: { name: adapter.name },
+          revokeProfile: vi.fn(),
+        })
+
+        // Baseline: native async chain matching direct `launchProfile` (1 await) vs `checkLaunchProfile` (2 awaits).
+        let resolveBaseline!: (value: WatcherLaunchProfile | undefined) => void
+        const baselinePending = new Promise<WatcherLaunchProfile | undefined>(resolve => { resolveBaseline = resolve })
+        const baseline = method === 'launchProfile'
+          ? (async () => await baselinePending)()
+          : (async () => await (async () => await baselinePending)())()
+
+        let ticks = 0
+        let settledAt = -1
+        let baselineAt = -1
+        const bump = () => {
+          ticks += 1
+          if (ticks < 8) queueMicrotask(bump)
+        }
+
+        const check = host[method]('w-1').then(() => { settledAt = ticks })
+        const base = baseline.then(() => { baselineAt = ticks })
+        queueMicrotask(bump)
+        resolveProfile(VALID_PROFILE)
+        resolveBaseline(VALID_PROFILE)
+        await Promise.all([check, base])
+
+        expect(settledAt, `${adapter.name}.${method} microtask ticks`).toBe(baselineAt)
+      }
+    }
   })
 
   it('preserves exact error classes and messages across Antigravity, Cursor, Grok, and Muse, and omits profileRefusalHandler on DeepSeek and Hermes', async () => {
@@ -239,7 +364,7 @@ describe('watcherLaunchGuard', () => {
 
     for (const entry of cases) {
       const profileFor = vi.fn<ThreadLaunchProfiles['profileFor']>()
-      const map = new Map<string, { readonly rpc: { readonly tag: string }; readonly watcher: boolean }>()
+      const map = new Map<string, WatcherLaunchEntry<{ readonly tag: string }>>()
       const host = Object.assign(Object.create(entry.prototype) as AdapterGuardSurface, {
         generation: 1,
         launchProfiles: { profileFor },
@@ -249,7 +374,6 @@ describe('watcherLaunchGuard', () => {
         revokeProfile: vi.fn(),
       })
 
-      // Connection changed across async lookup -> exact provider Uncertain class + message
       profileFor.mockImplementationOnce(async () => {
         host.generation += 1
         return VALID_PROFILE
@@ -258,7 +382,6 @@ describe('watcherLaunchGuard', () => {
       expect(changedError).toBeInstanceOf(entry.uncertainClass)
       expect((changedError as Error).message).toBe(entry.changedMessage)
 
-      // Live non-Watcher process -> exact WatcherProfileRefusal message
       map.set('w-1', { rpc: { tag: 'ordinary' }, watcher: false })
       profileFor.mockResolvedValueOnce(VALID_PROFILE)
       const missingError = await host.checkLaunchProfile('w-1').catch((err: unknown) => err)
@@ -267,62 +390,60 @@ describe('watcherLaunchGuard', () => {
       expect(host.revokeProfile).toHaveBeenCalledWith('w-1', VALID_PROFILE, entry.missingToolsMessage)
     }
 
-    // OwnServerAcpHost subclasses (DeepSeek, Hermes) do not inherit Watcher profile refusal handlers.
     expect('profileRefusalHandler' in DeepSeekAcpHost.prototype).toBe(false)
     expect('profileRefusalHandler' in HermesAcpHost.prototype).toBe(false)
   })
 
-  it('guards refusal handlers across an idle reaper gap, session restart, and reconnect', async () => {
+  it('guards refusal handlers across a real WatcherAcpSessionHost idle reaper stop, session restart, and disconnect/reconnect', async () => {
     vi.useFakeTimers()
-    const h = createHarness(VALID_PROFILE)
-    expect(createWatcherProfileRefusalHandler(h.context, 'missing')).toBeUndefined()
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-guard-'))
+    tempDirs.push(dir)
+    const host = new FakeWatcherAcpHost(dir)
+    const revoke = vi.fn()
+    const profile: WatcherLaunchProfile = { ...VALID_PROFILE, revoke }
 
-    const stopped: string[] = []
-    const reaper = new SessionReaper({
-      sweepEveryMs: 1_000,
-      idleAfterMs: 5_000,
-      isWatched: () => false,
-      isBusy: () => false,
-      stop: id => {
-        stopped.push(id)
-        h.entries.delete(id)
-      },
-    })
+    await host.connect()
+    host.seedWatcherThread('w-1', profile)
+    expect(host.profileRefusalHandler('w-1')).toBeUndefined()
 
-    reaper.start()
-    const first: FakeEntry = { rpc: { tag: 'rpc-1' }, watcher: true }
-    h.entries.set('w-1', first)
-    h.knownLaunchProfiles.set('w-1', VALID_PROFILE)
-    reaper.touch('w-1')
-    const firstHandler = createWatcherProfileRefusalHandler(h.context, 'w-1')!
+    const first = await host.startSession('w-1')
+    const firstHandler = host.profileRefusalHandler('w-1')!
+    expect(firstHandler).toBeTypeOf('function')
 
-    // Cross an idle gap so the reaper stops the first session, then start a replacement session.
+    // 1. Cross a real idle gap so AcpSessionHost's SessionReaper stops the first session, then start a replacement session.
     await vi.advanceTimersByTimeAsync(6_500)
-    expect(stopped).toEqual(['w-1'])
-    expect(h.entries.has('w-1')).toBe(false)
+    expect(host.liveConnection('w-1')).toBeUndefined()
+    expect(host.closedRpcs).toContain(first.rpc)
 
-    const replacement: FakeEntry = { rpc: { tag: 'rpc-2' }, watcher: true }
-    h.entries.set('w-1', replacement)
-    reaper.touch('w-1')
+    const restarted = await host.startSession('w-1')
+    // Stale pre-idle handler must not close or revoke the restarted session.
+    firstHandler('stale-after-idle-reap')
+    expect(host.liveConnection('w-1')).toBe(restarted)
+    expect(revoke).not.toHaveBeenCalled()
 
-    // Late refusal on the pre-idle session must not touch the replacement session.
-    firstHandler('stale-after-idle-restart')
-    expect(h.revokeProfile).not.toHaveBeenCalled()
-    expect(h.entries.get('w-1')).toBe(replacement)
+    // 2. Capture handler on the restarted session, then run real disconnect() + connect() advancing generation.
+    const genBeforeReconnect = host.currentGeneration()
+    const preDisconnectHandler = host.profileRefusalHandler('w-1')!
+    host.disconnect()
+    await host.connect()
+    expect(host.currentGeneration()).toBeGreaterThan(genBeforeReconnect)
 
-    // Active handler for the replacement session fires across a short idle interval while still alive.
-    const replacementHandler = createWatcherProfileRefusalHandler(h.context, 'w-1')!
+    const reconnected = await host.startSession('w-1')
+    // Stale pre-disconnect handler must not close or revoke the post-reconnect session.
+    preDisconnectHandler('stale-after-reconnect')
+    expect(host.liveConnection('w-1')).toBe(reconnected)
+    expect(revoke).not.toHaveBeenCalled()
+
+    // 3. Active handler on the live post-reconnect session revokes and closes it after a short idle interval.
+    const activeHandler = host.profileRefusalHandler('w-1')!
     await vi.advanceTimersByTimeAsync(2_000)
-    replacementHandler('revoked-live')
-    expect(h.revokeProfile).toHaveBeenCalledTimes(1)
-    expect(h.revokeProfile).toHaveBeenLastCalledWith('w-1', VALID_PROFILE, 'revoked-live')
+    activeHandler('revoked-live')
+    expect(host.liveConnection('w-1')).toBeUndefined()
+    expect(host.closedRpcs).toContain(reconnected.rpc)
+    expect(revoke).toHaveBeenCalledTimes(1)
+    expect(revoke).toHaveBeenCalledWith('revoked-live')
 
-    // After a reconnect (generation bump), the old handler is a no-op.
-    h.bumpGeneration()
-    replacementHandler('stale-after-reconnect')
-    expect(h.revokeProfile).toHaveBeenCalledTimes(1)
-
-    reaper.dispose()
+    host.disconnect()
   })
 
   it('declines pending requests before closing in WatcherAcpSessionHost.revokeProfile and still revokes and emits when closing throws', () => {
@@ -366,19 +487,17 @@ describe('watcherLaunchGuard', () => {
     expect(thread.requestNotice).toBe('Watcher stopped.')
     expect(rpc.reply).toHaveBeenCalledWith(7, { outcome: { outcome: 'cancelled' } })
     expect(profileRevoke).toHaveBeenCalledWith('Watcher stopped.')
-    // Pending requests are declined BEFORE close(), and profile.revoke() + emit() still run even when close() throws.
     expect(order).toEqual(['endTurn', 'decline', 'changed', 'close', 'revoke', 'emit'])
 
-    // Direct helper check when revoke throws: emit still runs in nested finally.
     const directOrder: string[] = []
-    expect(() => finishWatcherProfileRevocation(
-      undefined,
-      'Revoked.',
-      () => directOrder.push('changed'),
-      () => directOrder.push('close'),
-      { ...VALID_PROFILE, revoke: () => { directOrder.push('revoke'); throw new Error('revoke boom') } },
-      () => directOrder.push('emit'),
-    )).toThrow('revoke boom')
+    expect(() => finishWatcherProfileRevocation({
+      thread: undefined,
+      reason: 'Revoked.',
+      changed: () => directOrder.push('changed'),
+      closeProcess: () => directOrder.push('close'),
+      profile: { ...VALID_PROFILE, revoke: () => { directOrder.push('revoke'); throw new Error('revoke boom') } },
+      emit: () => directOrder.push('emit'),
+    })).toThrow('revoke boom')
     expect(directOrder).toEqual(['close', 'revoke', 'emit'])
   })
 })
