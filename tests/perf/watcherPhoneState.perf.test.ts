@@ -932,6 +932,61 @@ describe('WatcherPhoneService.state() 20 Hz hot path', () => {
     }
   })
 
+  it('hits the 20 Hz phone cache for paired-master standingWatches carrying remoteOrigin and detects field changes (SBB-3025-2)', () => {
+    const rig = createPhoneRig({ localCount: 10, remoteCount: 40 })
+    const makeWatches = (overrides: Partial<NonNullable<NonNullable<WatcherRoomState['standingWatches']>[number]['remoteOrigin']>> = {}) => [{
+      id: uuid('80000000', 1),
+      target: { hostId: REMOTE_ID, threadId: 'codex:remote-0' },
+      createdAt: iso(0),
+      generation: 1,
+      pausedByUserMessageId: null,
+      lastUserMessageId: null,
+      remoteOrigin: {
+        clientId: 'client-alpha',
+        masterHostId: LOCAL_ID,
+        masterCreationOperationId: uuid('90000000', 1),
+        masterCreatedAt: iso(0),
+        ...overrides,
+      },
+    }]
+    rig.setStandingWatches(makeWatches())
+    const primed = rig.phone.state(true, true, true)
+    expect(primed.standingWatches).toHaveLength(1)
+
+    const parseSpy = vi.spyOn(watcherPhoneStateSchema.shape.standingWatches, 'parse')
+    const dateParseSpy = vi.spyOn(Date, 'parse')
+    try {
+      for (let i = 0; i < 10; i++) {
+        // Fresh array & remoteOrigin object each tick with identical field values (as zod-parsed room state produces).
+        rig.setStandingWatches(makeWatches())
+        const next = rig.phone.state(true, true, true)
+        expect(next.standingWatches).toBe(primed.standingWatches)
+      }
+      expect(parseSpy).not.toHaveBeenCalled()
+      expect(dateParseSpy).not.toHaveBeenCalled()
+
+      // Prime baseline before EACH single-field edit so removing any one comparison fails independently.
+      for (const patch of [
+        { clientId: 'client-beta' },
+        { masterHostId: REMOTE_ID },
+        { masterCreationOperationId: uuid('90000000', 2) },
+        { masterCreatedAt: iso(60) },
+      ]) {
+        rig.setStandingWatches(makeWatches())
+        const baseline = rig.phone.state(true, true, true)
+        parseSpy.mockClear()
+        rig.setStandingWatches(makeWatches(patch))
+        const updated = rig.phone.state(true, true, true)
+        expect(parseSpy).toHaveBeenCalledTimes(1)
+        expect(updated.standingWatches).not.toBe(baseline.standingWatches)
+        expect(updated).toStrictEqual(rig.freshUncachedState(true, true, true, updated.observedAt))
+      }
+    } finally {
+      parseSpy.mockRestore()
+      dateParseSpy.mockRestore()
+    }
+  })
+
   it.skipIf(!PERF_BENCH)('benchmarks WatcherPhoneService.state() at 20 Hz across idle-watcher, watched-worker, and watcher-self streaming', () => {
     const PUSHES = 100
     const ROUNDS = 5

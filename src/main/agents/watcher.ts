@@ -120,7 +120,35 @@ interface RecordIndex {
   readonly parkedParticipants: ReadonlySet<string>
   /** Each thread's standing watch: the first, as a search of the record finds it. */
   readonly watches: ReadonlyMap<string, WatcherStandingWatch>
+  /** Each operation by its ID, for O(1) remote-guard pruning. */
+  readonly operationsById: ReadonlyMap<string, WatcherOperation>
+  /** Latest request index referencing each user message ID (root or followup), for O(1) `answeredWithoutWorkers`. */
+  readonly latestRequestIndexByMessageId: ReadonlyMap<string, number>
+  /** Active requests with no workers, no operations, and not told-requests (candidates for `answeredWithoutWorkers`). */
+  readonly activeWithoutWorkers: readonly { readonly request: WatcherRequest; readonly index: number }[]
+  /** Active requests with at least one participant (candidates for `requestDone`). */
+  readonly activeWithWorkers: readonly WatcherRequest[]
+  /** Local operations with queued/dispatching/uncertain delivery or `creationUncertain`. */
+  readonly openLocalDeliveries: readonly WatcherOperation[]
+  /** Local failed operations carrying a `messageId` without `creationUncertain`, all and grouped by thread ID. */
+  readonly failedWithMessageLocal: readonly WatcherOperation[]
+  readonly failedWithMessageByThread: ReadonlyMap<string, readonly WatcherOperation[]>
+  /** Local settled-accepted or failed operations without `creationUncertain`, keyed by `threadId\ndraftId` and by `draftId`. */
+  readonly settledLocalByDraftKey: ReadonlyMap<string, readonly WatcherOperation[]>
+  readonly settledLocalByDraftId: ReadonlyMap<string, readonly WatcherOperation[]>
+  /** Local accepted start/send operations whose outcome is not yet final. */
+  readonly openLocalOutcomes: readonly WatcherOperation[]
+  /** Operations whose deliveryState is queued, dispatching, or uncertain, grouped by requestId. */
+  readonly unresolvedByRequestId: ReadonlyMap<string, readonly WatcherOperation[]>
+  /** Every operation `messageId` in `record.operations`. */
+  readonly watcherMessages: ReadonlySet<string>
+  /** Requests by ID (first occurrence), for O(1) reservation lookups. */
+  readonly requestsById: ReadonlyMap<string, WatcherRequest>
+  /** Latest prompt turn per Watcher target key (`hostId\nthreadId`). */
+  readonly latestPromptTurnByWatcher: ReadonlyMap<string, NonNullable<WatcherRecord['promptTurns']>[number]>
 }
+const EMPTY_DELIVERY_MAP: ReadonlyMap<string, Readonly<AgentDelivery>> = new Map()
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set()
 /** The target key of every participation and standing watch in one record, by position, for the room state. */
 interface RoomKeys {
   readonly record: Readonly<WatcherRecord>
@@ -602,6 +630,14 @@ export class WatcherService implements WatcherControlHooks {
   private readonly verifying = verifyingThreadChanges()
   /** What the record says per thread on this host, for the record it was worked out from (`recordIndex`). */
   private indexed: RecordIndex | undefined
+  /** Active local operations whose `outcomeChange` was `undefined` on the last pass for the same record and thread snapshot. */
+  private outcomeUnchangedRecord: Readonly<WatcherRecord> | undefined
+  private readonly outcomeUnchanged = new Map<string, { readonly thread: AgentThread; readonly connected: boolean; readonly swarmMessageId: string | undefined; readonly swarmOutcome: string | undefined; readonly swarmPending: boolean | undefined }>()
+  /** Record for which all `failedWithMessageLocal` operations already proved `deliveryChange().changes === false` on unchanged threads. */
+  private failedDeliveriesVerifiedRecord: Readonly<WatcherRecord> | undefined
+  /** Cached `humanTurnRunning` results for unchanged running standing-watched threads, cleared when record or delegation briefs move. */
+  private humanTurnCacheKey: { readonly record: Readonly<WatcherRecord>; readonly briefs: number } | undefined
+  private readonly humanTurnCache = new Map<string, { readonly thread: AgentThread; readonly result: boolean }>()
   /** The room's target keys, for the record they were built from (`roomKeys`). */
   private roomKeyed: RoomKeys | undefined
   /** Every recorded operation's request and retry key, for the record they were read from (`recorded`). */
@@ -1005,15 +1041,65 @@ export class WatcherService implements WatcherControlHooks {
     // A record with nothing in it says nothing per thread, and needs no host to say so; otherwise a missing host refuses.
     const hostId = record.operations.length || record.watches?.length || record.requests.some(request => request.participants.length) ? this.hostId() : connected
     const participating = new Map<string, Participant[]>(), operations = new Map<string, WatcherOperation[]>()
+    const operationsById = new Map<string, WatcherOperation>(), latestRequestIndexByMessageId = new Map<string, number>()
     const watches = new Map<string, WatcherStandingWatch>(), parkedParticipants = new Set<string>()
-    const add = <T>(map: Map<string, T[]>, threadId: string, item: T) => { const list = map.get(threadId); if (list) list.push(item); else map.set(threadId, [item]) }
-    for (const request of record.requests) for (const participant of request.participants) {
-      if (participant.target.hostId === hostId && participant.state === 'participating') add(participating, participant.target.threadId, participant)
-      if (request.state === 'active' && participant.target.hostId === hostId && participant.parked === true) parkedParticipants.add(participant.target.threadId)
+    const requestsById = new Map<string, WatcherRequest>(), opRequestIds = new Set<string>()
+    const openLocalDeliveries: WatcherOperation[] = [], failedWithMessageLocal: WatcherOperation[] = [], openLocalOutcomes: WatcherOperation[] = []
+    const failedWithMessageByThread = new Map<string, WatcherOperation[]>()
+    const settledLocalByDraftKey = new Map<string, WatcherOperation[]>(), settledLocalByDraftId = new Map<string, WatcherOperation[]>()
+    const unresolvedByRequestId = new Map<string, WatcherOperation[]>(), watcherMessages = new Set<string>()
+    const latestPromptTurnByWatcher = new Map<string, NonNullable<WatcherRecord['promptTurns']>[number]>()
+    const add = <T>(map: Map<string, T[]>, k: string, item: T) => { const list = map.get(k); if (list) list.push(item); else map.set(k, [item]) }
+    for (const operation of record.operations) {
+      if (!operationsById.has(operation.id)) operationsById.set(operation.id, operation)
+      opRequestIds.add(operation.requestId)
+      if (operation.messageId) watcherMessages.add(operation.messageId)
+      if (operation.deliveryState === 'queued' || operation.deliveryState === 'dispatching' || operation.deliveryState === 'uncertain') {
+        add(unresolvedByRequestId, operation.requestId, operation)
+      }
+      if (operation.target.hostId === hostId) {
+        add(operations, operation.target.threadId, operation)
+        if (operation.creationUncertain || operation.deliveryState !== 'accepted' && operation.deliveryState !== 'failed') {
+          openLocalDeliveries.push(operation)
+        } else {
+          if (operation.deliveryState === 'failed' && operation.messageId !== undefined) {
+            failedWithMessageLocal.push(operation)
+            add(failedWithMessageByThread, operation.target.threadId, operation)
+          }
+          if (operation.draftId !== undefined) {
+            add(settledLocalByDraftKey, `${operation.target.threadId}\n${operation.draftId}`, operation)
+            add(settledLocalByDraftId, operation.draftId, operation)
+          }
+        }
+        if ((operation.action === 'start' || operation.action === 'send') && operation.deliveryState === 'accepted'
+          && !(operation.outcome && WATCHER_FINAL_OUTCOMES.has(operation.outcome))) {
+          openLocalOutcomes.push(operation)
+        }
+      }
     }
-    for (const operation of record.operations) if (operation.target.hostId === hostId) add(operations, operation.target.threadId, operation)
+    const activeWithoutWorkers: { readonly request: WatcherRequest; readonly index: number }[] = []
+    const activeWithWorkers: WatcherRequest[] = []
+    for (let index = 0; index < record.requests.length; index++) {
+      const request = record.requests[index]!
+      if (!requestsById.has(request.id)) requestsById.set(request.id, request)
+      latestRequestIndexByMessageId.set(request.rootUserMessageId, index)
+      if (request.userFollowups) for (const followup of request.userFollowups) if (followup.messageId) latestRequestIndexByMessageId.set(followup.messageId, index)
+      if (request.state === 'active') {
+        if (request.participants.length > 0) activeWithWorkers.push(request)
+        else if (!isToldRequest(request) && !opRequestIds.has(request.id)) activeWithoutWorkers.push({ request, index })
+      }
+      for (const participant of request.participants) {
+        if (participant.target.hostId === hostId && participant.state === 'participating') add(participating, participant.target.threadId, participant)
+        if (request.state === 'active' && participant.target.hostId === hostId && participant.parked === true) parkedParticipants.add(participant.target.threadId)
+      }
+    }
     for (const watch of record.watches ?? []) if (watch.target.hostId === hostId && !watches.has(watch.target.threadId)) watches.set(watch.target.threadId, watch)
-    return this.indexed = { record, hostId, participating, operations, watches, parkedParticipants }
+    for (const turn of record.promptTurns ?? []) latestPromptTurnByWatcher.set(`${turn.watcher.hostId}\n${turn.watcher.threadId}`, turn)
+    return this.indexed = {
+      record, hostId, participating, operations, operationsById, latestRequestIndexByMessageId, watches, parkedParticipants,
+      activeWithoutWorkers, activeWithWorkers, openLocalDeliveries, failedWithMessageLocal, failedWithMessageByThread,
+      settledLocalByDraftKey, settledLocalByDraftId, openLocalOutcomes, unresolvedByRequestId, watcherMessages, requestsById, latestPromptTurnByWatcher,
+    }
   }
   /** The target keys the room state needs of `record`, built once per record (RoomKeys). */
   private roomKeys(record: Readonly<WatcherRecord>): RoomKeys {
@@ -2923,8 +3009,10 @@ export class WatcherService implements WatcherControlHooks {
    * Whether `promptTurn` would leave the record as it is: the Watcher's latest turn exists and already names its native
    * turn, as `thread`, the Watcher thread the caller read, has it.
    */
-  private promptTurnCurrent(record: Readonly<WatcherRecord>, watcher: WatcherThreadTarget, thread: AgentThread): boolean {
-    const latest = record.promptTurns?.findLast(turn => key(turn.watcher) === key(watcher))
+  private promptTurnCurrent(record: Readonly<WatcherRecord>, watcher: WatcherThreadTarget, thread: AgentThread, index?: RecordIndex): boolean {
+    const latest = index?.record === record
+      ? index.latestPromptTurnByWatcher.get(`${watcher.hostId}\n${watcher.threadId}`)
+      : record.promptTurns?.findLast(turn => turn.watcher.hostId === watcher.hostId && turn.watcher.threadId === watcher.threadId)
     if (!latest) return false
     const nativeTurnId = thread.lastTurn?.id
     return !nativeTurnId || nativeTurnId === latest.previousNativeTurnId || nativeTurnId === latest.nativeTurnId
@@ -3696,19 +3784,26 @@ export class WatcherService implements WatcherControlHooks {
       if (operation.deliveryState === 'queued') this.recordOutcome(record, operation, 'failed', 'REQUEST_NOT_ACTIVE')
     }
   }
-  private humanTurnRunning(thread: AgentThread, record: Readonly<WatcherRecord> = this.view()): boolean {
+  private humanTurnRunning(thread: AgentThread, record: Readonly<WatcherRecord> = this.view(), knownHead?: string | null, index?: RecordIndex): boolean {
     if (thread.status !== 'running' && thread.lastTurn?.status !== 'running') return false
-    const target = { hostId: thread.hostId ?? this.hostId(), threadId: thread.id }
-    let head = nativeHead(thread)
+    const localId = this.hostId()
+    const target = { hostId: thread.hostId ?? localId, threadId: thread.id }
+    let head = knownHead !== undefined ? knownHead : nativeHead(thread)
     // Remote shells can omit message excerpts. The freshly reconciled owning head remains text-free evidence;
     // the owning writer still rechecks its live native turn after this master's admission.
-    if (!head && target.hostId !== this.hostId()) head = record.watches?.find(watch => sameTarget(watch.target, target))?.lastUserMessageId
+    if (!head && target.hostId !== localId) head = record.watches?.find(watch => sameTarget(watch.target, target))?.lastUserMessageId
       ?? record.requests.flatMap(request => request.participants).findLast(participant => sameTarget(participant.target, target) && participant.lastUserMessageId)?.lastUserMessageId ?? null
     // Watcher's own message, or one Sotto sent itself, such as a wake-up or a delegated brief, is never the user's. Asked
     // on every update for each watched thread, so targets are compared without building keys.
-    const machineMessage = (id: string) => record.operations.some(operation => sameTarget(operation.target, target) && operation.messageId === id)
+    const indexedLocal = index?.record === record && target.hostId === index.hostId
+    const ops = indexedLocal ? index.operations.get(thread.id) : undefined
+    const machineMessage = (id: string) => (indexedLocal
+      ? ops?.some(operation => operation.messageId === id) === true
+      : record.operations.some(operation => sameTarget(operation.target, target) && operation.messageId === id))
       || this.options.control.watcherRecords.archive?.sentMessage(target, id) === true || this.sottoMessage(thread, id)
     if (!head || !machineMessage(head)) return true
+    // Without an explicit `lastUserMessageId`, `head` already came from the latest user message in `thread.messages` (or there is none).
+    if (thread.lastUserMessageId === undefined) return false
     // Conversation events can publish before the adapter's native head. A later non-machine user message in the
     // same ordered window proves human work behind a stale machine head; never downgrade an explicit human head.
     const userIndex = thread.messages.findLastIndex(message => message.role === 'user')
@@ -4808,13 +4903,13 @@ export class WatcherService implements WatcherControlHooks {
     // Watcher's own thread as its host last published it, read once. The check and the change both read this one thread,
     // never one copy for the check and another for the change, which may not hold it yet or any more (#1249). A thread
     // that copy does not hold has nothing to record, and the next update asks again.
-    const current = this.view().current, watcherTarget = current?.target.hostId === localId ? current.target : undefined
-    const watcherThread = watcherTarget && this.localThread(watcherTarget.threadId)
-    if (!this.options.workerHost && watcherTarget && watcherThread && !this.promptTurnCurrent(this.view(), watcherTarget, watcherThread)) changes.push(record => {
-      const target = record.current?.target
-      if (target && sameTarget(target, watcherTarget)) this.promptTurn(record, target, undefined, watcherThread)
-    })
     const record = this.view(), index = this.recordIndex(record), hostId = index.hostId
+    const current = record.current, watcherTarget = current?.target.hostId === localId ? current.target : undefined
+    const watcherThread = watcherTarget && this.localThread(watcherTarget.threadId)
+    if (!this.options.workerHost && watcherTarget && watcherThread && !this.promptTurnCurrent(record, watcherTarget, watcherThread, index)) changes.push(next => {
+      const target = next.current?.target
+      if (target && sameTarget(target, watcherTarget)) this.promptTurn(next, target, undefined, watcherThread)
+    })
     /** Whether a thread with no standing watch is the user's now by its participations: its head moved past what they last saw. */
     const participationsMoved = (thread: AgentThread, head: string | null, previous: string | null | undefined, machineHead: () => boolean): boolean => {
       const participants = index.participating.get(thread.id) ?? []
@@ -4830,18 +4925,18 @@ export class WatcherService implements WatcherControlHooks {
     // Watcher's own message, or one Sotto sent itself, such as a wake-up or a delegated brief, is never the user's. Asked
     // only of a head that would otherwise be a takeover, since this pass runs for threads on every update.
     const machineHeadOf = (thread: AgentThread, head: string | null): (() => boolean) => {
-      // Watcher's send its archive holds is Watcher's too (#1759).
-      const ownOperation = index.operations.get(thread.id)?.some(item => item.messageId === head) === true
-        || head !== null && this.options.control.watcherRecords.archive?.sentMessage({ hostId: thread.hostId ?? hostId ?? '', threadId: thread.id }, head) === true
-      let sotto: boolean | undefined
-      return () => ownOperation || head !== null && (sotto ??= this.sottoMessage(thread, head))
+      let checked: boolean | undefined
+      return () => checked ??= (head !== null && (index.operations.get(thread.id)?.some(item => item.messageId === head) === true
+        || this.options.control.watcherRecords.archive?.sentMessage({ hostId: thread.hostId ?? hostId ?? '', threadId: thread.id }, head) === true
+        || this.sottoMessage(thread, head)))
     }
-    const visit = (thread: AgentThread) => {
-      const head = nativeHead(thread), previous = this.nativeHeads.get(thread.id)
-      this.nativeHeads.set(thread.id, head)
+    const visit = (thread: AgentThread, unchanged = false) => {
+      const previous = this.nativeHeads.get(thread.id)
+      const head = unchanged && previous !== undefined ? previous : nativeHead(thread)
+      if (!unchanged || previous === undefined) this.nativeHeads.set(thread.id, head)
       const machineHead = machineHeadOf(thread, head)
       // A takeover earlier in this pass changes the record, so the watch is read from the record as it now stands.
-      const watch = this.recordIndex(read()).watches.get(thread.id)
+      const watch = (draft ? this.recordIndex(read()) : index).watches.get(thread.id)
       if (watch && head && watch.lastUserMessageId !== undefined && head !== watch.lastUserMessageId && !machineHead()) {
         // Main bound this exact already-fenced user packet to its native message before dispatch. A known delivery
         // from stable, or an edited queued packet, has no matching proof and still takes over when Owl sees it.
@@ -4852,14 +4947,30 @@ export class WatcherService implements WatcherControlHooks {
       if (!watch && participationsMoved(thread, head, previous, machineHead)) takeover(thread.id)
       if (watch && this.connected(thread)) {
         // Takeover above can change the record. Compare against the record as it now stands before changing it.
-        const observed = read(), live = observed.watches!.find(item => item.id === watch.id)!
+        const observed = read(), observedIndex = draft ? this.recordIndex(observed) : index
+        const live = draft ? observed.watches!.find(item => item.id === watch.id)! : watch
         let paused = live.pausedByUserMessageId
-        if (this.humanTurnRunning(thread, observed)) paused = head ?? 'unobserved-user-turn'
+        const briefs = this.options.control.delegationBriefsRevision()
+        let humanRunning: boolean
+        if (unchanged && !draft && this.humanTurnCacheKey?.record === observed && this.humanTurnCacheKey.briefs === briefs
+          && this.humanTurnCache.get(thread.id)?.thread === thread) {
+          humanRunning = this.humanTurnCache.get(thread.id)!.result
+        } else {
+          humanRunning = this.humanTurnRunning(thread, observed, head, observedIndex)
+          if (!draft) {
+            if (this.humanTurnCacheKey?.record !== observed || this.humanTurnCacheKey.briefs !== briefs) {
+              this.humanTurnCache.clear()
+              this.humanTurnCacheKey = { record: observed, briefs }
+            }
+            this.humanTurnCache.set(thread.id, { thread, result: humanRunning })
+          }
+        }
+        if (humanRunning) paused = head ?? 'unobserved-user-turn'
         // A send the user set aside with Continue with a new message no longer holds the watch (#1222).
-        else if (!this.options.control.hasPendingThreadWork(thread.id, { setAsideIgnored: true })
-          || machineHead() && !this.userWorkPending(thread.id, observed) && (paused === 'unobserved-user-turn' || paused === head)) paused = null
+        else if (paused !== null && (!this.options.control.hasPendingThreadWork(thread.id, { setAsideIgnored: true })
+          || machineHead() && !this.userWorkPending(thread.id, observed) && (paused === 'unobserved-user-turn' || paused === head))) paused = null
         const unpark = Boolean(live.parked && (paused && !live.pausedByUserMessageId || head && live.lastUserMessageId !== undefined && head !== live.lastUserMessageId && !machineHead()))
-        const clearStrayParked = unpark && this.recordIndex(observed).parkedParticipants.has(thread.id)
+        const clearStrayParked = unpark && observedIndex.parkedParticipants.has(thread.id)
         if (live.lastUserMessageId !== head || live.pausedByUserMessageId !== paused || unpark) changes.push(next => {
           const changed = next.watches!.find(item => item.id === watch.id)!
           changed.lastUserMessageId = head; changed.pausedByUserMessageId = paused
@@ -4871,7 +4982,9 @@ export class WatcherService implements WatcherControlHooks {
       })
     }
     const recordMoved = this.observedRecord !== record || this.observedBriefs !== this.options.control.delegationBriefsRevision()
-    const visited = this.observeThreads(snapshot, view, followed, changed, index, recordMoved, visit)
+    const incremental = Boolean(view && changed && followed !== undefined && changed.from === followed)
+    const changedIds = incremental ? new Set(changed!.threads.map(thread => thread.id)) : undefined
+    const visited = this.observeThreads(snapshot, view, followed, changed, index, recordMoved, visit, changedIds)
     if (this.verifying && visited) this.verifyObserve(snapshot, view!, visited, threadId => {
       // What the whole pass would do to a thread this pass did not read: nothing, as its head and its record stand.
       const thread = threadOf(threadId)!, head = nativeHead(thread)
@@ -4883,18 +4996,31 @@ export class WatcherService implements WatcherControlHooks {
     })
     this.observedHost = snapshot
     // Each operation's delivery, read once for the pass rather than once per operation.
-    const sends = this.options.control.watcherSendRecords(), deliveries = new Map<string, Readonly<AgentDelivery>>()
-    for (const item of sends.deliveries) if (!deliveries.has(`${item.threadId}\n${item.draftId}`)) deliveries.set(`${item.threadId}\n${item.draftId}`, item)
-    const failedDrafts = new Set(sends.followups.flatMap(item => item.status === 'failed' ? [item.draftId] : []))
+    const sends = this.options.control.watcherSendRecords()
+    let deliveries: ReadonlyMap<string, Readonly<AgentDelivery>> = EMPTY_DELIVERY_MAP
+    if (sends.deliveries.length > 0) {
+      const map = new Map<string, Readonly<AgentDelivery>>()
+      for (const item of sends.deliveries) {
+        const k = `${item.threadId}\n${item.draftId}`
+        if (!map.has(k)) map.set(k, item)
+      }
+      deliveries = map
+    }
+    let failedDrafts: ReadonlySet<string | undefined> = EMPTY_STRING_SET
+    if (sends.followups.length > 0) {
+      let failed: Set<string> | undefined
+      for (const item of sends.followups) if (item.status === 'failed') (failed ??= new Set()).add(item.draftId)
+      if (failed) failedDrafts = failed
+    }
     const aside = this.setAsideDrafts(sends.deliveries)
     // Every delivery names its draft (`agentDeliverySchema`), so an operation with none has no delivery. A search of the
     // whole ledger for one, once per such operation on every pass, found nothing and was 285 ms of a busy minute (#2618).
-    const delivery = (operation: Readonly<WatcherOperation>) => operation.draftId === undefined ? undefined
+    const delivery = (operation: Readonly<WatcherOperation>) => operation.draftId === undefined || deliveries.size === 0 ? undefined
       : deliveries.get(`${operation.target.threadId}\n${operation.draftId}`)
     const passHost = this.options.control.hostId()
     // A record loaded with prompt turns nothing reads lets go of them on its first pass, as every pass once did.
     if (!changes.length && !draft && !this.options.control.watcherRecords.needsPruning()
-      && this.recordSettled(this.view(), snapshot, threadOf, delivery, failedDrafts, passHost, aside)) { this.observed(); this.pruneRemoteGuards(); return }
+      && this.recordSettled(this.view(), snapshot, threadOf, delivery, deliveries, failedDrafts, passHost, aside, changedIds, incremental ? changed!.previous : undefined)) { this.observed(); this.pruneRemoteGuards(); return }
     this.options.control.watcherRecords.mutate(next => {
       for (const change of changes) change(next)
       for (const operation of next.operations.filter(item => item.target.hostId === localId)) {
@@ -4934,20 +5060,20 @@ export class WatcherService implements WatcherControlHooks {
    * every such thread to that.
    */
   private observeThreads(snapshot: AgentHostSnapshot, view: HostThreadsView | undefined, followed: AgentHostSnapshot | undefined, changed: HostThreadsChange | undefined,
-    index: RecordIndex, recordMoved: boolean, visit: (thread: AgentThread) => void): ReadonlySet<string> | undefined {
+    index: RecordIndex, recordMoved: boolean, visit: (thread: AgentThread, unchanged?: boolean) => void, changedIds?: ReadonlySet<string>): ReadonlySet<string> | undefined {
     if (!view || !changed || followed === undefined || changed.from !== followed) {
-      for (const thread of snapshot.threads) visit(thread)
+      for (const thread of snapshot.threads) visit(thread, false)
       this.observedWhole++
       return undefined
     }
-    const ids = new Set<string>()
+    const ids = new Set<string>(), touched = changedIds ?? new Set(changed.threads.map(thread => thread.id))
     for (const thread of changed.threads) ids.add(thread.id)
     for (const id of index.watches.keys()) ids.add(id)
     if (recordMoved) for (const id of index.participating.keys()) ids.add(id)
     const threads: AgentThread[] = []
     for (const id of ids) { const thread = view.thread(id); if (thread) threads.push(thread) }
     threads.sort((left, right) => view.position(left.id)! - view.position(right.id)!)
-    for (const thread of threads) visit(thread)
+    for (const thread of threads) visit(thread, !touched.has(thread.id))
     this.observedChanges++
     return ids
   }
@@ -4975,12 +5101,16 @@ export class WatcherService implements WatcherControlHooks {
    * accepted, a start that never began failed, then the delivery it is now seen to have. `changes` says whether doing so
    * would change the operation; `recordSettled` asks only that, and the end of the pass does the rest.
    */
-  private deliveryChange(operation: Readonly<WatcherOperation>, thread: AgentThread | undefined, sent: Readonly<AgentDelivery> | undefined, failedDrafts: ReadonlySet<string | undefined>) {
+  private deliveryChange(operation: Readonly<WatcherOperation>, thread: AgentThread | undefined, sent: Readonly<AgentDelivery> | undefined, failedDrafts: ReadonlySet<string | undefined>, seenUserMessageIds?: ReadonlySet<string>) {
     const stopAccepted = operation.action === 'stop' && operation.deliveryState === 'uncertain' && Boolean(operation.commandId && !this.active.has(operation.id)
       && !this.options.control.watcherCommandOutstanding(operation.commandId) && thread && this.connected(thread) && thread.status === 'idle')
     const creationFailed = Boolean(operation.creationUncertain && thread && this.connected(thread) && this.options.host.watcherCreationPhase(thread.id) !== 'starting')
-    // Its own message in the thread, looked for only when its delivery does not already say it was accepted.
-    const seen = () => Boolean(operation.messageId && thread?.messages.some(item => item.role === 'user' && item.id === operation.messageId))
+    // Already-accepted operations only care about `seen()` when creation uncertainty is clearing or an uncertain
+    // delivery / failed draft could supersede it; otherwise `then` cannot change the operation, avoiding an O(messages) scan.
+    const needsSeen = operation.deliveryState !== 'accepted' || creationFailed || sent?.status === 'uncertain' || failedDrafts.has(operation.draftId)
+    const seen = () => Boolean(needsSeen && operation.messageId && (seenUserMessageIds !== undefined
+      ? seenUserMessageIds.has(operation.messageId)
+      : thread?.messages.some(item => item.role === 'user' && item.id === operation.messageId)))
     const then = sent?.status === 'accepted' || seen() ? 'accepted' as const : sent?.status === 'uncertain' && !this.active.has(operation.id) ? 'uncertain' as const
       : failedDrafts.has(operation.draftId) ? 'queue-failure' as const : undefined
     const changes = stopAccepted || creationFailed || then === 'accepted' && operation.deliveryState !== 'accepted'
@@ -5003,24 +5133,105 @@ export class WatcherService implements WatcherControlHooks {
    * where the answer is not plain, as for a queued send that failed, it answers no and the pass decides as it always did.
    */
   private recordSettled(record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, threads: ThreadLookup,
-    delivery: (operation: Readonly<WatcherOperation>) => Readonly<AgentDelivery> | undefined, failedDrafts: ReadonlySet<string | undefined>, passHost: string | undefined,
-    aside: ReadonlySet<string>): boolean {
-    for (const operation of record.operations) if (operation.target.hostId === passHost
-      && this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
-    let watcherMessages: Set<string> | undefined
-    const isWatcherMessage = (id: string) => (watcherMessages ??= new Set(record.operations.flatMap(item => item.messageId ? [item.messageId] : []))).has(id)
-    if (record.operations.some(operation => this.outcomeChange(operation, threads, isWatcherMessage, passHost))) return false
-    if (record.reservations.some(reservation => !this.keepsReservation(record, snapshot, reservation, aside))) return false
-    if (this.answeredWithoutWorkers(record, snapshot).length) return false
-    return !record.requests.some(request => this.requestDone(request, record, snapshot, threads, aside))
+    delivery: (operation: Readonly<WatcherOperation>) => Readonly<AgentDelivery> | undefined,
+    deliveries: ReadonlyMap<string, Readonly<AgentDelivery>>, failedDrafts: ReadonlySet<string | undefined>, passHost: string | undefined,
+    aside: ReadonlySet<string>, changedIds?: ReadonlySet<string>, previousThreads?: ReadonlyMap<string, AgentThread>): boolean {
+    const index = this.recordIndex(record)
+    if (this.outcomeUnchangedRecord !== record) { this.outcomeUnchanged.clear(); this.failedDeliveriesVerifiedRecord = undefined; this.outcomeUnchangedRecord = record }
+    if (index.hostId === passHost) {
+      for (const operation of index.openLocalDeliveries) {
+        if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
+      }
+      // Failed operations carrying a `messageId` can only flip via `seen()` when their own thread gains a user message,
+      // or via `deliveries`/`failedDrafts` (checked below). Verify all once per record, then only changed threads whose
+      // user messages could have changed (assistant-only tail streaming skips in O(1) without reading older message fields).
+      if (index.failedWithMessageLocal.length > 0) {
+        if (changedIds !== undefined && this.failedDeliveriesVerifiedRecord === record) {
+          for (const threadId of changedIds) {
+            const ops = index.failedWithMessageByThread.get(threadId)
+            if (!ops) continue
+            const thread = threads(threadId), prev = previousThreads?.get(threadId)
+            if (prev && thread && prev.messages.length === thread.messages.length && prev.messages.length > 0) {
+              const last = prev.messages.length - 1
+              if (prev.messages[last]!.role === 'assistant' && thread.messages[last]!.role === 'assistant') {
+                let samePrefix = true
+                for (let i = 0; i < last; i++) if (prev.messages[i] !== thread.messages[i]) { samePrefix = false; break }
+                if (samePrefix) continue
+              }
+            }
+            const userIds = thread && ops.length > 1 ? new Set(thread.messages.flatMap(item => item.role === 'user' ? [item.id] : [])) : undefined
+            for (const operation of ops) {
+              if (this.deliveryChange(operation, thread, delivery(operation), failedDrafts, userIds).changes) return false
+            }
+          }
+        } else {
+          for (const operation of index.failedWithMessageLocal) {
+            if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
+          }
+          this.failedDeliveriesVerifiedRecord = record
+        }
+      }
+      if (deliveries.size > 0 && index.settledLocalByDraftKey.size > 0) {
+        for (const [draftKey, sent] of deliveries) {
+          if (sent.status !== 'uncertain' && sent.status !== 'accepted') continue
+          const ops = index.settledLocalByDraftKey.get(draftKey)
+          if (!ops) continue
+          for (const operation of ops) {
+            if (sent.status === 'accepted' && operation.deliveryState === 'accepted') continue
+            if (this.deliveryChange(operation, threads(operation.target.threadId), sent, failedDrafts).changes) return false
+          }
+        }
+      }
+      if (failedDrafts.size > 0 && index.settledLocalByDraftId.size > 0) {
+        for (const draftId of failedDrafts) {
+          if (draftId === undefined) continue
+          const ops = index.settledLocalByDraftId.get(draftId)
+          if (!ops) continue
+          for (const operation of ops) {
+            if (this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
+          }
+        }
+      }
+      const isWatcherMessage = (id: string) => index.watcherMessages.has(id)
+      const swarms = this.options.swarms?.service()
+      for (const operation of index.openLocalOutcomes) {
+        const thread = threads(operation.target.threadId)
+        if (!thread) continue
+        const connected = this.connected(thread)
+        if (!connected) continue
+        const swarm = swarms?.swarmOutcome(thread.id, thread)
+        if (changedIds !== undefined && !changedIds.has(operation.target.threadId)) {
+          const cached = this.outcomeUnchanged.get(operation.id)
+          if (cached && cached.thread === thread && cached.connected === connected
+            && cached.swarmMessageId === swarm?.messageId && cached.swarmOutcome === swarm?.outcome && cached.swarmPending === swarm?.pending) continue
+        }
+        if (this.outcomeChange(operation, threads, isWatcherMessage, passHost, swarm ?? null)) {
+          this.outcomeUnchanged.delete(operation.id)
+          return false
+        }
+        this.outcomeUnchanged.set(operation.id, { thread, connected, swarmMessageId: swarm?.messageId, swarmOutcome: swarm?.outcome, swarmPending: swarm?.pending })
+      }
+    } else {
+      for (const operation of record.operations) if (operation.target.hostId === passHost
+        && this.deliveryChange(operation, threads(operation.target.threadId), delivery(operation), failedDrafts).changes) return false
+      const isWatcherMessage = (id: string) => index.watcherMessages.has(id)
+      if (record.operations.some(operation => this.outcomeChange(operation, threads, isWatcherMessage, passHost))) return false
+    }
+    if (record.reservations.length > 0 && record.reservations.some(reservation => !this.keepsReservation(record, snapshot, reservation, aside, index))) return false
+    if (index.activeWithoutWorkers.length > 0 && this.answeredWithoutWorkers(record, snapshot, index).length) return false
+    for (const request of index.activeWithWorkers) {
+      if (this.requestDone(request, record, snapshot, threads, aside, index)) return false
+    }
+    return true
   }
   /**
    * Whether an active request is done: every thread taking part has settled, nothing is left queued to Watcher or to them,
    * and no Watcher turn answering it still runs. A settle relinquishes its thread at once, so a turn settling several
    * threads would otherwise close its own request after the first (#1254). Asked last, since it reads Watcher's turn.
    */
-  private requestDone(request: Readonly<WatcherRequest>, record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, threads: ThreadLookup, aside: ReadonlySet<string>): boolean {
+  private requestDone(request: Readonly<WatcherRequest>, record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, threads: ThreadLookup, aside: ReadonlySet<string>, index?: RecordIndex): boolean {
     const local = request.watcher.hostId === this.hostId(), master = local ? threads(request.watcher.threadId) : undefined
+    const unresolvedOps = index?.record === record ? (index.unresolvedByRequestId.get(request.id) ?? []) : record.operations
     return request.state === 'active' && request.participants.length > 0 && request.participants.every(item => {
       if (item.state !== 'participating') return true
       const local = item.target.hostId === this.hostId(), owner = local ? snapshot : this.owningSnapshot(item.target.hostId)
@@ -5029,7 +5240,7 @@ export class WatcherService implements WatcherControlHooks {
         && isWorkspaceThreadSettled(thread, owner.projects.find(project => project.id === thread.projectId)))
     })
       && (!local || !this.options.control.hasPendingThreadWork(request.watcher.threadId))
-      && !record.operations.some(item => item.requestId === request.id && this.unresolved(item, aside))
+      && !unresolvedOps.some(item => item.requestId === request.id && this.unresolved(item, aside))
       && !(master && isThreadTurnRunning(master) && record.current && key(record.current.target) === key(request.watcher)
         && this.turnRequest(master.id, record, master)?.id === request.id)
   }
@@ -5049,12 +5260,13 @@ export class WatcherService implements WatcherControlHooks {
     if (seen.outcome === 'answered') this.answeredThisRun.add(operation.id)
   }
   /** What `observeOutcome` would record of an operation, or nothing when it would leave the operation as it is. */
-  private outcomeChange(operation: Readonly<WatcherOperation>, threads: ThreadLookup, isWatcherMessage: (id: string) => boolean, hostId: string | undefined) {
+  private outcomeChange(operation: Readonly<WatcherOperation>, threads: ThreadLookup, isWatcherMessage: (id: string) => boolean, hostId: string | undefined,
+    knownSwarm?: { readonly messageId?: string | undefined; readonly outcome?: WatcherOutcome | undefined; readonly pending?: boolean | undefined } | null) {
     if (operation.target.hostId !== hostId || operation.action !== 'start' && operation.action !== 'send'
       || operation.deliveryState !== 'accepted' || operation.outcome && WATCHER_FINAL_OUTCOMES.has(operation.outcome)) return undefined
     const thread = threads(operation.target.threadId)
     if (!thread || !this.connected(thread)) return undefined
-    const swarm = this.options.swarms?.service()?.swarmOutcome(thread.id, thread)
+    const swarm = knownSwarm !== undefined ? knownSwarm : this.options.swarms?.service()?.swarmOutcome(thread.id, thread)
     const result = watcherTurnOutcome(swarm?.messageId ? { ...operation, messageId: swarm.messageId } : operation, thread, isWatcherMessage)
     const seen = result && swarm?.outcome ? { ...result, outcome: swarm.outcome }
       : result && swarm?.pending && result.outcome === 'answered' ? { ...result, outcome: 'background' as const } : result
@@ -5069,8 +5281,10 @@ export class WatcherService implements WatcherControlHooks {
   private answeringOperation(target: WatcherThreadTarget, thread: AgentThread, record: Readonly<WatcherRecord>): string | undefined {
     const turn = watcherLatestTurnMessageId(thread)
     if (!turn) return undefined
-    const watcherMessages = new Set(record.operations.flatMap(item => item.messageId ? [item.messageId] : []))
-    const briefs = record.operations.filter(item => (item.action === 'start' || item.action === 'send') && sameTarget(item.target, target)
+    const index = this.recordIndex(record)
+    const watcherMessages = index.watcherMessages
+    const ops = target.hostId === index.hostId ? (index.operations.get(target.threadId) ?? []) : record.operations
+    const briefs = ops.filter(item => (item.action === 'start' || item.action === 'send') && sameTarget(item.target, target)
       && item.messageId !== undefined && item.deliveryState !== 'failed')
     return (briefs.find(item => item.messageId === turn)
       ?? briefs.findLast(item => item.delivery === 'steer' && watcherTurnOutcome(item, thread, id => watcherMessages.has(id))?.turnMessageId === turn))?.id
@@ -5149,8 +5363,14 @@ export class WatcherService implements WatcherControlHooks {
       && item.startedBy === 'watcher' && item.state === 'participating')
   }
   private pruneRemoteGuards(): void {
-    const live = new Set(this.view().operations.filter(item => this.active.has(item.id) || ['queued', 'dispatching', 'uncertain'].includes(item.deliveryState)).map(item => item.id))
-    for (const id of this.remoteGuards.keys()) if (!live.has(id)) this.remoteGuards.delete(id)
+    if (this.remoteGuards.size === 0) return
+    const operationsById = this.recordIndex(this.view()).operationsById
+    for (const id of this.remoteGuards.keys()) {
+      const item = operationsById.get(id)
+      if (!item || !(this.active.has(id) || item.deliveryState === 'queued' || item.deliveryState === 'dispatching' || item.deliveryState === 'uncertain')) {
+        this.remoteGuards.delete(id)
+      }
+    }
   }
   /** `queued`: a stop of a check still waiting its turn here, which has no thread yet to check (#1637). */
   guardOperation(operationId: string, queued = false): void {
@@ -6121,8 +6341,10 @@ draft`. Sotto
    * nothing open: not its request, its thread's slot or a settle.
    */
   private setAsideDrafts(deliveries = this.options.control.watcherSendRecords().deliveries): ReadonlySet<string> {
-    return new Set(deliveries.flatMap(item => item.setAside === true ? [`${item.threadId}
-${item.draftId}`] : []))
+    if (deliveries.length === 0) return EMPTY_STRING_SET
+    let aside: Set<string> | undefined
+    for (const item of deliveries) if (item.setAside === true) (aside ??= new Set()).add(`${item.threadId}\n${item.draftId}`)
+    return aside ?? EMPTY_STRING_SET
   }
   /** Whether an operation still waits on its delivery: queued, dispatching, or unconfirmed with its prompt not set aside. */
   private unresolved(operation: Readonly<WatcherOperation>, aside: ReadonlySet<string>): boolean {
@@ -6135,12 +6357,15 @@ ${operation.draftId}`)
   private pruneReservations(record: WatcherRecord, snapshot: AgentHostSnapshot, aside = this.setAsideDrafts()): void {
     record.reservations = record.reservations.filter(reservation => this.keepsReservation(record, snapshot, reservation, aside))
   }
-  private keepsReservation(record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, reservation: Readonly<WatcherRecord['reservations'][number]>, aside: ReadonlySet<string>): boolean {
+  private keepsReservation(record: Readonly<WatcherRecord>, snapshot: AgentHostSnapshot, reservation: Readonly<WatcherRecord['reservations'][number]>, aside: ReadonlySet<string>, index?: RecordIndex): boolean {
     if (reservation.target.hostId !== this.hostId()) return true
-    const request = record.requests.find(item => item.id === reservation.requestId)
+    const idx = index?.record === record ? index : undefined
+    const request = idx ? idx.requestsById.get(reservation.requestId) : record.requests.find(item => item.id === reservation.requestId)
     const participant = request?.participants.find(item => sameTarget(item.target, reservation.target))
     const thread = this.localThread(reservation.target.threadId, snapshot)
-    const operations = record.operations.filter(item => sameTarget(item.target, reservation.target))
+    const operations = idx && idx.hostId === reservation.target.hostId
+      ? (idx.operations.get(reservation.target.threadId) ?? [])
+      : record.operations.filter(item => sameTarget(item.target, reservation.target))
     if (operations.some(item => item.deliveryState !== 'queued' && this.unresolved(item, aside))) return true
     if (participant?.state !== 'participating') return false
     if (operations.some(item => item.deliveryState === 'queued')) return true
@@ -6167,15 +6392,26 @@ ${operation.draftId}`)
    * answering the head means Watcher has gone past this one, as when a queued instruction moved from it to a fresh
    * request and the user then removed the rest of its queue.
    */
-  private answeredWithoutWorkers<R extends Readonly<WatcherRecord>>(record: R, snapshot: AgentHostSnapshot): R['requests'][number][] {
-    return record.requests.filter((request, index) => {
-      // A request a thread's message opened ends with its own turn (`endToldTurns`), never with another's.
-      if (request.state !== 'active' || isToldRequest(request) || request.participants.length || record.operations.some(item => item.requestId === request.id)) return false
+  private answeredWithoutWorkers<R extends Readonly<WatcherRecord>>(record: R, snapshot: AgentHostSnapshot, index?: RecordIndex): R['requests'][number][] {
+    const indexed = index?.record === record ? index : undefined
+    const check = (request: R['requests'][number], at: number): boolean => {
       const master = request.watcher.hostId === this.hostId() ? this.localThread(request.watcher.threadId, snapshot) : undefined
       const head = master && nativeHead(master)
+      if (!master?.lastTurn || master.lastTurn.status === 'running' || master.status === 'running' || this.options.control.hasPendingThreadWork(master.id)) return false
+      if (indexed) return head !== null && head !== undefined && (indexed.latestRequestIndexByMessageId.get(head) ?? -1) >= at
       const answered = (item: WatcherRequest) => item.rootUserMessageId === head || item.userFollowups?.some(followup => followup.messageId === head)
-      return Boolean(master?.lastTurn && master.lastTurn.status !== 'running' && master.status !== 'running' && !this.options.control.hasPendingThreadWork(master.id)
-        && (answered(request) || record.requests.some((item, later) => later > index && answered(item))))
+      return Boolean(answered(request) || record.requests.some((item, later) => later > at && answered(item)))
+    }
+    if (indexed) {
+      if (indexed.activeWithoutWorkers.length === 0) return []
+      const done: R['requests'][number][] = []
+      for (const { request, index: at } of indexed.activeWithoutWorkers) if (check(request, at)) done.push(request)
+      return done
+    }
+    return record.requests.filter((request, at) => {
+      // A request a thread's message opened ends with its own turn (`endToldTurns`), never with another's.
+      if (request.state !== 'active' || isToldRequest(request) || request.participants.length || record.operations.some(item => item.requestId === request.id)) return false
+      return check(request, at)
     })
   }
   /**

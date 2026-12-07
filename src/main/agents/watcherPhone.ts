@@ -118,6 +118,16 @@ function sameFollowups(a: readonly NonNullable<WatcherPhoneState['followups']>[n
   }
   return true
 }
+function sameWatchRemoteOrigin(
+  left: NonNullable<WatcherPhoneState['standingWatches']>[number]['remoteOrigin'],
+  right: NonNullable<WatcherPhoneState['standingWatches']>[number]['remoteOrigin'],
+): boolean {
+  if (left === right) return true
+  if (!left || !right) return false
+  return left.clientId === right.clientId && left.masterHostId === right.masterHostId
+    && left.masterCreationOperationId === right.masterCreationOperationId
+    && left.masterCreatedAt === right.masterCreatedAt
+}
 function sameStandingWatches(a: readonly NonNullable<WatcherPhoneState['standingWatches']>[number][], b: readonly NonNullable<WatcherPhoneState['standingWatches']>[number][]): boolean {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i++) {
@@ -125,7 +135,7 @@ function sameStandingWatches(a: readonly NonNullable<WatcherPhoneState['standing
     if (left.id !== right.id || left.target.hostId !== right.target.hostId || left.target.threadId !== right.target.threadId
       || left.createdAt !== right.createdAt || left.generation !== right.generation
       || left.pausedByUserMessageId !== right.pausedByUserMessageId || left.lastUserMessageId !== right.lastUserMessageId
-      || left.parked !== right.parked || left.remoteOrigin !== right.remoteOrigin) return false
+      || left.parked !== right.parked || !sameWatchRemoteOrigin(left.remoteOrigin, right.remoteOrigin)) return false
   }
   return true
 }

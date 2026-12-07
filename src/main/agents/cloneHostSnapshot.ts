@@ -108,6 +108,10 @@ function cloneValue(value: unknown, copies: WeakMap<object, object>): unknown {
 }
 
 const frozenSaved = new WeakSet<object>()
+/** Whether `value` was deeply frozen by `freezePlainData` (never mutated in place). */
+export function isFrozenPlainData(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && frozenSaved.has(value)
+}
 /** Freezes saved data all the way down. Plain schema data, so every container is an array or a plain object. */
 export function freezePlainData(value: unknown): void {
   if (value === null || typeof value !== 'object' || frozenSaved.has(value)) return
