@@ -37,6 +37,8 @@ export class RemoteDelegationReads {
     connection(hostId: string): RemoteDelegationHost | undefined
     /** Whether that connection is up: not reconnecting, not dropped. */
     connected(hostId: string): boolean
+    /** Monotonic session run of the current connection, preserved across rename and changed on remove/replace. */
+    run?(hostId: string): number | undefined
   }, private readonly now: () => Date = () => new Date()) {}
 
   /** What the window shows of `threadKey`'s delegations: read from its host now, or as Sotto last read it there. */
@@ -47,12 +49,13 @@ export class RemoteDelegationReads {
     this.asked.add(threadKey)
     if (this.asked.size > KEPT_DELEGATION_READS) this.asked.delete(this.asked.values().next().value!)
     const connection = this.hosts.connection(key.hostId)
+    const run = this.hosts.run?.(key.hostId)
     if (!connection || !this.hosts.connected(key.hostId)) return this.lastRead(threadKey, key.hostId)
     if (connection.service.supportsDelegationViews !== true || !connection.service.delegationViews) return none(threadKey, 'older-host')
     let answer: DelegationsRead
     try { answer = await connection.service.delegationViews(key.id) } catch { return this.lastRead(threadKey, key.hostId) }
-    // An answer from a connection a reconnect or a forget has since replaced is that connection's, not the new one's.
-    if (this.hosts.connection(key.hostId) !== connection) return this.lastRead(threadKey, key.hostId)
+    // An answer from a connection a reconnect or a forget has since replaced is that connection's, not the new one's (renaming keeps the same run).
+    if (this.hosts.run ? this.hosts.run(key.hostId) !== run : this.hosts.connection(key.hostId) !== connection) return this.lastRead(threadKey, key.hostId)
     const read = windowRead(threadKey, key.hostId, answer)
     this.kept.delete(threadKey)
     this.kept.set(threadKey, read)

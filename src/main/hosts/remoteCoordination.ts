@@ -26,6 +26,7 @@ export class RemoteCoordinationReads {
   constructor(private readonly hosts: {
     connection(hostId: string): RemoteCoordinationHost | undefined
     connected(hostId: string): boolean
+    run?(hostId: string): number | undefined
   }) {}
 
   async views(threadKey: string): Promise<CoordinationRead> {
@@ -35,6 +36,7 @@ export class RemoteCoordinationReads {
     this.asked.add(threadKey)
     if (this.asked.size > KEPT_COORDINATION_READS) this.asked.delete(this.asked.values().next().value!)
     const connection = this.hosts.connection(key.hostId)
+    const run = this.hosts.run?.(key.hostId)
     if (!connection || !this.hosts.connected(key.hostId)) return this.kept.get(threadKey) ?? empty(threadKey)
     if (connection.service.supportsCoordinationViews !== true || !connection.service.coordinationViews) return empty(threadKey)
     let answer: CoordinationRead
@@ -43,7 +45,7 @@ export class RemoteCoordinationReads {
     } catch {
       return this.kept.get(threadKey) ?? empty(threadKey)
     }
-    if (this.hosts.connection(key.hostId) !== connection) return this.kept.get(threadKey) ?? empty(threadKey)
+    if (this.hosts.run ? this.hosts.run(key.hostId) !== run : this.hosts.connection(key.hostId) !== connection) return this.kept.get(threadKey) ?? empty(threadKey)
     const read = windowRead(threadKey, key.hostId, answer)
     this.kept.delete(threadKey)
     this.kept.set(threadKey, read)

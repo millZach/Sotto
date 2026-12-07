@@ -235,7 +235,7 @@ interface BuiltThreads {
 /** What the last publication made of one host's state, for the next build to reuse where nothing changed (#1335). */
 interface BuiltHost { readonly projection: ClientAgentStateProjection; readonly threads: BuiltThreads }
 
-type RouterNotice = { message: string; answer?: { hostId: string; decisionId: string; target: HostAnswerTarget }; unsupportedCompose?: DesktopHostConnection }
+type RouterNotice = { message: string; answer?: { hostId: string; decisionId: string; target: HostAnswerTarget }; unsupportedComposeRun?: number }
 type RequestDraftRecovery = Pick<RequestDraftService, 'heldThreadAnswers' | 'reconcile'>
 
 /** Numeric requests have no replay. A late clear may have succeeded; the next read supplies its current revision. */
@@ -578,7 +578,7 @@ export class DesktopHostRouter {
   private readonly frameListeners = new Set<(frame: HostBrowserFrame) => void>()
   private readonly detailListeners = new Set<(detail: AgentThreadDetailUpdate) => void>()
   private readonly checkListeners = new Set<() => void>()
-  private readonly looksInFlight = new Set<string>()
+  private readonly looksInFlight = new Set<number>()
   private readonly runsElsewhereListeners = new Set<(hostId: string, machine: string, runs: readonly DetachedRunElsewhere[]) => void>()
   private readonly nextPromptListeners = new Set<(entry: NextPromptEntry) => void>()
   /** What each remote host's suggestions were told to the window as, by window key, so a connection that goes lets them go. */
@@ -587,11 +587,13 @@ export class DesktopHostRouter {
   private readonly delegations = new RemoteDelegationReads({
     connection: hostId => { const connection = this.hosts.get(hostId)?.connection; return connection?.kind === 'remote' ? connection : undefined },
     connected: hostId => { const connection = this.hosts.get(hostId)?.connection; return connection !== undefined && !this.reconnecting.has(hostId) && connection.available?.() !== false },
+    run: hostId => this.hosts.get(hostId)?.run,
   })
   /** The window's reads of each remote host's parent-to-parent coordination views (ADR-0216, Slice 3). */
   private readonly coordination = new RemoteCoordinationReads({
     connection: hostId => { const connection = this.hosts.get(hostId)?.connection; return connection?.kind === 'remote' ? connection : undefined },
     connected: hostId => { const connection = this.hosts.get(hostId)?.connection; return connection !== undefined && !this.reconnecting.has(hostId) && connection.available?.() !== false },
+    run: hostId => this.hosts.get(hostId)?.run,
   })
   /**
    * Each remote thread's revisions as the window is given them. A host counts a thread's revisions in memory, so after
@@ -680,8 +682,8 @@ export class DesktopHostRouter {
   private disposed = false
   /** Counts the window's own selections, so a command that ends after one does not undo it. */
   private selections = 0
-  /** Receipt reads share a connection and owner state; no answer is replayed or held draft released. */
-  private readonly answerRecovery = new WeakMap<DesktopHostConnection, {
+  /** Receipt reads share a host session (`run`) and owner state; no answer is replayed or held draft released. */
+  private readonly answerRecovery = new Map<number, {
     checks: Map<string, { promise: Promise<void>; pending: boolean }>
     lane: Promise<void>
     window: number
@@ -754,15 +756,25 @@ export class DesktopHostRouter {
     }))
     return results
   }
+  private liveHostConnection(hostId: string, run: number | undefined): DesktopHostConnection | undefined {
+    if (run === undefined) return undefined
+    const entry = this.hosts.get(hostId)
+    return entry?.run === run ? entry.connection : undefined
+  }
   private async usageHostRead(hostId: string, read: (connection: DesktopHostConnection) => Promise<unknown>): Promise<UsageHostRead> {
     const { connection, status } = this.usageStatus(hostId)
     if (!connection) return { hostId, status: status!, quotas: [] }
+    const run = this.hosts.get(hostId)?.run
     try {
       const answer = usageLocalHostReadSchema.parse(await usageDeadline(() => read(connection)))
-      // A connection replaced during a read no longer speaks for this host's current session.
-      if (this.hosts.get(hostId)?.connection !== connection || connection.available?.() === false) return { hostId, status: 'offline', quotas: [] }
+      // A connection replaced during a read no longer speaks for this host's current session (renaming keeps the same run).
+      const live = this.liveHostConnection(hostId, run)
+      if (!live || live.available?.() === false) return { hostId, status: 'offline', quotas: [] }
       return { hostId, ...answer }
-    } catch { return { hostId, status: connection.available?.() === false ? 'offline' : 'error', quotas: [] } }
+    } catch {
+      const live = this.liveHostConnection(hostId, run)
+      return { hostId, status: !live || live.available?.() === false ? 'offline' : 'error', quotas: [] }
+    }
   }
   /**
    * The providers a Usage read may name on this run. A provider held to Owl has no usage here (ADR-0072), on this computer
@@ -793,10 +805,14 @@ export class DesktopHostRouter {
     return this.usageFanout<UsageClearResult>(hosts.map(host => host.hostId), async hostId => {
       const { connection, status } = this.usageStatus(hostId)
       if (!connection) return { hostId, status: status! }
+      const run = this.hosts.get(hostId)?.run
       try {
         const answer = usageLocalClearResultSchema.parse(await usageDeadline(() => connection.service.usageClear!({ expectedRevision: revisions.get(hostId)! }, client)))
         return { hostId, ...answer }
-      } catch { return { hostId, status: connection.available?.() === false ? 'offline' : 'error' } }
+      } catch {
+        const live = this.liveHostConnection(hostId, run)
+        return { hostId, status: !live || live.available?.() === false ? 'offline' : 'error' }
+      }
     })
   }
 
@@ -1153,7 +1169,10 @@ export class DesktopHostRouter {
    * it broadcast rather than from another copy of the same state (#917). A remote host's push carries the histories it
    * has cached, so it is read afresh.
    */
-  private watch(connection: DesktopHostConnection): (() => void)[] {
+  private watch(connection: DesktopHostConnection, run: number): (() => void)[] {
+    // Keyed by this `add()`'s monotonic `run` so `rename()` (which swaps the connection wrapper) never severs live subscriptions,
+    // while `remove()` + re-`add()` cleanly invalidates any late callback from a prior session.
+    const current = (): DesktopHostConnection | undefined => this.liveHostConnection(connection.hostId, run)
     const signature = (state: AgentState, updateCache: boolean) => {
       if (this.held.size) this.rememberDormantProviderThreads(state, connection.hostId, updateCache)
       return JSON.stringify([state.stale === true, state.host.connected, connection.service.supportsWatcherControl, connection.service.supportsWatcherReads, connection.service.supportsWatcherStandingWatch])
@@ -1162,6 +1181,8 @@ export class DesktopHostRouter {
     let last = signature(initial, false)
     if (this.options.crossMachineWork === true) this.seedObservedSettles(connection.hostId, initial.host)
     const off = [connection.service.subscribe(state => {
+      const listed = current()
+      if (!listed) return
       // A test or legacy host that mutates `state` in place and re-broadcasts the exact same `AgentState` object
       // (or replaces `state.host.threads` on the same `state.host`) must invalidate per-host caches. Do NOT evict when
       // a live host (e.g. `SocketHostService.notifyState()` for `watcher-progress`) broadcasts a fresh outer `state`
@@ -1190,57 +1211,62 @@ export class DesktopHostRouter {
       const next = signature(state, true)
       if (connection.kind === 'remote' && next !== last) { last = next; this.watcherChanged(connection.hostId) }
       // Decided from the state the host just pushed, never a read of its own: this runs on every push while a check is owed.
-      if (this.owedClientChecks.size && this.owedClientChecks.has(connection.hostId)) void this.checkHostClients(connection, state)
+      if (this.owedClientChecks.size && this.owedClientChecks.has(connection.hostId)) void this.checkHostClients(listed, state)
     })]
-    if (connection.kind === 'remote' && connection.service.subscribeWatcher) off.push(connection.service.subscribeWatcher(() => this.watcherChanged(connection.hostId, false)))
+    if (connection.kind === 'remote' && connection.service.subscribeWatcher) off.push(connection.service.subscribeWatcher(() => {
+      if (current()) this.watcherChanged(connection.hostId, false)
+    }))
     if (connection.kind === 'remote' && connection.service.subscribeDelegationViews) off.push(connection.service.subscribeDelegationViews(change => {
-      if (this.hosts.get(connection.hostId)?.connection === connection) this.delegations.heard(connection.hostId, change)
+      if (current()) this.delegations.heard(connection.hostId, change)
     }))
     if (connection.kind === 'remote' && connection.service.subscribeCoordinationViews) off.push(connection.service.subscribeCoordinationViews(change => {
-      if (this.hosts.get(connection.hostId)?.connection === connection) this.coordination.heard(connection.hostId, change)
+      if (current()) this.coordination.heard(connection.hostId, change)
     }))
     // The detached runs a host found with marks none of its threads owns (#2749), for this computer's own threads to claim:
     // what it reports now and each report after, and none once this connection is gone.
     const subscribeRuns = connection.service.subscribeDetachedRunsElsewhere?.bind(connection.service)
     const readRuns = connection.service.detachedRunsElsewhere?.bind(connection.service)
     if (connection.kind === 'remote' && subscribeRuns && readRuns) {
-      // By the host's own service and its name as it stands, since renaming the host replaces the connection's record.
-      const current = (): DesktopHostConnection | undefined => { const listed = this.hosts.get(connection.hostId)?.connection; return listed?.service === connection.service ? listed : undefined }
       const report = (): void => { const listed = current(); if (listed) this.runsElsewhereChanged(connection.hostId, listed.name, readRuns()) }
       off.push(subscribeRuns(report))
       // What it reports already, as it joins: the router follows a connection before it lists it.
       const already = readRuns()
       if (already.length) this.runsElsewhereChanged(connection.hostId, connection.name, already)
       // And a look now: a turn may have ended here while this host was away, when no look could be asked for.
-      if (connection.service.supportsDetachedRunsElsewhere === true) void Promise.resolve().then(() => connection.service.lookForDetachedRuns?.()).catch(() => undefined)
+      if (connection.service.supportsDetachedRunsElsewhere === true) this.scheduleDetachedRunLook(connection.hostId, run)
     }
     if (connection.kind === 'remote' && connection.service.subscribeCheckQueue) off.push(connection.service.subscribeCheckQueue(() => {
-      if (this.hosts.get(connection.hostId)?.connection === connection) this.checksChanged()
+      if (current()) this.checksChanged()
     }))
     if (connection.kind === 'remote' && connection.service.subscribeNextPrompts) off.push(connection.service.subscribeNextPrompts(entry => {
-      if (this.hosts.get(connection.hostId)?.connection === connection) this.nextPromptChanged(connection.hostId, { ...entry, threadId: hostEntityKey(connection.hostId, entry.threadId) })
+      if (current()) this.nextPromptChanged(connection.hostId, { ...entry, threadId: hostEntityKey(connection.hostId, entry.threadId) })
     }))
     // A host's browser (ADR-0198): its pages, tasks and grants by this window's keys, and pictures of the pages it watches.
     if (connection.kind === 'remote' && connection.subscribeBrowser) off.push(connection.subscribeBrowser(change => {
-      if (this.hosts.get(connection.hostId)?.connection !== connection) return
+      if (!current()) return
       const scoped = mapHostReferences(change, id => hostEntityKey(connection.hostId, id))
       for (const listener of [...this.browserListeners]) { try { listener(scoped) } catch { /* A listener's failure is its own. */ } }
     }))
     if (connection.kind === 'remote' && connection.subscribeBrowserFrames) off.push(connection.subscribeBrowserFrames(frame => {
-      if (this.hosts.get(connection.hostId)?.connection !== connection) return
+      if (!current()) return
       for (const listener of [...this.frameListeners]) { try { listener(frame) } catch { /* A listener's failure is its own. */ } }
     }))
     if (connection.subscribeDetail) off.push(connection.subscribeDetail(detail => {
-      if (!this.watcherAvailable(connection, detail.threadId)) return
-      const scoped = this.toWindowRevisions(connection, this.hosts.get(connection.hostId)?.run, mapHostReferences(detail, id => hostEntityKey(connection.hostId, id)))
+      const listed = current()
+      if (!listed || !this.watcherAvailable(listed, detail.threadId)) return
+      const scoped = this.toWindowRevisions(listed, run, mapHostReferences(detail, id => hostEntityKey(connection.hostId, id)))
       if (scoped) for (const listener of [...this.detailListeners]) { try { listener(scoped) } catch { /* A listener's failure is its own. */ } }
     }))
     return off
   }
+  private installHost(connection: DesktopHostConnection): void {
+    const run = ++this.runs
+    const off = this.watch(connection, run)
+    this.hosts.set(connection.hostId, { connection, off, run })
+  }
   add(connection: DesktopHostConnection): void {
     if (this.hosts.has(connection.hostId)) throw new Error(t`This host is already connected.`)
-    const off = this.watch(connection)
-    this.hosts.set(connection.hostId, { connection, off, run: ++this.runs })
+    this.installHost(connection)
     this.reconnecting.delete(connection.hostId)
     this.restartingForUpdate.delete(connection.hostId)
     this.watcherSnapshots.delete(connection.hostId)
@@ -1282,8 +1308,8 @@ export class DesktopHostRouter {
     const entry = this.hosts.get(connection.hostId)
     if (!entry) { this.add(connection); return }
     entry.off.forEach(off => off())
-    const off = this.watch(connection)
-    this.hosts.set(connection.hostId, { connection, off, run: ++this.runs })
+    this.answerRecovery.delete(entry.run)
+    this.installHost(connection)
     this.reconnecting.delete(connection.hostId)
     this.restartingForUpdate.delete(connection.hostId)
     this.watcherSnapshots.delete(connection.hostId)
@@ -1325,9 +1351,11 @@ export class DesktopHostRouter {
     }
   }
   remove(hostId: string): void {
+    const entry = this.hosts.get(hostId)
     // Its runs from elsewhere leave this computer's threads with it; while it is only away they stay as last reported.
-    if (this.hosts.get(hostId)?.connection.kind === 'remote') this.runsElsewhereChanged(hostId, this.hosts.get(hostId)!.connection.name, [])
-    this.hosts.get(hostId)?.off.forEach(off => off())
+    if (entry?.connection.kind === 'remote') this.runsElsewhereChanged(hostId, entry.connection.name, [])
+    entry?.off.forEach(off => off())
+    if (entry) this.answerRecovery.delete(entry.run)
     this.hosts.delete(hostId); this.watcherSnapshots.delete(hostId); this.watcherRoomInputs.delete(hostId)
     this.visibleStateCache.delete(hostId); this.dormantScannedHost.delete(hostId); this.watcherOwnerIdsCache.delete(hostId); this.hostPushSeq.delete(hostId)
     this.built.delete(hostId)
@@ -1340,6 +1368,7 @@ export class DesktopHostRouter {
     this.watcherChanged(hostId)
     if (this.selectedHostId === hostId) this.selectedHostId = this.hosts.keys().next().value
     if (this.selectedThreadId && parseHostEntityKey(this.selectedThreadId)?.hostId === hostId) this.selectedThreadId = null
+    if (this.selectedProjectId && parseHostEntityKey(this.selectedProjectId)?.hostId === hostId) this.selectedProjectId = null
     this.emit()
     this.delegations.removed(hostId)
     this.coordination.removed(hostId)
@@ -1380,14 +1409,17 @@ export class DesktopHostRouter {
   private runsElsewhereChanged(hostId: string, machine: string, runs: readonly DetachedRunElsewhere[]): void {
     for (const listener of [...this.runsElsewhereListeners]) { try { listener(hostId, machine, runs) } catch { /* A listener's failure is its own. */ } }
   }
+  private scheduleDetachedRunLook(hostId: string, run: number): void {
+    // One ask in flight per host session (`run`): initial join and turn-end scans share it, and a replacement session starts fresh.
+    if (this.looksInFlight.has(run)) return
+    this.looksInFlight.add(run)
+    void Promise.resolve().then(() => this.liveHostConnection(hostId, run)?.service.lookForDetachedRuns?.()).catch(() => undefined).finally(() => this.looksInFlight.delete(run))
+  }
   /** Asks every connected host that reports runs from elsewhere to look again: a turn on this computer just ended (#2749). */
   lookForDetachedRunsElsewhere(): void {
-    for (const { connection } of this.hosts.values()) {
+    for (const { connection, run } of this.hosts.values()) {
       if (connection.kind !== 'remote' || connection.available?.() === false || connection.service.supportsDetachedRunsElsewhere !== true) continue
-      // One ask in flight per host: turns ending close together share it, and a slow host is not sent a queue of them.
-      if (this.looksInFlight.has(connection.hostId)) continue
-      this.looksInFlight.add(connection.hostId)
-      void Promise.resolve().then(() => connection.service.lookForDetachedRuns?.()).catch(() => undefined).finally(() => this.looksInFlight.delete(connection.hostId))
+      this.scheduleDetachedRunLook(connection.hostId, run)
     }
   }
   /**
@@ -1962,13 +1994,15 @@ export class DesktopHostRouter {
     for (const draft of await drafts.heldThreadAnswers()) {
       const owner = draft.target
       const identity = parseHostEntityKey(owner.ownerId)
-      const connection = identity ? this.hosts.get(identity.hostId)?.connection : undefined
-      if (!identity || !connection || connection.kind !== 'remote' || connection.available?.() === false
+      const hostEntry = identity ? this.hosts.get(identity.hostId) : undefined
+      const connection = hostEntry?.connection
+      const run = hostEntry?.run
+      if (!identity || !connection || run === undefined || connection.kind !== 'remote' || connection.available?.() === false
         || !connection.refreshRequestAnswer || !draft.decisionId || !this.watcherAvailable(connection, identity.id)) continue
-      let recovery = this.answerRecovery.get(connection)
+      let recovery = this.answerRecovery.get(run)
       if (!recovery) {
         recovery = { checks: new Map(), lane: Promise.resolve(), window: 0, reads: 0 }
-        this.answerRecovery.set(connection, recovery)
+        this.answerRecovery.set(run, recovery)
       }
       const { checks } = recovery
       const decisionId = draft.decisionId
@@ -1993,14 +2027,19 @@ export class DesktopHostRouter {
           else continue
         }
         const budget = recovery
+        const liveConnection = (): DesktopHostConnection | undefined => {
+          const live = this.liveHostConnection(connection.hostId, run)
+          return live && live.available?.() !== false && this.watcherAvailable(live, identity.id) ? live : undefined
+        }
         const entry = { promise: Promise.resolve(), pending: true }
         entry.promise = budget.lane.then(async () => {
-          if (this.hosts.get(connection.hostId)?.connection !== connection || connection.available?.() === false || !this.watcherAvailable(connection, identity.id)) {
+          const liveBefore = liveConnection()
+          if (!liveBefore) {
             checks.delete(key)
             return
           }
           // A push or another queued read may already have proved this exact acceptance.
-          if (connection.service.requestAnswerRecovery?.(identity.id, owner.providerId).completed.some(item =>
+          if (liveBefore.service.requestAnswerRecovery?.(identity.id, owner.providerId).completed.some(item =>
             item.decisionId === decisionId && item.requestId === owner.requestId && item.questionsDigest === questionsDigest)) {
             await drafts.reconcile()
             return
@@ -2012,9 +2051,10 @@ export class DesktopHostRouter {
             await new Promise(resolve => setTimeout(resolve, Math.max(0, 1000 - elapsed)))
             budget.window = Date.now(); budget.reads = 0
           }
-          if (this.hosts.get(connection.hostId)?.connection !== connection || connection.available?.() === false || !this.watcherAvailable(connection, identity.id)) { checks.delete(key); return }
+          const liveAfter = liveConnection()
+          if (!liveAfter) { checks.delete(key); return }
           budget.reads++
-          await connection.refreshRequestAnswer!(decisionId, { threadId: identity.id,
+          await liveAfter.refreshRequestAnswer!(decisionId, { threadId: identity.id,
             providerId: owner.providerId, requestId: owner.requestId, questionsDigest })
           // Each host retires its accepted holds as soon as its read finishes, independently
           // of another host whose receipt is still pending.
@@ -2352,9 +2392,9 @@ export class DesktopHostRouter {
         : (input as { failures: { threadId: string; failure: string }[] }).failures
       const left: { name: string; older: boolean }[] = []
       const observeAnswers = type === 'observe-threads'
-        ? new Map<string, { readonly state: AgentState; readonly connection: DesktopHostConnection; readonly pushSeq: number }>()
+        ? new Map<string, { readonly state: AgentState; readonly run: number; readonly pushSeq: number }>()
         : undefined
-      await Promise.all([...this.hosts.values()].map(async ({ connection }) => {
+      await Promise.all([...this.hosts.values()].map(async ({ connection, run }) => {
         const mine = raw.filter(item => (parseHostEntityKey(item.threadId)?.hostId ?? this.selectedHostId) === connection.hostId)
           .map(item => ({ ...item, threadId: parseHostEntityKey(item.threadId)?.id ?? item.threadId }))
           .filter(item => this.watcherAvailable(connection, item.threadId))
@@ -2382,7 +2422,7 @@ export class DesktopHostRouter {
           if (connection.observe) await (connection.kind === 'remote' && !this.windowFocused ? connection.observe(ids, false) : connection.observe(ids))
           else {
             const answer = await connection.service.command({ type: 'observe-threads', threadIds: visibleIds }, client)
-            observeAnswers?.set(connection.hostId, { state: answer, connection, pushSeq: this.hostPushSeq.get(connection.hostId) ?? 0 })
+            observeAnswers?.set(connection.hostId, { state: answer, run, pushSeq: this.hostPushSeq.get(connection.hostId) ?? 0 })
           }
         } catch (error) {
           // A connection that drops while the open panes are read is no one's action to report: the host reads the
@@ -2395,7 +2435,7 @@ export class DesktopHostRouter {
       let freshAnswers: Map<string, AgentState> | undefined
       if (observeAnswers?.size) {
         for (const [hostId, recorded] of observeAnswers) {
-          if (this.hosts.get(hostId)?.connection === recorded.connection && (this.hostPushSeq.get(hostId) ?? 0) === recorded.pushSeq) {
+          if (this.hosts.get(hostId)?.run === recorded.run && (this.hostPushSeq.get(hostId) ?? 0) === recorded.pushSeq) {
             (freshAnswers ??= new Map()).set(hostId, recorded.state)
           }
         }
@@ -2408,12 +2448,13 @@ export class DesktopHostRouter {
     const routed = this.route(input)
     const { hostNamed } = routed
     let { connection, command } = routed
+    let connectionRun = this.hosts.get(connection.hostId)?.run
     // Bringing changes back from a child on another machine (#1030): this desktop moves the child's branch to the machine
     // of the thread it began from, and that host brings it to its branch. The window never names a move itself.
     if (command.type === 'bring-changes-back') {
       const across = command.away !== undefined ? { error: BRING_BACK_INTERFACE_WORDS.noTarget() } : await this.bringBackAcross(connection, command)
       if (across && 'error' in across) return { ...this.reply(), error: across.error }
-      if (across) ({ connection, command } = across)
+      if (across) { ({ connection, command } = across); connectionRun = across.run }
     }
     // Restart stopped threads retired babysitting on this desktop (ADR-0144), whatever the thread's host still offers.
     const refusedNow = this.requiresManagementUpdate(connection.hostId) && !LEGACY_MANAGEMENT_ALLOWED_COMMANDS.has(command.type) ? LEGACY_MANAGEMENT_UPDATE
@@ -2423,7 +2464,7 @@ export class DesktopHostRouter {
     }
     // Retained local edits publish before the refusal reply. Keep its visible banner stable while typing.
     if (command.type === 'compose' && command.threadId !== undefined && (connection.service.supportsAtomicSend === false || connection.service.supportsDraftRevisions === false)
-      && priorNotice === this.publishedNotice && priorNotice?.unsupportedCompose === connection) this.notice = priorNotice
+      && priorNotice === this.publishedNotice && connectionRun !== undefined && priorNotice?.unsupportedComposeRun === connectionRun) this.notice = priorNotice
     if (command.type === 'select-thread' || command.type === 'select-project') {
       this.selectedHostId = connection.hostId; this.selections++
       if (command.type === 'select-thread') {
@@ -2436,11 +2477,18 @@ export class DesktopHostRouter {
       const emitsBefore = this.emits
       const noticeBefore = this.notice
       let answer: AgentState | undefined
+      let staleRefusal: string | undefined
       if (connection.available?.() !== false) {
         const result = await connection.service.command(command, client)
         answer = result
-        if (result.error) this.notice = { message: this.refusal(connection, result.error) }
+        if (result.error) {
+          const live = this.liveHostConnection(connection.hostId, connectionRun)
+          const message = this.refusal(live ?? connection, result.error)
+          if (live) this.notice = { message }
+          else staleRefusal = message
+        }
       }
+      if (staleRefusal !== undefined) return { ...this.reply(), error: staleRefusal }
       if (this.emits > emitsBefore && this.notice === noticeBefore
         && this.canReusePublished(answer ? new Map([[connection.hostId, answer]]) : undefined)) {
         return this.numbered({ ...this.published! })
@@ -2547,19 +2595,20 @@ export class DesktopHostRouter {
       // in the interface language here, and Git's words stay as Git wrote them.
       if (result.error && command.type === 'bring-changes-back') result.error = bringBackInInterfaceLanguage(result.error)
       if (!result.error && 'host' in result) commandResultHost = result.host
-      if (result.error && startsThread(command)) { refused = true; inPlace = this.refusal(connection, result.error) }
+      if (result.error && startsThread(command)) { refused = true; inPlace = this.refusal(this.liveHostConnection(connection.hostId, connectionRun) ?? connection, result.error) }
       else if (result.error) {
         refused = true
         const hold = 'checkoutHold' in result ? result.checkoutHold : undefined
         if (hold) checkoutHold = hold.threadId === undefined ? {} : { threadId: hostEntityKey(connection.hostId, hold.threadId) }
         const unsupportedCompose = command.type === 'compose' && command.threadId !== undefined
           && connection.kind === 'remote' && (connection.service.supportsAtomicSend === false || connection.service.supportsDraftRevisions === false) && result.error === REMOTE_COMPOSE_UNSAVED
-        const message = this.refusal(connection, result.error)
+        const liveConnection = this.liveHostConnection(connection.hostId, connectionRun)
+        const message = this.refusal(liveConnection ?? connection, result.error)
         // Compare what is visible now, after the reply. An intervening error or connection change wins.
-        repeatedUnsupportedCompose = unsupportedCompose && this.publishedNotice?.unsupportedCompose === connection
-          && this.hosts.get(connection.hostId)?.connection === connection && this.publishedNotice.message === message
-        if (own) ownRefusal = message
-        else this.notice = repeatedUnsupportedCompose ? this.publishedNotice : { message, ...(unsupportedCompose ? { unsupportedCompose: connection } : {}), ...(decisionId && answerTarget
+        repeatedUnsupportedCompose = unsupportedCompose && liveConnection !== undefined && this.publishedNotice?.unsupportedComposeRun === connectionRun
+          && this.publishedNotice?.message === message
+        if (own || liveConnection === undefined) ownRefusal = message
+        else this.notice = repeatedUnsupportedCompose ? this.publishedNotice : { message, ...(unsupportedCompose && connectionRun !== undefined ? { unsupportedComposeRun: connectionRun } : {}), ...(decisionId && answerTarget
           ? { answer: { hostId: connection.hostId, decisionId, target: answerTarget } } : {}) }
       }
     } catch (error) {
@@ -2571,15 +2620,18 @@ export class DesktopHostRouter {
       // A dropped connection is still uncertain and must keep the renderer's recovery path.
       if (connection.kind !== 'remote' || !(error instanceof HostConnectionError) || error.code !== 'forbidden') throw error
       refused = true
-      if (startsThread(command)) inPlace = this.refusal(connection, error.message)
-      else if (own) ownRefusal = this.refusal(connection, error.message)
-      else this.notice = { message: this.refusal(connection, error.message) }
+      const liveConnection = this.liveHostConnection(connection.hostId, connectionRun)
+      const message = this.refusal(liveConnection ?? connection, error.message)
+      if (startsThread(command)) inPlace = message
+      else if (own || liveConnection === undefined) ownRefusal = message
+      else this.notice = { message }
     } finally {
-      if (SELECTING_COMMANDS.has(command.type) && selections === this.selections) {
-        if (!own) this.follow(connection, { activeThreadId, activeProjectId })
+      const live = this.liveHostConnection(connection.hostId, connectionRun)
+      if (live && SELECTING_COMMANDS.has(command.type) && selections === this.selections) {
+        if (!own) this.follow(live, { activeThreadId, activeProjectId })
         // A remote host moves its own selection for the popup's command too, as for any of this computer's. A window that
         // follows that host's selection keeps what it showed (ADR-0181).
-        else if (connection.kind === 'remote' && connection.hostId === this.selectedHostId && this.selectedThreadId === undefined) this.moveTo(connection.hostId, activeThreadId, activeProjectId)
+        else if (live.kind === 'remote' && live.hostId === this.selectedHostId && this.selectedThreadId === undefined) this.moveTo(live.hostId, activeThreadId, activeProjectId)
       }
     }
     if (refused) for (const undo of unmark) undo()
@@ -2607,9 +2659,9 @@ export class DesktopHostRouter {
     // A client that keeps its own threads, such as the popup, opens nothing in the window (ADR-0181).
     const unmoved = client.keepsSelection !== true && selections === this.selections && this.selectedHostId === windowShowed.hostId && this.selectedThreadId === windowShowed.threadId
     if (command.type === 'create-thread' && command.threadId !== undefined && connection.kind === 'remote' && !refused && unmoved) {
-      await this.openCreated(connection, command.threadId, client)
+      await this.openCreated(connection, command.threadId, client, connectionRun)
     }
-    if (startsThread(command) && connection.kind === 'remote' && !refused && unmoved) await this.openCreated(connection, command.newThreadId, client)
+    if (startsThread(command) && connection.kind === 'remote' && !refused && unmoved) await this.openCreated(connection, command.newThreadId, client, connectionRun)
     // A delete the host did not refuse deleted the thread: it answers an error for every thread it keeps.
     if (command.type === 'delete-thread' && connection.kind === 'remote' && !refused) {
       try { this.options.threadsDeleted?.([hostEntityKey(connection.hostId, command.threadId)]) } catch { /* Each listener keeps its own record. */ }
@@ -2622,6 +2674,7 @@ export class DesktopHostRouter {
     // its own outcome, never with the selected host's last error, which belongs to some other command (ADR-0074). Continue
     // as a thread answers in the agent's row with its own refusal alone (#1028), and so does the popup.
     const answered = own ? { ...shell, error: ownRefusal ?? inPlace ?? null }
+      : ownRefusal !== undefined ? { ...shell, error: ownRefusal }
       : command.type === 'configure' || hostNamed ? { ...shell, error: refused ? this.notice?.message ?? null : null }
       : startsThread(command) ? { ...shell, error: inPlace ?? null } : shell
     return checkoutHold === undefined ? answered : { ...answered, checkoutHold }
@@ -2926,7 +2979,7 @@ export class DesktopHostRouter {
         })
         const message = stopLeftWords(away, unconfirmed)
         // A notice another command set since, waiting on an answer or a compose, is not replaced.
-        if (message === undefined || message === said || this.notice !== notice && (this.notice?.answer !== undefined || this.notice?.unsupportedCompose !== undefined)) return
+        if (message === undefined || message === said || this.notice !== notice && (this.notice?.answer !== undefined || this.notice?.unsupportedComposeRun !== undefined)) return
         this.notice = { message }
         this.emit()
       }, () => undefined)
@@ -3189,7 +3242,7 @@ export class DesktopHostRouter {
    * which its own host brings back; a refusal says what happened, and that nothing changed.
    */
   private async bringBackAcross(connection: DesktopHostConnection, command: Extract<AgentCommand, { type: 'bring-changes-back' }>):
-    Promise<{ readonly connection: DesktopHostConnection; readonly command: AgentCommand } | { readonly error: string } | undefined> {
+    Promise<{ readonly connection: DesktopHostConnection; readonly run: number | undefined; readonly command: AgentCommand } | { readonly error: string } | undefined> {
     // Read as published, without copying: a press reads two threads' records and nothing else.
     const child = readView(connection.service).host.threads.find(thread => thread.id === command.threadId)
     const made = child?.worktree?.madeFrom
@@ -3199,7 +3252,9 @@ export class DesktopHostRouter {
     const here = [...this.hosts.values()].find(item => item.connection.kind === 'local')?.connection.hostId
     // Only the desktop that started the worker brings it back (Zach, October 23); a record that names none, none does.
     if (here === undefined || made.by !== here) return { error: BRING_BACK_INTERFACE_WORDS.otherDesktop() }
-    const entry = this.hosts.get(made.host)?.connection
+    const hostEntry = this.hosts.get(made.host)
+    const entry = hostEntry?.connection
+    const run = hostEntry?.run
     if (!entry || entry.available?.() === false || this.reconnecting.has(made.host)) return { error: BRING_BACK_INTERFACE_WORDS.notConnected(entry?.name ?? t`The machine it began on`) }
     if (entry.kind === 'remote' && entry.service.supportsBringBack !== true) return { error: BRING_BACK_INTERFACE_WORDS.unsupported() }
     const parent = readView(entry.service).host.threads.find(thread => thread.id === made.thread)
@@ -3210,7 +3265,7 @@ export class DesktopHostRouter {
     const moveId = randomUUID()
     const moved = await moves.forStart({ from: { hostId: connection.hostId, threadId: child.id }, to: { hostId: made.host, projectId: parent.projectId }, here, moveId, snapshot: false })
     if (moved.type === 'refused') return { error: bringBackMoveRefused(moved, target, child.worktree?.git?.branch ?? child.worktree?.branch ?? t({ message: 'This branch', comment: 'Stands in for a branch name at the start of a sentence, when the branch is unknown.' })) }
-    return { connection: entry, command: { type: 'bring-changes-back', threadId: parent.id, actionId: command.actionId,
+    return { connection: entry, run, command: { type: 'bring-changes-back', threadId: parent.id, actionId: command.actionId,
       ...command.mergeCommit ? { mergeCommit: command.mergeCommit } : {}, away: { moveId, from: hostEntityKey(connection.hostId, child.id), target } } }
   }
   private route(input: unknown): { connection: DesktopHostConnection; command: AgentCommand; hostNamed?: true } {
@@ -3298,8 +3353,8 @@ export class DesktopHostRouter {
    * A remote host keeps a selection for each client and leaves it where it was when that client creates a thread, so
    * the window opens the thread it just created itself and tells the host, which then composes and sends there.
    */
-  private async openCreated(connection: DesktopHostConnection, threadId: string, client: ClientIdentity): Promise<void> {
-    if (this.hosts.get(connection.hostId)?.connection !== connection) return
+  private async openCreated(connection: DesktopHostConnection, threadId: string, client: ClientIdentity, run: number | undefined): Promise<void> {
+    if (!this.liveHostConnection(connection.hostId, run)) return
     const created = connection.service.shell().host.threads.find(thread => thread.id === threadId)
     if (!created) return
     this.moveTo(connection.hostId, threadId, created.projectId)
@@ -3362,6 +3417,7 @@ export class DesktopHostRouter {
   dispose(): void {
     this.disposed = true
     for (const hostId of [...this.hosts.keys()]) this.remove(hostId)
+    this.answerRecovery.clear()
     this.observedSettles.clear(); this.activeCascades.clear(); this.deferredTransitions.clear(); this.cascadeLanes.clear()
     this.published = undefined; this.publishedMeta = undefined
     this.listeners.clear(); this.changeListeners.clear(); this.detailListeners.clear()
