@@ -5,8 +5,8 @@
  * `EngineIpcRegistry` routes authenticated role calls without Electron, and the pure-Node picture helpers
  * handle thumbnails and metadata-free photo redraws.
  */
-import { readdirSync, readFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, join, relative, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { write as writePng } from 'pngjs/lib/png-sync'
 import { FilesBindingsMirror, FilesBindingsTracker } from '../../../../src/main/engine/filesBindingsMirror'
@@ -54,6 +54,48 @@ function makeThread(overrides: Partial<AgentThread> & { id: string; projectId: s
   } as unknown as AgentThread
 }
 
+function staticValueImportSpecifiers(source: string): string[] {
+  const specifiers: string[] = []
+  // Match top-level static `import` and `export ... from` statements, skipping `import type` / `export type`.
+  const statementPattern = /^(?:import|export)\s+(?!type\b)[\s\S]*?\bfrom\s+['"]([^'"]+)['"]/gmu
+  for (const match of source.matchAll(statementPattern)) {
+    const clause = match[0]
+    // Skip `import { type Foo, type Bar } from '...'` where every imported binding is type-only.
+    const named = /\{([^}]+)\}/u.exec(clause)
+    if (named && !/^(?:import|export)\s+[A-Za-z0-9_$*]/u.test(clause)) {
+      const bindings = named[1]!.split(',').map(part => part.trim()).filter(Boolean)
+      if (bindings.length > 0 && bindings.every(binding => /^type\s+/u.test(binding))) continue
+    }
+    specifiers.push(match[1]!)
+  }
+  return specifiers
+}
+
+function resolveLocalTsFile(fromFile: string, specifier: string): string | null {
+  if (!specifier.startsWith('.')) return null
+  const base = resolve(dirname(fromFile), specifier)
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, join(base, 'index.ts')]) {
+    if (existsSync(candidate) && /\.(?:ts|tsx|mts)$/u.test(candidate)) return candidate
+  }
+  return null
+}
+
+function collectStaticImportGraph(entryFile: string): Set<string> {
+  const visited = new Set<string>()
+  const queue = [resolve(entryFile)]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    if (visited.has(current)) continue
+    visited.add(current)
+    const source = readFileSync(current, 'utf8')
+    for (const specifier of staticValueImportSpecifiers(source)) {
+      const target = resolveLocalTsFile(current, specifier)
+      if (target !== null && !visited.has(target)) queue.push(target)
+    }
+  }
+  return visited
+}
+
 describe('desktop engine zero-Electron boundary (ADR-0210)', () => {
   it('forbids any import or require of electron under src/main/engine/', () => {
     const engineRoot = join(process.cwd(), 'src/main/engine')
@@ -64,6 +106,26 @@ describe('desktop engine zero-Electron boundary (ADR-0210)', () => {
       if (pattern.test(source)) offenders.push(relative(process.cwd(), file))
     }
     expect(offenders).toEqual([])
+  })
+
+  it('keeps src/main/index.ts free of static imports into the desktop engine graph so Owl does not evaluate it twice (ADR-0210)', () => {
+    const entryPath = join(process.cwd(), 'src/main/index.ts')
+    const entrySource = readFileSync(entryPath, 'utf8')
+    expect(entrySource).not.toMatch(/^\s*import\s+(?!type\b)[\s\S]*?from\s+['"]\.\/engine\/createDesktopEngine['"]/mu)
+    expect(entrySource).toMatch(/import\(\s*['"]\.\/engine\/createDesktopEngine['"]\s*\)/u)
+
+    const reachable = [...collectStaticImportGraph(entryPath)].map(file => relative(process.cwd(), file).replaceAll('\\', '/'))
+    const forbidden = [
+      'src/main/engine/createDesktopEngine.ts',
+      'src/main/agents/control.ts',
+      'src/main/agents/watcher.ts',
+      'src/main/agents/ipcCore.ts',
+      'src/main/hosts/desktopHostRouter.ts',
+      'src/main/hosts/desktopHosts.ts',
+      'src/main/phones/phoneAccess.ts',
+      'src/host/socketServer.ts',
+    ]
+    expect(reachable.filter(file => forbidden.includes(file) || file.startsWith('src/main/agents/providers/'))).toEqual([])
   })
 })
 
