@@ -27,7 +27,7 @@ import { assertProperty, pickCoveringAll, shrinkString, type SeededRng } from '.
  */
 
 const WHITESPACE_TOKENS = [' ', '  ', '\t', '\n', '\r\n', '\u00a0', '\u2003'] as const
-const WORD_TOKENS = ['owl', 'Sotto', 'lantern', 'watcher', 'alpha', 'Beta', 'café', '東京', '🦉', '🧪', '𐐷', '🚀'] as const
+const WORD_TOKENS = ['owl', 'Sotto', 'lantern', 'watcher', 'alpha', 'Beta', 'Wait…', 'café', '東京', '🦉', '🧪', '𐐷', '🚀'] as const
 const SAFE_TOKENS = [...WORD_TOKENS, ...WHITESPACE_TOKENS] as const
 const ASTRAL_PAIRS = ['🦉', '🧪', '𐐷', '🚀'] as const
 const BOUNDARY_MODES = ['random', 'whitespace-only', 'surrogate-at-cap', 'space-then-surrogate-at-cap', 'exact-cap'] as const
@@ -171,17 +171,14 @@ describe('threadWords properties', () => {
               : THREAD_WORDS_QUOTE)
           : expectedLine.length
         const expectedBody = expectedLine.slice(0, expectedEnd).trim()
+        const expectedQuote = `${expectedStartEllipsis ? '…' : ''}${expectedBody}${expectedEndEllipsis ? '…' : ''}`
 
-        expect(quote.startsWith('…')).toBe(expectedStartEllipsis)
-        expect(quote.endsWith('…')).toBe(expectedEndEllipsis)
-
-        const inner = quote.slice(expectedStartEllipsis ? 1 : 0, expectedEndEllipsis ? quote.length - 1 : quote.length)
-        expect(inner).toBe(expectedBody)
-        expect(inner).toBe(inner.trim())
-        expect(inner).not.toMatch(/[\t\n\r\u00a0\u2003]|\s{2,}/u)
-        expect(inner).not.toMatch(/^[\uDC00-\uDFFF]/u)
-        expect(inner).not.toMatch(/[\uD800-\uDBFF]$/u)
-        expect(hasLoneSurrogate(inner)).toBe(false)
+        expect(quote).toBe(expectedQuote)
+        expect(expectedBody).toBe(expectedBody.trim())
+        expect(expectedBody).not.toMatch(/[\t\n\r\u00a0\u2003]|\s{2,}/u)
+        expect(expectedBody).not.toMatch(/^[\uDC00-\uDFFF]/u)
+        expect(expectedBody).not.toMatch(/[\uD800-\uDBFF]$/u)
+        expect(hasLoneSurrogate(quote)).toBe(false)
       },
     })
     expect(seen.size).toBe(quoteModes.length)
@@ -198,7 +195,8 @@ describe('threadWords properties', () => {
       readonly query: string
     }
 
-    const asciiWords = ['Owl', 'Blink', 'Lantern', 'Socket', 'Watcher', 'Merge', 'Draft', 'Quote'] as const
+    // Omit 'I'/'i' from positive match words so case-folding is locale-neutral even under Turkish/Azerbaijani locales.
+    const asciiWords = ['Owl', 'Echo', 'Lantern', 'Socket', 'Watcher', 'Merge', 'Draft', 'Quote'] as const
     const varyCase = (rng: SeededRng, word: string): string =>
       rng.bool() ? word.toUpperCase() : rng.bool() ? word.toLowerCase() : word
 

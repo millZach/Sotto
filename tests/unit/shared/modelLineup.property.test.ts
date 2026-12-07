@@ -75,7 +75,7 @@ describe('modelLineup properties', () => {
       readonly a: number[]
       readonly b: number[]
       readonly c: number[]
-      readonly family: string
+      readonly line: string
       readonly sep: string
       readonly decoration: string
       readonly upper: boolean
@@ -89,12 +89,12 @@ describe('modelLineup properties', () => {
         a: randomVersion(rng),
         b: randomVersion(rng),
         c: randomVersion(rng),
-        family: rng.pick(['Opus', 'Sonnet', 'Fable', 'GPT Sol', 'GPT Codex Spark']),
+        line: rng.pick(['Opus', 'Sonnet', 'Fable', 'GPT Sol', 'GPT Codex Spark']),
         sep: rng.pick([' ', '-', '  ', '_']),
         decoration: rng.pick(LONG_CONTEXT_DECORATIONS),
         upper: rng.bool(),
       }),
-      check: ({ a, b, c, family, sep, decoration, upper }) => {
+      check: ({ a, b, c, line, sep, decoration, upper }) => {
         // Independent numeric part-by-part order (distinct from lexicographic string order where "5.10" < "5.2").
         expect(Math.sign(compareVersions(a, b))).toBe(compareVersionOracle(a, b))
         expect(compareVersions([5, 10], [5, 2])).toBeGreaterThan(0)
@@ -110,16 +110,16 @@ describe('modelLineup properties', () => {
         expect(compareVersions([...a, 0, 0], a)).toBe(0)
 
         const versionText = a.length > 0 ? formatVersion(a) : '5.2'
-        const baseName = `${family} ${versionText}`
-        const decorated = `${(upper ? family.toUpperCase() : family.toLowerCase()).replaceAll(' ', sep)}${sep}${versionText}${decoration}`
+        const baseName = `${line} ${versionText}`
+        const decorated = `${(upper ? line.toUpperCase() : line.toLowerCase()).replaceAll(' ', sep)}${sep}${versionText}${decoration}`
         expect(modelLine(decorated)).toBe(modelLine(baseName))
-        expect(modelLine(baseName)).toBe(family.toLowerCase())
+        expect(modelLine(baseName)).toBe(line.toLowerCase())
 
         // modelVersion reads from name first, falling back to id only when name has no version.
         const expectedVersion = versionText.split('.').map(Number)
         expect(modelVersion({ id: 'claude:9.9', name: baseName })).toEqual(expectedVersion)
-        expect(modelVersion({ id: `claude-${versionText}`, name: family })).toEqual(expectedVersion)
-        expect(modelVersion({ id: 'claude-alias', name: family })).toEqual([])
+        expect(modelVersion({ id: `claude-${versionText}`, name: line })).toEqual(expectedVersion)
+        expect(modelVersion({ id: 'claude-alias', name: line })).toEqual([])
       },
     })
   })
@@ -201,6 +201,7 @@ describe('modelLineup properties', () => {
       'retired-same-line',
       'retired-catalog-fallback',
       'dropped-own-shape-fallback',
+      'dropped-custom-same-line-moves',
       'dropped-custom-stays',
       'non-lineup-provider',
       'disconnected-lineup',
@@ -304,6 +305,14 @@ describe('modelLineup properties', () => {
           const fallback = preferredReady(readyCodex)
           return { mode, models: baseCatalog, chosenId: droppedId, expectedId: fallback.id, expectSuccessorDefined: true }
         }
+        if (mode === 'dropped-custom-same-line-moves') {
+          // A custom absent ID (`namesOwnModel === false`) still moves when a ready model of its own line exists (ADR-0171).
+          const customOldId = publicProviderEntityId('claude', 'model', 'custom-lantern-1')
+          const customNew = makeModel('claude', 'custom-lantern-2', 'Custom Lantern 2')
+          const customMid = makeModel('claude', 'custom-lantern-1-5', 'Custom Lantern 1.5')
+          const catalog = rng.shuffle([...baseCatalog, customMid, customNew])
+          return { mode, models: catalog, chosenId: customOldId, expectedId: customNew.id, expectSuccessorDefined: true }
+        }
         if (mode === 'dropped-custom-stays') {
           // Dropped custom user-named ID whose line has no ready peer must stay unchanged.
           const customId = publicProviderEntityId(rng.bool() ? 'claude' : 'codex', 'model', 'custom-coordinator-model')
@@ -324,7 +333,8 @@ describe('modelLineup properties', () => {
           // Include an unguarded ready non-Gemini Antigravity decoy (even marked recommended) so recovery must filter to Gemini only.
           const decoyNonGemini = makeModel('antigravity', 'claude-sonnet-5-5', 'Claude Sonnet 5.5', { ready: true, recommended: true })
           const catalog = [decoyNonGemini, ...baseCatalog]
-          const readyGemini = catalog.filter(m => m.ready && m.providerId === 'antigravity' && /^gemini-/iu.test(m.id.split(':').at(-1) ?? ''))
+          const geminiIds = new Set([agFlash.id, agNeon.id])
+          const readyGemini = catalog.filter(m => m.ready && geminiIds.has(m.id))
           const expected = preferredReady(readyGemini).id
           return { mode, models: catalog, chosenId: removedId, expectedId: expected, expectSuccessorDefined: false }
         }
@@ -355,6 +365,10 @@ describe('modelLineup properties', () => {
 
         if (mode === 'dropped-own-shape-fallback') {
           expect(namesOwnModel(chosenId)).toBe(true)
+        }
+        if (mode === 'dropped-custom-same-line-moves') {
+          expect(namesOwnModel(chosenId)).toBe(false)
+          expect(retiredModelSuccessor(models, chosenId, undefined, false)?.id).toBe(expectedId)
         }
         if (mode === 'dropped-custom-stays') {
           expect(namesOwnModel(chosenId)).toBe(false)

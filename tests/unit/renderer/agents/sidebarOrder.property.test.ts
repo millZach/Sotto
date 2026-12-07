@@ -21,7 +21,6 @@ import {
   NEEDS_YOU_FAILED_SHOWN_MAX,
   NEEDS_YOU_SHOWN_MAX,
   organizeWorkspace,
-  settledAtOf,
   settledShelfRows,
   snoozedShelfRows,
   type StatusGroupName,
@@ -189,6 +188,26 @@ function finiteOrNegInf(value: number): number {
   return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY
 }
 
+/** Independent fixture-derived settlement timestamp (without calling production `settledAtOf`). */
+function expectedSettledAt(row: ThreadRow): number {
+  if (row.settledBy === null) return Number.NaN
+  const candidates = [
+    row.thread.workspaceSettledAt,
+    row.project?.workspaceSettledAt,
+    row.thread.archivedAt,
+  ].map(stamp => (stamp ? Date.parse(stamp) : Number.NaN)).filter(Number.isFinite)
+  return candidates.length > 0 ? Math.max(...candidates) : Number.NaN
+}
+
+/** Independent fixture-derived host wait timestamp for a Needs you row (distinct from production `waitingSince`). */
+function expectedWaitSince(row: ThreadRow): number {
+  if (row.waitingFor === null) {
+    return row.thread.failureSince ? Date.parse(row.thread.failureSince) : Number.NaN
+  }
+  const req = row.thread.requests.find(item => item.kind === 'permission') ?? row.thread.requests[0]
+  return req?.since ? Date.parse(req.since) : Number.NaN
+}
+
 function assertActivityOrder(items: readonly { readonly activityAt: number; readonly id: string }[]): void {
   for (let index = 1; index < items.length; index++) {
     const prev = items[index - 1]!
@@ -210,7 +229,7 @@ describe('sidebarOrder and threadFacts properties', () => {
       readonly cycleIds: readonly string[]
       readonly orphanIds: readonly string[]
       readonly swarmLeadId: string
-      readonly swarmAngleId: string
+      readonly swarmAngleIds: readonly [string, string]
     }
 
     assertProperty<DelegationCase>({
@@ -227,16 +246,20 @@ describe('sidebarOrder and threadFacts properties', () => {
         const grandChildA = makeThread(rng, 'grand-a', 'p1', rng.pick(flavors), { delegatedBy: 'child-a' })
         const childUnderSettled = makeThread(rng, 'child-settled', 'p1', rng.pick(['approval', 'question', 'working', 'done']), { delegatedBy: 'root-settled' })
 
-        // Swarm lead delegated by root-open, plus an angle child under the swarm lead.
+        // Swarm lead delegated by root-open with count: 2 (> 1 per CONTEXT.md) and two angle children under it.
         const swarmLeadId = 'swarm-lead'
-        const swarmAngleId = 'swarm-angle'
+        const swarmAngleIds: readonly [string, string] = ['swarm-angle-1', 'swarm-angle-2']
         const swarmLead = makeThread(rng, swarmLeadId, 'p2', rng.pick(['done', 'working', 'failed']), {
           delegatedBy: 'root-open',
-          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, count: 1, done: 0, failed: 0, queued: 0 },
+          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, count: 2, done: 0, failed: 0, queued: 0 },
         })
-        const swarmAngle = makeThread(rng, swarmAngleId, 'p2', rng.pick(flavors), {
+        const swarmAngle1 = makeThread(rng, swarmAngleIds[0], 'p2', rng.pick(flavors), {
           delegatedBy: swarmLeadId,
-          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, index: 0, count: 1, done: 0, failed: 0, queued: 0 },
+          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, index: 0, count: 2, done: 0, failed: 0, queued: 0 },
+        })
+        const swarmAngle2 = makeThread(rng, swarmAngleIds[1], 'p2', rng.pick(flavors), {
+          delegatedBy: swarmLeadId,
+          swarm: { id: 'swarm-1', leadThreadId: swarmLeadId, index: 1, count: 2, done: 0, failed: 0, queued: 0 },
         })
 
         // Orphaned delegated threads (missing parent) — one waiting, one non-waiting.
@@ -251,7 +274,7 @@ describe('sidebarOrder and threadFacts properties', () => {
 
         const threads = rng.shuffle([
           rootOpen, rootSettled, childA, grandChildA, childUnderSettled,
-          swarmLead, swarmAngle, orphanWait, orphanIdle, cyc1, cyc2, cycTail, selfLoop,
+          swarmLead, swarmAngle1, swarmAngle2, orphanWait, orphanIdle, cyc1, cyc2, cycTail, selfLoop,
         ])
         return {
           swarms,
@@ -260,10 +283,10 @@ describe('sidebarOrder and threadFacts properties', () => {
           cycleIds: ['cyc-1', 'cyc-2', 'cyc-tail', 'self-loop'],
           orphanIds: ['orphan-wait', 'orphan-idle'],
           swarmLeadId,
-          swarmAngleId,
+          swarmAngleIds,
         }
       },
-      check: ({ swarms, projects, threads, cycleIds, orphanIds, swarmLeadId, swarmAngleId }) => {
+      check: ({ swarms, projects, threads, cycleIds, orphanIds, swarmLeadId, swarmAngleIds }) => {
         const tops = delegationTops(threads, swarms)
         const byId = new Map(threads.map(thread => [thread.id, thread]))
 
@@ -275,13 +298,13 @@ describe('sidebarOrder and threadFacts properties', () => {
           expect(tops.has(topId)).toBe(false)
         }
 
-        // Swarm lead behavior toggles cleanly with `swarms`.
+        // Swarm lead behavior toggles cleanly with `swarms`, and both angle children fold together.
         if (swarms) {
           expect(tops.has(swarmLeadId)).toBe(false)
-          expect(tops.get(swarmAngleId)).toBe(swarmLeadId)
+          for (const angleId of swarmAngleIds) expect(tops.get(angleId)).toBe(swarmLeadId)
         } else {
           expect(tops.get(swarmLeadId)).toBe('root-open')
-          expect(tops.get(swarmAngleId)).toBe('root-open')
+          for (const angleId of swarmAngleIds) expect(tops.get(angleId)).toBe('root-open')
         }
         expect(tops.get('child-settled')).toBe('root-settled')
 
@@ -340,9 +363,25 @@ describe('sidebarOrder and threadFacts properties', () => {
       generate: rng => {
         const count = rng.int(1, 18)
         const flavors: readonly ThreadFlavor[] = ['approval', 'question', 'failed', 'working', 'done', 'settled-thread']
-        const threads = Array.from({ length: count }, (_, index) =>
-          makeThread(rng, `t-${String(index).padStart(2, '0')}`, 'p1', rng.pick(flavors)),
-        )
+        // Give request `since` / `failureSince` timestamps that deliberately differ from `activityAt` so ignoring host wait stamps fails.
+        const threads = Array.from({ length: count }, (_, index) => {
+          const flavor = rng.pick(flavors)
+          const id = `t-${String(index).padStart(2, '0')}`
+          const waitStamp = NOW - rng.int(1, 900) * MINUTE
+          const thread = makeThread(rng, id, 'p1', flavor)
+          if (flavor === 'approval' || flavor === 'question') {
+            return {
+              ...thread,
+              requests: thread.requests.map(req => rng.bool(0.75) ? { ...req, since: iso(waitStamp) } : { id: req.id, kind: req.kind, text: req.text, options: req.options }),
+            }
+          }
+          if (flavor === 'failed') {
+            const { failureSince: _ignored, ...rest } = thread
+            void _ignored
+            return rng.bool(0.75) ? { ...rest, failureSince: iso(waitStamp) } : rest
+          }
+          return thread
+        })
         return { threads, query: rng.pick(['', 'alpha', 'nonexistent-search-term', 't-00']) }
       },
       check: ({ threads, query }) => {
@@ -355,10 +394,21 @@ describe('sidebarOrder and threadFacts properties', () => {
         expect(new Set(queue.entries.map(e => e.row.thread.id))).toEqual(expectedNeedIds)
         expect(queue.entries).toHaveLength(expectedNeedIds.size)
 
-        // Strict ordering: needRank desc, then oldest waitingSince (falling back to activityAt, NaN last), then id asc.
-        const effectiveAt = (entry: (typeof queue.entries)[number]): number =>
-          Number.isFinite(entry.waitingSince) ? entry.waitingSince
-            : Number.isFinite(entry.row.activityAt) ? entry.row.activityAt : Number.POSITIVE_INFINITY
+        // Verify each entry's `waitingSince` directly against its fixture's request/failure stamp (never trusting returned `waitingSince`).
+        for (const entry of queue.entries) {
+          const expectedSince = expectedWaitSince(entry.row)
+          if (Number.isFinite(expectedSince)) {
+            expect(entry.waitingSince).toBe(expectedSince)
+          } else {
+            expect(Number.isNaN(entry.waitingSince)).toBe(true)
+          }
+        }
+
+        // Strict ordering using fixture-derived wait stamps: needRank desc, then oldest wait (falling back to activityAt, NaN last), then id asc.
+        const effectiveAt = (row: ThreadRow): number => {
+          const wait = expectedWaitSince(row)
+          return Number.isFinite(wait) ? wait : Number.isFinite(row.activityAt) ? row.activityAt : Number.POSITIVE_INFINITY
+        }
 
         for (let index = 1; index < queue.entries.length; index++) {
           const prev = queue.entries[index - 1]!
@@ -366,7 +416,7 @@ describe('sidebarOrder and threadFacts properties', () => {
           const rankDiff = needRankOf(prev.row) - needRankOf(curr.row)
           expect(rankDiff).toBeGreaterThanOrEqual(0)
           if (rankDiff === 0) {
-            const timeDiff = effectiveAt(prev) - effectiveAt(curr)
+            const timeDiff = effectiveAt(prev.row) - effectiveAt(curr.row)
             expect(timeDiff).toBeLessThanOrEqual(0)
             if (timeDiff === 0) {
               expect(prev.row.thread.id.localeCompare(curr.row.thread.id)).toBeLessThanOrEqual(0)
@@ -491,12 +541,29 @@ describe('sidebarOrder and threadFacts properties', () => {
           workspaceSettledAt: iso(NOW - MINUTE),
           messages: [{ id: 'u-held-n', role: 'user', text: 'Prompt', createdAt: iso(NOW - MINUTE) }],
         })
-        threads.push(connectedWorking, secondaryWorking, heldNewer)
+        // Guarantee cross-project snoozed rows (with distinct activity timestamps) so Snoozed shelf cross-folder activity sort is always exercised.
+        const snzProjectA = makeThread(rng, 'snz-proj-a', 'p-open-1', 'done', {
+          providerId: connectedProviders[0]!,
+          title: `Snoozed ${query === 'alpha' || query === 'beta' ? query : 'item'} A`,
+          updatedAt: iso(NOW - 120 * MINUTE),
+          messages: [{ id: 'u-snz-pa', role: 'user', text: 'Prompt', createdAt: iso(NOW - 120 * MINUTE) }],
+        })
+        const snzProjectB = makeThread(rng, 'snz-proj-b', 'p-open-2', 'done', {
+          providerId: connectedProviders[0]!,
+          title: `Snoozed ${query === 'alpha' || query === 'beta' ? query : 'item'} B`,
+          updatedAt: iso(NOW - 15 * MINUTE),
+          messages: [{ id: 'u-snz-pb', role: 'user', text: 'Prompt', createdAt: iso(NOW - 15 * MINUTE) }],
+        })
+        threads.push(connectedWorking, secondaryWorking, heldNewer, snzProjectA, snzProjectB)
         held.add('held-newest')
+        snoozes.set('snz-proj-a', NOW + 45 * MINUTE)
+        snoozes.set('snz-proj-b', NOW + 45 * MINUTE)
         if (query === 'zzz-words-only') {
           words.set('wrk-conn', { quote: 'found zzz-words-only' })
           words.set('wrk-other', { quote: 'found zzz-words-only' })
           words.set('held-newest', { quote: 'found zzz-words-only' })
+          words.set('snz-proj-a', { quote: 'found zzz-words-only' })
+          words.set('snz-proj-b', { quote: 'found zzz-words-only' })
         }
 
         if (query === 'alpha' || query === 'beta') {
@@ -661,10 +728,25 @@ describe('sidebarOrder and threadFacts properties', () => {
         assertStatusOrder(status.working)
         assertStatusOrder(status.recent)
 
-        // 7. Snoozed shelf & Settled shelf ordering (5ef6336d5, ADR-0201).
+        // 7. Snoozed shelf & Settled shelf ordering (5ef6336d5, ADR-0201) verified against independent fixture timestamps.
         const snoozedFlat = snoozedShelfRows(org.snoozed ?? [], wordOnly)
         assertWordOnlyAfter(snoozedFlat)
         expect(snoozedFlat).toHaveLength(snoozedIds.length)
+        for (let index = 1; index < snoozedFlat.length; index++) {
+          const prev = snoozedFlat[index - 1]!
+          const curr = snoozedFlat[index]!
+          if (wordOnly.has(prev.thread.id) === wordOnly.has(curr.thread.id)) {
+            const diff = finiteOrNegInf(prev.activityAt) - finiteOrNegInf(curr.activityAt)
+            expect(diff).toBeGreaterThanOrEqual(0)
+            if (diff === 0) {
+              expect(prev.thread.id.localeCompare(curr.thread.id)).toBeLessThanOrEqual(0)
+            }
+          }
+        }
+        const idxSnzB = snoozedFlat.findIndex(r => r.thread.id === 'snz-proj-b')
+        const idxSnzA = snoozedFlat.findIndex(r => r.thread.id === 'snz-proj-a')
+        expect(idxSnzB).toBeGreaterThanOrEqual(0)
+        expect(idxSnzA).toBeGreaterThan(idxSnzB)
         if (query === 'alpha' || query === 'beta') {
           const idxTitle = snoozedFlat.findIndex(r => r.thread.id === 'snz-title')
           const idxWord = snoozedFlat.findIndex(r => r.thread.id === 'snz-word')
@@ -681,14 +763,28 @@ describe('sidebarOrder and threadFacts properties', () => {
           expect(idxTitle).toBeGreaterThanOrEqual(0)
           expect(idxWord).toBeGreaterThan(idxTitle)
         }
+        for (const item of settledFlat) {
+          const expected = expectedSettledAt(item.row)
+          if (Number.isFinite(expected)) {
+            expect(item.settledAt).toBe(expected)
+          } else {
+            expect(Number.isNaN(item.settledAt)).toBe(true)
+          }
+        }
         for (let index = 1; index < settledFlat.length; index++) {
           const prev = settledFlat[index - 1]!
           const curr = settledFlat[index]!
           if (wordOnly.has(prev.row.thread.id) === wordOnly.has(curr.row.thread.id)) {
-            const prevAt = finiteOrNegInf(prev.settledAt)
-            const currAt = finiteOrNegInf(curr.settledAt)
+            const prevAt = finiteOrNegInf(expectedSettledAt(prev.row))
+            const currAt = finiteOrNegInf(expectedSettledAt(curr.row))
             expect(prevAt).toBeGreaterThanOrEqual(currAt)
-            expect(prev.settledAt).toBe(settledAtOf(prev.row))
+            if (prevAt === currAt) {
+              const actDiff = finiteOrNegInf(prev.row.activityAt) - finiteOrNegInf(curr.row.activityAt)
+              expect(actDiff).toBeGreaterThanOrEqual(0)
+              if (actDiff === 0) {
+                expect(prev.row.thread.id.localeCompare(curr.row.thread.id)).toBeLessThanOrEqual(0)
+              }
+            }
           }
         }
 
