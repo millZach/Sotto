@@ -23,6 +23,9 @@ describe('PhoneDetailCache silent NO_REPLY bleed suppression', () => {
     const cache = new PhoneDetailCache()
     const userMsg: AgentMessage = { id: 'u1', role: 'user', text: 'Watch my PRs', createdAt: AT }
     const leakedChunks = [
+      'NO_',
+      'NO_RE',
+      'NO_REPL',
       'NO_REPLY',
       'NO_REPLY\n',
       'NO_REPLY\nu',

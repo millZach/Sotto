@@ -320,6 +320,8 @@ export function isWatchedRow(row: WatcherRoomRow, requests: WatcherRoomState['re
 }
 /** Exact single-token reply a Watcher provider that rejects empty turns emits for a no-op news turn. */
 export const WATCHER_SILENT_REPLY = 'NO_REPLY'
+/** Shortest unambiguous split-token prefix of `NO_REPLY` (`NO_`, `NO_R`, `NO_RE`, ...) suppressed while streaming. */
+const WATCHER_SILENT_MIN_PREFIX = 'NO_'
 /** Role headers a model may emit on their own line when it fails to stop at EOS and simulates the next turn. */
 const WATCHER_LEAKED_ROLE_LINES = ['user', 'model', 'assistant', 'thought', 'system'] as const
 /** Payload openings of a simulated Watcher turn (Antigravity / Gemini ACP prompt tags or Sotto wake-up/request notes). */
@@ -346,52 +348,82 @@ const WATCHER_LEAKED_SOTTO_NOTES = [
   '[Sotto Watcher request:',
 ] as const
 
+/** Markdown fenced code block state shared by Watcher reply parsers. */
+export interface CodeFenceState { readonly character: string; readonly length: number }
+
+/**
+ * Advances fenced-code-block state for one line: returns `{ fence, toggled: true }` when the line opens or closes a
+ * backtick/tilde fence, or `{ fence, toggled: false }` otherwise.
+ */
+export function advanceCodeFence(line: string, fence: CodeFenceState | undefined): { readonly fence: CodeFenceState | undefined; readonly toggled: boolean } {
+  const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
+  if (!marker) return { fence, toggled: false }
+  if (!fence) return { fence: { character: marker[0]!, length: marker.length }, toggled: true }
+  if (marker[0] === fence.character && marker.length >= fence.length) return { fence: undefined, toggled: true }
+  return { fence, toggled: false }
+}
+
 const isAsciiOrUnicodeSpace = (text: string, index: number): boolean => {
   const code = text.charCodeAt(index)
   return code === 32 || (code >= 9 && code <= 13) || (code >= 0x80 && /^\s/u.test(text[index]!))
 }
-const isHorizontalSpace = (text: string, index: number): boolean => {
-  const code = text.charCodeAt(index)
-  return code === 32 || code === 9 || (code >= 0x80 && code !== 0x2028 && code !== 0x2029 && /^\s/u.test(text[index]!))
-}
+const isLineBreakCode = (code: number): boolean =>
+  code === 10 || code === 13 || code === 11 || code === 12 || code === 0x2028 || code === 0x2029
 
-function isLeakedTurnContinuation(rest: string): boolean {
+function matchesSilentPayloadOrPrefix(rest: string): boolean {
   for (const prefix of WATCHER_LEAKED_SILENT_PREFIXES) {
     if (rest.startsWith(prefix) || prefix.startsWith(rest)) return true
-  }
-  let lineEnd = 0
-  while (lineEnd < rest.length) {
-    const code = rest.charCodeAt(lineEnd)
-    if (code === 10 || code === 13) break
-    lineEnd++
-  }
-  const hasNewline = lineEnd < rest.length
-  const firstLine = rest.slice(0, lineEnd).trimEnd()
-  for (const role of WATCHER_LEAKED_ROLE_LINES) {
-    if (firstLine === role) return true
-    if (!hasNewline && role.startsWith(rest)) return true
   }
   return false
 }
 
+function isLeakedTurnContinuation(rest: string): boolean {
+  if (matchesSilentPayloadOrPrefix(rest)) return true
+  let lineEnd = 0
+  while (lineEnd < rest.length && !isLineBreakCode(rest.charCodeAt(lineEnd))) lineEnd++
+  const hasNewline = lineEnd < rest.length
+  const firstLine = rest.slice(0, lineEnd).trimEnd()
+  let matchedRole = false
+  for (const role of WATCHER_LEAKED_ROLE_LINES) {
+    if (firstLine === role) { matchedRole = true; break }
+    if (!hasNewline && role.startsWith(rest)) return true
+  }
+  if (!matchedRole) return false
+  if (!hasNewline) return true
+  let next = lineEnd
+  while (next < rest.length && isAsciiOrUnicodeSpace(rest, next)) next++
+  if (next === rest.length) return true
+  const afterRole = rest.slice(next)
+  return matchesSilentPayloadOrPrefix(afterRole)
+}
+
 /**
  * Whether a Watcher assistant reply is the silent no-op sentinel (`NO_REPLY`) and carries nothing for the user:
- * exact `NO_REPLY` (ignoring surrounding whitespace), or `NO_REPLY` alone on its first non-empty line followed by
- * leaked turn/prompt continuation (including mid-stream partial prefixes so streaming never flashes leaked turns).
+ * exact `NO_REPLY` (ignoring surrounding whitespace), a split-token streaming prefix (`NO_` through `NO_REPL`), or
+ * `NO_REPLY` alone on its first non-empty line followed by leaked turn/prompt continuation (including mid-stream
+ * partial prefixes so streaming never flashes leaked turns).
  */
 export function isWatcherSilentReply(text: string): boolean {
   let cursor = 0
   const len = text.length
   while (cursor < len) {
     while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) cursor++
-    if (!text.startsWith(WATCHER_SILENT_REPLY, cursor)) return false
+    if (cursor === len) return false
+    if (!text.startsWith(WATCHER_SILENT_REPLY, cursor)) {
+      // Mid-stream split of `NO_REPLY` (e.g. `NO_` / `NO_RE` before `PLY` arrives) never flashes on screen.
+      const remaining = text.slice(cursor)
+      return remaining.length >= WATCHER_SILENT_MIN_PREFIX.length
+        && remaining.length < WATCHER_SILENT_REPLY.length
+        && WATCHER_SILENT_REPLY.startsWith(remaining)
+    }
     cursor += WATCHER_SILENT_REPLY.length
-    while (cursor < len && isHorizontalSpace(text, cursor)) cursor++
+    let sawBreak = false
+    while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) {
+      if (isLineBreakCode(text.charCodeAt(cursor))) sawBreak = true
+      cursor++
+    }
     if (cursor === len) return true
-    const code = text.charCodeAt(cursor)
-    if (code !== 10 && code !== 13) return false
-    while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) cursor++
-    if (cursor === len) return true
+    if (!sawBreak) return false
     const rest = text.slice(cursor)
     if (rest.startsWith(WATCHER_SILENT_REPLY)) {
       if (rest.length === WATCHER_SILENT_REPLY.length || isAsciiOrUnicodeSpace(rest, WATCHER_SILENT_REPLY.length)) continue
@@ -411,8 +443,9 @@ export function mayContainWatcherLeakedTurn(text: string): boolean {
 }
 
 /**
- * Strips an unambiguous simulated next-turn bleed (e.g. `\nuser\n<USER_REQUEST>\nSotto has news...`) outside
- * fenced code blocks from a Watcher assistant reply, leaving legitimate prose and fenced examples intact.
+ * Strips an unambiguous unindented simulated next-turn bleed (e.g. `\nuser\n<USER_REQUEST>\nSotto has news...`)
+ * outside fenced code blocks from a Watcher assistant reply, leaving legitimate prose, fenced examples, and
+ * Markdown indented code blocks intact.
  */
 export function stripWatcherLeakedTurn(text: string): string {
   if (!mayContainWatcherLeakedTurn(text)) return text
@@ -428,31 +461,28 @@ export function stripWatcherLeakedTurn(text: string): string {
   }
   lines.push({ start, text: text.slice(start) })
 
-  let fence: { character: string; length: number } | undefined
+  let fence: CodeFenceState | undefined
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.text
-    const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
-    if (marker) {
-      if (!fence) fence = { character: marker[0]!, length: marker.length }
-      else if (marker[0] === fence.character && marker.length >= fence.length) fence = undefined
-      continue
-    }
-    if (fence) continue
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const isRoleLine = trimmed === 'user' || trimmed === 'model' || trimmed === 'assistant' || trimmed === 'system'
-    const isTagLine = trimmed === '<USER_REQUEST>'
+    const nextFence = advanceCodeFence(line, fence)
+    fence = nextFence.fence
+    if (nextFence.toggled || fence) continue
+    // Require unindented column-0 boundaries so Markdown indented code blocks (4 spaces or tab) are never truncated.
+    if (line.length === 0 || isAsciiOrUnicodeSpace(line, 0)) continue
+    const trimmedEnd = line.trimEnd()
+    const isRoleLine = trimmedEnd === 'user' || trimmedEnd === 'model' || trimmedEnd === 'assistant' || trimmedEnd === 'system'
+    const isTagLine = trimmedEnd === '<USER_REQUEST>'
     if (!isRoleLine && !isTagLine) continue
-    let nextTrimmed = ''
+    let nextLine = ''
     for (let j = i + 1; j < lines.length; j++) {
-      const candidate = lines[j]!.text.trim()
-      if (candidate.length > 0) { nextTrimmed = candidate; break }
+      const candidate = lines[j]!.text
+      if (candidate.trim().length > 0) { nextLine = candidate; break }
     }
-    if (!nextTrimmed) continue
-    if (isRoleLine && WATCHER_LEAKED_PAYLOAD_PREFIXES.some(prefix => nextTrimmed.startsWith(prefix))) {
+    if (!nextLine || isAsciiOrUnicodeSpace(nextLine, 0)) continue
+    if (isRoleLine && WATCHER_LEAKED_PAYLOAD_PREFIXES.some(prefix => nextLine.startsWith(prefix))) {
       return text.slice(0, lines[i]!.start).trimEnd()
     }
-    if (isTagLine && WATCHER_LEAKED_SOTTO_NOTES.some(prefix => nextTrimmed.startsWith(prefix))) {
+    if (isTagLine && WATCHER_LEAKED_SOTTO_NOTES.some(prefix => nextLine.startsWith(prefix))) {
       return text.slice(0, lines[i]!.start).trimEnd()
     }
   }

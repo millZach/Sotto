@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { watcherOwnChanges, annotateWatcherOwnChanges, watcherReplyAsShown, watcherRepliesAsShown, watcherSummaryAsShown } from '../../../src/main/agents/watcherOwnChanges'
 import { WATCHER_MARKDOWN_LINKS_PROMPT, WATCHER_PULL_REQUEST_NEWS_PROMPT, WATCHER_ROLES_PROMPT, WATCHER_SYSTEM_PROMPT, watcherSystemPrompt } from '../../../src/main/agents/watcherPrompt'
 import { questionInstructions } from '../../../src/main/agents/questionInstructions'
@@ -438,13 +438,58 @@ describe('Watcher own changes', () => {
     expect(shown.threads[3]!.messages[4]!.text).toBe(realWithBleed)
   })
 
-  it('cleans silent NO_REPLY bleed and leaked turns from Watcher thread summaries without copying clean ones', () => {
+  it('cleans silent NO_REPLY bleed and leaked turns from Watcher thread summaries while preserving guarded replies', () => {
     const clean = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a1', text: 'Watcher uses NO_REPLY when idle.', createdAt: at } }
     expect(watcherSummaryAsShown(clean)).toBe(clean)
     const silent = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a2', text: 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
     expect(watcherSummaryAsShown(silent).lastAssistant).toBeUndefined()
     const bleed = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a3', text: 'Merged #3035.\nuser\n<USER_REQUEST>\nSotto has news of watched threads.', createdAt: at } }
     expect(watcherSummaryAsShown(bleed).lastAssistant?.text).toBe('Merged #3035.')
+    // Attachment and watcherOwnChange guards keep lastAssistant visible.
+    const withAttMsg: AgentMessage = { ...message('a-att', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
+    const withAttSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-att', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg]).lastAssistant?.text).toBe('NO_REPLY')
+    const withOwnMsg: AgentMessage = { ...message('a-own', 'assistant', 'NO_REPLY'),
+      watcherOwnChange: { replyMessageId: 'a-own', turnId: 't1', files: ['/project/src/a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } }
+    const withOwnSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-own', text: 'NO_REPLY', createdAt: at } }
+    expect(watcherSummaryAsShown(withOwnSummary, undefined, [withOwnMsg]).lastAssistant?.text).toBe('NO_REPLY')
+  })
+
+  it('preserves a marked watcherOwnChange reply even if its text was purely leaked simulated-turn bleed', () => {
+    const leakedOnly = 'user\n<USER_REQUEST>\nSotto has news of watched threads.'
+    const marked: AgentMessage = { ...message('own-leaked', 'assistant', leakedOnly),
+      watcherOwnChange: { replyMessageId: 'own-leaked', turnId: 't1', files: ['/project/src/a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } }
+    expect(watcherReplyAsShown(marked)).toBe(leakedOnly)
+  })
+
+  it('catches in-place streaming mutations and avoids reparsing unchanged historical replies', () => {
+    // 1. In-place mutation from non-silent prefix "NO" -> silent bleed on the exact same messages array.
+    const streaming = message('stream', 'assistant', 'NO')
+    const liveThread = { ...thread(), messages: [message('u1', 'user', 'news'), streaming] }
+    const snap = { threads: [liveThread] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('NO')
+    streaming.text = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
+    expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
+
+    // 2. Streaming work budget: 200 unchanged historical messages discussing <USER_REQUEST> must not be reparsed on later projections.
+    const history = Array.from({ length: 200 }, (_, i) =>
+      message(`h-${i}`, 'assistant', `Discussing <USER_REQUEST> in prose #${i}. `.repeat(20)))
+    const silentTail = message('s-tail', 'assistant', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.')
+    const firstSnap = { threads: [{ ...thread(), messages: [...history, silentTail] }] } as unknown as AgentHostSnapshot
+    expect(watcherRepliesAsShown(firstSnap).threads[0]!.messages.at(-1)!.text).toBe('')
+
+    const charCodeSpy = vi.spyOn(String.prototype, 'charCodeAt')
+    try {
+      for (let tick = 0; tick < 20; tick++) {
+        const nextTail = message('s-tail', 'assistant', `NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news ${tick}`)
+        const tickSnap = { threads: [{ ...thread(), messages: [...history, nextTail] }] } as unknown as AgentHostSnapshot
+        expect(watcherRepliesAsShown(tickSnap).threads[0]!.messages.at(-1)!.text).toBe('')
+      }
+      // 20 ticks over 200 historical messages (~800 chars each): only the 1 streaming tail is scanned per tick (< 2,000 calls, vs > 3,000,000 if reparsed).
+      expect(charCodeSpy.mock.calls.length).toBeLessThan(2_000)
+    } finally {
+      charCodeSpy.mockRestore()
+    }
   })
 
   it('describes the reason line exactly as Sotto reads it', () => {

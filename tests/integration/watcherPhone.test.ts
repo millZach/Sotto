@@ -1445,9 +1445,11 @@ describe('a phone\'s Watcher page between pushes (#2755)', () => {
     const f = await fixture(), peer = await f.pair()
     await peer.call('send', f.send(peer.paired.clientId))
     const native = f.native(f.target.threadId)
-    const streamingMsg: AgentMessage = { id: 'silent-bleed', role: 'assistant', text: 'NO_REPLY', createdAt: new Date().toISOString() }
+    const streamingMsg: AgentMessage = { id: 'silent-bleed', role: 'assistant', text: 'NO_RE', createdAt: new Date().toISOString() }
     native.messages.push(streamingMsg)
     const deltas = [
+      '',
+      'PLY',
       '\n',
       'u',
       'ser',

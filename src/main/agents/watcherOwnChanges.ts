@@ -3,7 +3,7 @@ import { isVisualMessage, type AgentHostSnapshot, type AgentMessage, type AgentT
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { WatcherOwnChange } from '../../shared/watcherChanges'
 import { OVERSEER_REASON_PREFIX } from '../../shared/dynamicThreads'
-import { isWatcherSilentReply, mayContainWatcherLeakedTurn, stripWatcherLeakedTurn } from '../../shared/watcherRoom'
+import { advanceCodeFence, isWatcherSilentReply, mayContainWatcherLeakedTurn, stripWatcherLeakedTurn, type CodeFenceState } from '../../shared/watcherRoom'
 import { watcherWakeUpShown } from './watcherNews'
 
 const REASON_PREFIX = 'Watcher change reason:'
@@ -21,14 +21,11 @@ const REASON_MAX = 2_000
  */
 function reasonLine(lines: readonly string[], prefix: string): { index: number; reason: string | null } | null {
   const found: number[] = []
-  let fence: { character: string; length: number } | undefined
+  let fence: CodeFenceState | undefined
   for (const [index, line] of lines.entries()) {
-    const marker = /^\s*(`{3,}|~{3,})/u.exec(line)?.[1]
-    if (marker) {
-      if (!fence) fence = { character: marker[0]!, length: marker.length }
-      else if (marker[0] === fence.character && marker.length >= fence.length) fence = undefined
-      continue
-    }
+    const nextFence = advanceCodeFence(line, fence)
+    fence = nextFence.fence
+    if (nextFence.toggled) continue
     if (!fence && line.startsWith(prefix)) found.push(index)
   }
   if (found.length !== 1) return null
@@ -42,22 +39,29 @@ function changeReason(text: string, prefix: string): string | null {
 }
 
 /**
- * A Watcher reply as Sotto shows it: without silent `NO_REPLY` turns (or leaked simulated turns), and without the
- * reason line its own-change line already shows. Only that exact line comes off, with one blank line beside it when it
- * stood in a paragraph of its own; every other character, line break and fenced example stays. A reply with no
- * own-change reason, or nothing else in it, is shown as it was written.
+ * Result of cleaning a Watcher assistant reply for display or handover: its shown text and whether it is a suppressed
+ * silent/leaked-only turn that handovers should omit.
  */
-export function watcherReplyAsShown(message: AgentMessage, prefix: string = REASON_PREFIX, stripWatcherArtifacts = true): string {
-  if (stripWatcherArtifacts && isSilentWatcherReply(message)) return ''
-  const baseText = stripWatcherArtifacts && message.role === 'assistant' && !isVisualMessage(message)
+export function watcherReplyDisplay(
+  message: AgentMessage,
+  prefix: string = REASON_PREFIX,
+  stripWatcherArtifacts = true,
+): { readonly text: string; readonly hidden: boolean } {
+  if (stripWatcherArtifacts && isSilentWatcherReply(message)) return { text: '', hidden: true }
+  const stripped = stripWatcherArtifacts && message.role === 'assistant' && !isVisualMessage(message)
     ? stripWatcherLeakedTurn(message.text) : message.text
+  const leakedOnly = stripWatcherArtifacts && message.role === 'assistant' && !isVisualMessage(message)
+    && message.text !== '' && stripped === ''
+  // Preserve marked own-change rows (CONTEXT.md): an own-change line must never vanish because cleanup emptied text.
+  const baseText = leakedOnly && message.watcherOwnChange ? message.text : stripped
+  const hidden = leakedOnly && !message.attachments?.length && !message.watcherOwnChange
   const mark = message.role === 'assistant' && message.watcherOwnChange?.replyMessageId === message.id ? message.watcherOwnChange : undefined
-  if (!mark || !baseText.includes(prefix)) return baseText
+  if (!mark || !baseText.includes(prefix)) return { text: baseText, hidden }
   // Even entries are lines, odd entries the break after each, so the reply's own line endings survive.
   const parts = baseText.split(/(\r\n|\n|\r)/u)
   const lines = parts.filter((_, index) => index % 2 === 0), breaks = parts.filter((_, index) => index % 2 === 1)
   const found = reasonLine(lines, prefix)
-  if (!found || found.reason !== mark.reason) return baseText
+  if (!found || found.reason !== mark.reason) return { text: baseText, hidden }
   const blank = (index: number): boolean => lines[index]!.trim() === ''
   let start = found.index, end = found.index + 1
   if (start > 0 && blank(start - 1) && (end === lines.length || blank(end))) start--
@@ -66,56 +70,118 @@ export function watcherReplyAsShown(message: AgentMessage, prefix: string = REAS
   const before = lines.slice(0, start).flatMap((line, index) => index < start - 1 ? [line, breaks[index]!] : [line])
   const after = lines.slice(end).flatMap((line, index) => end + index < lines.length - 1 ? [line, breaks[end + index]!] : [line])
   const shown = [...before, ...(start > 0 && end < lines.length ? [breaks[start - 1]!] : []), ...after].join('')
-  return shown.trim() ? shown : baseText
+  return { text: shown.trim() ? shown : baseText, hidden }
 }
 
-const shownReplies = new WeakMap<AgentMessage, { readonly text: string; readonly reason: string | null | undefined; readonly stripWatcherArtifacts: boolean; readonly shown: AgentMessage }>()
+/**
+ * A Watcher reply as Sotto shows it: without silent `NO_REPLY` turns (or leaked simulated turns), and without the
+ * reason line its own-change line already shows. Only that exact line comes off, with one blank line beside it when it
+ * stood in a paragraph of its own; every other character, line break and fenced example stays. A reply with no
+ * own-change reason, or nothing else in it, is shown as it was written.
+ */
+export function watcherReplyAsShown(message: AgentMessage, prefix: string = REASON_PREFIX, stripWatcherArtifacts = true): string {
+  return watcherReplyDisplay(message, prefix, stripWatcherArtifacts).text
+}
+
+interface ShownReplyCacheEntry {
+  readonly text: string
+  readonly reason: string | null | undefined
+  readonly hasAttachments: boolean
+  readonly hasOwnChange: boolean
+  readonly prefix: string
+  readonly stripWatcherArtifacts: boolean
+  readonly shown: AgentMessage
+}
+const shownReplies = new WeakMap<AgentMessage, ShownReplyCacheEntry>()
 const isWatcherConversation = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
-/** Whether a thread's held messages carry a reason line, kept by the array so an update that leaves them alone reads none of them. */
-const carriedByWindow = new WeakMap<readonly AgentMessage[], { readonly prefix: string; readonly carrying: boolean }>()
-/** Whether a Watcher conversation's held messages carry a silent `NO_REPLY` token or leaked turn bleed, cached by array identity. */
-const silentByWindow = new WeakMap<readonly AgentMessage[], boolean>()
-const needsWatcherReplyCleanup = (message: AgentMessage): boolean =>
-  isSilentWatcherReply(message)
-  || (message.role === 'assistant' && !isVisualMessage(message) && mayContainWatcherLeakedTurn(message.text) && stripWatcherLeakedTurn(message.text) !== message.text)
-function windowHasSilent(messages: readonly AgentMessage[]): boolean {
-  const kept = silentByWindow.get(messages)
-  if (kept !== undefined) return kept
-  const silent = messages.some(needsWatcherReplyCleanup)
-  silentByWindow.set(messages, silent)
-  return silent
+/** Cached per-window reply cleanup check, tracking tail mutation so in-place streaming updates never read stale `false`. */
+interface WindowCleanupCacheEntry {
+  readonly prefix: string
+  readonly isWatcher: boolean
+  readonly length: number
+  readonly last: AgentMessage | undefined
+  readonly lastText: string | undefined
+  readonly lastReason: string | null | undefined
+  readonly frozen: boolean
+  readonly needsCleanup: boolean
 }
-function windowCarries(messages: readonly AgentMessage[], prefix: string): boolean {
-  const kept = carriedByWindow.get(messages)
-  if (kept?.prefix === prefix) return kept.carrying
-  const carrying = messages.some(message => carriesReason(message, prefix))
-  carriedByWindow.set(messages, { prefix, carrying })
-  return carrying
-}
+const windowCleanupCache = new WeakMap<readonly AgentMessage[], WindowCleanupCacheEntry>()
 const carriesReason = (message: AgentMessage, prefix: string): boolean => Boolean(message.role === 'assistant' && message.watcherOwnChange
   && message.text.includes(prefix))
+
 function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts: boolean): AgentMessage {
-  const cached = shownReplies.get(message)
+  if (message.role !== 'assistant' || isVisualMessage(message)) return message
   const reason = message.watcherOwnChange?.reason
-  if (cached?.text === message.text && cached.reason === reason && cached.stripWatcherArtifacts === stripWatcherArtifacts) return cached.shown
-  const text = watcherReplyAsShown(message, prefix, stripWatcherArtifacts)
-  const shown = text === message.text ? message : { ...message, text }
-  shownReplies.set(message, { text: message.text, reason, stripWatcherArtifacts, shown })
+  const hasAttachments = Boolean(message.attachments?.length)
+  const hasOwnChange = Boolean(message.watcherOwnChange)
+  const cached = shownReplies.get(message)
+  if (cached && cached.text === message.text && cached.reason === reason
+    && cached.hasAttachments === hasAttachments && cached.hasOwnChange === hasOwnChange
+    && cached.prefix === prefix && cached.stripWatcherArtifacts === stripWatcherArtifacts) {
+    return cached.shown
+  }
+  let shown = message
+  if (carriesReason(message, prefix) || (stripWatcherArtifacts && (isSilentWatcherReply(message) || mayContainWatcherLeakedTurn(message.text)))) {
+    const text = watcherReplyAsShown(message, prefix, stripWatcherArtifacts)
+    if (text !== message.text) shown = { ...message, text }
+  }
+  shownReplies.set(message, { text: message.text, reason, hasAttachments, hasOwnChange, prefix, stripWatcherArtifacts, shown })
   return shown
+}
+
+function windowNeedsReplyCleanup(messages: readonly AgentMessage[], prefix: string, isWatcher: boolean): boolean {
+  const length = messages.length
+  const last = length > 0 ? messages[length - 1] : undefined
+  const lastText = last?.text
+  const lastReason = last?.watcherOwnChange?.reason
+  const kept = windowCleanupCache.get(messages)
+  if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher && kept.length === length
+    && (kept.frozen || (kept.last === last && kept.lastText === lastText && kept.lastReason === lastReason))) {
+    return kept.needsCleanup
+  }
+  let needsCleanup = false
+  for (let i = 0; i < length; i++) {
+    const message = messages[i]!
+    if (shownReply(message, prefix, isWatcher) !== message) { needsCleanup = true; break }
+  }
+  const frozen = Object.isFrozen(messages) && (length === 0 || Object.isFrozen(last))
+  windowCleanupCache.set(messages, { prefix, isWatcher, length, last, lastText, lastReason, frozen, needsCleanup })
+  return needsCleanup
 }
 
 /**
  * A Watcher thread row's summary as shown: removes Sotto's wake-up news from `lastUser`, drops silent `NO_REPLY`
- * (including leaked continuation bleed) from `lastAssistant`, and strips leaked simulated-turn tails.
+ * (including leaked continuation bleed) from `lastAssistant`, and strips leaked simulated-turn tails while preserving
+ * `attachments` and `watcherOwnChange` guards when the corresponding message is held.
  */
-export function watcherSummaryAsShown(summary: AgentThreadSummary, wakeUpMessageIds?: readonly string[]): AgentThreadSummary {
+export function watcherSummaryAsShown(
+  summary: AgentThreadSummary,
+  wakeUpMessageIds?: readonly string[],
+  messages?: readonly AgentMessage[],
+): AgentThreadSummary {
   const last = summary.lastUser
   const lastAssistant = summary.lastAssistant
   const isWakeUp = last !== undefined && Boolean(wakeUpMessageIds?.includes(last.id))
   const userShown = isWakeUp ? watcherWakeUpShown({ ...last, role: 'user', wakeUp: true }) : undefined
   const userChanged = isWakeUp && userShown?.text !== last.text
-  const assistantSilent = lastAssistant !== undefined && isWatcherSilentReply(lastAssistant.text)
-  const assistantCleaned = lastAssistant !== undefined && !assistantSilent ? stripWatcherLeakedTurn(lastAssistant.text) : undefined
+  let assistantSilent = false
+  let assistantCleaned: string | undefined
+  if (lastAssistant !== undefined) {
+    let held: AgentMessage | undefined
+    if (messages) {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        if (messages[i]!.id === lastAssistant.id) { held = messages[i]; break }
+      }
+    }
+    const guarded = Boolean(held?.attachments?.length || held?.watcherOwnChange)
+    if (!guarded && isWatcherSilentReply(lastAssistant.text)) {
+      assistantSilent = true
+    } else {
+      const stripped = stripWatcherLeakedTurn(lastAssistant.text)
+      if (stripped === '' && lastAssistant.text !== '' && !guarded) assistantSilent = true
+      else if (stripped !== '' && stripped !== lastAssistant.text) assistantCleaned = stripped
+    }
+  }
   const assistantChanged = assistantSilent || (lastAssistant !== undefined && assistantCleaned !== undefined && assistantCleaned !== lastAssistant.text)
   if (!userChanged && !assistantChanged) return summary
   const rest = { ...summary }
@@ -125,7 +191,7 @@ export function watcherSummaryAsShown(summary: AgentThreadSummary, wakeUpMessage
   }
   if (assistantChanged) {
     delete rest.lastAssistant
-    if (!assistantSilent && assistantCleaned) rest.lastAssistant = { ...lastAssistant, text: assistantCleaned }
+    if (!assistantSilent && assistantCleaned && lastAssistant !== undefined) rest.lastAssistant = { ...lastAssistant, text: assistantCleaned }
   }
   return rest
 }
@@ -139,12 +205,12 @@ export function watcherSummaryAsShown(summary: AgentThreadSummary, wakeUpMessage
 export function watcherRepliesAsShown(snapshot: AgentHostSnapshot, dynamicThreads = false): AgentHostSnapshot {
   // A Dynamic thread's reason line too where that feature is on (ADR-0191); silent `NO_REPLY` suppression and leaked-turn stripping are Watcher-only.
   const carrying = (thread: AgentThread): boolean => (isWatcherConversation(thread) || dynamicThreads && thread.dynamic === true)
-    && (windowCarries(thread.messages, reasonPrefixOf(thread)) || isWatcherConversation(thread) && windowHasSilent(thread.messages))
+    && windowNeedsReplyCleanup(thread.messages, reasonPrefixOf(thread), isWatcherConversation(thread))
   if (!snapshot.threads.some(carrying)) return snapshot
   return { ...snapshot, threads: snapshot.threads.map(thread => {
     if (!carrying(thread)) return thread
     const prefix = reasonPrefixOf(thread), isWatcher = isWatcherConversation(thread)
-    return { ...thread, messages: thread.messages.map(message => carriesReason(message, prefix) || isWatcher && needsWatcherReplyCleanup(message) ? shownReply(message, prefix, isWatcher) : message) }
+    return { ...thread, messages: thread.messages.map(message => shownReply(message, prefix, isWatcher)) }
   }) }
 }
 
