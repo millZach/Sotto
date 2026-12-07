@@ -454,17 +454,30 @@ describe('Watcher own changes', () => {
       },
     })
     expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Completed.', createdAt: at } }, undefined, proxyMessages).lastAssistant?.text).toBe('Completed.')
+    expect(watcherSummaryAsShown({ messageCount: 200, activityCount: 0, lastAssistant: { id: 'missing', text: 'Docs say <USER_REQUEST> here.', createdAt: at } }, undefined, proxyMessages).lastAssistant?.text).toBe('Docs say <USER_REQUEST> here.')
     expect(reads).toBe(0)
-    // Attachment and watcherOwnChange guards keep lastAssistant visible both while loaded and after unloadWindow clears messages.
+    // Running summaries hide active streaming split-tokens (`NO_RE`) and show them once idle.
+    const streamingPartialSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-run-part', text: 'NO_RE', createdAt: at } }
+    expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', true).lastAssistant).toBeUndefined()
+    expect(watcherSummaryAsShown(streamingPartialSummary, undefined, [message('a-run-part', 'assistant', 'NO_RE')], 'w-sum', false).lastAssistant?.text).toBe('NO_RE')
+    // Attachment and watcherOwnChange guards keep lastAssistant visible both while loaded and after unloadWindow clears messages,
+    // without evicting across 300 earlier guarded replies and without leaving stale state once an attachment is removed.
     const withAttMsg: AgentMessage = { ...message('a-att-guard', 'assistant', 'NO_REPLY'), attachments: [{ id: 'att-1', name: 'shot.png', mimeType: 'image/png', sizeBytes: 10 }] }
     const withAttSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-att-guard', text: 'NO_REPLY', createdAt: at } }
-    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg]).lastAssistant?.text).toBe('NO_REPLY')
-    expect(watcherSummaryAsShown(withAttSummary, undefined, []).lastAssistant?.text).toBe('NO_REPLY')
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    for (let i = 0; i < 300; i++) {
+      const otherAtt: AgentMessage = { ...message(`other-${i}`, 'assistant', 'NO_REPLY'), attachments: [{ id: `oa-${i}`, name: 's.png', mimeType: 'image/png', sizeBytes: 1 }] }
+      watcherRepliesAsShown({ threads: [{ ...thread(), id: `other-thread-${i}`, messages: [otherAtt] }] } as unknown as AgentHostSnapshot)
+    }
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant?.text).toBe('NO_REPLY')
+    withAttMsg.attachments!.length = 0
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [withAttMsg], 'w-att').lastAssistant).toBeUndefined()
+    expect(watcherSummaryAsShown(withAttSummary, undefined, [], 'w-att').lastAssistant).toBeUndefined()
     const withOwnMsg: AgentMessage = { ...message('a-own-guard', 'assistant', 'NO_REPLY'),
       watcherOwnChange: { replyMessageId: 'a-own-guard', turnId: 't1', files: ['/project/src/a.ts'], fileCount: 1, reason: null, source: 'provider-file-change' } }
     const withOwnSummary = { messageCount: 2, activityCount: 0, lastAssistant: { id: 'a-own-guard', text: 'NO_REPLY', createdAt: at } }
-    expect(watcherSummaryAsShown(withOwnSummary, undefined, [withOwnMsg]).lastAssistant?.text).toBe('NO_REPLY')
-    expect(watcherSummaryAsShown(withOwnSummary, undefined, []).lastAssistant?.text).toBe('NO_REPLY')
+    expect(watcherSummaryAsShown(withOwnSummary, undefined, [withOwnMsg], 'w-own').lastAssistant?.text).toBe('NO_REPLY')
+    expect(watcherSummaryAsShown(withOwnSummary, undefined, [], 'w-own').lastAssistant?.text).toBe('NO_REPLY')
   })
 
   it('preserves a marked watcherOwnChange reply even if its text was purely leaked simulated-turn bleed', () => {
@@ -474,7 +487,7 @@ describe('Watcher own changes', () => {
     expect(watcherReplyAsShown(marked)).toBe(leakedOnly)
   })
 
-  it('catches non-tail in-place mutations, attachment mutations, running-to-idle partial tokens, and avoids double scans or reparsing history', () => {
+  it('catches non-tail in-place mutations, attachment mutations, turn-scoped partial tokens, and avoids double scans or reparsing history', () => {
     // 1. Non-tail in-place mutation (assistant reply before a user steer) is immediately caught and suppressed.
     const streaming = message('stream', 'assistant', 'NO')
     const liveThread = { ...thread(), status: 'running' as const, messages: [message('u1', 'user', 'news'), streaming, message('u2', 'user', 'steer')] }
@@ -483,10 +496,13 @@ describe('Watcher own changes', () => {
     streaming.text = 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.'
     expect(watcherRepliesAsShown(snap).threads[0]!.messages[1]!.text).toBe('')
 
-    // 2. Completed partial token `NO_RE` is suppressed while running and shown once the turn finishes (`idle`).
+    // 2. Completed partial token `NO_RE` is suppressed while running as the active tail, shown on idle,
+    // and stays visible when a new turn starts (new user message after it) while status is running.
     const partialThread = { ...thread(), status: 'running' as const, messages: [message('u1', 'user', 'q'), message('a-part', 'assistant', 'NO_RE')] }
     expect(watcherRepliesAsShown({ threads: [partialThread] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('')
     expect(watcherRepliesAsShown({ threads: [{ ...partialThread, status: 'idle' as const }] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('NO_RE')
+    const turnTwoRunning = { ...partialThread, status: 'running' as const, messages: [...partialThread.messages, message('u2', 'user', 'next turn')] }
+    expect(watcherRepliesAsShown({ threads: [turnTwoRunning] } as unknown as AgentHostSnapshot).threads[0]!.messages[1]!.text).toBe('NO_RE')
 
     // 3. In-place attachment replacement and removal are never served stale from shownReplies cache.
     const att1 = { id: 'att-1', name: 'old.png', mimeType: 'image/png', sizeBytes: 10 }
@@ -499,14 +515,13 @@ describe('Watcher own changes', () => {
     attMsg.attachments!.length = 0
     expect(watcherRepliesAsShown(attSnap).threads[0]!.messages[0]!.text).toBe('')
 
-    // 4. Streaming work budget: single-pass projection with zero reparsing of 200 unchanged historical messages discussing <USER_REQUEST>.
+    // 4. Streaming work budget: strictly 1 read per element (no `slice` re-read) and zero reparsing of 200 unchanged historical messages.
     const history = Array.from({ length: 200 }, (_, i) =>
       Object.freeze(message(`h-${i}`, 'assistant', `Discussing <USER_REQUEST> in prose #${i}. `.repeat(20))))
     const silentTail = message('s-tail', 'assistant', 'NO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.')
     const firstSnap = { threads: [{ ...thread(), status: 'running' as const, messages: [...history, silentTail] }] } as unknown as AgentHostSnapshot
     expect(watcherRepliesAsShown(firstSnap).threads[0]!.messages.at(-1)!.text).toBe('')
 
-    // Frozen unchanged window does 0 element reads; streaming tick does a single pass (not double) and < 2,000 charCodeAt calls across 20 ticks.
     const frozenMessages = Object.freeze([...history, Object.freeze(silentTail)])
     const frozenSnap = { threads: [{ ...thread(), status: 'running' as const, messages: frozenMessages as unknown as AgentMessage[] }] } as unknown as AgentHostSnapshot
     watcherRepliesAsShown(frozenSnap)
@@ -526,9 +541,8 @@ describe('Watcher own changes', () => {
         expect(watcherRepliesAsShown(tickSnap).threads[0]!.messages.at(-1)!.text).toBe('')
       }
       expect(charCodeSpy.mock.calls.length).toBeLessThan(2_000)
-      // Single pass per tick (201 elements + 1 backward tail check + slice on changed tail), strictly under half of the old 2-pass scan.
-      expect(proxyReads).toBeLessThanOrEqual(20 * 203 + 20 * 200)
-      // Second call on frozen unchanged window does zero charCodeAt work.
+      // Strictly 1 element read per item per tick (201 reads × 20 ticks = 4,020; no double scan or `slice` re-read).
+      expect(proxyReads).toBe(20 * 201)
       const beforeFrozen = charCodeSpy.mock.calls.length
       watcherRepliesAsShown(frozenSnap)
       expect(charCodeSpy.mock.calls.length).toBe(beforeFrozen)

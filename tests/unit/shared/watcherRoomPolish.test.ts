@@ -129,6 +129,8 @@ describe('a shown reply', () => {
       'NO_REPLY\nus to check after CI finishes',
       'NO_REPLY\nNO_REPLY explanation',
       'NO_REPLY\n\n    user\n    <USER_REQUEST>',
+      '    NO_REPLY',
+      '\tNO_REPLY',
       '    NO_REPLY\n    user\n    <USER_REQUEST>\n\nConcluding paragraph.',
       '\tNO_REPLY\n\tuser\n\t<USER_REQUEST>\n\nConcluding paragraph.',
       'The bug printed:\nNO_REPLY\nuser\n<USER_REQUEST>\nSotto has news of watched threads.',

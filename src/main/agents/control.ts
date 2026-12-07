@@ -2168,7 +2168,7 @@ export class AgentControl {
       return rest
     }
     if (!thread.summary) return summarizeThread({ messages: this.presentedMessages(thread), activities: thread.activities })
-    return watcherSummaryAsShown(thread.summary, thread.wakeUpMessageIds, thread.messages)
+    return watcherSummaryAsShown(thread.summary, thread.wakeUpMessageIds, thread.messages, thread.id, thread.status === 'running')
   }
   /** How a continued thread's first message is shown (ADR-0089); set only while the Owl list turns continuing on. */
   private continuationDisplay: ((thread: AgentThread) => readonly AgentMessage[]) | undefined

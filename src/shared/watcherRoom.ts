@@ -446,6 +446,8 @@ export function isWatcherSilentReply(text: string, options?: { readonly streamin
         && WATCHER_SILENT_REPLY.startsWith(remaining)
     }
     cursor += WATCHER_SILENT_REPLY.length
+    // An indented `NO_REPLY` (4+ spaces or tab) is a Markdown indented code block example, never a silent sentinel.
+    if (isIndentedCodeLine(text, tokenStart)) return false
     let sawBreak = false
     while (cursor < len && isAsciiOrUnicodeSpace(text, cursor)) {
       if (isLineBreakCode(text.charCodeAt(cursor))) sawBreak = true
@@ -453,8 +455,8 @@ export function isWatcherSilentReply(text: string, options?: { readonly streamin
     }
     if (cursor === len) return true
     if (!sawBreak) return false
-    // An indented `NO_REPLY` or indented continuation belongs to a Markdown indented code example, not a leaked turn.
-    if (isIndentedCodeLine(text, tokenStart) || isIndentedCodeLine(text, cursor)) return false
+    // An indented continuation belongs to a Markdown indented code example, not a leaked turn.
+    if (isIndentedCodeLine(text, cursor)) return false
     const rest = text.slice(cursor)
     if (rest.startsWith(WATCHER_SILENT_REPLY)) {
       if (rest.length === WATCHER_SILENT_REPLY.length || isAsciiOrUnicodeSpace(rest, WATCHER_SILENT_REPLY.length)) continue

@@ -174,12 +174,6 @@ export class PhoneDetailCache {
 
     const presentedLength = presented.length
     const running = thread.status === 'running'
-    let streamingIndex = -1
-    if (running) {
-      for (let i = presentedLength - 1; i >= 0; i--) {
-        if (presented[i]!.role === 'assistant') { streamingIndex = i; break }
-      }
-    }
     const earlierFlag = Boolean(thread.earlierAvailable)
     const cached = canCache ? this.cached : undefined
 
@@ -190,12 +184,16 @@ export class PhoneDetailCache {
       if (Object.isFrozen(presented) && cached.allTailFrozen && cached.running === running) {
         return { detail: cached.detail, retained, lastMessageOnlyUpdated: false, previousDetail: cached.detail }
       }
+      const streamingIndex = running && presentedLength > 0 && presented[presentedLength - 1]!.role === 'assistant' ? presentedLength - 1 : -1
       const witnessOk = cached.earlierWitnessIndex < 0
         || (cached.earlierWitnessIndex < presentedLength && isVisiblePhoneMessageAt(presented[cached.earlierWitnessIndex]!, cached.earlierWitnessIndex === streamingIndex))
       if (witnessOk && tailEntriesMatch(cached.tailEntries, presented, cached.tailEntries.length, streamingIndex)) {
         return { detail: cached.detail, retained, lastMessageOnlyUpdated: false, previousDetail: cached.detail }
       }
     }
+
+    // Only an assistant message at the very end of a running turn is actively streaming; a newer user message starts a new turn.
+    const streamingIndex = running && presentedLength > 0 && presented[presentedLength - 1]!.role === 'assistant' ? presentedLength - 1 : -1
 
     // Path 2: single-message streaming fast path — only the last visible message changed within the bounded phone window.
     if (cached && cached.threadId === threadId && cached.previewStamp === previewStamp

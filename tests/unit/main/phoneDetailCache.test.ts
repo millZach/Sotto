@@ -140,5 +140,37 @@ describe('PhoneDetailCache silent NO_REPLY bleed suppression', () => {
       decorateMessages: () => undefined,
     })
     expect(completed.detail.messages.map(m => m.text)).toEqual(['NO_RE'])
+
+    // Starting a new turn (new user message after NO_RE while running) must not re-hide turn 1's completed NO_RE.
+    const nextTurn: AgentMessage[] = [...presented, { id: 'u2', role: 'user', text: 'Next question', createdAt: AT }]
+    const turnTwo = cache.read({
+      thread: { ...threadWith(nextTurn), status: 'running' },
+      revision: 2,
+      presented: nextTurn,
+      retained: true,
+      canCache: true,
+      previewStamp: '',
+      forceDecorate: false,
+      decorateMessages: () => undefined,
+    })
+    expect(turnTwo.detail.messages.map(m => m.text)).toEqual(['NO_RE', 'Next question'])
+  })
+
+  it('does zero element reads on a frozen cache hit even with 2,000 user messages while running', () => {
+    const cache = new PhoneDetailCache()
+    const frozenUsers = Object.freeze(Array.from({ length: 2_000 }, (_, i) =>
+      Object.freeze({ id: `u-${i}`, role: 'user' as const, text: `msg ${i}`, createdAt: AT })))
+    let reads = 0
+    const proxied = new Proxy(frozenUsers, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/u.test(prop)) reads++
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const thread = { ...threadWith(frozenUsers as unknown as AgentMessage[]), status: 'running' as const }
+    cache.read({ thread, revision: 1, presented: proxied, retained: true, canCache: true, previewStamp: '', forceDecorate: false, decorateMessages: () => undefined })
+    reads = 0
+    cache.read({ thread, revision: 1, presented: proxied, retained: true, canCache: true, previewStamp: '', forceDecorate: false, decorateMessages: () => undefined })
+    expect(reads).toBe(0)
   })
 })

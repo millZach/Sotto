@@ -98,19 +98,11 @@ interface ShownReplyCacheEntry {
 }
 const shownReplies = new WeakMap<AgentMessage, ShownReplyCacheEntry>()
 /**
- * Bounded set of Watcher assistant message IDs observed with `attachments` or `watcherOwnChange` (IDs only, never
- * text, ADR-0073) so unloaded summary-only rows still preserve their guard after `unloadWindow` clears `messages`.
+ * Per-Watcher-thread latest guarded assistant message ID (IDs only, never text, ADR-0073): remembers when a thread's
+ * newest assistant message carries `attachments` or `watcherOwnChange` so `unloadWindow` clearing `messages` preserves
+ * that guard without evicting across long conversations or retaining stale state after attachment removal.
  */
-const GUARDED_SUMMARY_IDS_MAX = 256
-const guardedSummaryAssistantIds = new Set<string>()
-function rememberGuardedAssistantId(id: string): void {
-  if (guardedSummaryAssistantIds.has(id)) return
-  if (guardedSummaryAssistantIds.size >= GUARDED_SUMMARY_IDS_MAX) {
-    const oldest = guardedSummaryAssistantIds.values().next().value
-    if (oldest !== undefined) guardedSummaryAssistantIds.delete(oldest)
-  }
-  guardedSummaryAssistantIds.add(id)
-}
+const guardedLastAssistantByThread = new Map<string, string>()
 
 const isWatcherConversation = (thread: AgentThread): boolean => thread.kind === 'watcher' || thread.kind === 'watcher-history'
 /** Cached frozen-window projection so unchanged frozen histories return in O(1) with zero element reads. */
@@ -138,7 +130,6 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
   const ownChange = message.watcherOwnChange
   const reason = ownChange?.reason
   const attachments = message.attachments
-  if (stripWatcherArtifacts && (attachments?.length || ownChange)) rememberGuardedAssistantId(message.id)
   const cached = shownReplies.get(message)
   if (cached && cached.text === message.text && cached.ownChange === ownChange && cached.reason === reason
     && sameAttachmentRefs(cached, attachments)
@@ -155,25 +146,50 @@ function shownReply(message: AgentMessage, prefix: string, stripWatcherArtifacts
   return shown
 }
 
-/** Single-pass projection for one thread's messages: zero element reads for frozen unchanged arrays, zero allocations when clean. */
-function projectThreadMessages(messages: readonly AgentMessage[], prefix: string, isWatcher: boolean, running: boolean): readonly AgentMessage[] {
+/**
+ * Single-pass projection for one thread's messages: zero element reads for frozen unchanged arrays, zero allocations
+ * when clean, and strictly one read per element when a streaming silent/leaked tail changes (no `slice` re-read).
+ */
+function projectThreadMessages(threadId: string, messages: readonly AgentMessage[], prefix: string, isWatcher: boolean, running: boolean): readonly AgentMessage[] {
   const isFrozen = Object.isFrozen(messages)
   if (isFrozen) {
     const kept = frozenWindowCache.get(messages)
     if (kept && kept.prefix === prefix && kept.isWatcher === isWatcher && kept.running === running) return kept.projected
   }
-  let lastAssistantIndex = -1
-  if (running && isWatcher) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]!.role === 'assistant') { lastAssistantIndex = i; break }
+  const len = messages.length
+  if (len === 0) return messages
+  const tailIndex = len - 1
+  const tail = messages[tailIndex]!
+  // Only an assistant message at the very end of a running turn is actively streaming; a newer user message starts a new turn.
+  const tailStreaming = running && isWatcher && tail.role === 'assistant'
+  const tailNext = shownReply(tail, prefix, isWatcher, tailStreaming)
+  let lastAssistant: AgentMessage | undefined = tail.role === 'assistant' ? tail : undefined
+  const recordLastAssistant = (): void => {
+    if (!isWatcher) return
+    if (lastAssistant && (lastAssistant.attachments?.length || lastAssistant.watcherOwnChange)) guardedLastAssistantByThread.set(threadId, lastAssistant.id)
+    else guardedLastAssistantByThread.delete(threadId)
+  }
+  let allFrozen = isFrozen && Object.isFrozen(tail) && (tail.attachments === undefined || Object.isFrozen(tail.attachments))
+  if (tailNext !== tail) {
+    // Tail changed: allocate once and populate in a single pass (zero `slice` re-read).
+    const out = new Array<AgentMessage>(len)
+    for (let i = 0; i < tailIndex; i++) {
+      const message = messages[i]!
+      if (tail.role !== 'assistant' && message.role === 'assistant') lastAssistant = message
+      if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
+      out[i] = shownReply(message, prefix, isWatcher, false)
     }
+    out[tailIndex] = tailNext
+    recordLastAssistant()
+    if (allFrozen) frozenWindowCache.set(messages, { prefix, isWatcher, running, projected: out })
+    return out
   }
   let projected: AgentMessage[] | undefined
-  let allFrozen = isFrozen
-  for (let i = 0; i < messages.length; i++) {
+  for (let i = 0; i < tailIndex; i++) {
     const message = messages[i]!
+    if (tail.role !== 'assistant' && message.role === 'assistant') lastAssistant = message
     if (allFrozen && (!Object.isFrozen(message) || (message.attachments !== undefined && !Object.isFrozen(message.attachments)))) allFrozen = false
-    const next = shownReply(message, prefix, isWatcher, i === lastAssistantIndex)
+    const next = shownReply(message, prefix, isWatcher, false)
     if (next !== message) {
       projected ??= messages.slice(0, i)
       projected.push(next)
@@ -181,6 +197,8 @@ function projectThreadMessages(messages: readonly AgentMessage[], prefix: string
       projected.push(message)
     }
   }
+  recordLastAssistant()
+  if (projected !== undefined) projected.push(tail)
   const result = projected ?? messages
   if (allFrozen) frozenWindowCache.set(messages, { prefix, isWatcher, running, projected: result })
   return result
@@ -188,14 +206,16 @@ function projectThreadMessages(messages: readonly AgentMessage[], prefix: string
 
 /**
  * A Watcher thread row's summary as shown: removes Sotto's wake-up news from `lastUser`, drops silent `NO_REPLY`
- * (including leaked continuation bleed) from `lastAssistant`, and strips leaked simulated-turn tails while preserving
- * `attachments` and `watcherOwnChange` guards (including after `unloadWindow` clears `messages`) and keeping O(1)
- * zero-walk cost for ordinary replies.
+ * (including leaked continuation bleed and active streaming split-tokens) from `lastAssistant`, and strips leaked
+ * simulated-turn tails while preserving `attachments` and `watcherOwnChange` guards (including after `unloadWindow`
+ * clears `messages`) and keeping O(1) zero-walk cost for ordinary replies and prose.
  */
 export function watcherSummaryAsShown(
   summary: AgentThreadSummary,
   wakeUpMessageIds?: readonly string[],
   messages?: readonly AgentMessage[],
+  threadId?: string,
+  running = false,
 ): AgentThreadSummary {
   const last = summary.lastUser
   const lastAssistant = summary.lastAssistant
@@ -205,27 +225,38 @@ export function watcherSummaryAsShown(
   let assistantSilent = false
   let assistantCleaned: string | undefined
   if (lastAssistant !== undefined) {
-    const silentCandidate = isWatcherSilentReply(lastAssistant.text)
-    const leakCandidate = !silentCandidate && mayContainWatcherLeakedTurn(lastAssistant.text)
-    // Ordinary summaries (`Completed.`, etc.) take neither branch and never walk `messages`.
-    if (silentCandidate || leakCandidate) {
-      let guarded = guardedSummaryAssistantIds.has(lastAssistant.id)
-      if (!guarded && messages) {
+    const activeStreaming = running && (messages === undefined || messages.length === 0
+      || (messages[messages.length - 1]!.role === 'assistant' && messages[messages.length - 1]!.id === lastAssistant.id))
+    const silentCandidate = isWatcherSilentReply(lastAssistant.text, activeStreaming ? { streaming: true } : undefined)
+    const stripped = !silentCandidate ? stripWatcherLeakedTurn(lastAssistant.text) : lastAssistant.text
+    const leakStripped = !silentCandidate && stripped !== lastAssistant.text
+    // Ordinary summaries and prose mentioning `<USER_REQUEST>` take neither branch and never walk `messages`.
+    if (silentCandidate || leakStripped) {
+      let guarded = false
+      let foundInMessages = false
+      if (messages && messages.length > 0) {
         for (let i = messages.length - 1; i >= 0; i--) {
           const item = messages[i]!
           if (item.id === lastAssistant.id) {
+            foundInMessages = true
             guarded = Boolean(item.attachments?.length || item.watcherOwnChange)
-            if (guarded) rememberGuardedAssistantId(item.id)
+            if (threadId !== undefined) {
+              if (guarded) guardedLastAssistantByThread.set(threadId, item.id)
+              else if (guardedLastAssistantByThread.get(threadId) === item.id) guardedLastAssistantByThread.delete(threadId)
+            }
             break
           }
         }
       }
+      if (!foundInMessages && threadId !== undefined) {
+        guarded = guardedLastAssistantByThread.get(threadId) === lastAssistant.id
+      }
       if (silentCandidate && !guarded) {
         assistantSilent = true
-      } else if (leakCandidate || guarded) {
-        const stripped = stripWatcherLeakedTurn(lastAssistant.text)
-        if (stripped === '' && lastAssistant.text !== '' && !guarded) assistantSilent = true
-        else if (stripped !== '' && stripped !== lastAssistant.text) assistantCleaned = stripped
+      } else if (leakStripped || guarded) {
+        const cleaned = silentCandidate ? stripWatcherLeakedTurn(lastAssistant.text) : stripped
+        if (cleaned === '' && lastAssistant.text !== '' && !guarded) assistantSilent = true
+        else if (cleaned !== '' && cleaned !== lastAssistant.text) assistantCleaned = cleaned
       }
     }
   }
@@ -259,7 +290,7 @@ export function watcherRepliesAsShown(snapshot: AgentHostSnapshot, dynamicThread
       threads?.push(thread)
       continue
     }
-    const nextMessages = projectThreadMessages(thread.messages, reasonPrefixOf(thread), isWatcher, thread.status === 'running')
+    const nextMessages = projectThreadMessages(thread.id, thread.messages, reasonPrefixOf(thread), isWatcher, thread.status === 'running')
     if (nextMessages !== thread.messages) {
       threads ??= snapshot.threads.slice(0, i)
       threads.push({ ...thread, messages: nextMessages as AgentMessage[] })
