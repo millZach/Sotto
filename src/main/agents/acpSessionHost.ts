@@ -7,13 +7,11 @@ import type {
   AgentHostResult,
   ThreadReadPurpose,
   ThreadSessionDraft,
-  WatcherLaunchProfile,
 } from './host'
 import { OpenSessions } from './openSessions'
 import { ProviderHostBase } from './providerHostBase'
 import { markSendStage } from './sendStages'
 import { busyHolds, SessionReaper, type HeldSession, type SessionBusyHold } from './sessionReaper'
-import { createWatcherProfileRefusalHandler, finishWatcherProfileRevocation, resolveWatcherLaunchProfile, verifyWatcherLaunchProfile, type WatcherLaunchContext } from './watcherLaunchGuard'
 import { WatcherHistoryRefusal } from './watcherProfile'
 
 export interface AcpAliasRecord {
@@ -89,7 +87,6 @@ export abstract class AcpSessionHost<
   protected readonly observed = new Set<string>()
   protected readonly outdated = new Set<string>()
   protected readonly processes = new Set<Rpc>()
-  protected readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
   protected readonly loaded: OpenSessions
   protected readonly reaper: SessionReaper
   protected clientRevision = 0
@@ -174,34 +171,6 @@ export abstract class AcpSessionHost<
   protected close(connection: Connection): void {
     connection.closing = true
     connection.rpc.close()
-  }
-
-  /** Subclasses that admit Watcher override these to provide their connection-changed error and refusal wording. */
-  protected get supportsWatcherProfile(): boolean { return false }
-  protected profileCheckChanged(): Error { return new Error(`${this.state.name}’s connection changed while the thread’s profile was checked.`) }
-  protected get missingWatcherToolsMessage(): string { return `This ${this.state.name} process started without Watcher’s tools. Nothing was sent. Reopen Watcher.` }
-
-  private watcherLaunchContext(): WatcherLaunchContext<Connection & { readonly watcher: boolean }, Rpc> {
-    return {
-      generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
-      entryOf: id => this.connections.get(id) as (Connection & { readonly watcher: boolean }) | undefined,
-      revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
-      assertGeneration: generation => this.assertGeneration(generation),
-      profileCheckChanged: () => this.profileCheckChanged(), missingWatcherToolsMessage: this.missingWatcherToolsMessage,
-    }
-  }
-  protected launchProfile(id: string, rpc?: Rpc): Promise<WatcherLaunchProfile | undefined> { return resolveWatcherLaunchProfile(this.watcherLaunchContext(), id, rpc) }
-  protected checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> { return verifyWatcherLaunchProfile(this.watcherLaunchContext(), id) }
-  profileRefusalHandler(id: string) { return this.supportsWatcherProfile ? createWatcherProfileRefusalHandler(this.watcherLaunchContext(), id) : undefined }
-  protected revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
-    this.endTurn(id, 'failed', undefined, false)
-    const connection = this.connections.get(id)
-    this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
-    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
-      this.pending.delete(requestId)
-      if (!pending.answering) void pending.connection.rpc.reply(pending.wireId, this.declinePending(pending)).catch(() => undefined)
-    }
-    finishWatcherProfileRevocation(this.threads.get(id), reason, () => this.changed(id), () => { if (connection) this.close(connection) }, profile, () => this.emit())
   }
 
   protected stale(connection: Connection): boolean {

@@ -1,4 +1,12 @@
 import type { AgentThread } from '../../shared/agents'
+import {
+  AcpSessionHost,
+  type AcpAliasRecord,
+  type AcpPendingRequest,
+  type AcpRpcHandle,
+  type AcpSessionConnection,
+} from './acpSessionHost'
+import type { AcpLiveTurn, AcpOriginLike } from './acpAdapterState'
 import type { ThreadLaunchProfiles, WatcherLaunchProfile } from './host'
 import { validateWatcherProfile, WatcherProfileRefusal } from './watcherProfile'
 
@@ -41,9 +49,11 @@ export async function verifyWatcherLaunchProfile<Entry extends { readonly rpc: R
   context: WatcherLaunchContext<Entry, Rpc>,
   id: string,
 ): Promise<WatcherLaunchProfile | undefined> {
-  const generation = context.generation(), entry = context.entryOf(id)
+  const generation = context.generation()
   const profile = await resolveWatcherLaunchProfile(context, id)
   context.assertGeneration(generation)
+  // Re-read the live entry after the async lookup so a stale check never revokes a replacement Watcher process (host.ts).
+  const entry = context.entryOf(id)
   if (profile && entry && !entry.watcher) {
     context.revokeProfile(id, profile, context.missingWatcherToolsMessage)
     throw new WatcherProfileRefusal(context.missingWatcherToolsMessage)
@@ -62,7 +72,7 @@ export function createWatcherProfileRefusalHandler<Entry extends { readonly rpc:
   }
 }
 
-/** Marks the thread errored, closes its process if present, revokes Watcher's tools, and emits the updated snapshot. */
+/** Marks the thread errored, closes its process if present, revokes Watcher's tools, and emits even if closing throws (ADR-0079). */
 export function finishWatcherProfileRevocation(
   thread: AgentThread | undefined,
   reason: string,
@@ -72,6 +82,56 @@ export function finishWatcherProfileRevocation(
   emit: () => void,
 ): void {
   if (thread) { thread.requests = []; thread.status = 'error'; thread.requestNotice = reason; changed() }
-  closeProcess()
-  try { profile?.revoke(reason) } finally { emit() }
+  try { closeProcess() } finally {
+    try { profile?.revoke(reason) } finally { emit() }
+  }
+}
+
+/** Shared Watcher launch-profile guard and revocation for ACP hosts that can run Watcher (`AntigravityAcpHost`, `CursorAcpHost`). */
+export abstract class WatcherAcpSessionHost<
+  Alias extends AcpAliasRecord,
+  Index extends { readonly alias: Alias },
+  Rpc extends AcpRpcHandle,
+  Connection extends AcpSessionConnection<Rpc> & { readonly watcher: boolean },
+  Turn extends AcpLiveTurn<AcpOriginLike>,
+  Pending extends AcpPendingRequest<Connection>,
+> extends AcpSessionHost<Alias, Index, Rpc, Connection, Turn, Pending> {
+  protected readonly knownLaunchProfiles = new Map<string, WatcherLaunchProfile>()
+
+  protected abstract profileCheckChanged(): Error
+  protected get missingWatcherToolsMessage(): string {
+    return `This ${this.state.name} process started without Watcher’s tools. Nothing was sent. Reopen Watcher.`
+  }
+
+  private watcherLaunchContext(): WatcherLaunchContext<Connection, Rpc> {
+    return {
+      generation: () => this.generation, launchProfiles: () => this.launchProfiles, knownLaunchProfiles: this.knownLaunchProfiles,
+      entryOf: id => this.connections.get(id), revokeProfile: (id, profile, reason) => this.revokeProfile(id, profile, reason),
+      assertGeneration: generation => this.assertGeneration(generation),
+      profileCheckChanged: () => this.profileCheckChanged(), missingWatcherToolsMessage: this.missingWatcherToolsMessage,
+    }
+  }
+
+  protected launchProfile(id: string, rpc?: Rpc): Promise<WatcherLaunchProfile | undefined> {
+    return resolveWatcherLaunchProfile(this.watcherLaunchContext(), id, rpc)
+  }
+
+  protected checkLaunchProfile(id: string): Promise<WatcherLaunchProfile | undefined> {
+    return verifyWatcherLaunchProfile(this.watcherLaunchContext(), id)
+  }
+
+  profileRefusalHandler(id: string) {
+    return createWatcherProfileRefusalHandler(this.watcherLaunchContext(), id)
+  }
+
+  protected revokeProfile(id: string, profile: WatcherLaunchProfile | undefined, reason: string): void {
+    this.endTurn(id, 'failed', undefined, false)
+    const connection = this.connections.get(id)
+    this.connections.delete(id); this.loaded.delete(id); this.outdated.delete(id); this.log.release(id); this.reaper.forget(id)
+    for (const [requestId, pending] of [...this.pending]) if (pending.threadId === id) {
+      this.pending.delete(requestId)
+      if (!pending.answering) void pending.connection.rpc.reply(pending.wireId, this.declinePending(pending)).catch(() => undefined)
+    }
+    finishWatcherProfileRevocation(this.threads.get(id), reason, () => this.changed(id), () => { if (connection) this.close(connection) }, profile, () => this.emit())
+  }
 }

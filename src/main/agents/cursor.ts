@@ -8,7 +8,7 @@ import { mergeAgentActivities, type AgentActivity } from '../../shared/agentActi
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpTurnPlaces, activeAcpTurn, asRecord as record, ReplayableAcpThreadIndex, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn } from './acpAdapterState'
-import { AcpSessionHost } from './acpSessionHost'
+import { WatcherAcpSessionHost } from './watcherLaunchGuard'
 import { BROWSER_MCP_SERVER } from './browserAgentServer'
 import { cursorActivities, cursorImage, cursorToolId, cursorTask, cursorTaskEnded, cursorTodos, CURSOR_THINKING_ID_PREFIX, type CursorPlace } from './cursorActivity'
 import { cursorCatalog, cursorModeArguments, cursorModelListSchema, cursorRuntimeMode, leastEffort, CURSOR_RUNTIME_MODES, type CursorModelFacts, type CursorRuntimeMode } from './cursorModels'
@@ -160,7 +160,7 @@ export interface CursorAcpOptions {
   captureMediaFile?: MediaFileCapture
 }
 
-export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
+export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending> {
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
   private facts = new Map<string, CursorModelFacts>()
@@ -200,7 +200,6 @@ export class CursorAcpHost extends AcpSessionHost<Alias, ThreadIndex, CursorRpc,
     if (generation !== this.generation) throw new CursorUncertain('Cursor’s connection changed before this could finish.')
   }
 
-  protected override get supportsWatcherProfile(): boolean { return true }
   protected override profileCheckChanged(): Error {
     return new CursorUncertain('Cursor’s connection changed while the thread’s profile was checked.')
   }

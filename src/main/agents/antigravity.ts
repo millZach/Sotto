@@ -10,7 +10,7 @@ import { compactionPending, idleMark } from '../../shared/compaction'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, acpPromptAnswerSchema, AcpThreadIndex, AcpTurnPlaces, asRecord as record, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
-import { AcpSessionHost } from './acpSessionHost'
+import { WatcherAcpSessionHost } from './watcherLaunchGuard'
 import { antigravityActivities, antigravityReadCallInfo, antigravityReadImagePath, antigravityToolCallSignal, antigravityToolId, ANTIGRAVITY_THINKING_ID_PREFIX, parseAntigravitySystemWakeup, type AntigravityReadCallInfo } from './antigravityActivity'
 import { AntigravityBackgroundTasks, antigravityBackgroundCommand, mergeAntigravityBackgroundWork, sanitizeAntigravityWorkLabel } from './antigravityBackgroundWork'
 import { antigravityEdits, placeAntigravityEdits, type AntigravityEdit } from './antigravityEditLines'
@@ -276,7 +276,7 @@ export interface AntigravityAcpOptions {
   lookBeforeEndMs?: number
 }
 
-export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, AntigravityRpc, Connection, LiveTurn, Pending> {
+export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, AntigravityRpc, Connection, LiveTurn, Pending> {
   /** Each thread's `/compact` in flight, by its command, and the boundary each thread's next context size closes. */
   private readonly compactions = new Map<string, string>()
   private readonly compactedSince = new Map<string, CompactionMark>()
@@ -373,7 +373,6 @@ export class AntigravityAcpHost extends AcpSessionHost<Alias, ThreadIndex, Antig
 
   // ---- Watcher -------------------------------------------------------------------------------------------------------
 
-  protected override get supportsWatcherProfile(): boolean { return true }
   protected override profileCheckChanged(): Error {
     return new AntigravityUncertain('Antigravity’s connection changed while the thread’s profile was checked.')
   }
