@@ -465,78 +465,156 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # One job per phone, at the same time, so the slower phone sets the wait rather than the two added together, and a
-  # journey failing on one phone no longer leaves the other unrun. Each job builds for itself: the build is two to four
-  # minutes, and a shared one would still run ahead of both phones and hand a derived data folder between machines.
-  # Two named jobs rather than a matrix: a matrix job's result can read success when a leg was cancelled before a runner
-  # took it (https://github.com/orgs/community/discussions/211624), and the result below reads each phone's own.
-  ios-small:
-    name: Native iOS journeys on the small iPhone (macOS)
+  # Build the simulator app and UI test bundle once for this runner's arm64 architecture and run the native package
+  # tests before booting any simulator, so compile or protocol errors fail in minutes instead of waiting on simulators.
+  # Four named shard jobs (two per phone) then download the products and run test-without-building in parallel.
+  # Named jobs rather than a matrix: a matrix job's result can read success when a leg was cancelled before a runner
+  # took it (https://github.com/orgs/community/discussions/211624), and the result below reads every leg's own.
+  ios-build:
+    name: Native iOS build and package tests (macOS)
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    # The package tests, two builds and one phone's journeys. Across five runs on November 2, 2026 the slower phone's
-    # journeys took up to 64 minutes and the rest of the job about 5.
-    timeout-minutes: 90
+    timeout-minutes: 25
+    outputs:
+      products-artifact: ${{ steps.products.outputs.name }}
     env:
-      PHONE: small
       # Older than the TestFlight workflow's Xcode 27.1: the journeys run on iPhone SE (3rd generation) and iPhone 16
       # Pro Max, which the iOS 27.1 simulator no longer offers. Its Swift 6 compiler builds in Swift 5 mode, above
       # Package.swift's 5.9 tools and the iOS 17 minimum.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    steps: &ios-journey-steps
+    steps:
       - name: Check out the repository
         uses: actions/checkout@v4
       - name: Record native toolchain
         run: |
           xcodebuild -version
           swift --version
-      - name: Test native protocol and build the unsigned simulator app
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: apps/ios/.build
+          key: macos-26-xcode26.6-spm-${{ hashFiles('apps/ios/Package.swift', 'apps/ios/Sources/**', 'apps/ios/Sotto/**', 'apps/ios/Tests/SottoCoreTests/**', 'apps/ios/Tests/SottoAppModelTests/**', 'apps/ios/Tests/SottoConnectionTests/**') }}
+          restore-keys: macos-26-xcode26.6-spm-
+      - name: Test native protocol and build the simulator test bundle
         run: sh apps/ios/Scripts/verify.sh
-      - name: Exercise Focus on the ${{ env.PHONE }} iPhone
-        run: sh apps/ios/Scripts/verify-ui.sh "$PHONE"
+      # Tar preserves executable bits and framework symlinks across upload-artifact/download-artifact; COPYFILE_DISABLE
+      # keeps macOS AppleDouble files out. Naming the artifact by run_attempt and passing it through a job output lets a
+      # shard rerun still download attempt 1's build products.
+      - name: Archive simulator test products
+        id: products
+        run: |
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/ios-build-products.tar" -C apps/ios/.build-native/Build Products
+          echo "name=ios-build-products-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+      - name: Share simulator test products
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.products.outputs.name }}
+          path: ${{ runner.temp }}/ios-build-products.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Two duration-balanced shards per phone (four macOS jobs total, within GitHub's five-macOS concurrency cap).
+  # Each shard boots its own disposable simulator and runs test-without-building against ios-build's products.
+  ios-small-1:
+    name: Native iOS journeys on the small iPhone (1/2, macOS)
+    needs: [changes, ios-build]
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 55
+    env:
+      PHONE: small
+      SHARD: 1/2
+      SHARD_SLUG: '1'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps: &ios-journey-steps
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Download simulator test products
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.ios-build.outputs.products-artifact }}
+          path: ${{ runner.temp }}
+      - name: Unpack simulator test products
+        run: |
+          mkdir -p apps/ios/.build-native/Build
+          tar -xf "$RUNNER_TEMP/ios-build-products.tar" -C apps/ios/.build-native/Build
+          rm -f "$RUNNER_TEMP/ios-build-products.tar"
+      - name: Exercise Focus on the ${{ env.PHONE }} iPhone (${{ env.SHARD }})
+        run: sh apps/ios/Scripts/verify-ui.sh "$PHONE" "$SHARD"
       - name: Retain native journeys and screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ios-focus-journeys-${{ env.PHONE }}
+          name: ios-focus-journeys-${{ env.PHONE }}-${{ env.SHARD_SLUG }}
           path: apps/ios/.build-ui/
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
 
-  ios-large:
-    name: Native iOS journeys on the large iPhone (macOS)
-    needs: changes
+  ios-small-2:
+    name: Native iOS journeys on the small iPhone (2/2, macOS)
+    needs: [changes, ios-build]
     if: needs.changes.outputs.ios == 'true'
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 55
     env:
-      PHONE: large
+      PHONE: small
+      SHARD: 2/2
+      SHARD_SLUG: '2'
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps: *ios-journey-steps
 
-  # The one result under the iOS job's name, so whatever reads that name does not need to know there are two phones.
-  # always() so a phone that was cancelled, or timed out, fails this rather than skipping it. It skips, as the job did
-  # before the split, when Changed areas did not ask for the journeys. This is not a required check.
+  ios-large-1:
+    name: Native iOS journeys on the large iPhone (1/2, macOS)
+    needs: [changes, ios-build]
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 55
+    env:
+      PHONE: large
+      SHARD: 1/2
+      SHARD_SLUG: '1'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps: *ios-journey-steps
+
+  ios-large-2:
+    name: Native iOS journeys on the large iPhone (2/2, macOS)
+    needs: [changes, ios-build]
+    if: needs.changes.outputs.ios == 'true'
+    runs-on: macos-26
+    timeout-minutes: 55
+    env:
+      PHONE: large
+      SHARD: 2/2
+      SHARD_SLUG: '2'
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps: *ios-journey-steps
+
+  # The one result under the iOS job's name, so whatever reads that name does not need to know how the phones are
+  # sharded. always() so a leg that was cancelled, or timed out, fails this rather than skipping it. It skips, as the
+  # job did before the split, when Changed areas did not ask for the journeys. This is not a required check.
   ios:
     name: Native iOS client (macOS)
-    needs: [changes, ios-small, ios-large]
+    needs: [changes, ios-build, ios-small-1, ios-small-2, ios-large-1, ios-large-2]
     if: always() && needs.changes.outputs.ios == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check both phones' journeys
+      - name: Check the build and every phone shard
         shell: bash
         env:
-          SMALL: ${{ needs.ios-small.result }}
-          LARGE: ${{ needs.ios-large.result }}
+          BUILD: ${{ needs.ios-build.result }}
+          SMALL_1: ${{ needs.ios-small-1.result }}
+          SMALL_2: ${{ needs.ios-small-2.result }}
+          LARGE_1: ${{ needs.ios-large-1.result }}
+          LARGE_2: ${{ needs.ios-large-2.result }}
         run: |
-          if [ "$SMALL" != "success" ] || [ "$LARGE" != "success" ]; then
-            echo "The iPhone journeys did not pass: the small phone ended $SMALL and the large phone ended $LARGE. Each phone's own artifact keeps its evidence."
+          if [ "$BUILD" != "success" ] || [ "$SMALL_1" != "success" ] || [ "$SMALL_2" != "success" ] || [ "$LARGE_1" != "success" ] || [ "$LARGE_2" != "success" ]; then
+            echo "The iPhone checks did not pass: build ended $BUILD, small ended $SMALL_1/$SMALL_2 and large ended $LARGE_1/$LARGE_2. Each shard's own artifact keeps its evidence."
             exit 1
           fi
-          echo "The iPhone journeys passed on both phones."
+          echo "The iPhone build, package tests and all four journey shards passed."
 
   # The Mac app's Core ML speech helper (built on FluidAudio) builds on Apple silicon and answers protocol 2.
   coreml-asr:
