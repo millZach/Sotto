@@ -274,6 +274,15 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   triggerOpenFailed(id: string, error: unknown): void { this.markOpenFailed(id, error) }
   hasConnection(id: string): boolean { return this.connections.has(id) }
   dropConnection(id: string): void { this.connections.delete(id) }
+  installReplacementConnection(id: string): FakeConnection {
+    const rpc = new FakeRpc()
+    this.processes.add(rpc)
+    const conn: FakeConnection = { rpc, clientRevision: this.clientRevision, closing: false }
+    this.connections.set(id, conn)
+    this.loaded.add(id)
+    this.thread(id).status = 'idle'
+    return conn
+  }
   isLoaded(id: string): boolean { return this.loaded.has(id) }
   originCount(id: string): number { return this.aliases[id]?.origins.length ?? 0 }
   turnCount(id: string): number { return this.aliases[id]?.turns ?? 0 }
@@ -636,7 +645,8 @@ describe('AcpSessionHost', () => {
       .toEqual({ accepted: true })
     expect(host.runtimeModeResolverCalls).toBe(1)
 
-    // 2. Revocation/connection removal during final createNewSession step never marks the thread idle or loaded.
+    // 2. Revocation/connection removal during final createNewSession step never marks the thread idle or loaded,
+    //    and a replacement connection that already owns the thread is never overwritten to error.
     host.createdThreadCalls = 0
     host.onCreateSessionHook = id => { host.dropConnection(id) }
     expect(await host.execute({ type: 'create-thread', commandId: 'cmd-t2', threadId: 't2', projectId: 'p1', title: 'T2', modelId: 'm1', runtimeMode: 'approval-required' }))
@@ -644,6 +654,12 @@ describe('AcpSessionHost', () => {
     expect(host.isLoaded('t2')).toBe(false)
     expect(host.createdThreadCalls).toBe(0)
     expect((await host.snapshot()).threads.find(t => t.id === 't2')?.status).toBe('error')
+
+    host.onCreateSessionHook = id => { host.installReplacementConnection(id) }
+    expect(await host.execute({ type: 'create-thread', commandId: 'cmd-t2-rep', threadId: 't2-rep', projectId: 'p1', title: 'T2Rep', modelId: 'm1', runtimeMode: 'approval-required' }))
+      .toEqual({ accepted: false, uncertain: true })
+    expect(host.isLoaded('t2-rep')).toBe(true)
+    expect((await host.snapshot()).threads.find(t => t.id === 't2-rep')?.status).toBe('idle')
     host.onCreateSessionHook = undefined
 
     // 3. Revocation/connection removal during finishLoadedSession never marks the thread idle or calls onThreadLoaded.
@@ -663,7 +679,20 @@ describe('AcpSessionHost', () => {
     expect(host.turnCount('t1')).toBe(0)
     host.onPrepareSendHook = undefined
 
-    // 5. beforeCommit starts ONLY after persist() resolves and ownServer label is read after persist().
+    // 5. beforeCommit starts ONLY after persist() resolves (rolling back on both disk failure and sync throw),
+    //    and ownServer label is read after persist().
+    host.failPersistOnce = true
+    await expect(host.execute({ type: 'send', commandId: 'cmd-disk-send', threadId: 't1', messageId: 'u-disk-send', text: 'disk fail' }))
+      .rejects.toThrow('disk full')
+    expect(host.originCount('t1')).toBe(0)
+    expect(host.turnCount('t1')).toBe(0)
+
+    host.onBeforeCommitHook = () => { throw new Error('sync precommit failed') }
+    await expect(host.execute({ type: 'send', commandId: 'cmd-sync-pre', threadId: 't1', messageId: 'u-sync-pre', text: 'sync fail' }))
+      .rejects.toThrow('sync precommit failed')
+    expect(host.originCount('t1')).toBe(0)
+    expect(host.turnCount('t1')).toBe(0)
+
     let releasePersist!: () => void
     let persistStarted!: () => void
     const persistStartedPromise = new Promise<void>(resolve => { persistStarted = resolve })
@@ -698,6 +727,19 @@ describe('AcpSessionHost', () => {
       () => { agyGuardCalls++ },
     )).toMatchObject({ accepted: true })
     expect(agyGuardCalls).toBe(1)
+
+    // 6b. Stale configure never overwrites a replacement thread created with the same ID during persist().
+    let releaseCfgPersist!: () => void
+    let cfgPersistEntered!: () => void
+    const cfgPersistPromise = new Promise<void>(resolve => { cfgPersistEntered = resolve })
+    host.persistGate = () => { cfgPersistEntered(); return new Promise<void>(resolve => { releaseCfgPersist = resolve }) }
+    const staleConfigure = host.execute({ type: 'configure-thread', commandId: 'cmd-cfg-stale', threadId: 't1', reasoningEffort: 'high' })
+    await cfgPersistPromise
+    await host.forgetThread('t1')
+    host.addAlias('t1', 'sess-replacement')
+    releaseCfgPersist()
+    await expect(staleConfigure).rejects.toThrow('This TestAcp thread does not exist.')
+    expect((await host.snapshot()).threads.find(t => t.id === 't1')?.reasoningEffort).toBeUndefined()
 
     // 7. Real AntigravityAcpHost checks connected before steer/compact and syncs manualCompactionSupported from early commands.
     const agyDir = await mkdtemp(join(tmpdir(), 'sotto-agy-order-'))

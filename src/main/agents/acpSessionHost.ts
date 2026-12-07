@@ -558,9 +558,12 @@ export abstract class AcpSessionHost<
       await this.createNewSession(command.threadId, alias, connection, generation, watcherGuard)
       if (generation !== this.generation || this.connections.get(command.threadId) !== connection) throw this.createUncertainError(`${this.state.name}’s connection changed.`)
     } catch (error) {
-      if (this.connections.get(command.threadId) === connection) this.connections.delete(command.threadId)
+      const owned = this.connections.get(command.threadId) === connection
+      if (owned) this.connections.delete(command.threadId)
       this.close(connection)
-      if (this.aliases[command.threadId] === alias && this.sessionIdOf(alias)) this.thread(command.threadId).status = 'error'
+      if (generation === this.generation && (owned || !this.connections.has(command.threadId)) && this.aliases[command.threadId] === alias && this.sessionIdOf(alias)) {
+        this.thread(command.threadId).status = 'error'
+      }
       throw error
     }
     const thread = this.thread(command.threadId)
@@ -592,6 +595,7 @@ export abstract class AcpSessionHost<
         await this.loading.get(id)?.catch(() => undefined)
         await this.stopping.get(id)
         this.assertGeneration(generation)
+        if (this.aliases[id] !== alias) throw new Error(`This ${this.state.name} thread does not exist.`)
         if (this.busy(id)) throw new Error(`${this.state.name} is working on this thread. Its permission mode is unchanged. Change it once the thread is idle.`)
       }
       watcherGuard?.()
@@ -601,6 +605,7 @@ export abstract class AcpSessionHost<
     if (runtimeMode) alias.runtimeMode = runtimeMode
     await this.persist()
     this.assertGeneration(generation)
+    if (this.aliases[id] !== alias) throw new Error(`This ${this.state.name} thread does not exist.`)
     const thread = this.thread(id)
     thread.modelId = alias.modelId; thread.runtimeMode = alias.runtimeMode
     if (alias.reasoningEffort) thread.reasoningEffort = alias.reasoningEffort; else delete thread.reasoningEffort
@@ -650,7 +655,8 @@ export abstract class AcpSessionHost<
     // A record that cannot be written takes the origin back out, so the same command can be sent again.
     try { await this.persist() } catch (error) { index.remove(origin); alias.turns--; throw error }
     const rollback = async (): Promise<void> => { index.remove(origin); alias.turns--; await this.persist() }
-    const preCommit = prepared.beforeCommit?.()
+    let preCommit: Promise<unknown> | undefined
+    try { preCommit = prepared.beforeCommit?.() } catch (error) { await rollback(); throw error }
     if (preCommit) {
       try { await preCommit; prepared.assertReady?.(); current(); watcherGuard?.() } catch (error) { await rollback(); throw error }
     } else if (prepared.rollbackOnConnectionChange) {
