@@ -7,9 +7,13 @@ import UIKit
     private let laptop = "11111111-1111-4111-8111-111111111111"
     private static let fixture = ["--ui-fixture", "--reset-ui-preferences"]
 
+    private static var needsPortraitSettle = false
+
     override func setUpWithError() throws {
         continueAfterFailure = false
-        XCUIDevice.shared.orientation = .portrait
+        if Self.needsPortraitSettle || XCUIDevice.shared.orientation != .portrait {
+            XCUIDevice.shared.orientation = .portrait
+        }
         // Each journey launches the fixture it uses; CPU journeys can skip before starting the app.
     }
 
@@ -26,13 +30,16 @@ import UIKit
     }
 
     /// Starts a fresh copy of Sotto with these arguments once any earlier copy has stopped, and waits for Threads.
-    private func launch(_ arguments: [String], opensOnThreads: Bool = true) {
+    /// Functional journeys default to `--ui-still` so looping visual animations don't stall XCUITest's idle checks;
+    /// opt-in CPU measurement journeys pass `still: false` so they measure the live animations.
+    private func launch(_ arguments: [String], opensOnThreads: Bool = true, still: Bool = true) {
         if appIsRunning {
             app.terminate()
             XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "The earlier copy of Sotto must stop before the next launch")
         }
+        let stillArg = still && !arguments.contains("--ui-still") ? ["--ui-still"] : []
         // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
-        app.launchArguments = arguments + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments = arguments + stillArg + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         // No copy of the app's log lines on its stderr. XCTest answers each look from inside the app and logs every
         // attribute it reads there; with Xcode's copy to stderr on, each line was a write the app's main thread waited on,
         // and on CI's loaded runners one look took 10 to 30 seconds and failed a different journey each run (#2067).
@@ -40,7 +47,11 @@ import UIKit
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
         if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 20)) }
-        waitForRenderedOrientation(landscape: false)
+        let windowFrame = app.windows.firstMatch.frame
+        if Self.needsPortraitSettle || windowFrame.width > windowFrame.height {
+            waitForRenderedOrientation(landscape: false)
+            Self.needsPortraitSettle = false
+        }
     }
 
     private func row(_ id: String) -> XCUIElement { app.buttons["thread-\(laptop)/\(id)"] }
@@ -60,7 +71,15 @@ import UIKit
     private func labelled(_ words: String) -> XCUIElement {
         app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", words)).firstMatch
     }
+    /// Passing-run screenshots are opt-in (`TEST_RUNNER_SOTTO_IOS_CAPTURE=1`) so normal CI runs do not encode and
+    /// export ~145 full-resolution PNGs per phone when every assertion passes. Failure diagnostics call `attachScreen`
+    /// directly so they always attach.
+    private static let capturePassing = ProcessInfo.processInfo.environment["SOTTO_IOS_CAPTURE"] == "1"
     private func capture(_ name: String) {
+        guard Self.capturePassing else { return }
+        attachScreen(name)
+    }
+    private func attachScreen(_ name: String) {
         // Capture the screen rather than the app's rotating/clipped window crop.
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
@@ -120,7 +139,7 @@ import UIKit
         }
         let reached = element.exists && element.isHittable && (!fullyVisible || lastViewport.contains(element.frame))
         if reached { return }
-        capture("unreachable-control")
+        attachScreen("unreachable-control")
         let diagnostic = XCTAttachment(string: steps.joined(separator: "\n") + "\n\n" + app.debugDescription)
         diagnostic.name = "Scroll reachability and accessibility hierarchy"
         diagnostic.lifetime = .keepAlways
@@ -172,7 +191,7 @@ import UIKit
         let ready = XCTNSPredicateExpectation(predicate: rendered, object: app)
         let result = XCTWaiter.wait(for: [ready], timeout: 20)
         if result != .completed {
-            capture("rotation-not-ready")
+            attachScreen("rotation-not-ready")
             let diagnostic = XCTAttachment(string: samples.joined(separator: "\n"))
             diagnostic.name = "Window and screen orientation samples"
             diagnostic.lifetime = .keepAlways
@@ -288,7 +307,7 @@ import UIKit
     }
 
     private func explain(_ name: String, _ frames: String) {
-        capture(name)
+        attachScreen(name)
         let diagnostic = XCTAttachment(string: frames + "\n\n" + app.debugDescription)
         diagnostic.name = name + " frames and accessibility hierarchy"
         diagnostic.lifetime = .keepAlways
@@ -655,8 +674,9 @@ import UIKit
         continueAfterFailure = true
         let report = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("picture-page-\(UUID().uuidString).json")
         app.launchEnvironment["SOTTO_BENCH_FILE"] = report.path
+        // Keep live animations and the working-words timer active here: main-thread contention while dragging is what #2211 guards.
         launch(Self.fixture + ["--ui-pictures", "--bench-threads", "30", "--bench-turns", "4", "--bench-chunks", "1",
-                               "--bench-journey", "pictures", "--bench-pictures", "full", "--bench-row-frames"], opensOnThreads: false)
+                               "--bench-journey", "pictures", "--bench-pictures", "full", "--bench-row-frames"], opensOnThreads: false, still: false)
         let window = app.windows.firstMatch
         let size = window.frame.size
         let read = { () -> [String: Any]? in
@@ -758,7 +778,8 @@ import UIKit
     }
 
     private func picturesStayAtTheEnd(streaming: Bool) {
-        launch(Self.fixture + ["--ui-long-thread", "--ui-pictures", "--ui-slow-detail", "--ui-end-probe"] + (streaming ? ["--ui-streaming"] : []))
+        // Keep live animations active so the end-holding check runs with the same main-thread activity as the app.
+        launch(Self.fixture + ["--ui-long-thread", "--ui-pictures", "--ui-slow-detail", "--ui-end-probe"] + (streaming ? ["--ui-streaming"] : []), still: false)
         let thread = row("drives")
         reveal(thread)
         thread.tap()
@@ -769,13 +790,14 @@ import UIKit
 
         // Back up past the latest turns' pictures, so the tiles at the end let go of theirs, then down again by dragging,
         // as a reader does, until the end is in view, and once more against it so the page rests there.
-        for _ in 0..<12 { dragThread(towardEnd: false, above: reply) }
+        let drag = threadDragGeometry(above: reply)
+        for _ in 0..<12 { dragThread(towardEnd: false, using: drag) }
         capture("thread-pictures-read-back")
         XCTAssertTrue(endProbe().away, "Reading back up leaves the end, and nothing pulls the reader down (" + endProbe().words + ")")
         var drags = 0
-        while !endProbe().atEnd && drags < 40 { dragThread(towardEnd: true, above: reply); drags += 1 }
+        while !endProbe().atEnd && drags < 40 { dragThread(towardEnd: true, using: drag); drags += 1 }
         XCTAssertTrue(endProbe().atEnd, "Dragging down reaches the thread's end (" + endProbe().words + ")")
-        dragThread(towardEnd: true, above: reply)
+        dragThread(towardEnd: true, using: drag)
         holdsTheEnd("pictures-returned", "Back at its end, the thread stays there while its pictures load again")
     }
 
@@ -791,17 +813,31 @@ import UIKit
         return (end <= dock + 1 && end > bar, end > dock + 400, "end \(Int(end)), dock top \(Int(dock)), bar bottom \(Int(bar))")
     }
 
-    /// Drags the thread once from the middle of the conversation, slowly enough not to fling: toward its end, or back
-    /// toward its start.
-    private func dragThread(towardEnd: Bool, above dock: XCUIElement) {
+    private struct ThreadDragGeometry {
+        let origin: XCUICoordinate
+        let x: CGFloat
+        let middle: CGFloat
+        let distance: CGFloat
+    }
+
+    /// Computes drag endpoints once per thread scroll sequence so repeated drags do not re-query window, bar and dock
+    /// frames over accessibility IPC on every swipe.
+    private func threadDragGeometry(above dock: XCUIElement) -> ThreadDragGeometry {
         let window = app.windows.firstMatch
+        let windowFrame = window.frame
         let origin = window.coordinate(withNormalizedOffset: .zero)
         let top = threadTop + 16, bottom = dock.frame.minY - 32
         let distance = min(220, (bottom - top) * 0.45)
-        let x = window.frame.width - 32, middle = (top + bottom) / 2 - window.frame.minY
+        let x = windowFrame.width - 32, middle = (top + bottom) / 2 - windowFrame.minY
+        return ThreadDragGeometry(origin: origin, x: x, middle: middle, distance: distance)
+    }
+
+    /// Drags the thread once from the middle of the conversation, slowly enough not to fling: toward its end, or back
+    /// toward its start.
+    private func dragThread(towardEnd: Bool, using geometry: ThreadDragGeometry) {
         let direction: CGFloat = towardEnd ? -1 : 1
-        origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
-            .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2)),
+        geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle - direction * geometry.distance / 2))
+            .press(forDuration: 0.05, thenDragTo: geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle + direction * geometry.distance / 2)),
                    withVelocity: .slow, thenHoldForDuration: 0.15)
     }
 
@@ -2609,7 +2645,7 @@ import UIKit
     /// moving; the variants switch off looping animations to show how close Core Animation's loops come to a still page.
     private func idleCPU(_ arguments: [String], openThread: Bool) throws {
         try skipUnlessMeasuring()
-        launch(Self.fixture + arguments)
+        launch(Self.fixture + arguments, still: false)
         measureCPUForThreeSeconds(openThread: openThread)
     }
     func testIdleCPUOnThreads() throws { try idleCPU([], openThread: false) }
@@ -2619,7 +2655,7 @@ import UIKit
     /// The same still thread with the reply keyboard open and nothing typed: the page must not keep itself busy there either.
     func testIdleCPUInAThreadWithTheKeyboardOpen() throws {
         try skipUnlessMeasuring()
-        launch(Self.fixture)
+        launch(Self.fixture, still: false)
         openWorkingThread()
         let reply = byID("thread-reply")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
@@ -2633,7 +2669,7 @@ import UIKit
     /// publishes every change on the whole model as the app did before its stores.
     private func streamingCPU(_ arguments: [String], openThread: Bool) throws {
         try skipUnlessMeasuring()
-        launch(["--ui-fixture", "--reset-ui-preferences", "--ui-streaming"] + arguments)
+        launch(["--ui-fixture", "--reset-ui-preferences", "--ui-streaming"] + arguments, still: false)
         measureCPUForThreeSeconds(openThread: openThread)
     }
     func testStreamingCPUOnThreads() throws { try streamingCPU([], openThread: false) }
@@ -2675,7 +2711,7 @@ import UIKit
     /// --ui-publish-everything, which publishes each keystroke on the whole model as the app did before the draft store.
     private func typingCPU(_ arguments: [String]) throws {
         try skipUnlessMeasuring()
-        launch(["--ui-fixture", "--reset-ui-preferences"] + arguments)
+        launch(["--ui-fixture", "--reset-ui-preferences"] + arguments, still: false)
         openWorkingThread()
         let reply = byID("thread-reply")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
@@ -2705,7 +2741,7 @@ import UIKit
     /// The app's CPU and scroll-frame hitches while scrolling Threads up and back down across the top fade and thread rows.
     func testScrollingCPUOnThreads() throws {
         try skipUnlessMeasuring()
-        launch(Self.fixture)
+        launch(Self.fixture, still: false)
         XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 5))
         let options = XCTMeasureOptions()
         options.iterationCount = 3
@@ -2718,7 +2754,7 @@ import UIKit
     /// The app's CPU while typing a sentence into Watcher's reply box, verifying keystroke isolation from the dock and conversation.
     func testTypingCPUInWatcher() throws {
         try skipUnlessMeasuring()
-        launch(Self.watcher + ["--ui-open-watcher"])
+        launch(Self.watcher + ["--ui-open-watcher"], still: false)
         let reply = byID("watcher-reply")
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         reply.tap()
@@ -2733,14 +2769,15 @@ import UIKit
     /// The app's CPU over three seconds while Watcher streams replies beside waiting cards.
     func testStreamingCPUOnWatcher() throws {
         try skipUnlessMeasuring()
-        launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-open-watcher"])
+        launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-open-watcher"], still: false)
         XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 5))
         measureCPUForThreeSeconds()
     }
 
     /// Threads and Computers at the top in the Glow look, dark then light.
     func testThreadsAndComputersInTheGlowLook() {
-        launch(Self.fixture)
+        // Keep the Glow look's moving animations active on the small phone so at least one functional journey exercises them.
+        launch(Self.fixture, still: false)
         let working = byID("threads-heading-working")
         XCTAssertTrue(working.exists)
         XCTAssertTrue(working.label.contains("2"), "Working now counts the threads at work")
@@ -2953,12 +2990,14 @@ import UIKit
         app.buttons["Clear search"].tap()
         search.typeText("\n")
 
+        Self.needsPortraitSettle = true
         XCUIDevice.shared.orientation = .landscapeLeft
         waitForRenderedOrientation(landscape: true)
         capture("focus-landscape")
         XCTAssertTrue(app.tab("Settings").isHittable)
         XCUIDevice.shared.orientation = .portrait
         waitForRenderedOrientation(landscape: false)
+        Self.needsPortraitSettle = false
     }
 
     /// At the accessibility text sizes New thread's title takes its own line, clear of its buttons, and Settings' New

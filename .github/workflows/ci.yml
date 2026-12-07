@@ -544,7 +544,7 @@ jobs:
           rm -f "$RUNNER_TEMP/ios-build-products.tar"
       - name: Exercise Focus on the ${{ env.PHONE }} iPhone (${{ env.SHARD }})
         run: sh apps/ios/Scripts/verify-ui.sh "$PHONE" "$SHARD"
-      - name: Retain native journeys and screenshots
+      - name: Retain native journey results and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
