@@ -51,19 +51,17 @@ const MODEL = { id: 'fake:model', provider: 'Fake', name: 'Synthetic model', rea
 const OTHER_MODEL = { id: 'fake:other', provider: 'Fake', name: 'Other synthetic model', ready: true }
 const quiet = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 10))
 
-/** Broadcast scheduler that delivers on the next tick and can be flushed synchronously before fake time moves. */
+/** Manual broadcast scheduler that holds coalesced windows until flushed in lockstep across both sides. */
 function broadcastScheduler() {
-  const pending = new Map<() => void, ReturnType<typeof setTimeout>>()
+  const pending = new Set<() => void>()
   const schedule = (run: () => void): (() => void) => {
-    const timer = setTimeout(() => { pending.delete(run); run() }, 0)
-    timer.unref?.()
-    pending.set(run, timer)
-    return () => { clearTimeout(timer); pending.delete(run) }
+    pending.add(run)
+    return () => { pending.delete(run) }
   }
   const flush = (): void => {
     while (pending.size) {
-      for (const [run, timer] of [...pending]) {
-        clearTimeout(timer); pending.delete(run); run()
+      for (const run of [...pending]) {
+        pending.delete(run); run()
       }
     }
   }
@@ -72,6 +70,9 @@ function broadcastScheduler() {
 const thread = (id: string, fields: Partial<AgentThread> = {}): AgentThread => ({ id, projectId: 'project', title: `Thread ${id}`, modelId: 'fake:model',
   status: 'idle', messages: [], requests: [], ...fields })
 const uuid = (n: number): string => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`
+const watchOn = (target: WatcherThreadTarget, id: number, createdAt = new Date().toISOString(), lastUserMessageId: string | null = null) => ({
+  id: uuid(id), target, createdAt, generation: 0, pausedByUserMessageId: null, lastUserMessageId,
+})
 
 /** mulberry32: whole 32-bit integers throughout, so every operation family is reachable. */
 function prng(seed: number): (below: number) => number {
@@ -185,7 +186,7 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
    * Tells the workspace again which threads are looked at, as a window does when it changes what it shows: held, every
    * thread but those let go of; led, the threads a window shows, all but those, through the changes side's coordinator.
    */
-  let observeNow = (): void => { workspace.observeThreads([]) }
+  let observeNow = async (): Promise<void> => { workspace.observeThreads([]) }
   cleanup.push(async () => { workspace.disconnect(); await workspace.privacyChanged().catch(() => undefined); workspace.dispose() })
   await workspace.initialize()
   const credentials = await testCredentials(root, { mode: 'unavailable' })
@@ -210,15 +211,15 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
     cleanup.push(() => control.dispose())
     sides.push({ name, control, watcher: undefined as never, delegation: undefined as never, timers: new Timers(), broadcasts, delivered: [] })
   }
-  if (observation === 'led') observeNow = () => {
-    void sides[0]!.control.command({ type: 'observe-threads', threadIds: sides[0]!.control.watcherSnapshot().threads.map(item => item.id).filter(id => !unloaded.has(id)) })
+  if (observation === 'led') observeNow = async () => {
+    await sides[0]!.control.command({ type: 'observe-threads', threadIds: sides[0]!.control.watcherSnapshot().threads.map(item => item.id).filter(id => !unloaded.has(id)) })
   }
   for (const side of sides) await side.control.command({ type: 'connect' })
   publish()
-  await settleWorkspace(workspace)
+  await drainAndFlushBroadcasts(workspace, sides)
   // Watcher's own thread, which both Watchers are on.
   await workspace.setWatcherKind(sotto('w'), 'watcher')
-  await settleWorkspace(workspace)
+  await drainAndFlushBroadcasts(workspace, sides)
   const hostId = sides[0]!.control.hostId()!
   for (const side of sides) {
     const { control, timers } = side
@@ -227,8 +228,10 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
       record.current = { target: { hostId, threadId: sotto('w') }, projectId: control.watcherSnapshot().threads.find(item => item.id === sotto('w'))!.projectId,
         provider: 'claude', creationOperationId: uuid(1), createdAt: AT }
     })
-    // End settled watches while the workspace drains, before the harness advances its observation clock.
-    const watcher = new WatcherService({ directory: join(root, side.name), control, host: workspace, historyEnabled: () => false, streamingPublishCost: true, settledLookAfterMs: 0 })
+    // Hold settled-watch sweeps on a 10-minute real timer (only Date is faked above, so it never fires mid-operation)
+    // and trigger armed sweeps together in settled(): production runs one WatcherService where wakes.observations is an
+    // informational cache, whereas this two-side harness compares both sides' observations byte-for-byte (#1772).
+    const watcher = new WatcherService({ directory: join(root, side.name), control, host: workspace, historyEnabled: () => false, streamingPublishCost: true, settledLookAfterMs: 600_000 })
     cleanup.push(() => watcher.close())
     // The wake-up pass's timers run on the fake clock; the whole side's pass is given no look-ups, so it reads every thread.
     const wakes = watcher.wakes as unknown as { schedule: Timers['schedule']; options: { hosts?: unknown } }
@@ -249,6 +252,12 @@ async function stack(threads = 7, observation: 'held' | 'led' = 'held') {
 type Stack = Awaited<ReturnType<typeof stack>>
 
 async function settleWorkspace(workspace: WorkspaceHost): Promise<void> { await drainWorkspace([workspace]); await workspace.flush(); await drainWorkspace([workspace]) }
+
+/** Drains the shared workspace and flushes every coordinator's queued broadcasts without running settled-watch sweeps. */
+async function drainAndFlushBroadcasts(workspace: WorkspaceHost, sides: readonly Side[]): Promise<void> {
+  await settleWorkspace(workspace)
+  for (const side of sides) side.broadcasts.flush()
+}
 
 /** The JSON of `value` with each UUID named in the order it first appears. */
 function text(value: unknown): string {
@@ -336,33 +345,56 @@ async function settled(made: Stack, supply = true): Promise<void> {
     const wakes = side.watcher.wakes as unknown as { observedEdges?: { record: unknown; threads: string } }
     return [side.control.watcherSnapshot(), side.control.watcherRecords.view(), wakes.observedEdges?.record, wakes.observedEdges?.threads, side.delivered.length]
   }).flat()
+  const watcherInternals = made.sides.map(side => {
+    const inside = side.watcher as unknown as {
+      settledTimer: ReturnType<typeof setTimeout> | undefined
+      endingSettled: boolean | undefined
+      endSettledWatches: () => Promise<void>
+    }
+    if (typeof inside.endSettledWatches !== 'function') throw new Error('watcherThreadChanges expected WatcherService.endSettledWatches().')
+    return inside
+  })
   let last: unknown[] = [], waiting = 'what each side holds was still moving'
   for (let round = 0; round < 100; round++) {
     await settleWorkspace(made.workspace)
-    // Flush every coordinator broadcast and wait for Watcher's wake-up lane and settled-watch sweep before checking stability or moving the fake clock.
+    // Flush every coordinator broadcast and wait for Watcher's wake-up lane before checking snapshots, records, or settled-watch sweeps.
     for (const side of made.sides) side.broadcasts.flush()
     await Promise.all(made.sides.map(side => side.watcher.wakes.drained()))
     for (const side of made.sides) side.broadcasts.flush()
-    const settlingWatches = made.sides.some(side => {
-      const inside = side.watcher as unknown as { settledTimer?: unknown; endingSettled?: boolean }
-      return inside.settledTimer !== undefined || inside.endingSettled === true
-    })
-    if (settlingWatches) { waiting = 'Watcher was still finishing its settled-watch sweep'; await new Promise(resolve => setTimeout(resolve, 5)); continue }
     if (made.sides.some(side => side.broadcasts.size() > 0)) { waiting = 'a coordinator broadcast was still queued'; continue }
-    const now = look(), still = now.length === last.length && now.every((item, at) => item === last[at])
-    last = now
-    if (!still) { waiting = 'what each side holds was still moving'; continue }
     // Both coordinators have taken in the same publications: one whose publication is still on its way would see it only
     // after the clock moved, and date what it finds a window later than the other.
     if (text(made.sides[0].control.watcherSnapshot()) !== text(made.sides[1].control.watcherSnapshot())) { waiting = 'the two coordinators held different host snapshots'; continue }
     // A record change is read by the wake-up pass the coordinator's next publish runs. A side whose record changed with no
     // publish to follow is given the call that publish would make, at the same time on the clock.
     const behind = made.sides.filter(side => (side.watcher.wakes as unknown as { observedEdges?: { record: unknown } }).observedEdges?.record !== side.control.watcherRecords.view())
-    if (!behind.length) return
-    waiting = `the ${behind.map(side => side.name).join(' and ')} side's wake-up pass had not read Watcher's record`
-    if (!supply) continue
-    made.supplied.count += behind.length
-    for (const side of behind) side.watcher.wakes.observeSoon(() => undefined)
+    if (behind.length) {
+      waiting = `the ${behind.map(side => side.name).join(' and ')} side's wake-up pass had not read Watcher's record`
+      if (supply) {
+        made.supplied.count += behind.length
+        for (const side of behind) side.watcher.wakes.observeSoon(() => undefined)
+      }
+      continue
+    }
+    if (watcherInternals.some(inside => inside.endingSettled === true)) {
+      waiting = 'Watcher was still finishing its settled-watch sweep'
+      await new Promise(resolve => setTimeout(resolve, 5))
+      continue
+    }
+    // Fire armed settled-watch sweeps together among all sides that armed settledTimer, only after both sides have
+    // observed the same snapshot and record. Never sweep a side that did not arm settledTimer, so an arming mismatch
+    // still surfaces through differences() rather than being masked.
+    const armed = watcherInternals.filter(inside => inside.settledTimer !== undefined)
+    if (armed.length) {
+      for (const inside of armed) { clearTimeout(inside.settledTimer); inside.settledTimer = undefined }
+      await Promise.all(armed.map(inside => inside.endSettledWatches()))
+      waiting = 'Watcher ran its settled-watch sweep'
+      continue
+    }
+    const now = look(), still = now.length === last.length && now.every((item, at) => item === last[at])
+    last = now
+    if (!still) { waiting = 'what each side holds was still moving'; continue }
+    return
   }
   // The clock never moves while either side still has something to take in: that would date its next pass a window late.
   throw new Error(`The two sides did not settle before the clock was to move: ${waiting}.`)
@@ -409,7 +441,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
   const pick = <T>(list: readonly T[]): T => list[next(list.length)]!
   // A delegated thread under s1, delegated by s1, which Watcher watches.
   await workspace.setDelegatedBy(sotto(sessions.at(-1)!), sotto('s1'))
-  const watchS1 = { id: uuid(ids++), target: target('s1'), createdAt: AT, generation: 0, pausedByUserMessageId: null, lastUserMessageId: null }
+  const watchS1 = watchOn(target('s1'), ids++, AT)
   await onBoth(made, record => { (record.watches ??= []).push(structuredClone(watchS1)) })
   await same('a thread delegated from s1, which Watcher watches')
   const watched = () => (changed.control.watcherRecords.view().watches ?? []).flatMap(item => sessions.filter(session => sotto(session) === item.target.threadId))
@@ -418,7 +450,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
     'watch': async session => {
       if (changed.control.watcherRecords.view().watches?.some(item => item.target.threadId === sotto(session))) return
       const head = at(session).messages.findLast(item => item.role === 'user')?.id ?? null
-      const watch = { id: uuid(ids++), target: target(session), createdAt: new Date().toISOString(), generation: 0, pausedByUserMessageId: null, lastUserMessageId: head }
+      const watch = watchOn(target(session), ids++, new Date().toISOString(), head)
       await onBoth(made, record => { (record.watches ??= []).push(structuredClone(watch)) })
       await same(`watching ${session}`)
     },
@@ -511,11 +543,15 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       if (!made.unloaded.has(id)) { say('window', 'assistant', 'Words the window shows'); publish(); await same('words in the window\'s thread') }
       const going = !made.unloaded.has(id)
       if (going) made.unloaded.add(id); else made.unloaded.delete(id)
-      made.observeNow()
+      await made.observeNow()
       // Its messages go to a summary, or come back from the store, through the workspace's next publication, which reaches
       // the two coordinators a moment apart; both show it before anything else happens.
       const held = (side: Side) => side.control.watcherSnapshot().threads.find(item => item.id === id)?.messages.length ?? 0
-      for (let wait = 0; wait < 400 && !made.sides.every(side => going ? held(side) === 0 : held(side) > 0); wait++) await quiet()
+      for (let wait = 0; wait < 400 && !made.sides.every(side => going ? held(side) === 0 : held(side) > 0); wait++) {
+        await drainAndFlushBroadcasts(made.workspace, made.sides)
+        if (made.sides.every(side => going ? held(side) === 0 : held(side) > 0)) break
+        await quiet()
+      }
       expect(made.sides.map(held).map(count => count > 0), `the window's thread's messages ${going ? 'going' : 'coming back'} on both sides`).toEqual([!going, !going])
       if (going) windows.going++; else windows.back++
       await same(`the window's thread's window ${going ? 'going' : 'coming back'}`)
@@ -526,9 +562,9 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       const [a, b] = [`c${ids++}`, `c${ids++}`]
       adapter.state.threads.push(thread(a), thread(b)); sessions.splice(sessions.length - 1, 0, a, b); publish(a, b)
       await same(`the provider starting ${a} and ${b}`)
-      made.observeNow(); await same(`${a} and ${b} coming into view`)
+      await made.observeNow(); await same(`${a} and ${b} coming into view`)
       await workspace.setDelegatedBy(sotto(a), sotto(b)); await workspace.setDelegatedBy(sotto(b), sotto(a))
-      const watch = { id: uuid(ids++), target: target(a), createdAt: new Date().toISOString(), generation: 0, pausedByUserMessageId: null, lastUserMessageId: null }
+      const watch = watchOn(target(a), ids++)
       await onBoth(made, record => { (record.watches ??= []).push(structuredClone(watch)) })
       at(b).requests = [{ id: `cq-${ids++}`, kind: 'question', text: 'Which?', options: [] } as unknown as AgentRequest]
       publish(b); await same(`${a} and ${b} delegating to each other, ${a} watched`)
@@ -571,7 +607,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       const url = `https://github.com/example/repo/pull/${(ids++ % 5) + 1}`
       at(session).pullRequests = [{ number: 1, url, state: 'open', draft: false } as never]
       publish(session)
-      await settleWorkspace(workspace)
+      await drainAndFlushBroadcasts(workspace, sides)
       const read = { url, observedAt: new Date().toISOString(), head: `head-${ids++}`, state: pick(['open', 'merged'] as const), availability: 'available' as const,
         checks: pick(['passed', 'failed', 'pending'] as const), checkCount: 3, conflicting: next(2) === 0 }
       for (const side of sides) side.watcher.pullRequestObserved(read)
@@ -629,7 +665,7 @@ async function equivalenceRun(seed: number, rounds: number, observation: 'held' 
       await same(`the provider starting ${id}`)
       // The workspace holds the new thread's messages from now on, as every thread's: otherwise the first coordinator to
       // look at it, as by watching it, would bring its window in between the two coordinators' passes.
-      made.observeNow(); await same(`${id} coming into view`)
+      await made.observeNow(); await same(`${id} coming into view`)
     },
     'thread-drops': async session => {
       if (session === sessions.at(-1) || session === 's1' || sessions.length < 4) return
@@ -670,5 +706,49 @@ describe('Watcher and delegation on thread changes (#925 step 5)', () => {
     expect(changed.watcher.wakes.observedChanges).toBeGreaterThan(10)
     expect(whole.watcher.observedChanges).toBe(0)
     expect(whole.watcher.wakes.observedChanges).toBe(0)
+  }, 600_000)
+
+  it.each(['changed', 'whole'] as const)('keeps settled-watch sweeps in lockstep when %s record saves yield across macrotasks (#1772)', async delayedSide => {
+    const made = await stack(3, 'led')
+    const { adapter, workspace, sotto, at, publish, hostId, sides } = made
+    const yieldMacrotasks = async (): Promise<void> => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      await new Promise(resolve => setTimeout(resolve, 0))
+    }
+    const targetSide = sides.find(side => side.name === delayedSide)!
+    const realUpdate = targetSide.control.watcherRecords.update.bind(targetSide.control.watcherRecords)
+    const updateSpy = vi.spyOn(targetSide.control.watcherRecords, 'update').mockImplementation(async change => {
+      const saved = realUpdate(change)
+      await yieldMacrotasks()
+      await saved
+    })
+    cleanup.push(() => updateSpy.mockRestore())
+    const watchS1 = watchOn({ hostId, threadId: sotto('s1') }, 200, AT)
+    await onBoth(made, record => { (record.watches ??= []).push(structuredClone(watchS1)) })
+    await agree(made, 'watching s1')
+    // Two threads delegating to each other with a standing watch on the first and a card on the second:
+    // both sides must agree through the cycle observation and delegated-watch sweep.
+    adapter.state.threads.push(thread('c1'), thread('c2'))
+    publish('c1', 'c2')
+    await agree(made, 'starting c1 and c2')
+    await made.observeNow()
+    await agree(made, 'c1 and c2 coming into view')
+    await workspace.setDelegatedBy(sotto('c1'), sotto('c2'))
+    await workspace.setDelegatedBy(sotto('c2'), sotto('c1'))
+    const watchCycle = watchOn({ hostId, threadId: sotto('c1') }, 201)
+    await onBoth(made, record => { (record.watches ??= []).push(structuredClone(watchCycle)) })
+    at('c2').requests = [{ id: 'cq-201', kind: 'question', text: 'Which?', options: [] } as unknown as AgentRequest]
+    publish('c2')
+    await agree(made, 'c1 and c2 delegating to each other, c1 watched')
+    for (const side of sides) {
+      expect(side.control.watcherRecords.view().watches?.some(watch => watch.target.threadId === sotto('c1'))).toBe(false)
+    }
+    // Settling a watched thread after its watch began must end the watch on both sides while agree() holds full wake-state equivalence.
+    passTime(made, WATCHER_OBSERVE_MS)
+    await workspace.setWorkspaceSettled('thread', sotto('s1'), true)
+    await agree(made, 'settling s1')
+    for (const side of sides) {
+      expect(side.control.watcherRecords.view().watches?.some(watch => watch.target.threadId === sotto('s1'))).toBe(false)
+    }
   }, 600_000)
 })
