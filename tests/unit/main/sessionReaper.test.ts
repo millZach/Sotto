@@ -572,31 +572,34 @@ describe('SessionReaper', () => {
       expect(subject.held()).toEqual(expectedHeld())
     }
 
-    for (let step = 0; step < 120; step++) {
-      now += Math.floor(nextRand() * 700)
-      const target = ids[Math.floor(nextRand() * ids.length)]!
-      const op = nextRand()
-      if (op < 0.32) {
-        subject.touch(target)
-        modelActivity.set(target, now)
-        modelTouched.set(target, now)
-      } else if (op < 0.48) {
-        subject.forget(target)
-        modelActivity.delete(target)
-        modelTouched.delete(target)
-      } else if (op < 0.58) {
-        if (watched.has(target)) watched.delete(target); else watched.add(target)
-      } else if (op < 0.68) {
-        if (busy.has(target)) busy.delete(target); else busy.add(target)
-      } else if (op < 0.76) {
-        if (reading.has(target)) reading.delete(target); else reading.add(target)
-      } else {
-        await runLockstepSweep()
+    try {
+      for (let step = 0; step < 120; step++) {
+        now += Math.floor(nextRand() * 700)
+        const target = ids[Math.floor(nextRand() * ids.length)]!
+        const op = nextRand()
+        if (op < 0.32) {
+          subject.touch(target)
+          modelActivity.set(target, now)
+          modelTouched.set(target, now)
+        } else if (op < 0.48) {
+          subject.forget(target)
+          modelActivity.delete(target)
+          modelTouched.delete(target)
+        } else if (op < 0.58) {
+          if (watched.has(target)) watched.delete(target); else watched.add(target)
+        } else if (op < 0.68) {
+          if (busy.has(target)) busy.delete(target); else busy.add(target)
+        } else if (op < 0.76) {
+          if (reading.has(target)) reading.delete(target); else reading.add(target)
+        } else {
+          await runLockstepSweep()
+        }
+        expect(subject.tracked()).toEqual([...modelActivity.keys()])
+        expect(subject.held()).toEqual(expectedHeld())
       }
-      expect(subject.tracked()).toEqual([...modelActivity.keys()])
-      expect(subject.held()).toEqual(expectedHeld())
+    } finally {
+      subject.dispose()
     }
-    subject.dispose()
     expect(subject.tracked()).toEqual([])
     expect(subject.held()).toEqual([])
   })
