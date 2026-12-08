@@ -22,7 +22,7 @@ import type { OwnCleanupResolution } from '../llm/ownServerCleanup'
 import type { ProfilerTarget, RawCpuProfile } from '../performance/activityRecorder'
 import type { RemoteHostE2E, RemoteHostE2EConnection } from '../e2e/remoteHost'
 import type { EngineInitPayload, EngineInitResult } from './engineProcess'
-import { createEngineEndpoint, generateEngineToken, listenEngineServer, type EngineRpcConnection } from './transport'
+import { bufferToOwnedUint8Array, createEngineEndpoint, generateEngineToken, listenEngineServer, type EngineRpcConnection } from './transport'
 import type { DesktopEngine, DesktopEngineOptions, EngineCertifiedDetailStats, EngineIpcRole, EngineShellBridge, EngineTurnRecordsInfo, EngineWindowFocus, FilesBindingsDelta, GitChangesMethod, HostedGitChangesMethod } from './types'
 
 const ENGINE_INIT_TIMEOUT_MS = 30_000
@@ -346,7 +346,7 @@ export async function startOutOfProcessEngine(
     threadMediaPart: async (part: AgentThreadMediaPartRequest): Promise<ThreadVideoPart | null> => {
       const result = await connection.request<{ readonly mimeType: string; readonly sizeBytes: number; readonly bytesBase64: string } | null>('engine:threadMediaPart', [part])
       if (!result) return null
-      return { mimeType: result.mimeType, sizeBytes: result.sizeBytes, bytes: new Uint8Array(Buffer.from(result.bytesBase64, 'base64')) }
+      return { mimeType: result.mimeType, sizeBytes: result.sizeBytes, bytes: bufferToOwnedUint8Array(Buffer.from(result.bytesBase64, 'base64')) }
     },
     resolveOwnCleanupServer: (choice: OwnCleanupChoice) =>
       connection.request<OwnCleanupResolution>('engine:resolveOwnCleanupServer', [choice]),

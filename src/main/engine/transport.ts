@@ -27,19 +27,45 @@ const JSON_ONLY_IPC_CHANNELS: ReadonlySet<string> = new Set([
 /** Engine RPC methods whose request args and responses are strictly JSON (no raw Uint8Array/Buffer values). */
 const JSON_ONLY_RPC_METHODS: ReadonlySet<string> = new Set([
   'engine:perfReading',
+  'engine:perfStart',
   'engine:perfStop',
+  'engine:perfCancel',
   'engine:watcherCall',
   'engine:popupCommand',
   'engine:readVisual',
   'engine:threadMediaPart',
   'engine:onSettingsChanged',
+  'engine:cleanSettingsHistory',
   'engine:onInterfaceLanguageChanged',
+  'engine:restartHold',
   'engine:openNotificationThread',
   'engine:questionPageOpening',
   'engine:phoneAccessPagePort',
   'engine:acquireTerminalStart',
   'engine:resolveOwnCleanupServer',
+  'engine:gitChangesCall',
+  'engine:hostedGitChangesCall',
+  'engine:hostedBrowserCall',
+  'engine:hostedBrowserAddress',
+  'engine:takeSecret',
+  'engine:secretSite',
+  'engine:turnRecordsInfo',
+  'engine:e2eCertifiedDetailObservation',
+  'engine:e2eRemoteHostCall',
+  'engine:e2eBabysitPass',
   'engine:close',
+  'shell:openExternal',
+  'shell:openPath',
+  'shell:trashItem',
+  'shell:clipboardWrite',
+  'shell:endHostTerminals',
+  'shell:readWritingSettings',
+  'shell:browserCall',
+  'shell:browserMcpServer',
+  'shell:credentialsSet',
+  'shell:credentialsRestoreSealed',
+  'shell:afterCleanSettingsHistory',
+  'shell:mediaThumbnail',
 ])
 
 function isJsonOnlyRpc(method: string, args: readonly unknown[]): boolean {
@@ -86,8 +112,23 @@ function isEncodedBinaryBox(value: unknown): value is EncodedBinaryBox {
   return typeof value === 'object' && value !== null && (value as { __sottoBin?: unknown }).__sottoBin === 1 && typeof (value as { b64?: unknown }).b64 === 'string'
 }
 
+/** Shared empty buffer returned for 0-byte frames without allocating. */
+const EMPTY_BUFFER = Buffer.alloc(0)
+/** Compact consumed chunk slots once at least this many slots are behind the read cursor. */
+const DECODER_COMPACT_THRESHOLD = 64
+
+/**
+ * Returns a plain `Uint8Array` backed by an exact-sized `ArrayBuffer`.
+ * Unpooled Node `Buffer`s (> 4 KiB) are wrapped zero-copy; small slab-pooled `Buffer`s copy into their own backing buffer.
+ */
+export function bufferToOwnedUint8Array(buffer: Buffer): Uint8Array {
+  if (buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength) {
+    return new Uint8Array(buffer.buffer)
+  }
+  return new Uint8Array(buffer)
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) return false
   const proto = Object.getPrototypeOf(value)
   return proto === Object.prototype || proto === null
 }
@@ -97,13 +138,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Uses copy-on-write so payloads without binary data incur zero allocations.
  */
 export function encodeRpcValue(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value
   if (value instanceof Uint8Array) {
-    return { __sottoBin: 1, b64: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') } satisfies EncodedBinaryBox
+    const b64 = Buffer.isBuffer(value)
+      ? value.toString('base64')
+      : Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64')
+    return { __sottoBin: 1, b64 } satisfies EncodedBinaryBox
   }
   if (Array.isArray(value)) {
     let copy: unknown[] | undefined
     for (let i = 0; i < value.length; i++) {
       const item = value[i]
+      if (typeof item !== 'object' || item === null) continue
       const encoded = encodeRpcValue(item)
       if (encoded !== item) {
         copy ??= value.slice()
@@ -117,6 +163,7 @@ export function encodeRpcValue(value: unknown): unknown {
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue
       const entry = value[key]
+      if (typeof entry !== 'object' || entry === null) continue
       const encoded = encodeRpcValue(entry)
       if (encoded !== entry) {
         copy ??= { ...value }
@@ -130,11 +177,13 @@ export function encodeRpcValue(value: unknown): unknown {
 
 /** Recursively restores boxed Uint8Array values at any depth (copy-on-write when none are present). */
 export function decodeRpcValue(value: unknown): unknown {
-  if (isEncodedBinaryBox(value)) return new Uint8Array(Buffer.from(value.b64, 'base64'))
+  if (typeof value !== 'object' || value === null) return value
+  if (isEncodedBinaryBox(value)) return bufferToOwnedUint8Array(Buffer.from(value.b64, 'base64'))
   if (Array.isArray(value)) {
     let copy: unknown[] | undefined
     for (let i = 0; i < value.length; i++) {
       const item = value[i]
+      if (typeof item !== 'object' || item === null) continue
       const decoded = decodeRpcValue(item)
       if (decoded !== item) {
         copy ??= value.slice()
@@ -148,6 +197,7 @@ export function decodeRpcValue(value: unknown): unknown {
     for (const key in value) {
       if (!Object.hasOwn(value, key)) continue
       const entry = value[key]
+      if (typeof entry !== 'object' || entry === null) continue
       const decoded = decodeRpcValue(entry)
       if (decoded !== entry) {
         copy ??= { ...value }
@@ -157,6 +207,34 @@ export function decodeRpcValue(value: unknown): unknown {
     return copy ?? value
   }
   return value
+}
+
+function encodeRpcArgs(args: readonly unknown[]): readonly unknown[] {
+  let copy: unknown[] | undefined
+  for (let i = 0; i < args.length; i++) {
+    const item = args[i]
+    if (typeof item !== 'object' || item === null) continue
+    const encoded = encodeRpcValue(item)
+    if (encoded !== item) {
+      copy ??= args.slice()
+      copy[i] = encoded
+    }
+  }
+  return copy ?? args
+}
+
+function decodeRpcArgs(args: readonly unknown[]): readonly unknown[] {
+  let copy: unknown[] | undefined
+  for (let i = 0; i < args.length; i++) {
+    const item = args[i]
+    if (typeof item !== 'object' || item === null) continue
+    const decoded = decodeRpcValue(item)
+    if (decoded !== item) {
+      copy ??= args.slice()
+      copy[i] = decoded
+    }
+  }
+  return copy ?? args
 }
 
 export function serializeEngineError(error: unknown): SerializedEngineError {
@@ -201,19 +279,26 @@ export function verifyEngineToken(expected: string, received: unknown): boolean 
   return timingSafeEqual(a, b)
 }
 
-/** Length-prefixed binary frame encoder: 4-byte unsigned big-endian length + UTF-8 JSON payload. */
+/** Length-prefixed binary frame encoder: 4-byte unsigned big-endian length + UTF-8 JSON payload in a single allocation. */
 export function encodeEngineFrame(message: EngineWireMessage): Buffer {
-  const body = Buffer.from(JSON.stringify(message), 'utf8')
-  if (body.byteLength > MAX_ENGINE_FRAME_BYTES) throw new Error('ENGINE_FRAME_TOO_LARGE')
-  const frame = Buffer.allocUnsafe(4 + body.byteLength)
-  frame.writeUInt32BE(body.byteLength, 0)
-  body.copy(frame, 4)
+  const json = JSON.stringify(message)
+  const byteLength = Buffer.byteLength(json, 'utf8')
+  if (byteLength > MAX_ENGINE_FRAME_BYTES) throw new Error('ENGINE_FRAME_TOO_LARGE')
+  const frame = Buffer.allocUnsafe(4 + byteLength)
+  frame.writeUInt32BE(byteLength, 0)
+  frame.write(json, 4, byteLength, 'utf8')
   return frame
+}
+
+function defaultShouldScanBinary(message: EngineWireMessage): boolean {
+  return message.kind === 'req' || (message.kind === 'res' && message.ok)
 }
 
 /** Incremental parser for length-prefixed JSON frames over any stream. */
 export class EngineFrameDecoder {
   private chunks: Buffer[] = []
+  private headIndex = 0
+  private headOffset = 0
   private buffered = 0
   private maxFrameBytes: number
 
@@ -225,7 +310,11 @@ export class EngineFrameDecoder {
     this.maxFrameBytes = limit
   }
 
-  push(chunk: Buffer, onMessage: (message: EngineWireMessage, hasBinaryBox: boolean) => void): void {
+  push(
+    chunk: Buffer,
+    onMessage: (message: EngineWireMessage, hasBinaryBox: boolean) => void,
+    shouldScanBinary: (message: EngineWireMessage) => boolean = defaultShouldScanBinary,
+  ): void {
     if (chunk.byteLength === 0) return
     this.chunks.push(chunk)
     this.buffered += chunk.byteLength
@@ -234,55 +323,105 @@ export class EngineFrameDecoder {
       const length = this.peekLength()
       if (length > this.maxFrameBytes) {
         this.chunks = []
+        this.headIndex = 0
+        this.headOffset = 0
         this.buffered = 0
         throw new Error('ENGINE_FRAME_TOO_LARGE')
       }
       if (this.buffered < 4 + length) return
-      const payload = this.consume(4 + length).subarray(4)
-      const hasBinaryBox = payload.includes(BINARY_BOX_MARKER)
+      this.advance(4)
+      const payload = this.consumePayload(length)
       const parsed = JSON.parse(payload.toString('utf8')) as EngineWireMessage
+      const hasBinaryBox = shouldScanBinary(parsed) && payload.includes(BINARY_BOX_MARKER)
       onMessage(parsed, hasBinaryBox)
     }
   }
 
   private peekLength(): number {
-    if (this.chunks[0]!.byteLength >= 4) return this.chunks[0]!.readUInt32BE(0)
-    const header = Buffer.allocUnsafe(4)
-    let copied = 0
-    for (const chunk of this.chunks) {
-      const need = Math.min(4 - copied, chunk.byteLength)
-      chunk.copy(header, copied, 0, need)
-      copied += need
-      if (copied === 4) break
+    const first = this.chunks[this.headIndex]!
+    if (first.byteLength - this.headOffset >= 4) return first.readUInt32BE(this.headOffset)
+    let value = 0
+    let remaining = 4
+    let idx = this.headIndex
+    let off = this.headOffset
+    while (remaining > 0) {
+      const chunk = this.chunks[idx]!
+      const avail = chunk.byteLength - off
+      const take = avail < remaining ? avail : remaining
+      for (let i = 0; i < take; i++) {
+        value = (value * 256) + chunk[off + i]!
+      }
+      remaining -= take
+      idx += 1
+      off = 0
     }
-    return header.readUInt32BE(0)
+    return value
   }
 
-  private consume(count: number): Buffer {
-    const first = this.chunks[0]!
-    if (first.byteLength === count) {
-      this.chunks.shift()
-      this.buffered -= count
-      return first
+  private advance(count: number): void {
+    let remaining = count
+    while (remaining > 0) {
+      const head = this.chunks[this.headIndex]!
+      const avail = head.byteLength - this.headOffset
+      if (avail > remaining) {
+        this.headOffset += remaining
+        break
+      }
+      remaining -= avail
+      this.headIndex += 1
+      this.headOffset = 0
     }
-    if (first.byteLength > count) {
-      const slice = first.subarray(0, count)
-      this.chunks[0] = first.subarray(count)
+    this.buffered -= count
+    this.compactIfNeeded()
+  }
+
+  private consumePayload(count: number): Buffer {
+    if (count === 0) return EMPTY_BUFFER
+    const first = this.chunks[this.headIndex]!
+    const firstAvail = first.byteLength - this.headOffset
+    if (firstAvail >= count) {
+      const slice = this.headOffset === 0 && first.byteLength === count
+        ? first
+        : first.subarray(this.headOffset, this.headOffset + count)
+      if (firstAvail === count) {
+        this.headIndex += 1
+        this.headOffset = 0
+      } else {
+        this.headOffset += count
+      }
       this.buffered -= count
+      this.compactIfNeeded()
       return slice
     }
     const out = Buffer.allocUnsafe(count)
     let offset = 0
     while (offset < count) {
-      const head = this.chunks[0]!
-      const take = Math.min(count - offset, head.byteLength)
-      head.copy(out, offset, 0, take)
+      const head = this.chunks[this.headIndex]!
+      const avail = head.byteLength - this.headOffset
+      const take = count - offset < avail ? count - offset : avail
+      head.copy(out, offset, this.headOffset, this.headOffset + take)
       offset += take
-      if (take === head.byteLength) this.chunks.shift()
-      else this.chunks[0] = head.subarray(take)
+      if (take === avail) {
+        this.headIndex += 1
+        this.headOffset = 0
+      } else {
+        this.headOffset += take
+      }
     }
     this.buffered -= count
+    this.compactIfNeeded()
     return out
+  }
+
+  private compactIfNeeded(): void {
+    if (this.headIndex === this.chunks.length) {
+      this.chunks.length = 0
+      this.headIndex = 0
+      this.headOffset = 0
+    } else if (this.headIndex >= DECODER_COMPACT_THRESHOLD && this.headIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex)
+      this.headIndex = 0
+    }
   }
 }
 
@@ -290,6 +429,7 @@ interface PendingRequest {
   readonly resolve: (value: unknown) => void
   readonly reject: (error: Error) => void
   readonly timer?: ReturnType<typeof setTimeout> | undefined
+  readonly jsonOnly?: boolean | undefined
 }
 
 export type EngineRequestHandler = (method: string, args: readonly unknown[]) => unknown | Promise<unknown>
@@ -315,7 +455,11 @@ export class EngineRpcConnection {
     socket.setNoDelay(true)
     socket.on('data', chunk => {
       try {
-        this.decoder.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), (message, hasBinaryBox) => { this.dispatch(message, hasBinaryBox) })
+        this.decoder.push(
+          Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk),
+          (message, hasBinaryBox) => { this.dispatch(message, hasBinaryBox) },
+          message => this.shouldScanBinary(message),
+        )
       } catch (error) {
         this.failAndClose(error instanceof Error ? error : new Error(String(error)))
       }
@@ -360,14 +504,14 @@ export class EngineRpcConnection {
     }
     const id = this.nextId++
     const jsonOnly = isJsonOnlyRpc(method, args)
-    const encodedArgs = args.length === 0 || jsonOnly ? args : args.map(encodeRpcValue)
+    const encodedArgs = args.length === 0 || jsonOnly ? args : encodeRpcArgs(args)
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs !== undefined ? setTimeout(() => {
         if (!this.pending.delete(id)) return
         this.incomingChunks.delete(id)
         reject(new Error(`ENGINE_REQUEST_TIMEOUT: ${method}`))
       }, timeoutMs) : undefined
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer })
+      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer, jsonOnly })
       try {
         this.socket.write(encodeEngineFrame({ kind: 'req', id, method, args: encodedArgs }))
       } catch (error) {
@@ -381,6 +525,12 @@ export class EngineRpcConnection {
   close(): void {
     if (this.closed) return
     this.failAndClose()
+  }
+
+  private shouldScanBinary(message: EngineWireMessage): boolean {
+    if (message.kind === 'req') return !isJsonOnlyRpc(message.method, message.args)
+    if (message.kind === 'res' && message.ok) return this.pending.get(message.id)?.jsonOnly !== true
+    return false
   }
 
   private dispatch(message: EngineWireMessage, hasBinaryBox = true): void {
@@ -432,13 +582,13 @@ export class EngineRpcConnection {
       this.pending.delete(message.id)
       this.incomingChunks.delete(message.id)
       if (entry.timer) clearTimeout(entry.timer)
-      if (message.ok) entry.resolve(hasBinaryBox ? decodeRpcValue(message.value) : message.value)
+      if (message.ok) entry.resolve(!entry.jsonOnly && hasBinaryBox ? decodeRpcValue(message.value) : message.value)
       else entry.reject(deserializeEngineError(message.error))
       return
     }
     if (message.kind === 'req') {
       const jsonOnly = isJsonOnlyRpc(message.method, message.args)
-      const decodedArgs = !hasBinaryBox || message.args.length === 0 ? message.args : message.args.map(decodeRpcValue)
+      const decodedArgs = jsonOnly || !hasBinaryBox || message.args.length === 0 ? message.args : decodeRpcArgs(message.args)
       Promise.resolve()
         .then(() => this.requestHandler(message.method, decodedArgs))
         .then(value => {
