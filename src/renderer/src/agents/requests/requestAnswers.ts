@@ -235,6 +235,8 @@ export class RequestAnswerStore {
   private readonly entries = new Map<string, RequestEntry>()
   private readonly listeners = new Set<() => void>()
   private readonly bindings = new Map<string, DraftBinding>()
+  /** Monotonic count bumped whenever an entry or binding is added, so callers know if re-pruning the same thread list is needed. */
+  private version = 0
   /** How many open cards show each request's secret questions, and which questions those are (#2153). */
   private readonly secretHolds = new Map<string, { count: number; readonly questionIds: readonly string[] }>()
   constructor(private readonly bridge: () => RequestDraftBridge | undefined = () => window.sotto?.requestDrafts) {}
@@ -292,6 +294,7 @@ export class RequestAnswerStore {
     const binding: DraftBinding = existing ?? { target, bridge, loading: null, retiring: null, writing: Promise.resolve(true), loaded: false,
       statusRead: 0, generation: 0, offChanged: null }
     this.bindings.set(key, binding)
+    if (!existing) this.version += 1
     const before = this.get(ownerId, requestId)
     if (!binding.loaded) this.set(ownerId, requestId, { ...before, save: 'loading', saveError: null })
     this.watch(ownerId, requestId, binding)
@@ -572,34 +575,45 @@ export class RequestAnswerStore {
     if (needsSave) await this.flush(ownerId, requestId)
   }
 
-  /** Whether any in-progress request answers or durable draft bindings exist in this store. */
-  hasAny(): boolean {
+  mutationVersion(): number { return this.version }
+
+  private hasAny(): boolean {
     return this.entries.size > 0 || this.bindings.size > 0
   }
 
   /**
-   * Prune every thread owner that currently holds entries or durable bindings against `threads` in O(active owners)
-   * rather than scanning all entries and bindings once per thread in the workspace.
+   * Prune every thread owner that currently holds entries or durable bindings against `threads` (and threads removed
+   * since `previousThreads`) in O(active owners). Composite keys and Watcher questions not in either thread list are
+   * never touched.
    */
-  pruneThreads(threads: readonly { readonly id: string; readonly requests: readonly AgentRequest[] }[]): void {
+  pruneThreads(
+    threads: readonly { readonly id: string; readonly requests: readonly AgentRequest[] }[],
+    previousThreads: readonly { readonly id: string }[] = [],
+  ): void {
     if (!this.hasAny()) return
-    const owners = new Set<string>()
+    const candidateOwners = new Set<string>()
     for (const key of this.entries.keys()) {
-      const separator = key.indexOf('\0')
+      const separator = key.lastIndexOf('\0')
       if (separator <= 0) continue
       const requestId = key.slice(separator + 1)
-      if (!this.bindings.has(key) && !isWatcherQuestionRequest(requestId)) owners.add(key.slice(0, separator))
+      if (!this.bindings.has(key) && !isWatcherQuestionRequest(requestId)) candidateOwners.add(key.slice(0, separator))
     }
     for (const binding of this.bindings.values()) {
-      if (binding.target.kind === 'thread' && !binding.retiring) owners.add(binding.target.ownerId)
+      if (binding.target.kind === 'thread' && !binding.retiring) candidateOwners.add(binding.target.ownerId)
     }
-    if (owners.size === 0) return
+    if (candidateOwners.size === 0) return
     const liveByOwner = new Map<string, readonly AgentRequest[]>()
     for (const thread of threads) {
-      if (owners.has(thread.id)) liveByOwner.set(thread.id, thread.requests)
+      if (candidateOwners.has(thread.id)) {
+        liveByOwner.set(thread.id, thread.requests)
+        if (liveByOwner.size === candidateOwners.size) break
+      }
     }
-    for (const ownerId of owners) {
-      this.prune(ownerId, liveByOwner.get(ownerId) ?? [])
+    for (const [ownerId, live] of liveByOwner) this.prune(ownerId, live)
+    if (liveByOwner.size < candidateOwners.size) {
+      for (const thread of previousThreads) {
+        if (candidateOwners.has(thread.id) && !liveByOwner.has(thread.id)) this.prune(thread.id, [])
+      }
     }
   }
 
@@ -609,7 +623,6 @@ export class RequestAnswerStore {
    * every agent state while any thread worked.
    */
   prune(ownerId: string, live: readonly AgentRequest[]): void {
-    if (!this.hasAny()) return
     const prefix = `${ownerId}\0`
     let changed = false
     for (const key of [...this.entries.keys()]) {
@@ -672,6 +685,7 @@ export class RequestAnswerStore {
     }
     if (forget && kept === entry) return
     this.entries.set(key, kept)
+    this.version += 1
     this.emit()
   }
 

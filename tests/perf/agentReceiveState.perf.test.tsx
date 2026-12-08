@@ -13,12 +13,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentProvider, useAgentConnection, useAgents } from '../../src/renderer/src/agents/AgentContext'
 import { createStateSharing, share } from '../../src/renderer/src/agents/stateSharing'
 import { answeredChoices } from '../../src/renderer/src/agents/requests/answeredChoices'
-import { requestAnswerStore } from '../../src/renderer/src/agents/requests/requestAnswers'
+import { requestAnswerOwnerKey, requestAnswerStore, RequestAnswerStore } from '../../src/renderer/src/agents/requests/requestAnswers'
+import { watcherQuestionRequestId } from '../../src/shared/watcherQuestions'
 import {
   agentShell,
   defaultAgentConfiguration,
   EMPTY_AGENT_HOST,
   type AgentBridge,
+  type AgentCommand,
   type AgentMessage,
   type AgentRequest,
   type AgentState,
@@ -26,6 +28,7 @@ import {
   type AgentThreadDetail,
   type AgentThreadDetailUpdate,
 } from '../../src/shared/agents'
+import type { RequestDraftBridge, RequestDraftTarget } from '../../src/shared/requestDrafts'
 import { DEFAULT_SETTINGS } from '../../src/shared/settings'
 import { threadsStateFixture } from '../fixtures/agentState'
 import { PERF_BENCH, median, round } from '../fixtures/perfBench'
@@ -296,7 +299,23 @@ describe('renderer AgentContext.receiveState and stateSharing work budget', () =
       )
       expect(seenContexts.at(-1)).toBe(ctxBefore)
 
-      // Hide the window after visible commits: non-structural streaming updates are held, while a request change commits immediately.
+      // Changing responseStreaming or showBrowserPreviews updates the memoized context value.
+      rerender(
+        <AgentProvider settings={{ ...DEFAULT_SETTINGS, responseStreaming: 'complete', showBrowserPreviews: true }}>
+          <Consumer />
+        </AgentProvider>,
+      )
+      const ctxStreamingOff = seenContexts.at(-1)
+      expect(ctxStreamingOff).not.toBe(ctxBefore)
+      rerender(
+        <AgentProvider settings={{ ...DEFAULT_SETTINGS, responseStreaming: 'complete', showBrowserPreviews: false }}>
+          <Consumer />
+        </AgentProvider>,
+      )
+      expect(seenContexts.at(-1)).not.toBe(ctxStreamingOff)
+
+      // Hide the window after visible commits: non-structural streaming updates are held, while a request change,
+      // a historyEnabled change, a stale shell, or an urgent command reply commits immediately.
       hidden.mockReturnValue(true)
       const beforeHiddenCount = seenContexts.length
       const nextShell1 = agentShell(buildState([{ ...t0, updatedAt: '2026-12-08T00:01:00.000Z' }], 'thread-0', 'chunk-1'))
@@ -308,9 +327,214 @@ describe('renderer AgentContext.receiveState and stateSharing work budget', () =
       act(() => { link.pushShell(nextShell2) })
       await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
       expect(seenContexts.length).toBeGreaterThan(beforeHiddenCount)
+
+      // Toggling historyEnabled while hidden commits immediately.
+      const beforeHistoryCount = seenContexts.length
+      const historyOffShell = { ...nextShell2, historyEnabled: false }
+      act(() => { link.pushShell(historyOffShell) })
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+      expect(seenContexts.length).toBeGreaterThan(beforeHistoryCount)
+
+      // Stale shell while hidden commits without being held.
+      const beforeStaleCount = seenContexts.length
+      act(() => { link.pushShell({ ...historyOffShell, stale: true, notice: 'stale-shell' }) })
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+      expect(seenContexts.length).toBeGreaterThan(beforeStaleCount)
+
+      // Urgent command reply while hidden commits immediately.
+      const beforeCommandCount = seenContexts.length
+      const ctxForCmd = seenContexts.at(-1) as { command: (cmd: AgentCommand) => Promise<AgentState | null> }
+      await act(async () => { await ctxForCmd.command({ type: 'select-thread', threadId: 'thread-0' }) })
+      expect(seenContexts.length).toBeGreaterThan(beforeCommandCount)
+
+      // Round-trip hidden -> visible -> hidden still holds non-structural updates after returning to hidden.
+      hidden.mockReturnValue(false)
+      act(() => {
+        window.dispatchEvent(new Event('visibilitychange'))
+        link.pushShell(agentShell(buildState([{ ...t0, requests: [], updatedAt: '2026-12-08T00:02:00.000Z' }], 'thread-0', 'visible-tick')))
+      })
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+      hidden.mockReturnValue(true)
+      const beforeSecondHidden = seenContexts.length
+      act(() => { link.pushShell(agentShell(buildState([{ ...t0, requests: [], updatedAt: '2026-12-08T00:03:00.000Z' }], 'thread-0', 'hidden-again'))) })
+      await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+      expect(seenContexts.length).toBe(beforeSecondHidden)
     } finally {
       Object.defineProperty(window, 'sotto', { configurable: true, writable: true, value: previousWindowSotto })
     }
+  })
+
+  it('caches loading splices, handles detail eviction past the 16-thread cache limit, and switches active/viewed threads cleanly', async () => {
+    const THREADS = 24
+    const baseThreads = Array.from({ length: THREADS }, (_, index) => makeThread(index))
+    let state = buildState(baseThreads, 'thread-0')
+    const stateListeners = new Set<(next: AgentState) => void>()
+    const detailListeners = new Set<(update: AgentThreadDetailUpdate) => void>()
+    let resolveDetail0: ((detail: AgentThreadDetail | null) => void) | null = null
+    const bridge: AgentBridge = {
+      get: async () => agentShell(state),
+      command: async () => agentShell(state),
+      onState: listener => {
+        stateListeners.add(listener)
+        return () => stateListeners.delete(listener)
+      },
+      threadDetail: threadId => {
+        if (threadId === 'thread-0') {
+          return new Promise<AgentThreadDetail | null>(resolve => { resolveDetail0 = resolve })
+        }
+        return Promise.resolve({
+          threadId,
+          revision: 1,
+          messages: [makeMessage(`${threadId}-u`, 'user', 'Prompt'), makeMessage(`${threadId}-a`, 'assistant', `Reply ${threadId}`)],
+        })
+      },
+      onThreadDetail: listener => {
+        detailListeners.add(listener)
+        return () => detailListeners.delete(listener)
+      },
+    }
+
+    const { result } = renderHook(() => useAgentConnection(bridge))
+    await waitFor(() => expect(result.current.state?.host.threads[0]?.historyStatus).toBe('loading'))
+
+    // While thread-0 is still loading, an unrelated shell update keeps the exact cached loading splice reference.
+    const loadingRef = result.current.state!.host.threads[0]!
+    const nextList = state.host.threads.slice()
+    nextList[1] = { ...nextList[1]!, title: 'Renamed 1' }
+    state = { ...state, host: { ...state.host, threads: nextList } }
+    act(() => { for (const listener of stateListeners) listener(agentShell(state)) })
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+    expect(result.current.state!.host.threads[0]).toBe(loadingRef)
+
+    // Resolving thread-0's detail replaces the loading splice with actual history.
+    act(() => {
+      resolveDetail0?.({
+        threadId: 'thread-0',
+        revision: 1,
+        messages: [makeMessage('t0-u', 'user', 'Prompt'), makeMessage('t0-a', 'assistant', 'Loaded 0')],
+      })
+    })
+    await waitFor(() => expect(result.current.state?.host.threads[0]?.messages).toHaveLength(2))
+
+    // Push 22 distinct thread details (exceeds DETAIL_CACHE_LIMIT=16 + SPLICED_CACHE_SLACK=4) to exercise eviction and splice-cache cleanup.
+    for (let i = 1; i <= 22; i++) {
+      act(() => {
+        for (const listener of detailListeners) {
+          listener({
+            threadId: `thread-${i}`,
+            revision: 1,
+            messages: [makeMessage(`t${i}-u`, 'user', 'Q'), makeMessage(`t${i}-a`, 'assistant', `Reply ${i}`)],
+          })
+        }
+      })
+    }
+    await act(async () => { await Promise.resolve() })
+    // Oldest non-active detail (thread-1) was evicted back to empty shell messages, while active thread-0 and newest thread-22 keep history.
+    expect(result.current.state!.host.threads[1]!.messages).toHaveLength(0)
+    expect(result.current.state!.host.threads[0]!.messages).toHaveLength(2)
+    expect(result.current.state!.host.threads[22]!.messages).toHaveLength(2)
+
+    // Switching active thread to an evicted thread re-fetches and splices its history cleanly.
+    state = { ...state, activeThreadId: 'thread-1' }
+    act(() => { for (const listener of stateListeners) listener(agentShell(state)) })
+    await waitFor(() => expect(result.current.state?.host.threads[1]?.messages).toHaveLength(2))
+  })
+
+  it('preserves Watcher questions, composite owner keys, unseen owners, and durable bindings while pruning removed threads and between-shell drafts', async () => {
+    const req1 = makeRequest('req-1', 'Keep?')
+    const req2 = makeRequest('req-2', 'Drop?')
+    const sampleQuestions = [{ id: 'q1', header: 'Q', question: 'Pick', multiSelect: false, allowFreeText: false, options: [{ id: 'yes', label: 'Yes' }] }]
+    const compositeOwner = requestAnswerOwnerKey('thread-1', {
+      ...req1,
+      questions: sampleQuestions,
+    }, { kind: 'thread', providerId: 'claude', ownerId: 'thread-1' })
+    const watcherReqId = watcherQuestionRequestId('wq-1')
+
+    const statusCalls: string[] = []
+    const draftBridge: RequestDraftBridge = {
+      list: async () => [],
+      discard: async () => true,
+      get: async () => null,
+      status: async target => {
+        statusCalls.push(target.requestId)
+        return { status: 'missing' }
+      },
+      save: async draft => draft,
+      check: async () => ({ status: 'editable', draft: null }),
+    }
+    const store = new RequestAnswerStore(() => draftBridge)
+    const target: RequestDraftTarget = {
+      kind: 'thread',
+      providerId: 'claude',
+      ownerId: 'thread-1',
+      requestId: 'req-bound',
+      questions: sampleQuestions,
+    }
+    await store.connect('thread-1', 'req-bound', target)
+    store.select('thread-1', 'req-1', 'q1', { optionIds: ['yes'], other: false, text: 'live' })
+    store.select('thread-1', 'req-2', 'q1', { optionIds: ['no'], other: false, text: 'stale' })
+    store.select('thread-1', watcherReqId, 'q1', { optionIds: ['yes'], other: false, text: 'watcher' })
+    store.select(compositeOwner, 'req-1', 'q1', { optionIds: ['yes'], other: false, text: 'composite' })
+    store.select('unseen-thread', 'req-unseen', 'q1', { optionIds: ['yes'], other: false, text: 'unseen' })
+
+    // First broadcast has thread-1 with only req-1 live: req-2 is pruned, durable binding begins retirement check,
+    // while Watcher question, composite owner key, and unseen-thread are all untouched.
+    const t1 = makeThread(1, { requests: [req1] })
+    const t2 = makeThread(2, { requests: [req2] })
+    store.pruneThreads([t1, t2], [])
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(store.get('thread-1', 'req-1').selections.q1?.text).toBe('live')
+    expect(store.get('thread-1', 'req-2').selections.q1).toBeUndefined()
+    expect(store.get('thread-1', watcherReqId).selections.q1?.text).toBe('watcher')
+    expect(store.get(compositeOwner, 'req-1').selections.q1?.text).toBe('composite')
+    expect(store.get('unseen-thread', 'req-unseen').selections.q1?.text).toBe('unseen')
+    expect(statusCalls.filter(id => id === 'req-bound').length).toBeGreaterThanOrEqual(2)
+
+    // Removing thread-2 via previousThreads prunes its entry.
+    store.select('thread-2', 'req-2', 'q1', { optionIds: ['no'], other: false, text: 't2' })
+    store.pruneThreads([t1], [t1, t2])
+    expect(store.get('thread-2', 'req-2').selections.q1).toBeUndefined()
+
+    // An entry written between shell broadcasts for an already-gone request is pruned on the very next detail delta.
+    const link = createFakeLink([makeThread(0, { status: 'running' }), makeThread(1, { requests: [] })], 'thread-0')
+    const { result } = renderHook(() => useAgentConnection(link.bridge))
+    await waitFor(() => expect(result.current.state?.host.threads[0]?.messages).toHaveLength(2))
+    requestAnswerStore.select('thread-1', 'req-already-gone', 'q1', { optionIds: ['yes'], other: false, text: 'late' })
+    expect(requestAnswerStore.get('thread-1', 'req-already-gone').selections.q1?.text).toBe('late')
+    act(() => {
+      link.pushDetail({
+        threadId: 'thread-0',
+        baseRevision: 1,
+        revision: 2,
+        messageDeltas: [{ id: 'thread-0-a', appendText: ' delta' }],
+        activityDeltas: [],
+      })
+    })
+    await act(async () => { await Promise.resolve() })
+    expect(requestAnswerStore.get('thread-1', 'req-already-gone').selections.q1).toBeUndefined()
+
+    // answeredChoices.observeThreads: unseen owners untouched, removed threads marked gone, reused request IDs forgotten.
+    answeredChoices.note('thread-1', 'req-reused', 'Yes', true, 1)
+    answeredChoices.note('unseen-owner', 'req-other', 'Allow', true, 1)
+    const withReq = makeThread(1, { requests: [makeRequest('req-reused', 'First')] })
+    const withoutReq = makeThread(1, { requests: [] })
+    answeredChoices.observeThreads([withReq], [])
+    expect(answeredChoices.sent('thread-1', 'req-reused')).toBe('Yes')
+    expect(answeredChoices.sent('unseen-owner', 'req-other')).toBe('Allow')
+    // Request disappears when thread-1 leaves; then thread-1 reappears with the same request ID -> forgotten.
+    answeredChoices.observeThreads([], [withReq])
+    expect(answeredChoices.sent('thread-1', 'req-reused')).toBe('Yes')
+    answeredChoices.observeThreads([withReq], [])
+    expect(answeredChoices.sent('thread-1', 'req-reused')).toBeUndefined()
+    // Unseen owner was never marked gone, so still preserved.
+    expect(answeredChoices.sent('unseen-owner', 'req-other')).toBe('Allow')
+    // Also verify leaving via empty requests on live thread then reappearing forgets the reused ID.
+    answeredChoices.note('thread-1', 'req-reused', 'No', true, 1)
+    answeredChoices.observeThreads([withoutReq], [withReq])
+    answeredChoices.observeThreads([withReq], [withoutReq])
+    expect(answeredChoices.sent('thread-1', 'req-reused')).toBeUndefined()
   })
 
   it.skipIf(!PERF_BENCH)('benchmarks owner-scale stateSharing and AgentContext streaming throughput', async () => {

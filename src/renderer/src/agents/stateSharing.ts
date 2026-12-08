@@ -42,6 +42,9 @@ function keyOf(value: unknown): string | undefined {
   return key
 }
 
+/** Maximum mismatched items scanned linearly with `previous.includes` before indexing `previous` into a `Set`. */
+const LINEAR_HELD_SCAN_LIMIT = 4
+
 function shareArray(previous: readonly unknown[], next: readonly unknown[], arrays?: SharedArrays): readonly unknown[] {
   const prevLen = previous.length
   const nextLen = next.length
@@ -55,24 +58,27 @@ function shareArray(previous: readonly unknown[], next: readonly unknown[], arra
   let shared: unknown[] | undefined
   let byKey: Map<string, unknown> | undefined
   let held: Set<unknown> | undefined
+  let heldScans = 0
 
-  const ensureIndex = (): void => {
-    if (held !== undefined) return
+  const isHeld = (item: unknown): boolean => {
+    if (held !== undefined) return held.has(item)
+    if (heldScans < LINEAR_HELD_SCAN_LIMIT) {
+      heldScans++
+      return previous.includes(item)
+    }
+    held = new Set(previous)
+    return held.has(item)
+  }
+
+  const ensureByKey = (): Map<string, unknown> => {
+    if (byKey !== undefined) return byKey
     byKey = new Map<string, unknown>()
-    held = new Set<unknown>()
     for (let i = 0; i < prevLen; i++) {
       const item = previous[i]
-      held.add(item)
       const key = keyOf(item)
       if (key !== undefined && !byKey.has(key)) byKey.set(key, item)
     }
-  }
-
-  const matchIndexed = (item: unknown, prevItem: unknown, precomputedKey?: string | null): unknown => {
-    if (held!.has(item)) return item
-    const key = precomputedKey === undefined ? keyOf(item) : precomputedKey
-    const candidate = key !== null && key !== undefined && byKey!.has(key) ? byKey!.get(key) : prevItem
-    return shareValue(candidate, item, arrays)
+    return byKey
   }
 
   for (let index = firstMismatch; index < nextLen; index++) {
@@ -83,17 +89,24 @@ function shareArray(previous: readonly unknown[], next: readonly unknown[], arra
       continue
     }
     let value: unknown
-    if (held === undefined && index < prevLen) {
+    if (typeof item === 'object' && item !== null && isHeld(item)) {
+      // An object already held anywhere in `previous` keeps its own reference without walking keys of unchanged items.
+      value = item
+    } else if (byKey === undefined && index < prevLen) {
       const key = keyOf(item)
       if (key !== undefined && key === keyOf(prevItem)) {
+        // In-place same-key update reconciles directly against `previous[index]` so unchanged elements are never read.
         value = shareValue(prevItem, item, arrays)
       } else {
-        ensureIndex()
-        value = matchIndexed(item, prevItem, key ?? null)
+        const keys = ensureByKey()
+        const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
+        value = shareValue(candidate, item, arrays)
       }
     } else {
-      ensureIndex()
-      value = matchIndexed(item, prevItem)
+      const key = keyOf(item)
+      const keys = ensureByKey()
+      const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
+      value = shareValue(candidate, item, arrays)
     }
     if (index >= prevLen || !Object.is(value, prevItem)) same = false
     if (!Object.is(value, item)) {

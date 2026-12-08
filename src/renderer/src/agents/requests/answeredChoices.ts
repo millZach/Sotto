@@ -115,19 +115,28 @@ class AnsweredChoices {
     while (this.size > ANSWERED_KEPT) this.dropOldest()
     this.changed()
   }
+  private version = 0
   /** Whether anything is kept for this thread, so the window tells only those threads' requests. */
   has(threadId: string): boolean { return this.threads.has(threadId) }
-  /** Whether any answered choices are currently tracked across threads. */
-  hasAny(): boolean { return this.threads.size > 0 }
-  /** Observe the current live requests for every thread that has tracked answered choices, including removed threads. */
-  observeThreads(threads: readonly { readonly id: string; readonly requests: readonly { readonly id: string }[] }[]): void {
+  mutationVersion(): number { return this.version }
+  /** Observe the current live requests for every tracked thread present in `threads` or removed since `previousThreads`. */
+  observeThreads(
+    threads: readonly { readonly id: string; readonly requests: readonly { readonly id: string }[] }[],
+    previousThreads: readonly { readonly id: string }[] = [],
+  ): void {
     if (this.threads.size === 0) return
     const liveByThread = new Map<string, readonly { readonly id: string }[]>()
     for (const thread of threads) {
-      if (this.threads.has(thread.id)) liveByThread.set(thread.id, thread.requests)
+      if (this.threads.has(thread.id)) {
+        liveByThread.set(thread.id, thread.requests)
+        if (liveByThread.size === this.threads.size) break
+      }
     }
-    for (const threadId of [...this.threads.keys()]) {
-      this.observe(threadId, liveByThread.get(threadId) ?? [])
+    for (const [threadId, live] of liveByThread) this.observe(threadId, live)
+    if (liveByThread.size < this.threads.size) {
+      for (const thread of previousThreads) {
+        if (this.threads.has(thread.id) && !liveByThread.has(thread.id)) this.observe(thread.id, [])
+      }
     }
   }
   /**
@@ -156,13 +165,13 @@ class AnsweredChoices {
     const answered = this.threads.get(threadId)?.get(requestId)
     return answered?.sent ? answered.count : undefined
   }
-  clear(): void { this.threads.clear(); this.size = 0 }
+  clear(): void { this.threads.clear(); this.size = 0; this.version += 1 }
   private dropOldest(): void {
     const [threadId, thread] = this.threads.entries().next().value!
     thread.delete(thread.keys().next().value!)
     this.size--
     if (thread.size === 0) this.threads.delete(threadId)
   }
-  private changed(): void { for (const listener of [...this.listeners]) listener() }
+  private changed(): void { this.version += 1; for (const listener of [...this.listeners]) listener() }
 }
 export const answeredChoices = new AnsweredChoices()
