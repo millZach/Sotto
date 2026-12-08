@@ -33,7 +33,7 @@ export const LINK_ID_LENGTH = 16
 const VERSION = '1'
 
 /** A part of a Connect link, as a refusal names it; `link` is the link as a whole. */
-export type ConnectLinkPart = 'link' | 'version' | 'relay address' | 'relay ID' | 'computer key' | 'link ID' | 'secret' | 'pairing code'
+export type ConnectLinkPart = 'link' | 'version' | 'relay address' | 'relay ID' | 'Connect key' | 'link ID' | 'secret' | 'pairing code'
 
 export class ConnectLinkError extends Error {
   constructor(readonly part: ConnectLinkPart, message: string) {
@@ -43,7 +43,7 @@ export class ConnectLinkError extends Error {
 }
 
 /** Each parameter in the link, in the order it is written, and the part it is. */
-const PARTS = { v: 'version', relay: 'relay address', id: 'relay ID', key: 'computer key', link: 'link ID', secret: 'secret', code: 'pairing code' } as const satisfies Record<string, ConnectLinkPart>
+const PARTS = { v: 'version', relay: 'relay address', id: 'relay ID', key: 'Connect key', link: 'link ID', secret: 'secret', code: 'pairing code' } as const satisfies Record<string, ConnectLinkPart>
 type Parameter = keyof typeof PARTS
 const isParameter = (name: string): name is Parameter => Object.hasOwn(PARTS, name)
 const ORDER = Object.keys(PARTS) as Parameter[]
@@ -68,7 +68,7 @@ export function writeConnectLink(link: ConnectLink): string {
   for (const { parameter, field, length } of BINARY_PARTS) {
     if (link[field].length !== length) throw new ConnectLinkError(PARTS[parameter], `Sotto could not make a Connect link: its ${PARTS[parameter]} must be ${length} bytes. Make a new link.`)
   }
-  if (!isUsableX25519PublicKey(link.handshakeKey)) throw new ConnectLinkError('computer key', 'Sotto could not make a Connect link: its computer key cannot take part in a handshake. Make a new link.')
+  if (!isUsableX25519PublicKey(link.handshakeKey)) throw new ConnectLinkError('Connect key', 'Sotto could not make a Connect link: its Connect key cannot take part in a handshake. Make a new link.')
   if (!CODE.test(link.code)) throw new ConnectLinkError('pairing code', 'Sotto could not make a Connect link: its pairing code is not one Sotto issues. Make a new link.')
   const values = { v: VERSION, relay: encodeURIComponent(relay), code: link.code } as Record<Parameter, string>
   for (const { parameter, field } of BINARY_PARTS) values[parameter] = link[field].toString('base64url')
@@ -81,10 +81,16 @@ export function readConnectLink(text: string): ConnectLink {
   if (!trimmed.startsWith(CONNECT_LINK_PREFIX)) throw new ConnectLinkError('link', 'This is not a Sotto Connect link. Copy the link again from the computer, or make a new one there.')
   const values = new Map<Parameter, string>()
   let last = -1
-  for (const pair of trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')) {
+  const pairs = trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')
+  for (const [index, pair] of pairs.entries()) {
     const equals = pair.indexOf('=')
     const name = equals < 0 ? pair : pair.slice(0, equals)
-    if (!isParameter(name)) throw new ConnectLinkError('link', `This Connect link has a part Sotto does not know. ${NEW_LINK}`)
+    if (!isParameter(name)) {
+      // A link cut off inside a part's name, as a short copy leaves it, names the part it lost.
+      const cut = equals < 0 && name && index === pairs.length - 1 ? ORDER.slice(last + 1).find(next => next.startsWith(name)) : undefined
+      if (cut) throw new ConnectLinkError(PARTS[cut], `This Connect link is cut off before its ${PARTS[cut]}. Copy the whole link again from the computer.`)
+      throw new ConnectLinkError('link', `This Connect link has a part Sotto does not know. ${NEW_LINK}`)
+    }
     if (values.has(name)) throw new ConnectLinkError(PARTS[name], `This Connect link has its ${PARTS[name]} twice. ${NEW_LINK}`)
     const place = ORDER.indexOf(name)
     if (place < last) throw new ConnectLinkError('link', `This Connect link's parts are out of order. ${NEW_LINK}`)
@@ -113,7 +119,7 @@ export function readConnectLink(text: string): ConnectLink {
     if (!bytes || bytes.length !== length || bytes.toString('base64url') !== encoded) throw new ConnectLinkError(PARTS[parameter], `This Connect link's ${PARTS[parameter]} is damaged. ${NEW_LINK}`)
     binary[field] = bytes
   }
-  if (!isUsableX25519PublicKey(binary.handshakeKey)) throw new ConnectLinkError('computer key', `This Connect link's computer key cannot be used. ${NEW_LINK}`)
+  if (!isUsableX25519PublicKey(binary.handshakeKey)) throw new ConnectLinkError('Connect key', `This Connect link's Connect key cannot be used. ${NEW_LINK}`)
   const code = value('code')
   if (!CODE.test(code)) throw new ConnectLinkError('pairing code', `This Connect link's pairing code is damaged. ${NEW_LINK}`)
   return { relayAddress: relay, ...binary, code }

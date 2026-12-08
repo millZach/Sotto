@@ -103,7 +103,7 @@ describe('the Connect link', () => {
     expect(() => writeConnectLink({ ...good, relayAddress: 'http://connect.saysotto.com' })).toThrow(ConnectLinkError)
     expect(() => writeConnectLink({ ...good, secret: randomBytes(16) })).toThrow(/secret/)
     expect(() => writeConnectLink({ ...good, code: 'ABC' })).toThrow(/pairing code/)
-    expect(() => writeConnectLink({ ...good, handshakeKey: Buffer.alloc(32) })).toThrow(/computer key/)
+    expect(() => writeConnectLink({ ...good, handshakeKey: Buffer.alloc(32) })).toThrow(/Connect key/)
   })
 
   it('takes a relay address only as an https origin', () => {
