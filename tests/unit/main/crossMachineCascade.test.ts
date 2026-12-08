@@ -469,6 +469,7 @@ describe('Stop, Settle and Restore across machines', () => {
       const forgeClock = '2026-10-28T13:00:00.000Z'
       const settles = new CascadedSettles(directory)
       await settles.load()
+      const keepSpy = vi.spyOn(settles, 'keep')
       const { router, local, forge, mac } = machines(true, { status: 'idle' }, { forge: { status: 'idle' }, mac: { status: 'idle' } },
         { cascadedSettles: settles }, { local: () => SETTLED_AT, forge: () => forgeClock, mac: () => '2026-10-28T10:00:02.000Z' })
       try {
@@ -483,6 +484,9 @@ describe('Stop, Settle and Restore across machines', () => {
         router.replace(forge.connection)
         await vi.waitFor(() => expect(forge.command).toHaveBeenCalledWith({ type: 'settle-thread', threadId: 'check' }, desktopWindowClient()))
         await vi.waitFor(() => expect(settles.of(parentKey)?.settledStamps?.get(hostEntityKey(FORGE, 'check'))).toBe(forgeClock))
+        // CascadedSettles.keep updates memory before AtomicJsonStore.writeLatest finishes on disk (#3062):
+        // wait for the in-flight keep() writes to settle before simulating a restart reload.
+        await Promise.all(keepSpy.mock.results.map(result => result.type === 'return' ? result.value : undefined))
         // Verify exact stamp persists across restart and restores check even though 3 hours apart from parent's settle.
         const reloaded = new CascadedSettles(directory)
         await reloaded.load()
