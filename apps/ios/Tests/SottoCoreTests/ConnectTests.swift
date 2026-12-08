@@ -351,6 +351,8 @@ final class ConnectTests: XCTestCase {
         for refusal in vectors.refused {
             XCTAssertThrowsError(try ConnectLink(reading: refusal.text), refusal.why) {
                 XCTAssertEqual(($0 as? ConnectLinkError)?.part.rawValue, refusal.part, refusal.why)
+                // A cut-off link asks for the whole link to be copied again, not for a new one.
+                XCTAssertEqual(($0 as? ConnectLinkError)?.reason == .cutOff, refusal.why.hasPrefix("the link cut off"), refusal.why)
             }
         }
     }

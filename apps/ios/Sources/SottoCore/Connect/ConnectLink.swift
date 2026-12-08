@@ -33,7 +33,7 @@ public enum ConnectLinkPart: String, Sendable {
     case link, version
     case relayAddress = "relay address"
     case relayID = "relay ID"
-    case computerKey = "computer key"
+    case connectKey = "Connect key"
     case linkID = "link ID"
     case secret
     case pairingCode = "pairing code"
@@ -42,7 +42,7 @@ public enum ConnectLinkPart: String, Sendable {
 /// Why a Connect link was refused, and which part. The app words it; every refusal asks for a new link.
 public struct ConnectLinkError: Error, Equatable, Sendable {
     public enum Reason: Sendable {
-        case notALink, unknownPart, outOfOrder, repeated, missing, otherVersion, damaged
+        case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, otherVersion, damaged
     }
     public let part: ConnectLinkPart
     public let reason: Reason
@@ -51,7 +51,7 @@ public struct ConnectLinkError: Error, Equatable, Sendable {
 extension ConnectLink {
     /// The parameters in the order a link writes them, and the part each one is.
     private static let parts: [(name: String, part: ConnectLinkPart)] = [
-        ("v", .version), ("relay", .relayAddress), ("id", .relayID), ("key", .computerKey), ("link", .linkID), ("secret", .secret), ("code", .pairingCode),
+        ("v", .version), ("relay", .relayAddress), ("id", .relayID), ("key", .connectKey), ("link", .linkID), ("secret", .secret), ("code", .pairingCode),
     ]
 
     /// Reads a Connect link, or refuses it naming the part that is wrong. The link is read as Unicode scalars, the way
@@ -66,10 +66,15 @@ extension ConnectLink {
         guard link.starts(with: prefix) else { throw ConnectLinkError(part: .link, reason: .notALink) }
         var values: [Int: String.UnicodeScalarView] = [:]
         var last = -1
-        for pair in link[prefix.count...].split(separator: "&", omittingEmptySubsequences: false) {
+        let pairs = link[prefix.count...].split(separator: "&", omittingEmptySubsequences: false)
+        for (index, pair) in pairs.enumerated() {
             let equals = pair.firstIndex(of: "=")
             let name = pair[..<(equals ?? pair.endIndex)]
             guard let place = Self.parts.firstIndex(where: { $0.name.unicodeScalars.elementsEqual(name) }) else {
+                // A link cut off inside the next part's name, or just before it, as a short copy leaves it, names that part.
+                if equals == nil, index == pairs.count - 1, last + 1 < Self.parts.count, Self.parts[last + 1].name.unicodeScalars.starts(with: name) {
+                    throw ConnectLinkError(part: Self.parts[last + 1].part, reason: .cutOff)
+                }
                 throw ConnectLinkError(part: .link, reason: .unknownPart)
             }
             guard values[place] == nil else { throw ConnectLinkError(part: Self.parts[place].part, reason: .repeated) }
@@ -89,14 +94,14 @@ extension ConnectLink {
               Self.encodeURIComponent(relay).unicodeScalars.elementsEqual(encodedRelay.unicodeScalars) else {
             throw ConnectLinkError(part: .relayAddress, reason: .damaged)
         }
-        // Each binary part is checked in the desktop's order, and the computer key's use after them all, so a link
+        // Each binary part is checked in the desktop's order, and the Connect key's use after them all, so a link
         // with two damaged parts names the same one on both.
         func binary(_ part: ConnectLinkPart, length: Int) throws -> Data { try Self.base64URL(value(part), length: length, part: part) }
         let relayID = try binary(.relayID, length: Self.relayIDLength)
-        let key = try binary(.computerKey, length: NoiseLimits.keyLength)
+        let key = try binary(.connectKey, length: NoiseLimits.keyLength)
         let linkID = try binary(.linkID, length: Self.linkIDLength)
         let secret = try binary(.secret, length: NoiseLimits.keyLength)
-        guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .computerKey, reason: .damaged) }
+        guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .connectKey, reason: .damaged) }
         let code = try value(.pairingCode)
         guard code.count == PairingCode.length, code.allSatisfy({ $0.isASCII && PairingCode.alphabet.contains(Character($0)) }) else {
             throw ConnectLinkError(part: .pairingCode, reason: .damaged)
