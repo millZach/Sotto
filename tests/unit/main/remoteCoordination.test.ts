@@ -141,4 +141,20 @@ describe('remote host parent-thread coordination views (ADR-0216, Slice 3)', () 
     expect((await f.reads.views(key('parent', OTHER))).sent).toEqual([])
     expect((await f.reads.views('unqualified')).sent).toEqual([])
   })
+
+  it('notifies on repeated lostHost calls and falls back cleanly on synchronous throws', async () => {
+    const f = fixture()
+    const exchange = view({ peerThreadId: 'peer-1' })
+    f.answers.set('parent', { threadId: 'parent', sent: [exchange], received: [] })
+    await f.reads.views(key('parent'))
+
+    f.reads.lostHost(HOST)
+    f.reads.lostHost(HOST)
+    expect(f.told).toEqual([[key('parent')], [key('parent')]])
+
+    f.service.coordinationViews.mockImplementationOnce(() => { throw new Error('sync views boom') })
+    expect((await f.reads.views(key('parent'))).sent).toHaveLength(1)
+    f.service.coordinationReply.mockImplementationOnce(() => { throw new Error('sync reply boom') })
+    expect(await f.reads.reply(key('parent'), exchange.id)).toBeNull()
+  })
 })
