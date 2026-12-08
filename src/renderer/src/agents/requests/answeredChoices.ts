@@ -102,6 +102,7 @@ interface Answered { readonly words: string | null; readonly sent: boolean; read
 class AnsweredChoices {
   private readonly threads = new Map<string, Map<string, Answered>>()
   private size = 0
+  private version = 0
   private readonly listeners = new Set<() => void>()
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
   note(threadId: string, requestId: string, words: string | null, sent: boolean, count?: number): void {
@@ -115,7 +116,6 @@ class AnsweredChoices {
     while (this.size > ANSWERED_KEPT) this.dropOldest()
     this.changed()
   }
-  private version = 0
   /** Whether anything is kept for this thread, so the window tells only those threads' requests. */
   has(threadId: string): boolean { return this.threads.has(threadId) }
   mutationVersion(): number { return this.version }
@@ -132,8 +132,9 @@ class AnsweredChoices {
         if (liveByThread.size === this.threads.size) break
       }
     }
+    const hasUnmatched = liveByThread.size < this.threads.size
     for (const [threadId, live] of liveByThread) this.observe(threadId, live)
-    if (liveByThread.size < this.threads.size) {
+    if (hasUnmatched) {
       for (const thread of previousThreads) {
         if (this.threads.has(thread.id) && !liveByThread.has(thread.id)) this.observe(thread.id, [])
       }

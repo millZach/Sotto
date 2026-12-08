@@ -515,7 +515,7 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     const kilobytes = Math.round(approximateDetailBytes(detail.held.values()) / 1024)
     console.info(`sotto: ${detail.held.size} thread details held, about ${kilobytes} KB, ${detail.hits} hits, ${detail.misses} misses`)
   }, [state, detail])
-  return { state: shownState, error, command, threadDrafts }
+  return useMemo<AgentConnection>(() => ({ state: shownState, error, command, threadDrafts }), [shownState, error, command, threadDrafts])
 }
 
 interface AgentContextValue extends AgentConnection {
@@ -561,7 +561,7 @@ export function AgentProvider({ children, settings }: {
     ...connection,
     responseStreaming,
     showBrowserPreviews,
-  }), [connection.state, connection.error, connection.command, connection.threadDrafts, responseStreaming, showBrowserPreviews])
+  }), [connection, responseStreaming, showBrowserPreviews])
   return <AgentContext.Provider value={value}><ResponseStreamingProvider value={responseStreaming}>{children}</ResponseStreamingProvider></AgentContext.Provider>
 }
 

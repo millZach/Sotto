@@ -235,7 +235,7 @@ export class RequestAnswerStore {
   private readonly entries = new Map<string, RequestEntry>()
   private readonly listeners = new Set<() => void>()
   private readonly bindings = new Map<string, DraftBinding>()
-  /** Monotonic count bumped whenever an entry or binding is added, so callers know if re-pruning the same thread list is needed. */
+  /** Monotonic count bumped whenever an entry is written or a binding is added, so callers know if re-pruning the same thread list is needed. */
   private version = 0
   /** How many open cards show each request's secret questions, and which questions those are (#2153). */
   private readonly secretHolds = new Map<string, { count: number; readonly questionIds: readonly string[] }>()

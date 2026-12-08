@@ -535,6 +535,23 @@ describe('renderer AgentContext.receiveState and stateSharing work budget', () =
     answeredChoices.observeThreads([withoutReq], [withReq])
     answeredChoices.observeThreads([withReq], [withoutReq])
     expect(answeredChoices.sent('thread-1', 'req-reused')).toBeUndefined()
+
+    // Regression: when thread A's answered request is forgotten (deleting A from the store) in the SAME observeThreads
+    // call where thread R leaves the list, thread R must still be marked gone so a later reused ID on R is forgotten.
+    answeredChoices.clear()
+    const threadAWithReq = makeThread(10, { requests: [makeRequest('req-a', 'A')] })
+    const threadAEmpty = makeThread(10, { requests: [] })
+    const threadRWithReq = makeThread(11, { requests: [makeRequest('req-r', 'R')] })
+    answeredChoices.note('thread-10', 'req-a', 'Allow', true, 1)
+    answeredChoices.note('thread-11', 'req-r', 'Yes', true, 1)
+    // Mark thread-10's request gone while thread-11 still has req-r live.
+    answeredChoices.observeThreads([threadAEmpty, threadRWithReq], [threadAWithReq, threadRWithReq])
+    // In one shell: thread-10 reuses req-a (forgetting & deleting thread-10) AND thread-11 leaves the list.
+    answeredChoices.observeThreads([threadAWithReq], [threadAEmpty, threadRWithReq])
+    expect(answeredChoices.sent('thread-10', 'req-a')).toBeUndefined()
+    // When thread-11 returns with the same request ID, its earlier answer must be forgotten.
+    answeredChoices.observeThreads([threadAWithReq, threadRWithReq], [threadAWithReq])
+    expect(answeredChoices.sent('thread-11', 'req-r')).toBeUndefined()
   })
 
   it.skipIf(!PERF_BENCH)('benchmarks owner-scale stateSharing and AgentContext streaming throughput', async () => {

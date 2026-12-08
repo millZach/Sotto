@@ -81,13 +81,16 @@ function shareArray(previous: readonly unknown[], next: readonly unknown[], arra
     return byKey
   }
 
+  const reconcileByKey = (key: string | undefined, prevItem: unknown, item: unknown): unknown => {
+    const keys = ensureByKey()
+    const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
+    return shareValue(candidate, item, arrays)
+  }
+
   for (let index = firstMismatch; index < nextLen; index++) {
     const item = next[index]
     const prevItem = index < prevLen ? previous[index] : undefined
-    if (index < prevLen && Object.is(prevItem, item)) {
-      if (shared !== undefined) shared[index] = item
-      continue
-    }
+    if (index < prevLen && Object.is(prevItem, item)) continue
     let value: unknown
     if (typeof item === 'object' && item !== null && isHeld(item)) {
       // An object already held anywhere in `previous` keeps its own reference without walking keys of unchanged items.
@@ -98,22 +101,15 @@ function shareArray(previous: readonly unknown[], next: readonly unknown[], arra
         // In-place same-key update reconciles directly against `previous[index]` so unchanged elements are never read.
         value = shareValue(prevItem, item, arrays)
       } else {
-        const keys = ensureByKey()
-        const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
-        value = shareValue(candidate, item, arrays)
+        value = reconcileByKey(key, prevItem, item)
       }
     } else {
-      const key = keyOf(item)
-      const keys = ensureByKey()
-      const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
-      value = shareValue(candidate, item, arrays)
+      value = reconcileByKey(keyOf(item), prevItem, item)
     }
     if (index >= prevLen || !Object.is(value, prevItem)) same = false
     if (!Object.is(value, item)) {
       borrowed = true
       if (shared === undefined) shared = next.slice()
-      shared[index] = value
-    } else if (shared !== undefined) {
       shared[index] = value
     }
   }
@@ -132,8 +128,6 @@ function shareMap(previous: ReadonlyMap<unknown, unknown>, next: ReadonlyMap<unk
     if (!Object.is(held, value)) {
       borrowed = true
       if (shared === undefined) shared = new Map(next)
-      shared.set(key, held)
-    } else if (shared !== undefined) {
       shared.set(key, held)
     }
   }
@@ -156,8 +150,6 @@ function shareObject(previous: Plain, next: Plain, arrays?: SharedArrays): Plain
     if (!Object.is(value, nextVal)) {
       borrowed = true
       if (shared === undefined) shared = { ...next }
-      shared[key] = value
-    } else if (shared !== undefined) {
       shared[key] = value
     }
   }
