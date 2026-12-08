@@ -99,12 +99,12 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   AcpLiveTurn<AcpOrigin>,
   AcpPendingRequest<TestConnection>
 > {
-  protected readonly providerId = 'test-watcher-acp'
   readonly closedRpcs: AcpRpcHandle[] = []
   private rpcSeq = 0
 
   constructor(dir: string) {
     super({
+      providerId: 'test-watcher-acp',
       state: {
         connected: false, name: 'TestWatcherAcp', version: '1.0', projects: [], models: [], threads: [],
         capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: false, skills: false },

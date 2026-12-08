@@ -87,6 +87,7 @@ export interface AcpPendingRequest<Connection> {
 }
 
 export interface AcpSessionHostConfig<Alias> {
+  readonly providerId: string
   readonly state: AgentHostSnapshot
   readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
   readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
@@ -113,6 +114,7 @@ export abstract class AcpSessionHost<
   Access = void,
   Origin extends AcpOrigin = AcpOrigin,
 > extends ProviderHostBase {
+  protected readonly providerId: string
   protected readonly aliasStore: AtomicJsonStore<Record<string, Alias>>
   protected readonly projectStore: AtomicJsonStore<AgentHostSnapshot['projects']>
   protected aliases: Record<string, Alias> = {}
@@ -143,6 +145,7 @@ export abstract class AcpSessionHost<
 
   protected constructor(config: AcpSessionHostConfig<Alias>) {
     super(config.state)
+    this.providerId = config.providerId
     this.aliasStore = config.aliasStore
     this.projectStore = config.projectStore
     this.getRequestTimeoutMs = config.requestTimeoutMs
@@ -161,7 +164,6 @@ export abstract class AcpSessionHost<
   }
 
   abstract connect(): Promise<AgentHostSnapshot>
-  protected abstract readonly providerId: string
   protected abstract sessionIdOf(alias: Alias): string | undefined
   protected abstract createIndex(alias: Alias): Index
   protected abstract isUncertainError(error: unknown): boolean
