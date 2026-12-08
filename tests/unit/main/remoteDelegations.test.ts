@@ -152,4 +152,15 @@ describe('a remote host\'s delegation reads', () => {
     expect((await f.reads.views(key('parent', OTHER))).unread).toBe('not-connected')
     expect((await f.reads.views('parent')).unread).toBe('not-connected')
   })
+
+  it('does not call now when no read is kept, and returns null when delegationBrief throws synchronously', async () => {
+    const now = vi.fn(() => new Date('2026-10-23T14:06:00.000Z'))
+    const f = fixture()
+    const reads = new RemoteDelegationReads({ connection: () => ({ hostId: HOST, service: f.service }), connected: () => false }, now)
+    expect((await reads.views(key('never-kept'))).unread).toBe('not-connected')
+    expect(now).not.toHaveBeenCalled()
+
+    f.service.delegationBrief.mockImplementationOnce(() => { throw new Error('sync brief boom') })
+    expect(await f.reads.brief(key('child'))).toBeNull()
+  })
 })
