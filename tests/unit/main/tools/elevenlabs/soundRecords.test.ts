@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { SoundRecords, type SoundRecord } from '../../../../../src/main/tools/elevenlabs/records'
+import { ZodError } from 'zod'
+import { parseSoundRecords, SoundRecords, type SoundRecord } from '../../../../../src/main/tools/elevenlabs/records'
 
 /** The record of sounds (ADR-0205; slice 12, part 2): what the month's spending is counted from. Every account is made up. */
 const STUDIO = '55555555-5555-4555-8555-000000000001'
@@ -125,5 +126,20 @@ describe('the record of sounds', () => {
     await records.add(sound())
     const again = new SoundRecords(directory, { historyEnabled: () => true })
     expect(await again.list()).toHaveLength(1)
+  })
+
+  it('composes consecutive failed updates in order and uses the updated cost if the record is forgotten or evicted', async () => {
+    const records = new SoundRecords(directory, { historyEnabled: () => true, kept: 1, now: () => NOW })
+    const making = await records.add(sound({ cost: 0.5, state: 'making', fileName: undefined, bytes: undefined }))
+    await mkdir(join(directory, 'sounds.json.next'))
+    await expect(records.update(making.id, record => ({ ...record, fileName: 'Draft.mp3' }))).rejects.toThrow()
+    await expect(records.update(making.id, record => ({ ...record, state: 'failed', failure: 'rejected', cost: 0 }))).rejects.toThrow()
+    expect(await records.sound(making.id)).toMatchObject({ fileName: 'Draft.mp3', state: 'failed', failure: 'rejected', cost: 0 })
+    await rm(join(directory, 'sounds.json.next'), { recursive: true })
+    // Adding a second record evicts `making` past `kept: 1`; its pending zero cost (not the stale 0.5) must carry to `spent`.
+    await records.add(sound({ cost: 0.1 }))
+    expect((await records.monthSpent()).get(STUDIO)).toBeCloseTo(0.1, 9)
+    expect(JSON.parse(await file()).spent).toBeUndefined()
+    expect(() => parseSoundRecords({ version: 1, sounds: 'not-an-array' })).toThrow(ZodError)
   })
 })
