@@ -20,8 +20,8 @@ export const PAIRING_CODE_LIFETIME_MS = 5 * 60_000
 /** How long one signed session lasts before the client signs a new one with its token. */
 export const SESSION_LIFETIME_MS = 12 * 60 * 60_000
 /** Codes read aloud, so no letters a reader confuses: no I, L, O, U, and no 0 or 1. */
-const CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ'
-const CODE_LENGTH = 8
+export const PAIRING_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ'
+export const PAIRING_CODE_LENGTH = 8
 
 export const pairedClientSchema = z.object({
   clientId: z.string().min(1).max(512),
@@ -65,9 +65,9 @@ function equals(left: string, right: string): boolean {
 }
 
 function randomCode(): string {
-  const bytes = randomBytes(CODE_LENGTH)
+  const bytes = randomBytes(PAIRING_CODE_LENGTH)
   let code = ''
-  for (const byte of bytes) code += CODE_ALPHABET[byte % CODE_ALPHABET.length]
+  for (const byte of bytes) code += PAIRING_CODE_ALPHABET[byte % PAIRING_CODE_ALPHABET.length]
   return code
 }
 
