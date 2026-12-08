@@ -124,7 +124,7 @@ export class RecordReader {
       // caller hears what happened once, then that the connection is over and what to do.
       const message = error instanceof Error ? error.message : 'A record did not open.'
       const reason = message.endsWith(CONNECT_AGAIN) ? message.slice(0, -CONNECT_AGAIN.length).trimEnd() : message
-      throw new RecordError(`${reason} Nothing more can be read on this connection. ${CONNECT_AGAIN}`)
+      throw new RecordError(`${reason} The message it belonged to is lost, and nothing more can be read on this connection. ${CONNECT_AGAIN}`)
     }
   }
 
