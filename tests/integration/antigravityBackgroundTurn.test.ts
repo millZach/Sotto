@@ -1055,7 +1055,12 @@ describe('Antigravity ACP background work, reactive continuations, worker questi
     await host.execute({ type: 'create-thread', commandId: 'c-mid', projectId: 'proj-1', threadId: 't-mid', title: 'Midturn', modelId: 'gemini-3.1-pro' })
 
     await host.execute({ type: 'send', threadId: 't-mid', commandId: 's-mid-1', messageId: 'm-mid-1', text: 'agy-midturn-start' })
-    await expect.poll(async () => (await host.snapshot()).threads.find(t => t.id === 't-mid')?.backgroundWork?.map(item => item.label)).toEqual(['python long_job.py'])
+    await expect.poll(async () => {
+      const current = (await host.snapshot()).threads.find(t => t.id === 't-mid')
+      return current?.status === 'idle' && current.lastTurn?.id === 'm-mid-1' && current.lastTurn.status === 'completed'
+        ? current.backgroundWork?.map(item => item.label)
+        : undefined
+    }).toEqual(['python long_job.py'])
 
     let sawClearedMidTurn = false
     host.subscribe(snap => {
@@ -1064,8 +1069,11 @@ describe('Antigravity ACP background work, reactive continuations, worker questi
     })
 
     await host.execute({ type: 'send', threadId: 't-mid', commandId: 's-mid-2', messageId: 'm-mid-2', text: 'agy-midturn-settle' })
-    await expect.poll(() => sawClearedMidTurn, { timeout: 3_000 }).toBe(true)
-    await expect.poll(async () => (await host.snapshot()).threads.find(t => t.id === 't-mid')?.lastTurn).toEqual({ id: 'm-mid-2', status: 'completed' })
+    await expect.poll(() => sawClearedMidTurn).toBe(true)
+    await expect.poll(async () => {
+      const current = (await host.snapshot()).threads.find(t => t.id === 't-mid')
+      return current?.status === 'idle' ? current.lastTurn : undefined
+    }).toEqual({ id: 'm-mid-2', status: 'completed' })
     const afterSettle = (await host.snapshot()).threads.find(t => t.id === 't-mid')!
     expect(afterSettle.backgroundWork ?? []).toEqual([])
 

@@ -149,6 +149,8 @@ it('Devin shows its thought chunks before its reply', async () => {
   } finally { await f.cleanup() }
 })
 
+const waitForHalfThought = (host: Host) => expect.poll(async () => (await thoughts(host)).map(row => [row.text, row.status])).toEqual([['Half of a', 'running']])
+
 // A stop Sotto makes itself does not pass through the CLI's own exit handling, so it settles the open block too.
 it.each([
   ['the idle reaper stops the CLI', (f: Awaited<ReturnType<typeof claudeFixture>>, id: string) => (f.adapter as unknown as { stopSession(id: string): Promise<void> }).stopSession(id)],
@@ -161,7 +163,7 @@ it.each([
     await f.host.execute({ type: 'create-thread', commandId: 't', threadId: id, projectId: 'p', modelId: f.modelId, title: 'T' })
     await f.host.execute({ type: 'send', commandId: 'send', messageId: 'user', threadId: id, text: 'Think first' })
     await f.action(id, { type: 'complete', text: 'Never sent.', thinking: 'Half of a thought.', holdInThinking: 'release-thought' })
-    await expect.poll(async () => (await thoughts(f.host)).map(row => row.status)).toEqual(['running'])
+    await waitForHalfThought(f.host)
     await stop(f, id)
     expect((await thoughts(f.host)).map(row => [row.text, row.status])).toEqual([['Half of a', 'interrupted']])
   } finally { await f.cleanup() }
@@ -176,7 +178,7 @@ it('Claude settles a thinking block as interrupted when the user stops the turn 
     await f.host.execute({ type: 'create-thread', commandId: 't', threadId: id, projectId: 'p', modelId: f.modelId, title: 'T' })
     await f.host.execute({ type: 'send', commandId: 'send', messageId: 'user', threadId: id, text: 'Think first' })
     await f.action(id, { type: 'complete', text: 'Never sent.', thinking: 'Half of a thought.', holdInThinking: 'release-thought' })
-    await expect.poll(async () => (await thoughts(f.host)).map(row => row.status)).toEqual(['running'])
+    await waitForHalfThought(f.host)
     await writeFile(join(f.root, 'interrupt-script.json'), JSON.stringify({ holdResult: 'release-interrupt-result' }))
     expect(await f.host.execute({ type: 'interrupt', commandId: 'stop', threadId: id })).toEqual({ accepted: true })
     await expect.poll(async () => (await thread(f.host))?.lastTurn?.status).toBe('interrupted')

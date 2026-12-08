@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ThreadHostEvent } from '../../src/main/agents/host'
 import type { RecordedRpc } from '../fixtures/adapterFixture'
 import { devinFixture } from '../fixtures/devinFixture'
+import { readTextWithRetry, writeJsonAtomic } from '../fixtures/devinFs.mjs'
 
 // What a send to Devin costs before Devin hears it, what shows Devin took it, and what it shows while Devin answers
 // (#770). Unless a test says otherwise, polling and the replay fallback are pushed past every deadline, so whatever
@@ -166,9 +167,9 @@ it('refuses the next send when the replay contradicts a dispatch taken on the st
   expect(await send(f, id, 'What Sotto sent')).toEqual({ accepted: true })
   // Devin's own record of the prompt says something else.
   const file = join(f.root, `native-${await f.realId(id)}.json`)
-  const native = JSON.parse(await readFile(file, 'utf8')) as { messages: { role: string; text: string }[] }
+  const native = JSON.parse(await readTextWithRetry(file)) as { messages: { role: string; text: string }[] }
   native.messages.find(message => message.role === 'user')!.text = 'Something else'
-  await writeFile(file, JSON.stringify(native))
+  await writeJsonAtomic(file, native)
   await f.script({})
   await f.driver.completeTurn(id, ' and done')
   await expect.poll(async () => (await f!.host.snapshot()).threads.find(thread => thread.id === id)?.status).toBe('idle')

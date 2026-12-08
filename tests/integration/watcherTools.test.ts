@@ -1297,6 +1297,7 @@ async function heldQuestion(f: Awaited<ReturnType<typeof fixture>>, clock?: Manu
   const worker = f.native(started.target.threadId)
   worker.requests = [{ id: 'held-card', kind: 'question', text: 'Synthetic question', options: [] }]
   f.workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
+  await drainWorkspace([f.workspace.host])
   if (clock) await advanceNews(f, clock, SHORT_BATCH.maxMs)
   await vi.waitFor(() => expect(waitingNews(f)).toContain('waits on the user to answer'), { timeout: 15_000 })
   const master = f.workspace.registry.byThread(f.id)!.sessionId
@@ -1496,11 +1497,18 @@ it('publishes nothing for a wake-up no one is shown', async () => {
   const news = hidden()[0]!.news!.find(item => 'events' in item)!
   if (!('events' in news)) throw new Error('Expected Watcher news')
   await followupStoreOf(f.control).removeWakeUp(hidden()[0]!.id)
+  const drainSilent = async () => {
+    await drainWorkspace([f.workspace.host])
+    await f.service.wakes.drained()
+    await f.control.followupsSettled()
+  }
+  await drainSilent()
   let published = 0
   const off = f.control.subscribe(() => { published++ })
   try {
     // Watcher's news is saved as its hidden wake-up, and nothing any window or phone shows changed.
     await f.control.deliverWakeUp(f.id, news, { tool: false })
+    await drainSilent()
     expect(hidden()).toHaveLength(1)
     expect(published).toBe(0)
     // A second is refused while it is there.
