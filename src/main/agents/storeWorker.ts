@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { MessageChannel, receiveMessageOnPort, Worker, type MessagePort } from 'node:worker_threads'
 import type { AgentActivity } from '../../shared/agentActivity'
@@ -69,6 +70,9 @@ interface SentList { readonly version: number; readonly list: readonly AgentActi
 
 export class StoreWorker {
   private readonly pending = new Map<number, Pending>()
+  /** Append-only FIFO queue of pending write IDs with a moving head so `oldestPendingId` is O(1) amortized (avoiding V8 Map tombstone walks). */
+  private pendingOrder: number[] = []
+  private pendingHead = 0
   /** Stored threads' activity being read back, each heard once: its records, that they could not be read, or lost. */
   private readonly reads = new Map<number, { readonly settle: (result: ActivityReadBack) => void; readonly records: AgentActivity[]; readonly threadId: string; readonly version: number }>()
   private nextRead = 1
@@ -90,7 +94,7 @@ export class StoreWorker {
   private gone = false
   private stopping = false
   private constructor(private readonly worker: Worker, private readonly port: MessagePort, private readonly control: Int32Array,
-    private readonly lost: (unanswered: readonly UnansweredWrite[]) => void) {
+    private readonly lost: (unanswered: readonly UnansweredWrite[], deadline?: number) => boolean | void, readonly runId: string) {
     port.on('message', (message: WorkerMessage) => { this.heard(message) })
     port.unref()
   }
@@ -99,13 +103,14 @@ export class StoreWorker {
    * Starts the worker for the database at `path`, or answers undefined where it cannot be had. `lost` hears once, in the
    * order posted, every write the worker had not answered when it went without being stopped.
    */
-  static start(path: string, worker: string | StoreWorkerOptions | null, lost: (unanswered: readonly UnansweredWrite[]) => void): StoreWorker | undefined {
+  static start(path: string, worker: string | StoreWorkerOptions | null, lost: (unanswered: readonly UnansweredWrite[], deadline?: number) => boolean | void): StoreWorker | undefined {
     const options = typeof worker === 'string' ? { path: worker } : worker
     if (options === null || !existsSync(options.path)) return undefined
     const timing = options.timing ?? {}
     const control = new Int32Array(new SharedArrayBuffer(CONTROL.SLOTS * Int32Array.BYTES_PER_ELEMENT))
     const { port1, port2 } = new MessageChannel()
-    const workerData: StoreWorkerData = { path, control: control.buffer as SharedArrayBuffer, port: port2,
+    const runId = randomUUID()
+    const workerData: StoreWorkerData = { path, runId, control: control.buffer as SharedArrayBuffer, port: port2,
       intervalMs: timing.intervalMs ?? CHECKPOINT_INTERVAL_MS, restartPages: timing.restartPages ?? RESTART_PAGES,
       restartWaitMs: timing.restartWaitMs ?? RESTART_WAIT_MS, restartRetryMs: timing.restartRetryMs ?? RESTART_RETRY_MS,
       busyTimeoutMs: timing.busyTimeoutMs ?? WRITE_BUSY_TIMEOUT_MS, synchronous: SAVE_SYNCHRONOUS }
@@ -115,8 +120,10 @@ export class StoreWorker {
       console.warn('thread-store-worker-unavailable')
       return undefined
     }
-    const handle = new StoreWorker(thread, port1, control, lost)
-    const gone = (): void => { handle.lose() }
+    const handle = new StoreWorker(thread, port1, control, lost, runId)
+    const gone = (): void => {
+      try { handle.lose() } catch { /* Confirmation errors on async worker exit must not crash the process via EventEmitter. */ }
+    }
     thread.on('error', gone)
     thread.on('exit', gone)
     thread.unref()
@@ -128,10 +135,26 @@ export class StoreWorker {
     const id = this.nextId++
     const pending = { id, write, settle }
     this.pending.set(id, pending)
+    this.pendingOrder.push(id)
+    const pruneBefore = this.oldestPendingId()
     if (this.gone) { this.lose(); return id }
-    // Kept from being collected with nothing else to do while a write is unanswered, so its confirmation arrives.
-    this.port.ref()
-    this.port.postMessage({ kind: 'write', id, write: this.wire(write, preserved) } satisfies WorkerRequest)
+    let wired: WireWrite
+    try {
+      wired = this.wire(write, preserved)
+      // Kept from being collected with nothing else to do while a write is unanswered, so its confirmation arrives.
+      this.port.ref()
+      this.port.postMessage({ kind: 'write', id, write: wired, pruneBefore } satisfies WorkerRequest)
+    } catch (error) {
+      this.pending.delete(id)
+      // Drop any delta base cached by `wire()` so the next save sends the whole list rather than a stale delta.
+      if (write.kind === 'activities') {
+        for (const entry of write.entries) this.sendWholeNext(entry.threadId)
+      } else if (write.kind === 'activity-list') {
+        this.sendWholeNext(write.threadId)
+      }
+      this.unrefIfIdle()
+      throw error
+    }
     return id
   }
 
@@ -199,15 +222,31 @@ export class StoreWorker {
    * shutdown, which cannot wait for a task. Answers whether it finished; a worker that never answers is left for `stop`.
    */
   drain(limitMs = CLOSE_LIMIT_MS): boolean {
-    const deadline = performance.now() + limitMs
+    const deadline = performance.now() + Math.max(0, limitMs)
+    let firstError: unknown
+    let finished = true
     while (this.pending.size) {
+      if (performance.now() >= deadline) { finished = false; break }
       const received = receiveMessageOnPort(this.port)
-      if (received) { this.heard(received.message as WorkerMessage); continue }
-      if (this.gone || Atomics.load(this.control, CONTROL.LIFE) === LIFE.STOPPED) { this.lose(); return true }
-      if (performance.now() >= deadline) return false
-      Atomics.wait(this.control, CONTROL.DONE, Atomics.load(this.control, CONTROL.DONE), 50)
+      if (received) {
+        try { this.heard(received.message as WorkerMessage) } catch (error) { firstError ??= error }
+        continue
+      }
+      if (this.gone || Atomics.load(this.control, CONTROL.LIFE) === LIFE.STOPPED) {
+        try {
+          finished = this.lose(deadline) && performance.now() < deadline
+        } catch (error) {
+          firstError ??= error
+          finished = this.pending.size === 0 && performance.now() < deadline
+        }
+        break
+      }
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) { finished = false; break }
+      Atomics.wait(this.control, CONTROL.DONE, Atomics.load(this.control, CONTROL.DONE), Math.min(50, Math.ceil(remaining)))
     }
-    return true
+    if (firstError !== undefined) throw firstError
+    return finished
   }
 
   /** The RESTARTs so far that put the whole log in the file, and those that found a read on it. */
@@ -229,11 +268,17 @@ export class StoreWorker {
       if (Atomics.compareExchange(this.control, CONTROL.LIFE, LIFE.OPEN, LIFE.STOPPING) === LIFE.OPEN) {
         this.port.postMessage({ kind: 'stop' } satisfies WorkerRequest)
         const deadline = performance.now() + Math.min(limitMs, STOP_LIMIT_MS)
-        while (Atomics.load(this.control, CONTROL.LIFE) !== LIFE.STOPPED && performance.now() < deadline) Atomics.wait(this.control, CONTROL.LIFE, LIFE.STOPPING, 100)
+        while (Atomics.load(this.control, CONTROL.LIFE) !== LIFE.STOPPED) {
+          const remaining = deadline - performance.now()
+          if (remaining <= 0) break
+          Atomics.wait(this.control, CONTROL.LIFE, LIFE.STOPPING, Math.min(100, Math.ceil(remaining)))
+        }
       }
     }
     this.gone = true
     this.pending.clear()
+    this.pendingOrder.length = 0
+    this.pendingHead = 0
     this.port.close()
     this.readsLost()
     void this.worker.terminate().catch(() => undefined)
@@ -317,6 +362,23 @@ export class StoreWorker {
     if (!this.pending.size && !this.reads.size && !this.promptReads.size && !this.wordReads.size && !this.windowReads.size && !this.gone) this.port.unref()
   }
 
+  /** Oldest unconfirmed write ID in O(1) amortized, or `nextId` when none wait. */
+  private oldestPendingId(): number {
+    if (this.pending.size === 0) {
+      this.pendingOrder.length = 0
+      this.pendingHead = 0
+      return this.nextId
+    }
+    while (this.pendingHead < this.pendingOrder.length && !this.pending.has(this.pendingOrder[this.pendingHead]!)) {
+      this.pendingHead++
+    }
+    if (this.pendingHead > 1_024 && this.pendingHead * 2 >= this.pendingOrder.length) {
+      this.pendingOrder = this.pendingOrder.slice(this.pendingHead)
+      this.pendingHead = 0
+    }
+    return this.pendingOrder[this.pendingHead] ?? this.nextId
+  }
+
   private answered(answer: WorkerAnswer): void {
     const pending = this.pending.get(answer.id)
     if (!pending) return
@@ -327,34 +389,55 @@ export class StoreWorker {
     for (const threadId of failed) this.sendWholeNext(threadId)
     if (answer.error !== undefined && failed.size === 0) this.sendAllWholeNext()
     const error = answer.error === undefined ? undefined : Object.assign(new Error(answer.error.message), { name: answer.error.name })
-    pending.settle({ outcome: { failed, ...(error === undefined ? {} : { error }), ...(answer.removed === undefined ? {} : { removed: answer.removed }), ...(answer.memory ? { memory: true } : {}) } })
+    try {
+      pending.settle({ outcome: { failed, ...(error === undefined ? {} : { error }), ...(answer.removed === undefined ? {} : { removed: answer.removed }), ...(answer.memory ? { memory: true } : {}) } })
+    } finally {
+      // Published after `settle` removes the write from main's queue, so the worker may prune confirmed receipts even on idle threads.
+      Atomics.store(this.control, CONTROL.CONFIRMED, this.oldestPendingId())
+    }
   }
 
   /** The worker went without being stopped: what it answered before going is heard, and the rest goes back in order. */
-  private lose(): void {
-    if (this.stopping && this.pending.size === 0) { this.gone = true; this.readsLost(); return }
-    if (this.gone && this.pending.size === 0) { this.readsLost(); return }
+  private lose(deadline?: number): boolean {
+    if (this.stopping && this.pending.size === 0) { this.gone = true; this.readsLost(); return true }
+    if (this.gone && this.pending.size === 0) { this.readsLost(); return true }
+    let firstError: unknown
     for (;;) {
       const received = this.gone ? undefined : receiveMessageOnPort(this.port)
       if (!received) break
-      this.heard(received.message as WorkerMessage)
+      try { this.heard(received.message as WorkerMessage) } catch (error) { firstError ??= error }
     }
     // An answer just heard may have stopped it, as Keep local history turning off does.
-    if (this.stopping) { this.gone = true; this.readsLost(); return }
+    if (this.stopping) {
+      this.gone = true
+      this.readsLost()
+      if (firstError !== undefined) throw firstError
+      return true
+    }
     const wasGone = this.gone
     this.gone = true
     const applying = Atomics.load(this.control, CONTROL.APPLYING)
     const unanswered = [...this.pending.values()].sort((a, b) => a.id - b.id)
     this.pending.clear()
+    this.pendingOrder.length = 0
+    this.pendingHead = 0
     this.sendAllWholeNext()
     if (!wasGone) {
       try { this.port.close() } catch { /* Already closed. */ }
       void this.worker.terminate().catch(() => undefined)
       if (!this.stopping) console.warn('thread-store-worker-lost')
     }
-    this.lost(unanswered.map(({ id, write, settle }) => ({ write, started: id <= applying, settle })))
-    // Heard once the writes are handed back; the caller waits for main to finish them, then reads behind them there.
-    this.readsLost()
+    let ok = true
+    try {
+      ok = this.lost(unanswered.map(({ id, write, settle }) => ({ write, started: id <= applying, settle })), deadline) !== false
+    } catch (error) {
+      firstError ??= error
+    } finally {
+      // Heard once the writes are handed back; the caller waits for main to finish them, then reads behind them there.
+      this.readsLost()
+    }
+    if (firstError !== undefined) throw firstError
+    return ok
   }
 
   /** This thread's next list goes whole: neither the list last sent nor a read on its way is a base for it any more. */

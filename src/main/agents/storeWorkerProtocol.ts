@@ -18,12 +18,13 @@ import type { ThreadStoreWrite } from './threadStoreWriter'
  * it has answered; a read on main compares them with what it posted (`started`). RESTARTS and RESTARTS_BUSY count the
  * RESTARTs that put the whole log in the file and those that found a read on it, for a test or a measurement.
  */
-export const CONTROL = { STATE: 0, LIFE: 1, RESTARTS: 2, RESTARTS_BUSY: 3, APPLYING: 4, DONE: 5, SLOTS: 6 } as const
+export const CONTROL = { STATE: 0, LIFE: 1, RESTARTS: 2, RESTARTS_BUSY: 3, APPLYING: 4, DONE: 5, CONFIRMED: 6, SLOTS: 7 } as const
 export const CHECKPOINT = { IDLE: 0, RUNNING: 1, RESTARTING: 3 } as const
 export const LIFE = { STARTING: 0, STOPPING: 1, STOPPED: 2, OPEN: 3 } as const
 
 export interface StoreWorkerData {
   readonly path: string
+  readonly runId: string
   readonly control: SharedArrayBuffer
   readonly port: MessagePort
   readonly intervalMs: number
@@ -60,7 +61,7 @@ export type WireWrite =
  * `version`, so the thread's next save can be sent as what changed since it (#1645).
  */
 export type WorkerRequest =
-  | { readonly kind: 'write'; readonly id: number; readonly write: WireWrite }
+  | { readonly kind: 'write'; readonly id: number; readonly write: WireWrite; readonly pruneBefore?: number | undefined }
   | { readonly kind: 'read-activities'; readonly read: number; readonly threadId: string; readonly version: number }
   | { readonly kind: 'read-more'; readonly read: number }
   | { readonly kind: 'read-prompts'; readonly read: number; readonly threadId: string; readonly beforeMessageId: string; readonly wakeUps: readonly string[] }
