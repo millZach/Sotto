@@ -1,6 +1,7 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import ts from 'typescript'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { AgentHostSnapshot, AgentRequest, AgentRuntimeMode, AgentThread } from '../../../src/shared/agents'
@@ -25,6 +26,10 @@ import {
   type AcpSessionConnection,
 } from '../../../src/main/agents/acpSessionHost'
 import { AntigravityAcpHost } from '../../../src/main/agents/antigravity'
+import { CursorAcpHost } from '../../../src/main/agents/cursor'
+import { DeepSeekAcpHost } from '../../../src/main/agents/deepseek'
+import { HermesAcpHost } from '../../../src/main/agents/hermes'
+import { OwnServerAcpHost } from '../../../src/main/agents/ownServerAcpHost'
 import type { AgentHostCommand, AgentHostResult } from '../../../src/main/agents/host'
 import { WatcherHistoryRefusal } from '../../../src/main/agents/watcherProfile'
 
@@ -64,7 +69,6 @@ type FakeConnection = AcpSessionConnection<FakeRpc>
 type FakePending = AcpPendingRequest<FakeConnection>
 
 class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConnection, FakeTurn, FakePending> {
-  protected readonly providerId = 'test-acp'
   loadCount = 0
   endedTurns: Array<{ id: string; status: string; error?: string | undefined }> = []
   guardCalls: string[] = []
@@ -97,6 +101,7 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
 
   constructor(dir: string, requestTimeoutMs = 200, suppressWatcherHistoryError = false, name = 'TestAcp') {
     super({
+      providerId: 'test-acp',
       state: {
         connected: false,
         name,
@@ -761,5 +766,55 @@ describe('AcpSessionHost', () => {
     await host.closed()
     agy.disconnect()
     await agy.closed()
+  })
+
+  it('gives every ACP host providerId as its own data field', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-provider-id-'))
+    dirs.push(dir)
+
+    // Regression for Main freeze nightly crash: Playwright's Babel transform emits `this.<field> = void 0` for
+    // TypeScript `abstract` property declarations, throwing TypeError when a subclass defines a getter-only accessor.
+    expect(Object.getOwnPropertyDescriptor(AcpSessionHost.prototype, 'providerId')).toBeUndefined()
+    expect(Object.getOwnPropertyDescriptor(OwnServerAcpHost.prototype, 'providerId')).toBeUndefined()
+
+    const hosts = [
+      { host: new HermesAcpHost(join(dir, 'hermes')), expected: 'hermes' },
+      { host: new DeepSeekAcpHost(join(dir, 'deepseek')), expected: 'deepseek' },
+      { host: new AntigravityAcpHost(join(dir, 'antigravity')), expected: 'antigravity' },
+      { host: new CursorAcpHost(join(dir, 'cursor')), expected: 'cursor' },
+    ] as const
+
+    try {
+      for (const { host, expected } of hosts) {
+        const descriptor = Object.getOwnPropertyDescriptor(host, 'providerId')
+        expect(descriptor?.value).toBe(expected)
+        expect(descriptor?.get).toBeUndefined()
+      }
+    } finally {
+      for (const { host } of hosts) {
+        host.disconnect()
+        await host.closed()
+      }
+    }
+
+    const baseFiles = [
+      'src/main/agents/acpSessionHost.ts',
+      'src/main/agents/ownServerAcpHost.ts',
+      'src/main/agents/watcherLaunchGuard.ts',
+    ]
+    const root = resolve(__dirname, '..', '..', '..')
+    for (const relativePath of baseFiles) {
+      const sourceText = await readFile(join(root, relativePath), 'utf8')
+      const sourceFile = ts.createSourceFile(relativePath, sourceText, ts.ScriptTarget.Latest, true)
+      const abstractFields: string[] = []
+      const visit = (node: ts.Node): void => {
+        if (ts.isPropertyDeclaration(node) && node.modifiers?.some(m => m.kind === ts.SyntaxKind.AbstractKeyword)) {
+          abstractFields.push(`${relativePath}:${node.name.getText(sourceFile)}`)
+        }
+        ts.forEachChild(node, visit)
+      }
+      visit(sourceFile)
+      expect(abstractFields).toEqual([])
+    }
   })
 })

@@ -160,7 +160,6 @@ export interface CursorAcpOptions {
 }
 
 export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, CursorRpc, Connection, LiveTurn, Pending, Origin> {
-  protected readonly providerId = 'cursor' as const
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
   private facts = new Map<string, CursorModelFacts>()
@@ -171,6 +170,7 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
 
   constructor(private readonly userDataDirectory: string, private readonly options: CursorAcpOptions = {}) {
     super({
+      providerId: 'cursor',
       state: { connected: false, name: 'Cursor', version: '', projects: [], models: [], threads: [],
         capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
           reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: false, compact: false } },

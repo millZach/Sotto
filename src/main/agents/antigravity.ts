@@ -277,7 +277,6 @@ export interface AntigravityAcpOptions {
 }
 
 export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, AntigravityRpc, Connection, LiveTurn, Pending> {
-  protected readonly providerId = 'antigravity' as const
   /** Each thread's `/compact` in flight, by its command, and the boundary each thread's next context size closes. */
   private readonly compactions = new Map<string, string>()
   private readonly compactedSince = new Map<string, CompactionMark>()
@@ -303,6 +302,7 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
 
   constructor(directory: string, private readonly options: AntigravityAcpOptions = {}) {
     super({
+      providerId: 'antigravity',
       state: { connected: false, name: 'Antigravity', version: '', projects: [], models: [], threads: [],
         capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true,
           reconcile: true, configureThread: true, configureThreadModel: true, skills: true, steer: true, compact: true } },

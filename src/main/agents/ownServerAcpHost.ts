@@ -210,7 +210,6 @@ export abstract class OwnServerAcpHost<
     return saved
   }
 
-  protected get providerId(): 'deepseek' | 'hermes' { return this.own.providerId }
   protected declinePending(pending: Pending): unknown { return ownServerDecline(pending) }
   protected isUncertainError(error: unknown): boolean { return this.own.isUncertain(error) }
   protected isRejectedError(error: unknown): boolean { return this.own.isRejected(error) }
