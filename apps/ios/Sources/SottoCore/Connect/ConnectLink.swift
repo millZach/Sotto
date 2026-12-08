@@ -39,7 +39,9 @@ public enum ConnectLinkPart: String, Sendable {
     case pairingCode = "pairing code"
 }
 
-/// Why a Connect link was refused, and which part. The app words it; every refusal asks for a new link.
+/// Why a Connect link was refused, and which part. The app words it as the desktop's `link.ts` does: a link cut off
+/// asks for the whole link to be copied again, another version asks for Sotto to be updated, and the rest ask for a
+/// new link.
 public struct ConnectLinkError: Error, Equatable, Sendable {
     public enum Reason: Sendable {
         case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, otherVersion, damaged

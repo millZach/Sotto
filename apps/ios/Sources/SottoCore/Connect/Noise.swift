@@ -425,6 +425,7 @@ public final class NoiseHandshake {
             return try run()
         } catch {
             failed = true
+            // Every length is checked before a key reaches CryptoKit, so what fails there is a message that did not open.
             throw (error as? NoiseError) ?? NoiseError.didNotOpen
         }
     }
