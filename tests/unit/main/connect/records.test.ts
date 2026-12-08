@@ -50,9 +50,9 @@ describe('the records transcript', () => {
 
   it('carries host protocol version 1 messages on its socket stream', () => {
     const socket = transcript.exchange.filter(item => item.stream !== 0).map(item => ({ from: item.from, value: JSON.parse(messageOf(item).toString()) as unknown }))
-    expect(socket.map(item => item.from)).toEqual(['phone', 'phone', 'computer'])
+    expect(socket.map(item => item.from)).toEqual(['phone', 'phone', 'computer', 'phone'])
     for (const item of socket.filter(one => one.from === 'phone')) expect(hostRequestSchema.safeParse(item.value).success).toBe(true)
-    const answer = hostResponseSchema.parse(socket.at(-1)!.value)
+    const answer = hostResponseSchema.parse(socket.find(one => one.from === 'computer')!.value)
     expect(answer.ok && hostStartHandoverSchema.safeParse(answer.result).success).toBe(true)
   })
 
@@ -98,6 +98,12 @@ describe('the records transcript', () => {
       if (!mayDeflate(item.from, item.stream, item.call)) expect(deflated).not.toContain(true)
     }
     expect(transcript.exchange.some(item => item.call === 'session')).toBe(true)
+  })
+
+  it('holds raw records for replay byte for byte: a computer\'s session answer and a message cut across records', () => {
+    const raw = transcript.exchange.filter(item => !mayDeflate(item.from, item.stream, item.call))
+    expect(raw.some(item => item.from === 'computer' && item.call === 'session')).toBe(true)
+    expect(raw.some(item => item.records.length > 1 && messageOf(item).length > MAX_RECORD_BODY)).toBe(true)
   })
 })
 
