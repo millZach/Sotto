@@ -1,4 +1,4 @@
-import { cleanup, screen, within } from '@testing-library/react'
+import { cleanup } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, vi } from 'vitest'
 
@@ -69,10 +69,27 @@ async function selectCategory(name: string): Promise<void> {
   await userEvent.click(settingsTab(name))
 }
 
-function settingsTab(name: string): HTMLElement {
-  return within(screen.getByRole('tablist', { name: 'Settings sections' })).getByRole('tab', { name })
+/** True when an element is not hidden via `hidden` or `aria-hidden="true"` on itself or any ancestor. */
+function isShown(element: HTMLElement): boolean {
+  return element.closest('[hidden], [aria-hidden="true"]') === null
 }
 
-export { createMediaDevices, device, baseProps, copy, selectCategory, settingsTab, SOTTO_MODEL, ULTRA_MODEL }
+function onlyShown(elements: Iterable<HTMLElement>, description: string): HTMLElement {
+  const visible = [...elements].filter(isShown)
+  if (visible.length !== 1) throw new Error(`Expected one visible ${description}, found ${visible.length}`)
+  return visible[0]!
+}
+
+function settingsTablist(): HTMLElement {
+  return onlyShown(document.querySelectorAll<HTMLElement>('[role="tablist"][aria-label="Settings sections"]'), 'Settings sections tablist')
+}
+
+function settingsTab(name: string): HTMLElement {
+  const matching = [...settingsTablist().querySelectorAll<HTMLElement>('[role="tab"]')]
+    .filter(tab => (tab.getAttribute('aria-label') ?? tab.textContent?.trim()) === name)
+  return onlyShown(matching, `Settings tab named "${name}"`)
+}
+
+export { createMediaDevices, device, baseProps, copy, isShown, onlyShown, selectCategory, settingsTab, settingsTablist, SOTTO_MODEL, ULTRA_MODEL }
 
 export { deferred } from '../deferred'
