@@ -179,6 +179,427 @@ describe('SessionReaper', () => {
     subject.dispose()
     expect(subject.tracked()).toEqual([])
   })
+
+  it.each(['async', 'sync'] as const)('never resurrects a session forgotten while stop rejects (%s) and still reaps later sessions', async mode => {
+    let now = 1_000
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const stopped: string[] = []
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isBusy: () => false,
+      isWatched: () => false,
+      stop: id => {
+        stopped.push(id)
+        if (id !== 'forgotten') return
+        if (mode === 'sync') {
+          subject.forget('forgotten')
+          throw new Error('Synthetic sync stop failure after forget')
+        }
+        entered.resolve()
+        return release.promise.then(() => { throw new Error('Synthetic async stop failure after forget') })
+      },
+    })
+    subject.touch('forgotten')
+    subject.touch('other')
+    now += 1_000
+    const sweeping = subject.sweep()
+    try {
+      if (mode === 'async') {
+        await entered.promise
+        subject.forget('forgotten')
+        now += 250
+        release.resolve()
+      }
+      await sweeping
+      expect(stopped).toEqual(['forgotten', 'other'])
+      expect(subject.tracked()).toEqual([])
+      expect(subject.held()).toEqual([])
+      now += 5_000
+      await subject.sweep()
+      expect(stopped).toEqual(['forgotten', 'other'])
+    } finally { release.resolve(); await sweeping; subject.dispose() }
+  })
+
+  it.each(['reject', 'resolve', 'sync-throw'] as const)('never resurrects disposed sessions or continues a stale sweep across disconnect, reconnect, and idle gaps (%s)', async outcome => {
+    let now = 1_000
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const stopped: string[] = []
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isBusy: () => false,
+      isWatched: () => false,
+      stop: id => {
+        stopped.push(id)
+        if (stopped.length > 1) return
+        if (outcome === 'sync-throw') {
+          subject.dispose()
+          throw new Error('Synthetic sync stop failure after dispose')
+        }
+        entered.resolve()
+        return release.promise.then(() => {
+          if (outcome === 'reject') throw new Error('Synthetic async stop failure after dispose')
+        })
+      },
+    })
+    subject.touch('first')
+    subject.touch('second')
+    now += 1_000
+    const staleSweep = subject.sweep()
+    try {
+      if (outcome !== 'sync-throw') {
+        await entered.promise
+        subject.dispose()
+      }
+      expect(subject.tracked()).toEqual([])
+      expect(subject.held()).toEqual([])
+
+      // Reconnect on the same reaper instance before the stale stop settles: the new generation sweeps independently.
+      subject.start()
+      subject.touch('reconnected')
+      now += 1_000
+      const freshSweep = subject.sweep()
+      expect(freshSweep).not.toBe(staleSweep)
+      await freshSweep
+      expect(stopped).toEqual(['first', 'reconnected'])
+      expect(subject.tracked()).toEqual([])
+
+      // Restart a session with the same ID as the stale stop, then let the stale stop settle after an idle gap.
+      subject.touch('first')
+      now += 400
+      release.resolve()
+      await staleSweep
+      expect(stopped).toEqual(['first', 'reconnected'])
+      expect(subject.held()).toEqual([{ id: 'first', idleMs: 400, holds: ['recent'] }])
+
+      // Confirm the restarted session's full idle window is untouched by the stale settlement.
+      now += 599
+      await subject.sweep()
+      expect(stopped).toEqual(['first', 'reconnected'])
+      now += 1
+      await subject.sweep()
+      expect(stopped).toEqual(['first', 'reconnected', 'first'])
+      expect(subject.tracked()).toEqual([])
+    } finally { release.resolve(); await staleSweep; subject.dispose() }
+  })
+
+  it.each(['reject', 'resolve'] as const)('preserves the exact restart timestamp when touched during an in-flight stop (%s)', async outcome => {
+    let now = 1_000
+    const entered = deferred<void>()
+    const release = deferred<void>()
+    const stopped: string[] = []
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isBusy: () => false,
+      isWatched: () => false,
+      stop: async id => {
+        stopped.push(id)
+        if (stopped.length === 1) {
+          entered.resolve()
+          await release.promise
+          if (outcome === 'reject') throw new Error('Synthetic stop failure after touch')
+        }
+      },
+    })
+    subject.touch('restarted')
+    now += 1_000
+    const sweeping = subject.sweep()
+    try {
+      await entered.promise
+      // Session restarts at t = 2_200, then the earlier stop settles later at t = 2_500.
+      now += 200
+      subject.touch('restarted')
+      now += 300
+      release.resolve()
+      await sweeping
+      expect(subject.held()).toEqual([{ id: 'restarted', idleMs: 300, holds: ['recent'] }])
+      // Remaining window is 700ms (from t = 2_200), not 1_000ms (from t = 2_500).
+      now += 699
+      await subject.sweep()
+      expect(stopped).toEqual(['restarted'])
+      now += 1
+      await subject.sweep()
+      expect(stopped).toEqual(['restarted', 'restarted'])
+      expect(subject.tracked()).toEqual([])
+    } finally { release.resolve(); await sweeping; subject.dispose() }
+  })
+
+  it('handles touch-then-forget, forget-then-touch, and synchronous re-entrant sweep during stop()', async () => {
+    let now = 1_000
+    const gates = new Map<string, ReturnType<typeof deferred<void>>>()
+    const entered = new Map<string, ReturnType<typeof deferred<void>>>()
+    let reentrantPromise: Promise<void> | undefined
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isBusy: () => false,
+      isWatched: () => false,
+      stop: id => {
+        if (id === 'reentrant') {
+          reentrantPromise = subject.sweep()
+          return
+        }
+        entered.get(id)?.resolve()
+        const gate = gates.get(id)!
+        return gate.promise.then(() => { throw new Error(`Synthetic failure for ${id}`) })
+      },
+    })
+
+    try {
+      // 1. touch -> forget while stop is in flight, then stop rejects: must stay forgotten.
+      gates.set('tf', deferred<void>()); entered.set('tf', deferred<void>())
+      subject.touch('tf')
+      now += 1_000
+      let activeSweep = subject.sweep()
+      await entered.get('tf')!.promise
+      now += 100
+      subject.touch('tf')
+      now += 100
+      subject.forget('tf')
+      now += 100
+      gates.get('tf')!.resolve()
+      await activeSweep
+      expect(subject.tracked()).toEqual([])
+      expect(subject.held()).toEqual([])
+
+      // 2. forget -> touch while stop is in flight, then stop rejects: must keep the new touch timestamp.
+      gates.set('ft', deferred<void>()); entered.set('ft', deferred<void>())
+      subject.touch('ft')
+      now += 1_000
+      activeSweep = subject.sweep()
+      await entered.get('ft')!.promise
+      now += 100
+      subject.forget('ft')
+      now += 100
+      subject.touch('ft')
+      now += 250
+      gates.get('ft')!.resolve()
+      await activeSweep
+      expect(subject.held()).toEqual([{ id: 'ft', idleMs: 250, holds: ['recent'] }])
+      subject.forget('ft')
+
+      // 3. Synchronous re-entrant sweep() inside stop() returns the active sweep promise without overlapping.
+      subject.touch('reentrant')
+      now += 1_000
+      activeSweep = subject.sweep()
+      expect(reentrantPromise).toBe(activeSweep)
+      await activeSweep
+    } finally {
+      for (const gate of gates.values()) gate.resolve()
+      subject.dispose()
+    }
+  })
+
+  it('respects synchronous dispose, forget, and touch performed inside sweep predicates and clears hung stops on dispose', async () => {
+    let now = 1_000
+    const stopped: string[] = []
+    let mode: 'dispose' | 'forget' | 'touch' | 'hung' = 'dispose'
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isWatched: id => {
+        if (mode === 'dispose' && id === 'a') {
+          subject.dispose()
+          subject.start()
+          subject.touch('b')
+          return true
+        }
+        return false
+      },
+      isBusy: id => {
+        if (mode === 'forget' && id === 'a') {
+          subject.forget('a')
+          return true
+        }
+        return false
+      },
+      isReading: id => {
+        if (mode === 'touch' && id === 'a') {
+          subject.touch('a')
+          return false
+        }
+        return false
+      },
+      stop: id => {
+        stopped.push(id)
+        if (mode === 'hung') return new Promise<void>(() => undefined)
+        return undefined
+      },
+    })
+    try {
+      // 1. isWatched calling dispose() + reconnect + touch('b') aborts the old sweep without modifying 'b'.
+      subject.touch('a')
+      now += 1_000
+      await subject.sweep()
+      expect(stopped).toEqual([])
+      expect(subject.held()).toEqual([{ id: 'b', idleMs: 0, holds: ['recent'] }])
+
+      // 2. isBusy calling forget('a') while returning true must not resurrect 'a'.
+      mode = 'forget'
+      subject.forget('b')
+      subject.touch('a')
+      now += 1_000
+      await subject.sweep()
+      expect(stopped).toEqual([])
+      expect(subject.tracked()).toEqual([])
+
+      // 3. isReading calling touch('a') while returning false must skip stopping 'a'.
+      mode = 'touch'
+      subject.touch('a')
+      now += 1_000
+      await subject.sweep()
+      expect(stopped).toEqual([])
+      expect(subject.held()).toEqual([{ id: 'a', idleMs: 0, holds: ['recent'] }])
+
+      // 4. dispose() clears hung in-flight stop tracking immediately so touch() stays O(1) with zero stale entries.
+      mode = 'hung'
+      now += 1_000
+      void subject.sweep()
+      expect(stopped).toEqual(['a'])
+      expect((subject as unknown as { stopping: unknown }).stopping).toBeDefined()
+      subject.dispose()
+      expect((subject as unknown as { stopping: unknown }).stopping).toBeUndefined()
+    } finally { subject.dispose() }
+  })
+
+  it('matches an exact lockstep reference model across idle gaps, forgets, touches, disconnects, and reconnects', async () => {
+    const ids = ['a', 'b', 'c']
+    let now = 0
+    let seed = 0x5eed1234
+    const nextRand = (): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed / 0x1_0000_0000
+    }
+    const busy = new Set<string>()
+    const watched = new Set<string>()
+    const reading = new Set<string>()
+    const modelActivity = new Map<string, number>()
+    const modelTouched = new Map<string, number>()
+    let modelGen = 0
+    const expectedHeld = () => [...modelActivity].map(([id, window]) => {
+      const holds: string[] = []
+      if (busy.has(id)) holds.push('busy')
+      if (reading.has(id)) holds.push('reading')
+      if (watched.has(id)) holds.push('watched')
+      if (!holds.length) holds.push(now - window < 1_000 ? 'recent' : 'none')
+      return { id, idleMs: now - (modelTouched.get(id) ?? window), holds }
+    })
+
+    let pendingStop: { id: string; gate: ReturnType<typeof deferred<void>>; shouldReject: boolean } | undefined
+    let nextEntered: ReturnType<typeof deferred<void>> | undefined
+    const subject = new SessionReaper({
+      idleAfterMs: 1_000,
+      now: () => now,
+      isBusy: id => busy.has(id),
+      isWatched: id => watched.has(id),
+      isReading: id => reading.has(id),
+      stop: async id => {
+        const gate = deferred<void>()
+        const shouldReject = nextRand() < 0.5
+        pendingStop = { id, gate, shouldReject }
+        nextEntered?.resolve()
+        await gate.promise
+        if (shouldReject) throw new Error('Seeded stop failure')
+      },
+    })
+
+    const runLockstepSweep = async (): Promise<void> => {
+      const runGen = modelGen
+      const snapshot = [...modelActivity.keys()]
+      nextEntered = deferred<void>()
+      const sweepPromise = subject.sweep()
+      for (const id of snapshot) {
+        if (modelGen !== runGen) break
+        const last = modelActivity.get(id)
+        if (last === undefined) continue
+        if (watched.has(id) || busy.has(id)) {
+          modelActivity.set(id, now)
+          continue
+        }
+        if (now - last < 1_000 || reading.has(id)) continue
+        modelActivity.delete(id)
+        await nextEntered.promise
+        expect(pendingStop?.id).toBe(id)
+        const current = pendingStop!
+        pendingStop = undefined
+        let forgotten = false
+        // Apply 1-2 concurrent mutations while stop(id) is in flight.
+        for (let k = 0; k < 2; k++) {
+          const r = nextRand()
+          const target = ids[Math.floor(nextRand() * ids.length)]!
+          now += 50
+          if (r < 0.30) {
+            subject.touch(target)
+            modelActivity.set(target, now)
+            modelTouched.set(target, now)
+            if (target === id && runGen === modelGen) forgotten = false
+          } else if (r < 0.60) {
+            subject.forget(target)
+            modelActivity.delete(target)
+            modelTouched.delete(target)
+            if (target === id && runGen === modelGen) forgotten = true
+          } else if (r < 0.78) {
+            subject.dispose()
+            modelGen++
+            modelActivity.clear()
+            modelTouched.clear()
+            if (nextRand() < 0.5) {
+              subject.start()
+              subject.touch(target)
+              modelActivity.set(target, now)
+              modelTouched.set(target, now)
+            }
+          }
+        }
+        now += 25
+        if (runGen === modelGen) {
+          if (current.shouldReject) {
+            if (!forgotten && !modelActivity.has(id)) modelActivity.set(id, now)
+          } else if (!modelActivity.has(id)) {
+            modelTouched.delete(id)
+          }
+        }
+        nextEntered = deferred<void>()
+        current.gate.resolve()
+      }
+      await sweepPromise
+      expect(pendingStop).toBeUndefined()
+      expect(subject.tracked()).toEqual([...modelActivity.keys()])
+      expect(subject.held()).toEqual(expectedHeld())
+    }
+
+    for (let step = 0; step < 120; step++) {
+      now += Math.floor(nextRand() * 700)
+      const target = ids[Math.floor(nextRand() * ids.length)]!
+      const op = nextRand()
+      if (op < 0.32) {
+        subject.touch(target)
+        modelActivity.set(target, now)
+        modelTouched.set(target, now)
+      } else if (op < 0.48) {
+        subject.forget(target)
+        modelActivity.delete(target)
+        modelTouched.delete(target)
+      } else if (op < 0.58) {
+        if (watched.has(target)) watched.delete(target); else watched.add(target)
+      } else if (op < 0.68) {
+        if (busy.has(target)) busy.delete(target); else busy.add(target)
+      } else if (op < 0.76) {
+        if (reading.has(target)) reading.delete(target); else reading.add(target)
+      } else {
+        await runLockstepSweep()
+      }
+      expect(subject.tracked()).toEqual([...modelActivity.keys()])
+      expect(subject.held()).toEqual(expectedHeld())
+    }
+    subject.dispose()
+    expect(subject.tracked()).toEqual([])
+    expect(subject.held()).toEqual([])
+  })
 })
 
 describe('SessionReaper held-sessions read (#2398)', () => {
