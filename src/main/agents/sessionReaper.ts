@@ -79,6 +79,10 @@ export class SessionReaper {
   private readonly activity = new Map<string, number>()
   /** When each session last had activity of its own, for `held`. A sweep that spares a session leaves this alone. */
   private readonly touched = new Map<string, number>()
+  /** The active generation's in-flight `stop(id)`, cleared on `dispose()`, so `touch`/`forget` stay O(1) with no Set scan. */
+  private stopping: { readonly id: string; forgotten: boolean } | undefined
+  /** Monotonic lifecycle generation bumped by `dispose()` so stale sweeps ignore their outcomes across disconnect/reconnect. */
+  private generation = 0
   private timer: ReturnType<typeof setInterval> | undefined
   private sweeping: Promise<void> | undefined
 
@@ -96,10 +100,19 @@ export class SessionReaper {
   }
 
   /** Record activity for a thread whose session is running: a command, or an event the provider sent. */
-  touch(id: string): void { const now = this.now(); this.activity.set(id, now); this.touched.set(id, now) }
+  touch(id: string): void {
+    const now = this.now()
+    this.activity.set(id, now)
+    this.touched.set(id, now)
+    if (this.stopping?.id === id) this.stopping.forgotten = false
+  }
 
   /** Stop tracking a session the adapter ended itself. */
-  forget(id: string): void { this.activity.delete(id); this.touched.delete(id) }
+  forget(id: string): void {
+    this.activity.delete(id)
+    this.touched.delete(id)
+    if (this.stopping?.id === id) this.stopping.forgotten = true
+  }
 
   /** The sessions the reaper believes are running. */
   tracked(): readonly string[] { return [...this.activity.keys()] }
@@ -124,30 +137,70 @@ export class SessionReaper {
     })
   }
 
-  /** One pass. Sweeps do not overlap, so a slow stop delays the next pass rather than racing it. */
+  /** One pass. Sweeps do not overlap within one lifecycle generation (`dispose()` resets for reconnect). */
   sweep(): Promise<void> {
-    this.sweeping ??= this.run().finally(() => { this.sweeping = undefined })
-    return this.sweeping
+    if (this.sweeping) return this.sweeping
+    const runGeneration = this.generation
+    let settle!: { resolve: () => void; reject: (error: unknown) => void }
+    const promise = new Promise<void>((resolve, reject) => { settle = { resolve, reject } })
+    this.sweeping = promise
+    this.run(runGeneration).then(
+      () => {
+        if (this.sweeping === promise) this.sweeping = undefined
+        settle.resolve()
+      },
+      error => {
+        if (this.sweeping === promise) this.sweeping = undefined
+        settle.reject(error)
+      },
+    )
+    return promise
   }
 
-  private async run(): Promise<void> {
+  private async run(runGeneration: number): Promise<void> {
+    const stale = (): boolean => this.generation !== runGeneration
     for (const id of [...this.activity.keys()]) {
+      if (stale()) return
       // An earlier stop may have awaited a provider while this session changed or was forgotten.
       const last = this.activity.get(id)
       if (last === undefined) continue
       const now = this.now()
       // A watched or working session keeps its full idle window from the moment it stops being either.
-      if (this.options.isWatched(id) || this.options.isBusy(id)) { this.activity.set(id, now); continue }
-      if (now - last < this.idleAfterMs || this.options.isReading?.(id)) continue
+      const watchedOrBusy = this.options.isWatched(id) || this.options.isBusy(id)
+      if (stale()) return
+      if (!this.activity.has(id)) continue
+      if (watchedOrBusy) { this.activity.set(id, now); continue }
+      if (now - last < this.idleAfterMs) continue
+      if (this.options.isReading?.(id)) continue
+      if (stale()) return
+      // Re-check after predicates in case `isReading` touched or forgot `id` synchronously.
+      const current = this.activity.get(id)
+      if (current === undefined || now - current < this.idleAfterMs) continue
       this.activity.delete(id)
-      // A stop that did not take leaves the session tracked, so a later sweep can try again. One started again while it
-      // stopped keeps the activity that started it.
+      const attempt = { id, forgotten: false }
+      this.stopping = attempt
+      // A stop that did not take leaves the session tracked, so a later sweep can try again, unless the reaper was
+      // disposed or the session was forgotten meanwhile. One started again while it stopped keeps the activity that started it.
       try {
         await this.options.stop(id)
+        if (stale()) return
         if (!this.activity.has(id)) this.touched.delete(id)
-      } catch { this.activity.set(id, this.now()) }
+      } catch {
+        if (stale()) return
+        if (!attempt.forgotten && !this.activity.has(id)) this.activity.set(id, this.now())
+      } finally {
+        if (this.stopping === attempt) this.stopping = undefined
+      }
     }
   }
 
-  dispose(): void { clearInterval(this.timer); this.timer = undefined; this.activity.clear(); this.touched.clear() }
+  dispose(): void {
+    this.generation++
+    clearInterval(this.timer)
+    this.timer = undefined
+    this.sweeping = undefined
+    this.stopping = undefined
+    this.activity.clear()
+    this.touched.clear()
+  }
 }

@@ -249,7 +249,7 @@ export class GrokAcpHost extends ProviderHostBase {
     for (const [requestId, pending] of this.pending) if (pending.threadId === id) this.pending.delete(requestId)
     finishWatcherProfileRevocation({
       thread: this.threads.get(id), reason, changed: () => this.changed(id),
-      closeProcess: () => { if (entry) this.closeProcess(entry) }, profile, emit: () => this.emit(),
+      closeProcess: () => { try { if (entry) this.closeProcess(entry) } finally { this.closeStoppingProcesses(id) } }, profile, emit: () => this.emit(),
     })
   }
   /** Whether this Grok client takes HTTP MCP servers, which is how every one of Sotto's tool servers is reached. */
@@ -343,6 +343,8 @@ export class GrokAcpHost extends ProviderHostBase {
    * fails only its own thread, and a client update moves each thread onto the new binary as it goes idle.
    */
   private readonly processes = new Map<string, ThreadProcess>()
+  /** Processes whose close is in flight after leaving `processes`, so revocation, forget and disconnect still close them. */
+  private readonly stoppingProcesses = new Map<string, Set<ThreadProcess>>()
   /** Threads whose process is an outdated process (CONTEXT.md): each stops as soon as its thread is not busy. */
   private readonly outdated = new Set<string>()
   /** Creates and sends still between their awaits, by thread: neither shows in the thread until it reaches Grok. */
@@ -550,9 +552,11 @@ export class GrokAcpHost extends ProviderHostBase {
   /**
    * Stop this thread's session: close it in Grok, then end its process. Grok reports `closed` or
    * `notResident`, and a later load restores the conversation, so the thread keeps its messages and its idle
-   * status and the next action starts a process and loads it again. A close Grok refuses keeps the process.
+   * status and the next action starts a process and loads it again. A close Grok refuses keeps the process
+   * unless the thread was forgotten, revoked, disconnected, or replaced meanwhile.
    */
   private async stopSession(id: string): Promise<void> {
+    const generation = this.generation
     const alias = this.aliases[id]; const entry = this.processes.get(id)
     if (this.loaded.delete(id)) this.emit()
     // The history cursor is a read position in a session Sotto no longer holds; the next load reads afresh.
@@ -563,16 +567,36 @@ export class GrokAcpHost extends ProviderHostBase {
     // The slot is free at once: an action that arrives while the close is in flight starts a new process
     // rather than loading its session onto one about to end.
     this.processes.delete(id); this.outdated.delete(id)
-    // A process that never finished starting holds no session, and its start already ended it.
-    const started = await entry.ready.then(() => true, () => false)
-    if (!started) return
-    try { if (alias?.grokSessionId) await this.closeSession(entry.rpc, alias) }
-    catch (error) {
-      if (!this.processes.has(id) && !entry.lost && this.state.connected) { this.processes.set(id, entry); throw error }
+    let stopping = this.stoppingProcesses.get(id)
+    if (!stopping) { stopping = new Set(); this.stoppingProcesses.set(id, stopping) }
+    stopping.add(entry)
+    try {
+      // A process that never finished starting holds no session, and its start already ended it.
+      const started = await entry.ready.then(() => true, () => false)
+      if (!started || entry.closing) { this.closeProcess(entry); return }
+      try { if (alias?.grokSessionId) await this.closeSession(entry.rpc, alias) }
+      catch (error) {
+        if (generation === this.generation && !entry.closing && !entry.lost && !this.processes.has(id) && this.state.connected && this.aliases[id] === alias && !this.forgottenAliasIds.has(id)) {
+          this.processes.set(id, entry); throw error
+        }
+      }
+      this.closeProcess(entry)
+    } finally {
+      const current = this.stoppingProcesses.get(id)
+      current?.delete(entry)
+      if (current && !current.size) this.stoppingProcesses.delete(id)
     }
-    this.closeProcess(entry)
   }
-  private closeProcess(entry: ThreadProcess): void { entry.closing = true; entry.rpc.close() }
+  private closeStoppingProcesses(id: string): void {
+    const stopping = this.stoppingProcesses.get(id)
+    if (!stopping) return
+    this.stoppingProcesses.delete(id)
+    for (const entry of stopping) this.closeProcess(entry)
+  }
+  private closeProcess(entry: ThreadProcess): void {
+    if (entry.closing) return
+    entry.closing = true; entry.rpc.close()
+  }
   /** Keep this thread's process from being stopped while a create or send is between awaits. Release once. */
   private hold(id: string): () => void {
     this.holds.set(id, (this.holds.get(id) ?? 0) + 1)
@@ -729,8 +753,9 @@ export class GrokAcpHost extends ProviderHostBase {
       return
     }
     const alias = this.aliases[id]
-    if (!alias) return
+    if (!alias) { this.closeStoppingProcesses(id); this.reaper.forget(id); return }
     await this.stopSession(id)
+    this.closeStoppingProcesses(id)
     this.reaper.forget(id)
     this.observed.delete(id)
     this.outdated.delete(id)
@@ -1615,7 +1640,8 @@ export class GrokAcpHost extends ProviderHostBase {
     for (const id of this.processes.keys()) { this.cutThoughts(id); this.backgroundGone(id); ended = this.endTurn(id, 'interrupted') || ended }
     if (ended) void this.persist().catch(() => undefined)
     for (const entry of this.processes.values()) this.closeProcess(entry)
-    this.processes.clear(); this.outdated.clear(); this.state.connected = false; this.emit()
+    for (const entries of this.stoppingProcesses.values()) for (const entry of entries) this.closeProcess(entry)
+    this.processes.clear(); this.stoppingProcesses.clear(); this.outdated.clear(); this.state.connected = false; this.emit()
   }
   async closed(): Promise<void> { await Promise.all([...this.exits]); await this.polling?.catch(() => undefined); await Promise.allSettled(this.historyReads.values()); await this.writing; await this.usage.flushed() }
 }
