@@ -10,6 +10,7 @@ import { HostSounds } from '../../../src/main/hosts/hostSounds'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
 import { hostEntityKey } from '../../../src/shared/clientIdentity'
 import { SOUND_BYTES_MAX, SOUND_HOST_PART_BYTES, type HostSoundViews, type SoundHostBytes, type SoundHostBytesRequest, type SoundHostNews, type SoundView } from '../../../src/shared/sounds'
+import { deferred } from '../../fixtures/deferred'
 
 const FORGE = '33333333-3333-4333-8333-000000000001'
 const HERE = '33333333-3333-4333-8333-000000000002'
@@ -95,6 +96,7 @@ describe('a host’s sounds on the desktop', () => {
     const whole = await made.bytes(KEY)
     expect(whole && Buffer.from(whole).equals(Buffer.from(file))).toBe(true)
     expect(host.views.bytes.mock.calls.map(([request]) => request)).toEqual([{ id: 'narration', offset: 0 }, { id: 'narration', offset: SOUND_HOST_PART_BYTES, digest: createHash('sha256').update(file).digest('hex') }])
+    expect('digest' in (host.views.bytes.mock.calls[0]?.[0] ?? {})).toBe(false)
     made.close()
   })
 
@@ -150,6 +152,180 @@ describe('a host’s sounds on the desktop', () => {
     router.remove(FORGE)
     expect(host.stop).toHaveBeenCalledTimes(1)
     await expect(made.view(KEY)).resolves.toBeNull()
+    made.close()
+  })
+
+  it('prevents a stale read from overwriting fresh news after an intervening null deletion, and stops news after close', async () => {
+    const up = { value: true }
+    const host = hostViews()
+    const { made, changed } = sounds(() => [forge(host.views, up)])
+    // Seed cache first so any version counter starts non-zero.
+    host.tell({ threadId: 't1', view: { ...VIEW, cost: 0.01 } })
+    const staleGate = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => staleGate.promise)
+    const stale = made.view(KEY)
+    // Concurrent null read clears cache, then fresh news arrives before the stale read settles.
+    host.views.view.mockResolvedValueOnce(null)
+    await expect(made.view(KEY)).resolves.toBeNull()
+    host.tell({ threadId: 't1', view: { ...VIEW, cost: 0.09 } })
+    staleGate.resolve({ ...VIEW, cost: 0.02 })
+    await expect(stale).resolves.toMatchObject({ id: KEY, cost: 0.09 })
+    up.value = false
+    await expect(made.view(KEY)).resolves.toMatchObject({ id: KEY, cost: 0.09 })
+    // After close(), host news is ignored.
+    const callsBeforeClose = changed.mock.calls.length
+    made.close()
+    host.tell({ threadId: 't1', view: { ...VIEW, cost: 0.12 } })
+    expect(changed).toHaveBeenCalledTimes(callsBeforeClose)
+  })
+
+  it('keeps a pending sound read when unrelated sound evictions pass the least-recently-updated cap', async () => {
+    const up = { value: true }
+    const host = hostViews()
+    const { made } = sounds(() => [forge(host.views, up)])
+    const pendingGate = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => pendingGate.promise)
+    const pending = made.view(KEY)
+    for (let i = 0; i <= 2_000; i += 1) host.tell({ threadId: 't1', view: { ...VIEW, id: `s-${i}` } })
+    pendingGate.resolve({ ...VIEW, cost: 0.15 })
+    await expect(pending).resolves.toMatchObject({ id: KEY, cost: 0.15 })
+    up.value = false
+    await expect(made.view(KEY)).resolves.toMatchObject({ id: KEY, cost: 0.15 })
+
+    // Overlapping sound reads keep the completed sound when a second slower read settles with an earlier state.
+    up.value = true
+    const first = deferred<SoundView | null>(), second = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    const r1 = made.view(KEY), r2 = made.view(KEY)
+    first.resolve({ ...VIEW, state: 'made', cost: 0.2 })
+    await expect(r1).resolves.toMatchObject({ id: KEY, state: 'made', cost: 0.2 })
+    second.resolve({ ...VIEW, state: 'making', cost: 0.05 })
+    await expect(r2).resolves.toMatchObject({ id: KEY, state: 'made', cost: 0.2 })
+    up.value = false
+    await expect(made.view(KEY)).resolves.toMatchObject({ id: KEY, state: 'made', cost: 0.2 })
+
+    // Earlier null read does not suppress a later overlapping sound read.
+    up.value = true
+    const nullGate = deferred<SoundView | null>(), doneGate = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => nullGate.promise).mockImplementationOnce(() => doneGate.promise)
+    const pNull = made.view(KEY), pDone = made.view(KEY)
+    nullGate.resolve(null)
+    await expect(pNull).resolves.toBeNull()
+    doneGate.resolve({ ...VIEW, state: 'made', cost: 0.25 })
+    await expect(pDone).resolves.toMatchObject({ id: KEY, state: 'made', cost: 0.25 })
+
+    // Notify -> settled null -> new read -> made news -> 2,000 evictions -> stale making reply stays invalidated.
+    const evictedGate = deferred<SoundView | null>()
+    const evictedKey = hostEntityKey(FORGE, 'evicted-sound')
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'evicted-sound', state: 'making' } })
+    host.views.view.mockResolvedValueOnce(null)
+    await expect(made.view(evictedKey)).resolves.toBeNull()
+    host.views.view.mockImplementationOnce(() => evictedGate.promise)
+    const pEvicted = made.view(evictedKey)
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'evicted-sound', state: 'made' } })
+    for (let i = 0; i <= 2_000; i += 1) host.tell({ threadId: 't1', view: { ...VIEW, id: `ev-${i}` } })
+    evictedGate.resolve({ ...VIEW, id: 'evicted-sound', state: 'making', cost: 0.3 })
+    await expect(pEvicted).resolves.toBeNull()
+    up.value = false
+    await expect(made.view(evictedKey)).resolves.toBeNull()
+
+    // Already-cached key that receives newer news and is then evicted stays invalidated when the old read settles.
+    up.value = true
+    const cachedKey = hostEntityKey(FORGE, 'cached-then-evicted')
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'cached-then-evicted', state: 'making', words: 'old words' } })
+    const staleCachedGate = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => staleCachedGate.promise)
+    const pStaleCached = made.view(cachedKey)
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'cached-then-evicted', state: 'made', words: undefined } })
+    for (let i = 0; i < 2_000; i += 1) host.tell({ threadId: 't1', view: { ...VIEW, id: `ev2-${i}` } })
+    staleCachedGate.resolve({ ...VIEW, id: 'cached-then-evicted', state: 'making', words: 'old words' })
+    await expect(pStaleCached).resolves.toBeNull()
+    up.value = false
+    await expect(made.view(cachedKey)).resolves.toBeNull()
+
+    // Notify -> settled null -> making news -> slow read -> 2,000 evictions -> made news keeps made and discards stale making.
+    up.value = true
+    const renotifiedKey = hostEntityKey(FORGE, 'null-then-evicted-then-made')
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'null-then-evicted-then-made', state: 'making' } })
+    host.views.view.mockResolvedValueOnce(null)
+    await expect(made.view(renotifiedKey)).resolves.toBeNull()
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'null-then-evicted-then-made', state: 'making' } })
+    const renotifiedGate = deferred<SoundView | null>()
+    host.views.view.mockImplementationOnce(() => renotifiedGate.promise)
+    const pRenotified = made.view(renotifiedKey)
+    for (let i = 0; i < 2_000; i += 1) host.tell({ threadId: 't1', view: { ...VIEW, id: `ev3-${i}` } })
+    host.tell({ threadId: 't1', view: { ...VIEW, id: 'null-then-evicted-then-made', state: 'made', cost: 0.4 } })
+    renotifiedGate.resolve({ ...VIEW, id: 'null-then-evicted-then-made', state: 'making', cost: 0.05 })
+    await expect(pRenotified).resolves.toMatchObject({ id: renotifiedKey, state: 'made', cost: 0.4 })
+    up.value = false
+    await expect(made.view(renotifiedKey)).resolves.toMatchObject({ id: renotifiedKey, state: 'made', cost: 0.4 })
+
+    // Filling the 2,000-entry cache, deleting one other sound via null, and adding one new sound preserves the
+    // oldest cached sound's pending read behavior (both direct reply acceptance and fresher-news supersession).
+    for (const scenario of ['direct-made', 'news-supersedes'] as const) {
+      const h = hostViews()
+      const connUp = { value: true }
+      const { made: full } = sounds(() => [forge(h.views, connUp)])
+      const oldestKey = hostEntityKey(FORGE, 'oldest-k')
+      const otherKey = hostEntityKey(FORGE, 'other-j')
+      h.tell({ threadId: 't1', view: { ...VIEW, id: 'oldest-k', state: 'making', words: 'old words' } })
+      h.tell({ threadId: 't1', view: { ...VIEW, id: 'other-j', state: 'made' } })
+      for (let i = 0; i < 1_998; i += 1) h.tell({ threadId: 't1', view: { ...VIEW, id: `fill-${i}` } })
+      const oldestGate = deferred<SoundView | null>()
+      h.views.view.mockImplementationOnce(() => oldestGate.promise)
+      const pendingOldest = full.view(oldestKey)
+      h.views.view.mockResolvedValueOnce(null)
+      await expect(full.view(otherKey)).resolves.toBeNull()
+      h.tell({ threadId: 't1', view: { ...VIEW, id: 'one-new' } })
+      if (scenario === 'direct-made') {
+        oldestGate.resolve({ ...VIEW, id: 'oldest-k', state: 'made', cost: 0.5 })
+        await expect(pendingOldest).resolves.toMatchObject({ id: oldestKey, state: 'made', cost: 0.5 })
+        connUp.value = false
+        await expect(full.view(oldestKey)).resolves.toMatchObject({ id: oldestKey, state: 'made', cost: 0.5 })
+      } else {
+        h.tell({ threadId: 't1', view: { ...VIEW, id: 'oldest-k', state: 'made', words: undefined, cost: 0.6 } })
+        oldestGate.resolve({ ...VIEW, id: 'oldest-k', state: 'making', words: 'old words' })
+        await expect(pendingOldest).resolves.toMatchObject({ id: oldestKey, state: 'made', cost: 0.6 })
+        connUp.value = false
+        const offline = await full.view(oldestKey)
+        expect(offline).toMatchObject({ id: oldestKey, state: 'made', cost: 0.6 })
+        expect(offline?.words).toBeUndefined()
+      }
+      full.close()
+    }
+
+    // Same-sound null + one unrelated insert at capacity still keeps the invalidation for the delayed read.
+    const sameHost = hostViews()
+    const sameUp = { value: true }
+    const { made: sameMade } = sounds(() => [forge(sameHost.views, sameUp)])
+    for (let i = 0; i < 1_999; i += 1) sameHost.tell({ threadId: 't1', view: { ...VIEW, id: `pre-${i}` } })
+    const targetKey = hostEntityKey(FORGE, 'same-null')
+    const delayedGate = deferred<SoundView | null>()
+    sameHost.views.view.mockImplementationOnce(() => delayedGate.promise)
+    const delayed = sameMade.view(targetKey)
+    sameHost.tell({ threadId: 't1', view: { ...VIEW, id: 'same-null', state: 'made', words: undefined } })
+    sameHost.views.view.mockResolvedValueOnce(null)
+    await expect(sameMade.view(targetKey)).resolves.toBeNull()
+    sameHost.tell({ threadId: 't1', view: { ...VIEW, id: 'unrelated-extra' } })
+    delayedGate.resolve({ ...VIEW, id: 'same-null', state: 'making', words: 'cleared words' })
+    await expect(delayed).resolves.toBeNull()
+    sameUp.value = false
+    await expect(sameMade.view(targetKey)).resolves.toBeNull()
+    sameMade.close()
+
+    // Repeated null reads do not accumulate unkept version entries after their reads settle.
+    const leakHost = hostViews()
+    const { made: leakMade } = sounds(() => [forge(leakHost.views, { value: true })])
+    for (let i = 0; i < 2_100; i += 1) {
+      leakHost.tell({ threadId: 't1', view: { ...VIEW, id: `null-${i}` } })
+      leakHost.views.view.mockResolvedValueOnce(null)
+      await expect(leakMade.view(hostEntityKey(FORGE, `null-${i}`))).resolves.toBeNull()
+    }
+    const internal = leakMade as unknown as { kept: Map<string, SoundView>; hostReads: Map<string, unknown>; keyReads: Map<string, unknown> }
+    expect(internal.kept.size).toBe(0)
+    expect(internal.hostReads.size).toBe(0)
+    expect(internal.keyReads.size).toBe(0)
+    leakMade.close()
     made.close()
   })
 })
