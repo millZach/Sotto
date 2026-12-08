@@ -5,12 +5,13 @@
  * drift on every pull request without waiting for a macOS runner.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 const scriptPath = resolve(import.meta.dirname, '../../../apps/ios/Scripts/ui-shard.py')
+const ciWorkflowPath = resolve(import.meta.dirname, '../../../.github/workflows/ci.yml')
 
 function findPython3() {
   for (const bin of ['python3', 'python']) {
@@ -112,6 +113,97 @@ describe.skipIf(!python)('iOS UI test sharding script', () => {
       ])
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('discovers multi-line class headers, custom XCTestCase subclasses and extended regex literals containing braces', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sotto-ui-shard-nits-'))
+    try {
+      writeFileSync(join(dir, 'BaseJourneyTests.swift'), [
+        'import XCTest',
+        'class BaseJourneyTests:',
+        '    XCTestCase',
+        '{',
+        '    let extendedRegex = #/\\{bar\\}/#',
+        '    let division = a / b / c',
+        '    func testOnBase() {}',
+        '}',
+      ].join('\n'), 'utf8')
+      writeFileSync(join(dir, 'ChildJourneyTests.swift'), [
+        'import XCTest',
+        '@MainActor final class ChildJourneyTests:',
+        '    BaseJourneyTests',
+        '{',
+        '    func testOnChild() {}',
+        '}',
+      ].join('\n'), 'utf8')
+
+      const s1 = runShard(['1/2', '--tests-dir', dir])
+      const s2 = runShard(['2/2', '--tests-dir', dir])
+      expect(s1.status, s1.stderr).toBe(0)
+      expect(s2.status, s2.stderr).toBe(0)
+      const all = [
+        ...s1.stdout.trim().split(/\r?\n/),
+        ...s2.stdout.trim().split(/\r?\n/),
+      ].sort()
+      expect(all).toEqual([
+        '-only-testing:SottoUITests/BaseJourneyTests/testOnBase',
+        '-only-testing:SottoUITests/ChildJourneyTests/testOnChild',
+      ])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails loudly on unclosed or extra closing braces instead of silently dropping tests', () => {
+    const dir1 = mkdtempSync(join(tmpdir(), 'sotto-ui-shard-unbalanced-'))
+    const dir2 = mkdtempSync(join(tmpdir(), 'sotto-ui-shard-extra-close-'))
+    try {
+      writeFileSync(join(dir1, 'BrokenTests.swift'), [
+        'import XCTest',
+        'final class BrokenTests: XCTestCase {',
+        '    func testOne() {',
+        '}',
+      ].join('\n'), 'utf8')
+      const res1 = runShard(['1/2', '--tests-dir', dir1])
+      expect(res1.status).not.toBe(0)
+      expect(res1.stderr).toContain('unbalanced braces')
+
+      writeFileSync(join(dir2, 'ExtraCloseTests.swift'), [
+        'import XCTest',
+        'final class ExtraCloseTests: XCTestCase {',
+        '    func testOne() {}',
+        '}',
+        '}',
+      ].join('\n'), 'utf8')
+      const res2 = runShard(['1/2', '--tests-dir', dir2])
+      expect(res2.status).not.toBe(0)
+      expect(res2.stderr).toContain('unexpected closing brace')
+    } finally {
+      rmSync(dir1, { recursive: true, force: true })
+      rmSync(dir2, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps IOS_UI_SHARDS in ci.yml aligned with every per-phone shard job and its SHARD spec', () => {
+    const workflow = readFileSync(ciWorkflowPath, 'utf8')
+    const shardCountMatch = workflow.match(/IOS_UI_SHARDS:\s*'(\d+)'/)
+    expect(shardCountMatch).not.toBeNull()
+    const declared = Number(shardCountMatch[1])
+    for (const phone of ['small', 'large']) {
+      const jobPattern = new RegExp(`^  ios-${phone}-(\\d+):([\\s\\S]*?)(?=^  [a-z][\\w-]*:|(?![\\s\\S]))`, 'gm')
+      const seen = new Set()
+      for (const match of workflow.matchAll(jobPattern)) {
+        const index = Number(match[1])
+        const block = match[2]
+        seen.add(index)
+        expect(block).toContain(`SHARD: ${index}/${declared}`)
+        expect(block).toContain(`SHARD_INDEX: '${index}'`)
+      }
+      expect(seen.size).toBe(declared)
+      for (let i = 1; i <= declared; i += 1) {
+        expect(seen.has(i)).toBe(true)
+      }
     }
   })
 

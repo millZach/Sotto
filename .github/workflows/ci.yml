@@ -483,6 +483,7 @@ jobs:
       # Pro Max, which the iOS 27.1 simulator no longer offers. Its Swift 6 compiler builds in Swift 5 mode, above
       # Package.swift's 5.9 tools and the iOS 17 minimum.
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      IOS_UI_SHARDS: '2'
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -544,7 +545,7 @@ jobs:
           rm -f "$RUNNER_TEMP/ios-build-products.tar"
       - name: Exercise Focus on the ${{ env.PHONE }} iPhone (${{ env.SHARD }})
         run: sh apps/ios/Scripts/verify-ui.sh "$PHONE" "$SHARD"
-      - name: Retain native journeys and screenshots
+      - name: Retain native journey results and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
