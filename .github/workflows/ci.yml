@@ -43,6 +43,7 @@ jobs:
       package: ${{ steps.areas.outputs.package }}
       desktop: ${{ steps.areas.outputs.desktop }}
       tests: ${{ steps.areas.outputs.tests }}
+      relay: ${{ steps.areas.outputs.relay }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -61,8 +62,10 @@ jobs:
           ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|tests/fixtures/connect/|\.github/workflows/ci\.yml$)'
           # The Core ML speech helper job reads only the Swift helper, its build script and this file.
           coreml_paths='^(native/coreml-asr/|scripts/build-coreml-asr\.mjs$|\.github/workflows/ci\.yml$)'
+          # The Connect relay job reads only the relay's own package, the Connect vectors its tests share and this file.
+          relay_paths='^(workers/connect/|tests/fixtures/connect/|\.github/workflows/ci\.yml$)'
           emit_areas() {
-            printf 'host=%s\nios=%s\ncoreml=%s\npackage=%s\ndesktop=%s\ntests=%s\n' "$1" "$2" "$3" "$4" "$5" "$6" >> "$GITHUB_OUTPUT"
+            printf 'host=%s\nios=%s\ncoreml=%s\npackage=%s\ndesktop=%s\ntests=%s\nrelay=%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$GITHUB_OUTPUT"
           }
           if [ "$EVENT" = "push" ]; then
             # A push to main runs every job, the backstop for two pull requests that break each other, except the
@@ -80,29 +83,30 @@ jobs:
               unproven=$(git diff --no-renames --name-only "$previous" HEAD)
               if ! grep -qE "$ios_paths" <<< "$unproven"; then ios=false; fi
             fi
-            emit_areas true "$ios" true true true full
+            emit_areas true "$ios" true true true full true
             echo "Push to main: every job runs. iOS job: $ios (changes since ${previous:-no earlier run})."
             exit 0
           fi
           if [ "$EVENT" != "pull_request" ]; then
-            emit_areas true true true true true full; exit 0
+            emit_areas true true true true true full true; exit 0
           fi
           # A pull request checks out its merge commit; its first parent is the base branch.
           # --no-renames lists a moved file at both paths, so moving one into a skipped area still counts its old area.
           files=$(git diff --no-renames --name-only HEAD^1 HEAD)
           if [ -z "$files" ]; then
-            emit_areas true true true true true full; exit 0
+            emit_areas true true true true true full true; exit 0
           fi
-          host=false; ios=false; coreml=false; package=false
+          host=false; ios=false; coreml=false; package=false; relay=false
           # Each test reads the list from a here-string, not a pipe: the step runs under pipefail, and grep -q stops
           # at its first match, so on a long list printf dies writing to the closed pipe and the test reads as false.
-          if grep -qvE '^(src/renderer/|src/preload/|apps/ios/|docs/|artifacts/|design/|handoff/|tests/e2e/|tests/unit/renderer/|tests/perf/|[^/]+\.md$)' <<< "$files" \
+          if grep -qvE '^(src/renderer/|src/preload/|apps/ios/|workers/connect/|docs/|artifacts/|design/|handoff/|tests/e2e/|tests/unit/renderer/|tests/perf/|[^/]+\.md$)' <<< "$files" \
             || grep -qxE 'THIRD_PARTY_NOTICES\.md' <<< "$files"; then host=true; fi
           if grep -qE "$ios_paths" <<< "$files"; then ios=true; fi
           if grep -qE "$coreml_paths" <<< "$files"; then coreml=true; fi
-          # Packaging reads everything but the documents, the tests and the native phone clients, except the root
-          # README, licence and notices that the package ships.
-          if grep -qvE '^(docs/|artifacts/|design/|handoff/|tests/|apps/ios/|apps/android/|[^/]+\.md$)' <<< "$files" \
+          if grep -qE "$relay_paths" <<< "$files"; then relay=true; fi
+          # Packaging reads everything but the documents, the tests, the native phone clients and the Connect relay,
+          # which the app neither ships nor runs, except the root README, licence and notices that the package ships.
+          if grep -qvE '^(docs/|artifacts/|design/|handoff/|tests/|apps/ios/|apps/android/|workers/connect/|[^/]+\.md$)' <<< "$files" \
             || grep -qE '^(README\.md|LICENSE\.md|THIRD_PARTY_NOTICES\.md)' <<< "$files"; then package=true; fi
           # The desktop check follows packaging's app filter and also checks changes to its Electron journeys and fixtures.
           desktop=$package
@@ -112,8 +116,8 @@ jobs:
           # evidence notes, notices, file encoding). Anything else, including a new top-level file, runs it all.
           tests=docs
           if grep -qvE '^(docs/|artifacts/|design/|handoff/|[^/]+\.md$|\.gitignore$)' <<< "$files"; then tests=full; fi
-          emit_areas "$host" "$ios" "$coreml" "$package" "$desktop" "$tests"
-          echo "Host job: $host. iOS job: $ios. Core ML helper job: $coreml. Package job: $package. Desktop job: $desktop. Tests: $tests."
+          emit_areas "$host" "$ios" "$coreml" "$package" "$desktop" "$tests" "$relay"
+          echo "Host job: $host. iOS job: $ios. Core ML helper job: $coreml. Package job: $package. Desktop job: $desktop. Tests: $tests. Connect relay job: $relay."
 
   # The suite took 24 to 27 minutes as one step (#895). Six runners each take a sixth of the test files,
   # with the same two-worker cap, so a run finishes in minutes and every file still runs on Windows.
@@ -622,6 +626,33 @@ jobs:
             exit 1
           fi
           echo "The iPhone build, package tests and all four journey shards passed."
+
+  # Sotto Connect's relay (ADR-0224) is a Cloudflare Worker with its own package and dependencies, outside the app's.
+  # Its tests run inside workerd, Cloudflare's runtime, through Cloudflare's Vitest plugin. Not a required check.
+  relay:
+    name: Connect relay
+    needs: changes
+    if: needs.changes.outputs.relay == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: workers/connect
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.1'
+          cache: npm
+          cache-dependency-path: workers/connect/package-lock.json
+      - name: Install the relay's dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test in workerd
+        run: npm test
 
   # The Mac app's Core ML speech helper (built on FluidAudio) builds on Apple silicon and answers protocol 2.
   coreml-asr:

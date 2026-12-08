@@ -1038,3 +1038,6 @@ artifacts/watcher-header-820/*
 
 # Approved API prototype: only HTML and JSON travel with the implementation.
 design/add-an-api/shots/
+
+# Sotto Connect relay: wrangler dev and deploy state.
+workers/connect/.wrangler/

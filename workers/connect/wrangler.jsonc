@@ -1,0 +1,25 @@
+// Sotto Connect's relay (ADR-0224, decision 3). Nothing here is deployed yet: the personal stage is deployed by hand
+// with `npx wrangler deploy` from this folder, and connect.saysotto.com comes with the real deploy from CI.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "sotto-connect",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "Relay" },
+      { "name": "ADDRESSES", "class_name": "AddressLimits" },
+      { "name": "BUDGET", "class_name": "RelayBudget" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay", "AddressLimits", "RelayBudget"] }],
+  "vars": {
+    // The kill switch: "true" refuses every attach with relay-off.
+    "RELAY_OFF": "false",
+    // The whole relay's bytes a UTC day, both ways: 50 GiB until Zach sets his own.
+    "DAILY_BYTE_BUDGET": "53687091200"
+  },
+  // Nothing is kept. Cloudflare stores each log line with its request's URL, which names the relay ID, so the event
+  // names `logEvent` writes are read live with `npx wrangler tail` and never stored.
+  "observability": { "enabled": false }
+}
