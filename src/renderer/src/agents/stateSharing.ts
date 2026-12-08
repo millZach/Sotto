@@ -34,60 +34,133 @@ function keyOf(value: unknown): string | undefined {
   if (!isPlain(value)) return undefined
   const { id, threadId, draftId, requestId, projectId } = value
   if (typeof id === 'string') return id
-  const parts = [threadId, draftId, requestId, projectId].filter(part => typeof part === 'string')
-  return parts.length > 0 ? parts.join('|') : undefined
+  let key: string | undefined
+  if (typeof threadId === 'string') key = threadId
+  if (typeof draftId === 'string') key = key === undefined ? draftId : `${key}|${draftId}`
+  if (typeof requestId === 'string') key = key === undefined ? requestId : `${key}|${requestId}`
+  if (typeof projectId === 'string') key = key === undefined ? projectId : `${key}|${projectId}`
+  return key
 }
 
+/** Maximum mismatched items scanned linearly with `previous.includes` before indexing `previous` into a `Set`. */
+const LINEAR_HELD_SCAN_LIMIT = 4
+
 function shareArray(previous: readonly unknown[], next: readonly unknown[], arrays?: SharedArrays): readonly unknown[] {
-  const byKey = new Map<string, unknown>()
-  const held = new Set<unknown>()
-  for (const item of previous) {
-    held.add(item)
-    const key = keyOf(item)
-    if (key !== undefined && !byKey.has(key)) byKey.set(key, item)
-  }
-  let same = previous.length === next.length
+  const prevLen = previous.length
+  const nextLen = next.length
+  const minLen = prevLen < nextLen ? prevLen : nextLen
+  let firstMismatch = 0
+  while (firstMismatch < minLen && Object.is(previous[firstMismatch], next[firstMismatch])) firstMismatch++
+  if (firstMismatch === prevLen && firstMismatch === nextLen) return previous
+
+  let same = prevLen === nextLen
   let borrowed = false
-  const shared = next.map((item, index) => {
-    if (held.has(item)) {
-      if (!Object.is(item, previous[index])) same = false
-      return item
+  let shared: unknown[] | undefined
+  let byKey: Map<string, unknown> | undefined
+  let held: Set<unknown> | undefined
+  let heldScans = 0
+
+  const isHeld = (item: unknown): boolean => {
+    if (held !== undefined) return held.has(item)
+    if (heldScans < LINEAR_HELD_SCAN_LIMIT) {
+      heldScans++
+      return previous.includes(item)
     }
-    const key = keyOf(item)
-    const candidate = key !== undefined && byKey.has(key) ? byKey.get(key) : previous[index]
-    const value = shareValue(candidate, item, arrays)
-    if (!Object.is(value, previous[index])) same = false
-    if (!Object.is(value, item)) borrowed = true
-    return value
-  })
-  return same ? previous : borrowed ? shared : next
+    held = new Set(previous)
+    return held.has(item)
+  }
+
+  const ensureByKey = (): Map<string, unknown> => {
+    if (byKey !== undefined) return byKey
+    byKey = new Map<string, unknown>()
+    for (let i = 0; i < prevLen; i++) {
+      const item = previous[i]
+      const key = keyOf(item)
+      if (key !== undefined && !byKey.has(key)) byKey.set(key, item)
+    }
+    return byKey
+  }
+
+  const reconcileByKey = (key: string | undefined, prevItem: unknown, item: unknown): unknown => {
+    const keys = ensureByKey()
+    const candidate = key !== undefined && keys.has(key) ? keys.get(key) : prevItem
+    return shareValue(candidate, item, arrays)
+  }
+
+  for (let index = firstMismatch; index < nextLen; index++) {
+    const item = next[index]
+    const prevItem = index < prevLen ? previous[index] : undefined
+    if (index < prevLen && Object.is(prevItem, item)) continue
+    let value: unknown
+    if (typeof item === 'object' && item !== null && isHeld(item)) {
+      // An object already held anywhere in `previous` keeps its own reference without walking keys of unchanged items.
+      value = item
+    } else if (byKey === undefined && index < prevLen) {
+      const key = keyOf(item)
+      if (key !== undefined && key === keyOf(prevItem)) {
+        // In-place same-key update reconciles directly against `previous[index]` so unchanged elements are never read.
+        value = shareValue(prevItem, item, arrays)
+      } else {
+        value = reconcileByKey(key, prevItem, item)
+      }
+    } else {
+      value = reconcileByKey(keyOf(item), prevItem, item)
+    }
+    if (index >= prevLen || !Object.is(value, prevItem)) same = false
+    if (!Object.is(value, item)) {
+      borrowed = true
+      if (shared === undefined) shared = next.slice()
+      shared[index] = value
+    }
+  }
+  return same ? previous : borrowed ? shared! : next
 }
 
 function shareMap(previous: ReadonlyMap<unknown, unknown>, next: ReadonlyMap<unknown, unknown>, arrays?: SharedArrays): ReadonlyMap<unknown, unknown> {
   let same = previous.size === next.size
   let borrowed = false
-  const shared = new Map<unknown, unknown>()
+  let shared: Map<unknown, unknown> | undefined
   for (const [key, value] of next) {
-    const held = shareValue(previous.get(key), value, arrays)
-    if (!previous.has(key) || !Object.is(previous.get(key), held)) same = false
-    if (!Object.is(held, value)) borrowed = true
-    shared.set(key, held)
+    const hasPrev = previous.has(key)
+    const prevVal = hasPrev ? previous.get(key) : undefined
+    const held = shareValue(prevVal, value, arrays)
+    if (!hasPrev || !Object.is(prevVal, held)) same = false
+    if (!Object.is(held, value)) {
+      borrowed = true
+      if (shared === undefined) shared = new Map(next)
+      shared.set(key, held)
+    }
   }
-  return same ? previous : borrowed ? shared : next
+  return same ? previous : borrowed ? shared! : next
 }
 
 function shareObject(previous: Plain, next: Plain, arrays?: SharedArrays): Plain {
-  const keys = Object.keys(next)
-  let same = keys.length === Object.keys(previous).length
+  let same = true
   let borrowed = false
-  const shared: Plain = {}
-  for (const key of keys) {
-    const value = shareValue(previous[key], next[key], arrays)
-    if (!(key in previous) || !Object.is(previous[key], value)) same = false
-    if (!Object.is(value, next[key])) borrowed = true
-    shared[key] = value
+  let shared: Plain | undefined
+  let nextCount = 0
+  for (const key in next) {
+    if (!Object.hasOwn(next, key)) continue
+    nextCount++
+    const nextVal = next[key]
+    const hasPrev = Object.hasOwn(previous, key)
+    const prevVal = hasPrev ? previous[key] : undefined
+    const value = shareValue(prevVal, nextVal, arrays)
+    if (!hasPrev || !Object.is(prevVal, value)) same = false
+    if (!Object.is(value, nextVal)) {
+      borrowed = true
+      if (shared === undefined) shared = { ...next }
+      shared[key] = value
+    }
   }
-  return same ? previous : borrowed ? shared : next
+  if (same) {
+    let prevCount = 0
+    for (const key in previous) {
+      if (Object.hasOwn(previous, key)) prevCount++
+    }
+    if (prevCount !== nextCount) same = false
+  }
+  return same ? previous : borrowed ? shared! : next
 }
 
 /**
