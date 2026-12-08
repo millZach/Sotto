@@ -10,8 +10,10 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  *
  * where flag 0x01 says the record ends its message and 0x02 says its body is raw deflate. A message longer than one
  * record is cut across several records of its stream, in order, and joined on arrival; every record but a message's
- * last carries a full body. Records of different streams may interleave. Stream 0 carries the HTTP-shaped calls; each
- * socket is its own stream. Any error ends the connection.
+ * last carries a full body. Records of different streams may interleave, with at most two whole messages' worth of
+ * bodies half read at once. Stream 0 carries the HTTP-shaped calls; each socket is its own stream. Every stream's
+ * message is capped here at a host protocol frame; whatever reads stream 0's calls caps them tighter, as the host
+ * listener caps a request body at 8192 bytes. Any error ends the connection.
  *
  * Each record's body is deflated on its own, with nothing shared between records, and only when that makes it
  * smaller. A record carrying a pairing token or a session is never deflated, so how well a secret compresses never
@@ -28,6 +30,8 @@ export const MAX_RECORD_MESSAGE = HOST_MAX_FRAME_BYTES
 const ENDS_MESSAGE = 0x01
 const DEFLATED = 0x02
 const HEADER_LENGTH = 5
+const TOO_LONG = `A message is at most ${MAX_RECORD_MESSAGE} bytes.`
+const CONNECT_AGAIN = 'Connect again.'
 /** The most a record's body holds, raw or deflated, so a sealed record is at most one Noise message. */
 export const MAX_RECORD_BODY = NOISE_MAX_PLAINTEXT - HEADER_LENGTH
 
@@ -65,7 +69,7 @@ export class RecordWriter {
   write(stream: number, message: Uint8Array, call?: ControlCall): Buffer[] {
     checkStream(stream)
     if ((stream === CONTROL_STREAM) !== (call !== undefined)) throw new RecordError('Stream 0 names its call, and only stream 0 does.')
-    if (message.length > MAX_RECORD_MESSAGE) throw new RecordError(`A message is at most ${MAX_RECORD_MESSAGE} bytes.`)
+    if (message.length > MAX_RECORD_MESSAGE) throw new RecordError(TOO_LONG)
     const deflate = mayDeflate(this.from, stream, call)
     const records: Buffer[] = []
     let start = 0
@@ -111,14 +115,16 @@ export class RecordReader {
    * any error the reader refuses everything, since the records that follow can no longer be trusted to line up.
    */
   read(record: Uint8Array): StreamMessage | null {
-    if (this.failed) throw new RecordError('This connection already failed. Connect again.')
+    if (this.failed) throw new RecordError(`This connection already failed. ${CONNECT_AGAIN}`)
     try {
       return this.open(record)
     } catch (error) {
       this.failed = true
-      // A record that did not open fails in Noise; either way the caller hears what happened and what to do.
-      const reason = error instanceof Error ? error.message : 'A record did not open.'
-      throw new RecordError(`${reason.replace(/ Connect again\.$/, '')} The message was not received and nothing more can be read here. Connect again.`)
+      // A record that did not open fails in Noise, whose message may already end by saying to connect again; the
+      // caller hears what happened once, then that the connection is over and what to do.
+      const message = error instanceof Error ? error.message : 'A record did not open.'
+      const reason = message.endsWith(CONNECT_AGAIN) ? message.slice(0, -CONNECT_AGAIN.length).trimEnd() : message
+      throw new RecordError(`${reason} Nothing more can be read on this connection. ${CONNECT_AGAIN}`)
     }
   }
 
@@ -133,7 +139,7 @@ export class RecordReader {
 
     const arriving = this.partial.get(stream) ?? { parts: [], length: 0, deflated: false }
     const length = arriving.length + body.length
-    if (length > MAX_RECORD_MESSAGE) throw new RecordError(`A message is at most ${MAX_RECORD_MESSAGE} bytes.`)
+    if (length > MAX_RECORD_MESSAGE) throw new RecordError(TOO_LONG)
     if (this.buffered + body.length > MAX_RECORD_MESSAGE * 2) throw new RecordError('Too many messages are half read at once.')
     arriving.parts.push(body)
     arriving.length = length
