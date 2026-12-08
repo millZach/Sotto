@@ -26,7 +26,7 @@ export const ATTACH_CHALLENGE_LENGTH = 32
 /** Bound into every attach signature, so a signature made for anything else can never attach anywhere. */
 const ATTACH_CONTEXT = Buffer.from('sotto-connect attach v1\n')
 
-const SIGNING_HALF_LENGTH = 'A Connect key\'s signing half must be 32 bytes.'
+const WRONG_SIGNING_HALF_LENGTH = 'A Connect key\'s signing half must be 32 bytes.'
 
 const ED25519_PRIVATE_DER = Buffer.from('302e020100300506032b657004220420', 'hex')
 const ED25519_PUBLIC_DER = Buffer.from('302a300506032b6570032100', 'hex')
@@ -39,7 +39,7 @@ export class ConnectKeyError extends Error {
 }
 
 function signingKeyObject(raw: Uint8Array): KeyObject {
-  if (raw.length !== KEY_LENGTH) throw new ConnectKeyError(SIGNING_HALF_LENGTH)
+  if (raw.length !== KEY_LENGTH) throw new ConnectKeyError(WRONG_SIGNING_HALF_LENGTH)
   return createPrivateKey({ key: Buffer.concat([ED25519_PRIVATE_DER, raw]), format: 'der', type: 'pkcs8' })
 }
 
@@ -64,7 +64,7 @@ export function connectPublicKey(key: ConnectKey): ConnectPublicKey {
 
 /** The relay ID a signing half's public key takes. */
 export function relayIdOf(signingPublicKey: Uint8Array): Buffer {
-  if (signingPublicKey.length !== KEY_LENGTH) throw new ConnectKeyError(SIGNING_HALF_LENGTH)
+  if (signingPublicKey.length !== KEY_LENGTH) throw new ConnectKeyError(WRONG_SIGNING_HALF_LENGTH)
   return createHash('sha256').update(signingPublicKey).digest().subarray(0, RELAY_ID_LENGTH)
 }
 

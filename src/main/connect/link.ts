@@ -86,8 +86,9 @@ export function readConnectLink(text: string): ConnectLink {
     const equals = pair.indexOf('=')
     const name = equals < 0 ? pair : pair.slice(0, equals)
     if (!isParameter(name)) {
-      // A link cut off inside a part's name, as a short copy leaves it, names the part it lost.
-      const cut = equals < 0 && name && index === pairs.length - 1 ? ORDER.slice(last + 1).find(next => next.startsWith(name)) : undefined
+      // A link cut off inside the next part's name, or just before it, as a short copy leaves it, names that part.
+      const next = ORDER[last + 1]
+      const cut = equals < 0 && index === pairs.length - 1 && next?.startsWith(name) ? next : undefined
       if (cut) throw new ConnectLinkError(PARTS[cut], `This Connect link is cut off before its ${PARTS[cut]}. Copy the whole link again from the computer.`)
       throw new ConnectLinkError('link', `This Connect link has a part Sotto does not know. ${NEW_LINK}`)
     }

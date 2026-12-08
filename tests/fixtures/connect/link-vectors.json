@@ -1,5 +1,5 @@
 {
-  "about": "Sotto Connect key and Connect link vectors (ADR-0224, decisions 3 to 5), for every implementation. A computer's Connect key is an Ed25519 signing half and an X25519 handshake half, each its 32 raw private bytes; a phone's is the X25519 half alone. The relay ID is the first 16 bytes of SHA-256 over the signing half's public key. To attach, the computer signs with Ed25519 the bytes \"sotto-connect attach v1\n\", the relay's https origin (its UTF-8 length as two big-endian bytes, then the UTF-8), the relay ID and the relay's 32-byte challenge. A Connect link is \"sotto://connect#\" then v, relay (the https origin, percent-encoded as encodeURIComponent does), id, key, link, secret (base64url without padding) and code, in that order, joined by \"&\". A reader refuses a link with any part missing, repeated, malformed or unknown, in another order or written any other way, naming the part (a link cut off inside a part's name names the part it lost), and refuses a Connect key that no X25519 handshake can use or that is not canonical (a little-endian number below 2^255 - 19, so its top bit is clear), and a relay address over 300 characters.",
+  "about": "Sotto Connect key and Connect link vectors (ADR-0224, decisions 3 to 5), for every implementation. A computer's Connect key is an Ed25519 signing half and an X25519 handshake half, each its 32 raw private bytes; a phone's is the X25519 half alone. The relay ID is the first 16 bytes of SHA-256 over the signing half's public key. To attach, the computer signs with Ed25519 the bytes \"sotto-connect attach v1\n\", the relay's https origin (its UTF-8 length as two big-endian bytes, then the UTF-8), the relay ID and the relay's 32-byte challenge. A Connect link is \"sotto://connect#\" then v, relay (the https origin, percent-encoded as encodeURIComponent does), id, key, link, secret (base64url without padding) and code, in that order, joined by \"&\". A reader refuses a link with any part missing, repeated, malformed or unknown, in another order or written any other way, naming the part (a link cut off inside or just before the next part's name names that part), and refuses a Connect key that no X25519 handshake can use or that is not canonical (a little-endian number below 2^255 - 19, so its top bit is clear), and a relay address over 300 characters.",
   "key": {
     "signing_private": "bb8cdbb41d24b49e252ddbc3a42f567716b9364c95920359fb12ac666c53dce8",
     "handshake_private": "ce030c12f479ecafdbd44eded3e31f49837bda26279d6358fdf2152bffa7c7b5",
@@ -109,6 +109,16 @@
       "why": "the link cut off inside its pairing code's name",
       "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&co",
       "part": "pairing code"
+    },
+    {
+      "why": "the link cut off just before its pairing code",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&",
+      "part": "pairing code"
+    },
+    {
+      "why": "a cut-off part name with parts missing before it",
+      "text": "sotto://connect#v=1&s",
+      "part": "link"
     },
     {
       "why": "a relay address far too long",
