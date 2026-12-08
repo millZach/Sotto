@@ -1,6 +1,6 @@
 import { SELF } from 'cloudflare:test'
 import { expect } from 'vitest'
-import { attachMessage, base64url, decodeBase64url, FROM_COMPUTER, TO_COMPUTER } from '../src/wire'
+import { attachMessage, base64url, decodeBase64url, frame, FROM_COMPUTER, TO_COMPUTER } from '../src/wire'
 
 export const ORIGIN = 'https://connect.example'
 
@@ -114,9 +114,5 @@ export async function attachPhone(computer: Client, relayId: string, address = f
 
 /** A frame from the computer to one phone connection. */
 export function toPhone(kind: number, connection: number, body: Uint8Array = new Uint8Array()): Uint8Array {
-  const out = new Uint8Array(5 + body.length)
-  out[0] = kind
-  new DataView(out.buffer).setUint32(1, connection)
-  out.set(body, 5)
-  return out
+  return frame(kind, connection, body)
 }

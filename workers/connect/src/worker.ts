@@ -1,4 +1,4 @@
-import { ADDRESS_HEADER, ROLE_HEADER, type Env } from './env'
+import { ADDRESS_HEADER, BUDGET_NAME, ROLE_HEADER, type Env } from './env'
 import { logEvent, readRelayId, refuse } from './wire'
 
 export { Relay } from './relay'
@@ -20,7 +20,7 @@ export default {
     const [, relayId, role] = match
     // Cloudflare sets this on every request it serves; a run without it shares one address.
     const address = request.headers.get('CF-Connecting-IP') ?? 'unknown'
-    if (await env.BUDGET.getByName('relay').isOver()) return refuse('over-budget')
+    if (await env.BUDGET.getByName(BUDGET_NAME).isOver()) return refuse('over-budget')
     const refusal = await env.ADDRESSES.getByName(address).attach(relayId)
     if (refusal) return refuse(refusal)
     const headers = new Headers(request.headers)

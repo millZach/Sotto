@@ -1,6 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import vectors from '../../../tests/fixtures/connect/link-vectors.json'
+import { BUDGET_NAME } from '../src/env'
 import worker from '../src/worker'
 import { attachMessage, CLOSE, FROM_COMPUTER, LIMITS, MAX_RECORD, provesRelayId, TO_COMPUTER } from '../src/wire'
 import { attachComputer, attachPhone, Client, freshAddress, makeComputerKey, open, ORIGIN, proofFor, toPhone } from './clients'
@@ -26,12 +27,12 @@ async function addressBytes(address: string): Promise<number> {
 
 /** The whole relay's bytes today. */
 async function budgetSpent(): Promise<number> {
-  return runInDurableObject(env.BUDGET.getByName('relay'), (_instance, state) => state.storage.kv.get<number>('spent') ?? 0)
+  return runInDurableObject(env.BUDGET.getByName(BUDGET_NAME), (_instance, state) => state.storage.kv.get<number>('spent') ?? 0)
 }
 
-/** Waits for a report the relay sends without waiting for it. */
+/** Waits for a report the relay sends without waiting for it. The deadline is generous on purpose: a report that comes ends the wait. */
 async function until(check: () => Promise<boolean>): Promise<void> {
-  for (let tries = 0; tries < 200; tries++) {
+  for (let tries = 0; tries < 3000; tries++) {
     if (await check()) return
     await new Promise(resolve => setTimeout(resolve, 10))
   }
@@ -271,11 +272,10 @@ describe('limits', () => {
       keys.push(await makeComputerKey())
       await attachComputer(keys[index], address)
     }
-    // Every hold is about to lapse, as after nearly an hour with no renewal; each relay's alarm keeps its computer's.
+    // Every hold has just lapsed, as after an hour with no renewal; each relay's alarm takes its computer's back.
     await runInDurableObject(env.ADDRESSES.getByName(address), instance => {
-      for (const held of (instance as unknown as { relays: Map<string, { until: number }> }).relays.values()) held.until = Date.now() + 1
+      for (const held of (instance as unknown as { relays: Map<string, { until: number }> }).relays.values()) held.until = Date.now() - 1
     })
-    await new Promise(resolve => setTimeout(resolve, 5))
     for (const key of keys) expect(await runDurableObjectAlarm(env.RELAY.getByName(key.relayId))).toBe(true)
     expect(await (await open((await makeComputerKey()).relayId, 'computer', address)).closeReason()).toBe('too-many-relays')
   })

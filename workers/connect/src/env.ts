@@ -11,6 +11,9 @@ export interface Env {
   DAILY_BYTE_BUDGET?: string
 }
 
+/** The name of the one `RelayBudget` object, which counts the whole relay's day. */
+export const BUDGET_NAME = 'relay'
+
 /** Headers the Worker sets on what it passes to a relay object, overwriting any a client sent. */
 export const ROLE_HEADER = 'x-sotto-relay-role'
 export const ADDRESS_HEADER = 'x-sotto-relay-address'
