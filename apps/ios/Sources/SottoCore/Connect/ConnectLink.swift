@@ -1,0 +1,231 @@
+import Foundation
+
+/// A Connect link as the phone reads it (ADR-0224, decision 5): what pairs it with a computer over Sotto Connect, from a
+/// QR code or a pasted link,
+///
+///     sotto://connect#v=1&relay=…&id=…&key=…&link=…&secret=…&code=…
+///
+/// The desktop's `src/main/connect/link.ts` writes it, and both pass `tests/fixtures/connect/link-vectors.json`. A link
+/// with any part missing, repeated, malformed, unknown or out of order is refused, naming the part.
+public struct ConnectLink: Equatable, Sendable {
+    /// The relay's https origin, such as `https://connect.saysotto.com`.
+    public let relayAddress: String
+    public let relayID: Data
+    /// The public key of the handshake half of the computer's Connect key, which the phone pins.
+    public let handshakeKey: Data
+    /// Names this link in the phone's first pairing message, so the computer knows which secret to try.
+    public let linkID: Data
+    /// The one-time secret, the IKpsk2 pre-shared key.
+    public let secret: Data
+    /// The pairing code the phone redeems with `pair` once the handshake has passed.
+    public let code: String
+
+    public static let prefix = "sotto://connect#"
+    static let version = "1"
+    static let relayIDLength = 16
+    static let linkIDLength = 16
+    /// Longer than any real origin, as the desktop's `relayOrigin` holds it.
+    static let maxRelayAddressLength = 300
+}
+
+/// A part of a Connect link, as a refusal names it; `link` is the link as a whole.
+public enum ConnectLinkPart: String, Sendable {
+    case link, version
+    case relayAddress = "relay address"
+    case relayID = "relay ID"
+    case connectKey = "Connect key"
+    case linkID = "link ID"
+    case secret
+    case pairingCode = "pairing code"
+}
+
+/// Why a Connect link was refused, and which part. The app words it as the desktop's `link.ts` does: a link cut off
+/// asks for the whole link to be copied again, another version asks for Sotto to be updated, and the rest ask for a
+/// new link.
+public struct ConnectLinkError: Error, Equatable, Sendable {
+    public enum Reason: Sendable {
+        case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, otherVersion, damaged
+    }
+    public let part: ConnectLinkPart
+    public let reason: Reason
+}
+
+extension ConnectLink {
+    /// The parameters in the order a link writes them, and the part each one is.
+    private static let parts: [(name: String, part: ConnectLinkPart)] = [
+        ("v", .version), ("relay", .relayAddress), ("id", .relayID), ("key", .connectKey), ("link", .linkID), ("secret", .secret), ("code", .pairingCode),
+    ]
+
+    /// Reads a Connect link, or refuses it naming the part that is wrong. The link is read as Unicode scalars, the way
+    /// the desktop reads code units: Swift's `String` and `Character` compare by canonical equivalence, so the Kelvin
+    /// sign would otherwise pass for a `K`, and a link would have more than one spelling.
+    public init(reading text: String) throws {
+        let scalars = Array(text.unicodeScalars)
+        let start = scalars.firstIndex { !Self.javaScriptWhitespace.contains($0) } ?? scalars.endIndex
+        let end = scalars.lastIndex { !Self.javaScriptWhitespace.contains($0) }.map { $0 + 1 } ?? start
+        let link = Array(scalars[start..<end])
+        let prefix = Array(Self.prefix.unicodeScalars)
+        guard link.starts(with: prefix) else { throw ConnectLinkError(part: .link, reason: .notALink) }
+        var values: [Int: String.UnicodeScalarView] = [:]
+        var last = -1
+        let pairs = link[prefix.count...].split(separator: "&", omittingEmptySubsequences: false)
+        for (index, pair) in pairs.enumerated() {
+            let equals = pair.firstIndex(of: "=")
+            let name = pair[..<(equals ?? pair.endIndex)]
+            guard let place = Self.parts.firstIndex(where: { $0.name.unicodeScalars.elementsEqual(name) }) else {
+                // A link cut off inside the next part's name, or just before it, as a short copy leaves it, names that part.
+                if equals == nil, index == pairs.count - 1, last + 1 < Self.parts.count, Self.parts[last + 1].name.unicodeScalars.starts(with: name) {
+                    throw ConnectLinkError(part: Self.parts[last + 1].part, reason: .cutOff)
+                }
+                throw ConnectLinkError(part: .link, reason: .unknownPart)
+            }
+            guard values[place] == nil else { throw ConnectLinkError(part: Self.parts[place].part, reason: .repeated) }
+            guard place > last else { throw ConnectLinkError(part: .link, reason: .outOfOrder) }
+            last = place
+            values[place] = String.UnicodeScalarView(equals.map { pair[pair.index(after: $0)...] } ?? [])
+        }
+        func value(_ part: ConnectLinkPart) throws -> String.UnicodeScalarView {
+            let place = Self.parts.firstIndex { $0.part == part }!
+            guard let found = values[place], !found.isEmpty else { throw ConnectLinkError(part: part, reason: .missing) }
+            return found
+        }
+
+        guard try value(.version).elementsEqual(Self.version.unicodeScalars) else { throw ConnectLinkError(part: .version, reason: .otherVersion) }
+        let encodedRelay = String(try value(.relayAddress))
+        guard let relay = encodedRelay.removingPercentEncoding, Self.isRelayOrigin(relay),
+              Self.encodeURIComponent(relay).unicodeScalars.elementsEqual(encodedRelay.unicodeScalars) else {
+            throw ConnectLinkError(part: .relayAddress, reason: .damaged)
+        }
+        // Each binary part is checked in the desktop's order, and the Connect key's use after them all, so a link
+        // with two damaged parts names the same one on both.
+        func binary(_ part: ConnectLinkPart, length: Int) throws -> Data { try Self.base64URL(value(part), length: length, part: part) }
+        let relayID = try binary(.relayID, length: Self.relayIDLength)
+        let key = try binary(.connectKey, length: NoiseLimits.keyLength)
+        let linkID = try binary(.linkID, length: Self.linkIDLength)
+        let secret = try binary(.secret, length: NoiseLimits.keyLength)
+        guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .connectKey, reason: .damaged) }
+        let code = try value(.pairingCode)
+        guard code.count == PairingCode.length, code.allSatisfy({ $0.isASCII && PairingCode.alphabet.contains(Character($0)) }) else {
+            throw ConnectLinkError(part: .pairingCode, reason: .damaged)
+        }
+        self.init(relayAddress: relay, relayID: relayID, handshakeKey: key, linkID: linkID, secret: secret, code: String(code))
+    }
+
+    /// What JavaScript's `trim()` removes, which is what the desktop trims from a pasted link: Foundation's whitespace
+    /// differs, keeping a byte order mark and taking U+0085.
+    private static let javaScriptWhitespace: Set<Unicode.Scalar> = {
+        let points: [UInt32] = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF] + Array(0x2000...0x200A)
+        return Set(points.compactMap { Unicode.Scalar($0) })
+    }()
+
+    private static let base64URLAlphabet = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".unicodeScalars)
+
+    /// Base64url without padding, in its one spelling.
+    private static func base64URL(_ text: String.UnicodeScalarView, length: Int, part: ConnectLinkPart) throws -> Data {
+        // Only ASCII from here, so `String` comparisons below are byte comparisons.
+        guard text.allSatisfy({ base64URLAlphabet.contains($0) }) else { throw ConnectLinkError(part: part, reason: .damaged) }
+        let encoded = String(text)
+        var base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        base64 += String(repeating: "=", count: (4 - base64.count % 4) % 4)
+        guard let bytes = Data(base64Encoded: base64), bytes.count == length, base64URLText(bytes) == encoded else {
+            throw ConnectLinkError(part: part, reason: .damaged)
+        }
+        return bytes
+    }
+
+    static func base64URLText(_ bytes: Data) -> String {
+        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    /// What JavaScript's `encodeURIComponent` leaves alone.
+    private static let uriComponent = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+
+    static func encodeURIComponent(_ text: String) -> String {
+        text.addingPercentEncoding(withAllowedCharacters: uriComponent) ?? ""
+    }
+
+    /// The ASCII a host keeps in its spelling when the desktop reads it as a URL. Upper case and the rest are rewritten
+    /// or refused there, so here they are refused.
+    private static let hostCharacters = Set("!\"$&'()*+,-.0123456789;=_`abcdefghijklmnopqrstuvwxyz{}~".unicodeScalars)
+
+    /// Whether the desktop's `relayOrigin` would give back this text unchanged: an https origin that the URL standard
+    /// (which Node follows) writes the same way it reads. The desktop writes only such origins, so a link whose relay
+    /// address is spelled any other way was not written by Sotto. One difference is left: an `xn--` label is taken as
+    /// written, since checking that it decodes needs the IDNA tables; a label that does not decode names no host.
+    static func isRelayOrigin(_ text: String) -> Bool {
+        let scalars = text.unicodeScalars
+        guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix("https://") else { return false }
+        let rest = text.dropFirst("https://".count)
+        let port: Substring
+        if rest.hasPrefix("[") {
+            guard let close = rest.firstIndex(of: "]") else { return false }
+            let address = rest[rest.index(after: rest.startIndex)..<close]
+            guard !address.isEmpty, address.allSatisfy({ "0123456789abcdef:".contains($0) }), canonicalIPv6(address) == String(address) else { return false }
+            port = rest[rest.index(after: close)...]
+        } else {
+            let host = rest.prefix(while: { $0 != ":" })
+            guard !host.isEmpty, host.unicodeScalars.allSatisfy({ hostCharacters.contains($0) }) else { return false }
+            // A host ending in a number is an IPv4 address to the URL standard, rewritten in dotted decimal.
+            if endsInNumber(host), !isCanonicalIPv4(host) { return false }
+            port = rest[host.endIndex...]
+        }
+        guard !port.isEmpty else { return true }
+        // The URL standard drops 443 for https and leading zeros, so either would be a second spelling.
+        guard port.range(of: "^:(0|[1-9][0-9]{0,4})$", options: .regularExpression) != nil, let number = Int(port.dropFirst()) else { return false }
+        return number <= 65_535 && number != 443
+    }
+
+    /// The URL standard's "ends in a number": the last label, after one trailing dot, is decimal digits or `0x` hex.
+    private static func endsInNumber(_ host: Substring) -> Bool {
+        var labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        if labels.last == "" {
+            if labels.count == 1 { return false }
+            labels.removeLast()
+        }
+        guard let last = labels.last else { return false }
+        if !last.isEmpty, last.allSatisfy({ ("0"..."9").contains($0) }) { return true }
+        return last.hasPrefix("0x") && last.dropFirst(2).allSatisfy(\.isHexDigit)
+    }
+
+    /// Four decimal numbers up to 255, without leading zeros: the only IPv4 spelling the URL standard writes.
+    private static func isCanonicalIPv4(_ host: Substring) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { part in
+            guard let number = Int(part), number <= 255, part.allSatisfy({ ("0"..."9").contains($0) }) else { return false }
+            return part == "0" || !part.hasPrefix("0")
+        }
+    }
+
+    /// An IPv6 address as the URL standard writes it: lower-case pieces without leading zeros, and the first longest run
+    /// of two or more zero pieces as `::`. Nil when it is not an IPv6 address.
+    static func canonicalIPv6(_ text: Substring) -> String? {
+        var address = in6_addr()
+        guard inet_pton(AF_INET6, String(text), &address) == 1 else { return nil }
+        let bytes = withUnsafeBytes(of: &address) { Array($0) }
+        let pieces = (0..<8).map { UInt16(bytes[2 * $0]) << 8 | UInt16(bytes[2 * $0 + 1]) }
+        var compress: Int?
+        var longest = 1
+        var index = 0
+        while index < 8 {
+            guard pieces[index] == 0 else { index += 1; continue }
+            var end = index
+            while end < 8, pieces[end] == 0 { end += 1 }
+            if end - index > longest { compress = index; longest = end - index }
+            index = end
+        }
+        var out = ""
+        var ignoreZero = false
+        for (index, piece) in pieces.enumerated() {
+            if ignoreZero, piece == 0 { continue }
+            ignoreZero = false
+            if index == compress {
+                out += index == 0 ? "::" : ":"
+                ignoreZero = true
+                continue
+            }
+            out += String(piece, radix: 16)
+            if index != 7 { out += ":" }
+        }
+        return out
+    }
+}

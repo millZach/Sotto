@@ -56,8 +56,9 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The iOS job reads only the native client, the host protocol its wire types mirror and this file.
-          ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|\.github/workflows/ci\.yml$)'
+          # The iOS job reads only the native client, the host protocol its wire types mirror, the Sotto Connect vectors
+          # its tests share with the desktop and this file.
+          ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|tests/fixtures/connect/|\.github/workflows/ci\.yml$)'
           # The Core ML speech helper job reads only the Swift helper, its build script and this file.
           coreml_paths='^(native/coreml-asr/|scripts/build-coreml-asr\.mjs$|\.github/workflows/ci\.yml$)'
           emit_areas() {
