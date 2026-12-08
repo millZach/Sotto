@@ -121,7 +121,9 @@ export class StoreWorker {
       return undefined
     }
     const handle = new StoreWorker(thread, port1, control, lost, runId)
-    const gone = (): void => { handle.lose() }
+    const gone = (): void => {
+      try { handle.lose() } catch { /* Confirmation errors on async worker exit must not crash the process via EventEmitter. */ }
+    }
     thread.on('error', gone)
     thread.on('exit', gone)
     thread.unref()

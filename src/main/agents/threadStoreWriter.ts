@@ -155,8 +155,11 @@ export function eventsOfWrite(write: ThreadStoreWrite, threadId: string): readon
 export function applyWrite(store: ThreadStore, write: ThreadStoreWrite, receipt?: EventWriteReceipt): ThreadStoreWriteOutcome {
   try {
     switch (write.kind) {
-      case 'event-batches': return { failed: store.appendBatches(write.batches, receipt).failed }
-      case 'events': store.appendMany(write.threadId, write.events, receipt); break
+      case 'event-batches': return { failed: (receipt === undefined ? store.appendBatches(write.batches) : store.appendBatches(write.batches, receipt)).failed }
+      case 'events':
+        if (receipt === undefined) store.appendMany(write.threadId, write.events)
+        else store.appendMany(write.threadId, write.events, receipt)
+        break
       case 'activities': {
         const failed = new Set<string>()
         try {
@@ -167,16 +170,42 @@ export function applyWrite(store: ThreadStore, write: ThreadStoreWrite, receipt?
         }
       }
       case 'activity-list':
-        if (write.flushed) store.flushed(() => store.syncActivities(write.threadId, write.activities, write.epoch, receipt))
-        else store.syncActivities(write.threadId, write.activities, write.epoch, receipt)
+        if (write.flushed) {
+          store.flushed(() => {
+            if (receipt === undefined) store.syncActivities(write.threadId, write.activities, write.epoch)
+            else store.syncActivities(write.threadId, write.activities, write.epoch, receipt)
+          })
+        } else if (receipt === undefined) {
+          store.syncActivities(write.threadId, write.activities, write.epoch)
+        } else {
+          store.syncActivities(write.threadId, write.activities, write.epoch, receipt)
+        }
         break
       case 'activities-released': store.releaseActivities(write.threadId); break
       case 'activity-identities-redacted': store.redactActivityIdentities(write.threadId, write.activityIds); break
-      case 'visual': store.addVisual(write.threadId, write.stored, receipt); break
-      case 'visuals-removed': return { failed: NO_THREADS, removed: store.deleteVisualsForTurns(write.threadId, write.userMessageIds, receipt) }
-      case 'wake-up': store.addWakeUp(write.threadId, write.messageId, write.asks, write.hidden, receipt); break
-      case 'wake-ups': store.addWakeUps(write.threadId, write.messageIds, write.asks, write.hidden, receipt); break
-      case 'forget': store.forgetMany(write.threadIds, receipt); break
+      case 'visual':
+        if (receipt === undefined) store.addVisual(write.threadId, write.stored)
+        else store.addVisual(write.threadId, write.stored, receipt)
+        break
+      case 'visuals-removed':
+        return {
+          failed: NO_THREADS,
+          removed: receipt === undefined
+            ? store.deleteVisualsForTurns(write.threadId, write.userMessageIds)
+            : store.deleteVisualsForTurns(write.threadId, write.userMessageIds, receipt),
+        }
+      case 'wake-up':
+        if (receipt === undefined) store.addWakeUp(write.threadId, write.messageId, write.asks, write.hidden)
+        else store.addWakeUp(write.threadId, write.messageId, write.asks, write.hidden, receipt)
+        break
+      case 'wake-ups':
+        if (receipt === undefined) store.addWakeUps(write.threadId, write.messageIds, write.asks, write.hidden)
+        else store.addWakeUps(write.threadId, write.messageIds, write.asks, write.hidden, receipt)
+        break
+      case 'forget':
+        if (receipt === undefined) store.forgetMany(write.threadIds)
+        else store.forgetMany(write.threadIds, receipt)
+        break
       case 'subagent-words-moved': store.markSubagentWordsMoved(); break
       case 'history-off':
         // Reopened to take the words out here, on this connection.

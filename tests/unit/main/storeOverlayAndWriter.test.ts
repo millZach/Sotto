@@ -3626,4 +3626,38 @@ describe('ThreadStoreWriterOnWorker exact write receipts, crash recovery, and dr
       fakePort.close()
     } finally { storeClone.close() }
   })
+
+  it('omits trailing undefined receipt arguments when applyWrite runs on main', async () => {
+    const { store } = await openStore()
+    try {
+      const forgetSpy = vi.spyOn(store, 'forgetMany')
+      const appendManySpy = vi.spyOn(store, 'appendMany')
+      const appendBatchesSpy = vi.spyOn(store, 'appendBatches')
+      const addVisualSpy = vi.spyOn(store, 'addVisual')
+      const delVisualsSpy = vi.spyOn(store, 'deleteVisualsForTurns')
+      const addWakeUpSpy = vi.spyOn(store, 'addWakeUp')
+      const addWakeUpsSpy = vi.spyOn(store, 'addWakeUps')
+      const syncActSpy = vi.spyOn(store, 'syncActivities')
+
+      const batch = new Map([[THREAD, [added(makeMessage('m-b', 'b'))]]])
+      const visual = { visual: { id: 'v1', title: 'T', kind: 'diagram' as const, source: 'graph TD; A-->B;' }, createdAt: AT, anchorMessageId: null, anchorUserMessageId: 'u1' }
+      applyWrite(store, { kind: 'event-batches', batches: batch })
+      applyWrite(store, { kind: 'events', threadId: THREAD, events: [added(makeMessage('m-e', 'e'))] })
+      applyWrite(store, { kind: 'activity-list', threadId: THREAD, activities: [], epoch: undefined })
+      applyWrite(store, { kind: 'visual', threadId: THREAD, stored: visual })
+      applyWrite(store, { kind: 'visuals-removed', threadId: THREAD, userMessageIds: ['u1'] })
+      applyWrite(store, { kind: 'wake-up', threadId: THREAD, messageId: 'w1', asks: undefined, hidden: false })
+      applyWrite(store, { kind: 'wake-ups', threadId: THREAD, messageIds: ['w2'], asks: undefined, hidden: [] })
+      applyWrite(store, { kind: 'forget', threadIds: [THREAD] })
+
+      expect(appendBatchesSpy).toHaveBeenCalledWith(batch)
+      expect(appendManySpy).toHaveBeenCalledWith(THREAD, [added(makeMessage('m-e', 'e'))])
+      expect(syncActSpy).toHaveBeenCalledWith(THREAD, [], undefined)
+      expect(addVisualSpy).toHaveBeenCalledWith(THREAD, visual)
+      expect(delVisualsSpy).toHaveBeenCalledWith(THREAD, ['u1'])
+      expect(addWakeUpSpy).toHaveBeenCalledWith(THREAD, 'w1', undefined, false)
+      expect(addWakeUpsSpy).toHaveBeenCalledWith(THREAD, ['w2'], undefined, [])
+      expect(forgetSpy).toHaveBeenCalledWith([THREAD])
+    } finally { store.close() }
+  })
 })

@@ -180,7 +180,7 @@ if (Atomics.compareExchange(control, CONTROL.LIFE, STARTING, OPEN) === STARTING)
     store.open({ onMain: true, busyTimeoutMs: data.busyTimeoutMs })
     // The worker checkpoints the log itself, between its writes.
     store.connection().exec(`PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=${data.synchronous}`)
-    store.pruneWriteReceipts(data.runId)
+    try { store.pruneWriteReceipts(data.runId) } catch { /* Best-effort cleanup of prior runs' receipts; never fail startup on a transient lock. */ }
   } catch (error) {
     finish()
     throw error
