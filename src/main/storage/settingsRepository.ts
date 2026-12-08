@@ -151,21 +151,64 @@ export class SettingsRepository {
     return this.store.exists()
   }
 
+  /**
+   * Single-pass startup read and migration: strips retired keys and repairs former client-keyed local project
+   * working-copy overrides, writing to disk only when an existing file actually changed (or after corrupt-file
+   * recovery so returning profiles stay marked as existing). Files with a pending plaintext `llmApiKey` are left
+   * untouched for `migrateDesktopKey()` to secure first.
+   */
+  migrateStartup(localHostId: string, onCanonicalWriteFailed?: () => void): Promise<AppSettings> {
+    return this.enqueueMutation(async () => {
+      const read = await this.store.readWithRaw()
+      if (read.status === 'missing') return this.present(read.value)
+      if (read.status === 'recovered') {
+        try {
+          await this.writeSettings(read.value)
+        } catch {
+          onCanonicalWriteFailed?.()
+        }
+        return this.present(read.value)
+      }
+      // Never rewrite a file while a legacy plaintext OpenRouter key is still pending vault migration.
+      if (read.value.llmApiKey) return this.present(read.value)
+      const migrated = this.migrateLocalWorkingCopyDefaults(read.value, localHostId)
+      if (migrated.changed) {
+        await this.writeSettings(migrated.settings)
+        return this.present(migrated.settings)
+      }
+      const serialized = this.store.serialize(migrated.settings)
+      if (!this.store.matchesFileContents(read.raw, serialized)) {
+        try {
+          await this.store.writeSerialized(serialized)
+        } catch {
+          onCanonicalWriteFailed?.()
+        }
+      }
+      return this.present(migrated.settings)
+    })
+  }
+
   /** Repair the Settings row's former client-keyed local overrides before any thread reads them. */
   migrateProjectWorkingCopyDefaults(localHostId: string): Promise<void> {
     return this.enqueueMutation(async () => {
-      const settings = await this.readSettings()
-      const defaults = { ...settings.projectThreadWorkingCopyDefaults }
-      let changed = false
-      for (const [id, value] of Object.entries(defaults)) {
-        const key = parseHostEntityKey(id)
-        if (!key || key.hostId !== localHostId) continue
-        defaults[key.id] ??= value
-        delete defaults[id]
-        changed = true
-      }
-      if (changed) await this.writeSettings(this.parse({ ...settings, projectThreadWorkingCopyDefaults: defaults }))
+      const migrated = this.migrateLocalWorkingCopyDefaults(await this.readSettings(), localHostId)
+      if (migrated.changed) await this.writeSettings(migrated.settings)
     })
+  }
+
+  private migrateLocalWorkingCopyDefaults(settings: AppSettings, localHostId: string): { settings: AppSettings; changed: boolean } {
+    const defaults = { ...settings.projectThreadWorkingCopyDefaults }
+    let changed = false
+    for (const [id, value] of Object.entries(defaults)) {
+      const key = parseHostEntityKey(id)
+      if (!key || key.hostId !== localHostId) continue
+      defaults[key.id] ??= value
+      delete defaults[id]
+      changed = true
+    }
+    return changed
+      ? { settings: this.parse({ ...settings, projectThreadWorkingCopyDefaults: defaults }), changed: true }
+      : { settings, changed: false }
   }
 
   private readSettings(): Promise<AppSettings> {

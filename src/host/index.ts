@@ -224,11 +224,12 @@ async function startHostRuntime(options: HeadlessHostOptions) {
     ? new PictureMaker(undefined, options.log ? { log: (event, detail) => { options.log?.(formatPictureWorkerLog(event, detail)) } } : {})
     : undefined)
   try {
-    await repositories.settings.migrateProjectWorkingCopyDefaults(hostId)
-    await repositories.settings.save(await repositories.settings.get()).catch(() => console.warn('retired-voice-settings-save-failed'))
-    await removeRetiredVoiceCache(directory)
-    await removeLegacyTelemetryFiles(directory)
-    const startup = await settings.get()
+    const [startupPlain] = await Promise.all([
+      repositories.settings.migrateStartup(hostId, () => console.warn('retired-voice-settings-save-failed')),
+      removeRetiredVoiceCache(directory),
+      removeLegacyTelemetryFiles(directory),
+    ])
+    const startup = settings.redact(startupPlain)
     historyNow = startup.historyEnabled
     memory = openRuntimeMemory(join(directory, 'memory.sqlite'), event => options.log?.(event))
     // The browser is made before any thread starts, and shares this startup cleanup boundary.

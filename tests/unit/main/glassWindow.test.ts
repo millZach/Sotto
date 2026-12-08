@@ -67,6 +67,19 @@ describe('the see-through window (ADR-0150)', () => {
     expect(options[0]!.webPreferences.additionalArguments).not.toContain(GLASS_WINDOW_SEE_THROUGH_ARGUMENT)
   })
 
+  it('stays solid on a non-Glass launch until deferred Transparency effects confirm availability', async () => {
+    const { manager, calls, onSeeThroughChanged } = glassHarness(false)
+    manager.setGlassMaterialAvailable(false)
+    await manager.createMainWindow()
+    // Selecting Glass while the deferred registry read is still pending keeps the window solid.
+    expect(manager.setMainWindowSeeThrough(true)).toBe(false)
+    expect(calls.splice(0)).toEqual(['material none', 'background #000000'])
+    // Once the read resolves true, Acrylic turns on and the room is notified to drop its in-app backdrop.
+    manager.setGlassMaterialAvailable(true)
+    expect(calls.splice(0)).toEqual(['material acrylic', 'background #00000000', 'room true'])
+    expect(onSeeThroughChanged).toHaveBeenCalledTimes(1)
+  })
+
   it('reads Windows’ Transparency effects switch, and counts anything unreadable as on', async () => {
     expect(transparencyEffectsFrom('    EnableTransparency    REG_DWORD    0x0\r\n')).toBe(false)
     expect(transparencyEffectsFrom('    EnableTransparency    REG_DWORD    0x1\r\n')).toBe(true)
