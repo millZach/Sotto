@@ -207,6 +207,24 @@ import UIKit
         if untouched() && control.exists && control.isHittable { control.tap() }
         return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: timeout)
     }
+    /// Long-presses `control` and waits up to `timeout` for `item` in its context menu. A loaded CI simulator can drop a
+    /// synthesized long press the same way it drops a tap (#1320), or lift before the context menu commits and push the
+    /// thread as a tap instead. Just after a menu opens, one accessibility look can exceed the first wait (#2107), so
+    /// before pressing again, `item` is checked once more; if the row's thread opened instead, Back returns to the list
+    /// before the single retry, and `control` must be hittable.
+    private func longPress(_ control: XCUIElement, until item: XCUIElement, timeout: TimeInterval = 20) -> Bool {
+        let first = min(8, timeout)
+        control.press(forDuration: 1.5)
+        if item.waitForExistence(timeout: first) || item.exists { return true }
+        let remaining = max(0, timeout - first)
+        guard remaining > 0 else { return false }
+        if !control.exists && (byID("thread-reply").exists || byID("thread-title").exists) {
+            back()
+            if control.waitForExistence(timeout: 5) { reveal(control) }
+        }
+        if control.exists && control.isHittable { control.press(forDuration: 1.5) }
+        return item.waitForExistence(timeout: remaining)
+    }
     /// Presses one of a question's answers and waits for it to read as chosen. The app marks it on its next update, and with
     /// Watcher writing above the card that update can come after a look made straight after the tap: twice on CI the answer
     /// read unchosen 0.01 seconds after the app went idle (#1948).
@@ -600,8 +618,7 @@ import UIKit
         launch(Self.fixture)
         let recent = row("shortcuts")
         reveal(recent)
-        recent.press(forDuration: 1.0)
-        XCTAssertTrue(app.buttons["Settle"].waitForExistence(timeout: 5), "A Recent row's long press offers Settle")
+        XCTAssertTrue(longPress(recent, until: app.buttons["Settle"]), "A Recent row's long press offers Settle")
         capture("row-menu-settle")
     }
 
@@ -613,8 +630,7 @@ import UIKit
         settled.tap()
         let notes = row("notes")
         reveal(notes)
-        notes.press(forDuration: 1.0)
-        XCTAssertTrue(app.buttons["Restore"].waitForExistence(timeout: 5), "A settled row's long press offers Restore")
+        XCTAssertTrue(longPress(notes, until: app.buttons["Restore"]), "A settled row's long press offers Restore")
         capture("row-menu-restore")
     }
 
