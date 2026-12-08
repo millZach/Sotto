@@ -117,6 +117,19 @@ class AnsweredChoices {
   }
   /** Whether anything is kept for this thread, so the window tells only those threads' requests. */
   has(threadId: string): boolean { return this.threads.has(threadId) }
+  /** Whether any answered choices are currently tracked across threads. */
+  hasAny(): boolean { return this.threads.size > 0 }
+  /** Observe the current live requests for every thread that has tracked answered choices, including removed threads. */
+  observeThreads(threads: readonly { readonly id: string; readonly requests: readonly { readonly id: string }[] }[]): void {
+    if (this.threads.size === 0) return
+    const liveByThread = new Map<string, readonly { readonly id: string }[]>()
+    for (const thread of threads) {
+      if (this.threads.has(thread.id)) liveByThread.set(thread.id, thread.requests)
+    }
+    for (const threadId of [...this.threads.keys()]) {
+      this.observe(threadId, liveByThread.get(threadId) ?? [])
+    }
+  }
   /**
    * A thread's requests as they now stand. One that has left is marked so; one that waits again after it left is a new
    * request under a reused ID, and what was sent for the earlier one is forgotten.

@@ -65,7 +65,7 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
   // navigation nor outstanding writes create a new store; a different bridge does.
   // `observed` counts the broadcasts that arrived; `newest` is the thread revision of the last numbered broadcast or reply that
   // landed, and `read` where the newest whole read the subscription delivered since then was asked for (#306).
-  const session = useMemo(() => ({ current: false, observed: 0, newest: undefined as number | undefined, read: undefined as number | undefined, tail: Promise.resolve() as Promise<unknown>, share: createStateSharing(), requestOwners: new Set<string>() }), [bridge])
+  const session = useMemo(() => ({ current: false, observed: 0, newest: undefined as number | undefined, read: undefined as number | undefined, tail: Promise.resolve() as Promise<unknown>, share: createStateSharing(), prunedThreads: null as readonly AgentThread[] | null }), [bridge])
   /**
    * Main publishes every thread's state but only the history of the threads this window says it is
    * looking at, so the window holds those histories and splices them back into each arriving shell.
@@ -78,9 +78,12 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     channel: bridge?.threadDetail !== undefined || bridge?.onThreadDetail !== undefined,
     /**
      * The threads the last commit held, in order, each with where its turn stands and the requests it shows (`threadsKey`), and
-     * whether a state arrived while hidden that is not committed yet.
+     * whether a state arrived while hidden that is not committed yet. `committedThreads` is computed lazily only when the
+     * window is actually hidden so visible streaming never runs `threadsKey`.
      */
-    committedThreads: '', committedHistory: undefined as boolean | undefined, heldWhileHidden: false,
+    committedThreads: null as string | null, committedThreadsList: null as readonly AgentThread[] | null, committedHistory: undefined as boolean | undefined, heldWhileHidden: false,
+    /** Cached per-thread detail splices so unchanged held threads keep their exact object identity across updates. */
+    spliced: new Map<string, { readonly original: AgentThread; readonly held: AgentThreadDetail | undefined; readonly loading: boolean; readonly result: AgentThread }>(),
     /** Each state received, numbered in the order it arrived, the newest the draft store has been handed, and the newest drawn. */
     received: 0, draftsFed: 0, drawn: 0,
   }), [bridge])
@@ -112,19 +115,35 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
       if (thread !== original) changed = true
       return thread
     })
+    if (detail.spliced.size > detail.held.size + detail.viewed.size + 4) {
+      for (const id of detail.spliced.keys()) {
+        if (!detail.held.has(id) && !detail.viewed.has(id) && shell.activeThreadId !== id) detail.spliced.delete(id)
+      }
+    }
     // A state that already carries its own history — a fixture, a test bridge — is passed through as it is.
     return changed ? { ...shell, host: { ...shell.host, threads } } : shell
 
     function splice(thread: AgentThread): AgentThread {
       const held = detail.held.get(thread.id)
       if (held !== undefined) {
-        return { ...thread, messages: held.messages, ...(held.activities === undefined ? {} : { activities: held.activities }) }
+        const cached = detail.spliced.get(thread.id)
+        if (cached !== undefined && cached.original === thread && cached.held === held && !cached.loading) return cached.result
+        const result: AgentThread = { ...thread, messages: held.messages, ...(held.activities === undefined ? {} : { activities: held.activities }) }
+        detail.spliced.set(thread.id, { original: thread, held, loading: false, result })
+        return result
       }
       // A thread whose history has not arrived is exactly what `historyStatus: 'loading'` already says;
       // a thread the provider itself could not load keeps its own error. A window with no detail channel
       // — the widget, which draws a thread from its summary alone — is never told to wait for one.
-      return detail.channel && thread.summary !== undefined && (thread.summary.messageCount > 0 || thread.summary.activityCount > 0) && wanted(thread) && thread.historyStatus !== 'error'
-        ? { ...thread, historyStatus: 'loading' as const } : thread
+      const loading = detail.channel && thread.summary !== undefined && (thread.summary.messageCount > 0 || thread.summary.activityCount > 0) && wanted(thread) && thread.historyStatus !== 'error'
+      if (loading) {
+        const cached = detail.spliced.get(thread.id)
+        if (cached !== undefined && cached.original === thread && cached.held === undefined && cached.loading) return cached.result
+        const result: AgentThread = { ...thread, historyStatus: 'loading' as const }
+        detail.spliced.set(thread.id, { original: thread, held: undefined, loading: true, result })
+        return result
+      }
+      return thread
     }
   }, [detail])
   /**
@@ -141,15 +160,10 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
   // the initial connect (nothing is on screen yet to stay interruptible for) and a command's own reply
   // (the user is watching that one land) both ask for it.
   const receiveState = useCallback((next: AgentState, options: { urgent?: boolean } = {}): void => {
-    if (next.stale !== true) {
-      const owners = new Set(next.host.threads.map(thread => thread.id))
-      for (const owner of session.requestOwners) if (!owners.has(owner)) { requestAnswerStore.prune(owner, []); answeredChoices.observe(owner, []) }
-      for (const thread of next.host.threads) {
-        requestAnswerStore.prune(thread.id, thread.requests)
-        // What this window answered follows each request's life, for Watcher's lines; only answered threads are read.
-        if (answeredChoices.has(thread.id)) answeredChoices.observe(thread.id, thread.requests)
-      }
-      session.requestOwners = owners
+    if (next.stale !== true && next.host.threads !== session.prunedThreads) {
+      requestAnswerStore.pruneThreads(next.host.threads)
+      answeredChoices.observeThreads(next.host.threads)
+      session.prunedThreads = next.host.threads
     }
     arrived.current = performance.now()
     detail.shell = next
@@ -167,17 +181,26 @@ export function useAgentConnection(bridge: AgentBridge | undefined): AgentConnec
     // more than eyes: a computer-use agent reading it while the system called the window hidden saw a question or an
     // approval, and the turn after the answer, only once a visit to another page sent a command (#2156).
     const received = ++detail.received
-    const threads = threadsKey(assembled.host.threads)
-    if (options.urgent !== true && next.stale !== true && windowHidden() && threads === detail.committedThreads
-      && next.historyEnabled === detail.committedHistory) {
-      detail.heldWhileHidden = true
-      // In arrival order with what commits hand it: a transition begun before the window hid can still commit after this.
-      if (received > detail.draftsFed) { detail.draftsFed = received; draftsRef.current?.receive(visibleWatcherState(assembled, watcherEnabledRef.current)) }
-      return
+    if (options.urgent !== true && next.stale !== true && windowHidden()) {
+      const threads = threadsKey(assembled.host.threads)
+      const committed = detail.committedThreads ?? (detail.committedThreadsList === null ? '' : threadsKey(detail.committedThreadsList))
+      detail.committedThreads = committed
+      detail.committedThreadsList = null
+      if (threads === committed && next.historyEnabled === detail.committedHistory) {
+        detail.heldWhileHidden = true
+        // In arrival order with what commits hand it: a transition begun before the window hid can still commit after this.
+        if (received > detail.draftsFed) { detail.draftsFed = received; draftsRef.current?.receive(visibleWatcherState(assembled, watcherEnabledRef.current)) }
+        return
+      }
+      detail.heldWhileHidden = false
+      detail.committedThreads = threads
+      detail.committedHistory = next.historyEnabled
+    } else {
+      detail.heldWhileHidden = false
+      detail.committedThreads = null
+      detail.committedThreadsList = assembled.host.threads
+      detail.committedHistory = next.historyEnabled
     }
-    detail.heldWhileHidden = false
-    detail.committedThreads = threads
-    detail.committedHistory = next.historyEnabled
     // React's own update queue, not extra bookkeeping here, keeps this in order: a `useState` setter
     // called from a transition and one called urgently both enqueue on the same fiber, and whichever
     // priority renders first, React replays the whole queue in the order the setters were called
@@ -514,11 +537,14 @@ export function AgentProvider({ children, settings }: {
 }): ReactNode {
   const agentsBridge = window.sotto?.agents
   const connection = useAgentConnection(agentsBridge && wrapAgentBridge(agentsBridge))
-  return <AgentContext.Provider value={{
+  const responseStreaming = settings?.responseStreaming ?? 'live'
+  const showBrowserPreviews = settings?.showBrowserPreviews ?? true
+  const value = useMemo<AgentContextValue>(() => ({
     ...connection,
-    responseStreaming: settings?.responseStreaming ?? 'live',
-    showBrowserPreviews: settings?.showBrowserPreviews ?? true,
-  }}><ResponseStreamingProvider value={settings?.responseStreaming ?? 'live'}>{children}</ResponseStreamingProvider></AgentContext.Provider>
+    responseStreaming,
+    showBrowserPreviews,
+  }), [connection.state, connection.error, connection.command, connection.threadDrafts, responseStreaming, showBrowserPreviews])
+  return <AgentContext.Provider value={value}><ResponseStreamingProvider value={responseStreaming}>{children}</ResponseStreamingProvider></AgentContext.Provider>
 }
 
 export function useAgents(): AgentContextValue {

@@ -33,4 +33,38 @@ describe('structural sharing of derived facts', () => {
     expect(shared).toEqual(resorted)
     expect(shared.slice(1).every((row, index) => row === resorted[index + 1])).toBe(true)
   })
+
+  it('matches composite keys including empty strings, handles Maps and null-prototype objects, and stays idempotent with duplicate keys', () => {
+    const a = { threadId: '', draftId: 'd1', body: { text: 'hello' } }
+    const b = { threadId: 't1', requestId: 'r1', projectId: 'p1', body: { text: 'world' } }
+    const moved = share([a, b], [{ threadId: 't1', requestId: 'r1', projectId: 'p1', body: { text: 'world' }, extra: 1 }, { threadId: '', draftId: 'd1', body: { text: 'hello' } }])
+    expect(moved[0]!.body).toBe(b.body)
+    expect(moved[1]).toBe(a)
+
+    // Maps: unchanged returns previous; changed without borrowing returns next; changed with borrowing shares subtrees.
+    const nested = { count: 1 }
+    const mPrev = new Map<string, unknown>([['a', nested], ['b', 2]])
+    const mNextUnborrowed = new Map<string, unknown>([['a', { count: 2 }], ['b', 3]])
+    expect(share(mPrev, mNextUnborrowed)).toBe(mNextUnborrowed)
+    const mNextBorrowed = new Map<string, unknown>([['a', { count: 1 }], ['b', 3]])
+    const mShared = share(mPrev, mNextBorrowed)
+    expect(mShared).not.toBe(mPrev)
+    expect(mShared).not.toBe(mNextBorrowed)
+    expect(mShared.get('a')).toBe(nested)
+
+    // Null-prototype objects with added/removed keys compare own keys accurately.
+    const npPrev = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1, b: 2 })
+    const npSmaller = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1 })
+    expect(share(npPrev, npSmaller)).toBe(npSmaller)
+    const npSame = Object.assign(Object.create(null) as Record<string, unknown>, { a: 1, b: 2 })
+    expect(share(npPrev, npSame)).toBe(npPrev)
+
+    // Duplicate-key arrays stay deeply equal and idempotent.
+    const dupPrev = [{ id: 'dup', v: 1, sub: { x: 1 } }, { id: 'dup', v: 2, sub: { x: 2 } }]
+    const dupNext = [dupPrev[0]!, { id: 'dup', v: 3, sub: { x: 2 } }]
+    const dupShared = share(dupPrev, dupNext)
+    expect(dupShared).toEqual(dupNext)
+    expect(dupShared[1]!.sub).toBe(dupPrev[1]!.sub)
+    expect(share(dupPrev, dupShared)).toBe(dupShared)
+  })
 })

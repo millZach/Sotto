@@ -572,12 +572,44 @@ export class RequestAnswerStore {
     if (needsSave) await this.flush(ownerId, requestId)
   }
 
+  /** Whether any in-progress request answers or durable draft bindings exist in this store. */
+  hasAny(): boolean {
+    return this.entries.size > 0 || this.bindings.size > 0
+  }
+
+  /**
+   * Prune every thread owner that currently holds entries or durable bindings against `threads` in O(active owners)
+   * rather than scanning all entries and bindings once per thread in the workspace.
+   */
+  pruneThreads(threads: readonly { readonly id: string; readonly requests: readonly AgentRequest[] }[]): void {
+    if (!this.hasAny()) return
+    const owners = new Set<string>()
+    for (const key of this.entries.keys()) {
+      const separator = key.indexOf('\0')
+      if (separator <= 0) continue
+      const requestId = key.slice(separator + 1)
+      if (!this.bindings.has(key) && !isWatcherQuestionRequest(requestId)) owners.add(key.slice(0, separator))
+    }
+    for (const binding of this.bindings.values()) {
+      if (binding.target.kind === 'thread' && !binding.retiring) owners.add(binding.target.ownerId)
+    }
+    if (owners.size === 0) return
+    const liveByOwner = new Map<string, readonly AgentRequest[]>()
+    for (const thread of threads) {
+      if (owners.has(thread.id)) liveByOwner.set(thread.id, thread.requests)
+    }
+    for (const ownerId of owners) {
+      this.prune(ownerId, liveByOwner.get(ownerId) ?? [])
+    }
+  }
+
   /**
    * Forget answers for requests the owner no longer has. Watcher's own questions are not among its thread's requests but in
    * its room, so they are kept here and forgotten by `pruneWatcherQuestions`: pruning them here wiped the user's choice on
    * every agent state while any thread worked.
    */
   prune(ownerId: string, live: readonly AgentRequest[]): void {
+    if (!this.hasAny()) return
     const prefix = `${ownerId}\0`
     let changed = false
     for (const key of [...this.entries.keys()]) {
