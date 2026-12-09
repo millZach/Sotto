@@ -39,7 +39,6 @@ import { markThreadRunningAfterAnswer } from './postAnswerRunning'
 import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './attachedFiles'
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { existingWorkingDirectory } from './threadWorktrees'
-import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
 import { OpenCodeSignIn, type OpenCodeSignInEvent, type SignInServer } from './opencodeSignIn'
 
@@ -427,12 +426,7 @@ export class OpenCodeHost extends ProviderHostBase {
   }
   /** The thread's background work as its server reports it now (#2635). */
   private publishBackground(id: string): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const work = this.background.get(id)?.working ?? []
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id)) return
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id)
+    if (this.threads.has(id)) this.setBackgroundWork(id, this.background.get(id)?.working ?? [])
   }
   /** A tool call whose work ran in the background reads how that work ended, in the turn it was made in. */
   private settleBackgroundTool(id: string, toolId: string, status: 'completed' | 'failed' | 'interrupted' | 'unknown'): void {
@@ -535,15 +529,7 @@ export class OpenCodeHost extends ProviderHostBase {
   private touched(id: string): void { this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1) }
   private readState(id: string): string { return `${this.generation}:${this.revisions.get(id) ?? 'unread'}` }
   private markTurn(id: string, status: AgentActivity['status'], turnId?: string, error?: string, ownServer?: OwnServerTurn): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const last = this.log.lastUserMessageId(id)
-    const turn = turnId ?? last
-    if (turn === undefined) return
-    thread.activities = markTurnActivity(thread.activities, {
-      provider: 'opencode', turnId: turn, status, ...(last === turn ? { afterMessageId: turn } : {}), ...(error !== undefined ? { error } : {}),
-      ...(ownServer !== undefined ? { ownServer } : {}),
-    })
-    this.changed(id)
+    this.markThreadTurn(id, 'opencode', status, turnId, error, ownServer)
   }
   /** The Sotto turn a record from OpenCode belongs to: the running turn's, or the newest user message's. */
   private turnOf(id: string): string { return this.activeTurns.get(id)?.messageId ?? this.log.lastUserMessageId(id) ?? 'native-history' }

@@ -315,12 +315,7 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
     this.backgroundCommands.delete(id); watch.stop(); this.publishBackground(id)
   }
   private publishBackground(id: string): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const work = this.backgroundCommands.get(id)?.working ?? []
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id)) return
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id); this.emit()
+    if (this.threads.has(id) && this.setBackgroundWork(id, this.backgroundCommands.get(id)?.working ?? [])) this.emit()
   }
 
   // ---- Settings, skills, steering, and Hermes-specific prompt hooks --------------------------------------------------

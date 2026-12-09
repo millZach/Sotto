@@ -478,12 +478,9 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
   }
   /** The thread's background work is its own process's subagents in the background; a process that is not the thread's has none. */
   private publishSubagents(id: string, connection: Connection | undefined): void {
-    const thread = this.threads.get(id); if (!thread) return
+    if (!this.threads.has(id)) return
     const working = connection && this.connections.get(id) === connection ? connection.subagents.working : []
-    const before = thread.backgroundWork ?? []
-    if (before.length === working.length && before.every((work, index) => work.id === working[index]!.id && work.label === working[index]!.label)) return
-    if (working.length) thread.backgroundWork = working; else delete thread.backgroundWork
-    this.changed(id); this.emit()
+    if (this.setBackgroundWork(id, working, 'id-and-label')) this.emit()
   }
   /** One update of a `session/load` replay: whole messages and finished work, in order, with no time or ID of Cursor's own. */
   private replayUpdate(id: string, alias: Alias, replay: Replay, update: Record<string, unknown>): void {

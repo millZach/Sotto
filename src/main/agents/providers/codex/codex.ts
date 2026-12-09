@@ -609,11 +609,7 @@ export class CodexAppServerHost extends ProviderHostBase {
   /** The thread's background work as its activity has it now (#2634). */
   private publishBackground(id: string): void {
     const thread = this.threads.get(id); if (!thread) return
-    const work = this.activity.backgroundWork(thread)
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id && item.label === work[index]!.label)) return
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id)
+    this.setBackgroundWork(id, this.activity.backgroundWork(thread), 'id-and-label')
   }
   private asking(id: string): boolean { return !!this.threads.get(id)?.requests.length }
   /**

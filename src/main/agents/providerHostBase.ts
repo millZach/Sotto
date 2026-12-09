@@ -1,4 +1,6 @@
 import type { AgentHostSnapshot, AgentThread } from '../../shared/agents'
+import type { AgentActivity, OwnServerTurn } from '../../shared/agentActivity'
+import type { AgentBackgroundWork } from '../../shared/agentMonitoring'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -16,6 +18,7 @@ import { adapterItemCount, ProviderSnapshotPublisher } from './providerSnapshotP
 import type { ActivityChangesListener, ActivityChangesSubscription } from './threadChanges'
 import { ThreadMessageLog } from './threadMessageLog'
 import type { ScopedThreadTools } from './threadToolServer'
+import { markTurnActivity } from './turnActivity'
 
 export interface ProviderHostBaseOptions {
   /** Filter `threads` to records carrying `projectId`, for adapters that also hold retained personal chats. */
@@ -98,6 +101,33 @@ export abstract class ProviderHostBase implements ProviderHost {
   }
 
   protected changed(id: string): void { this.threadChanges.mark(id) }
+
+  /** Updates a thread's `backgroundWork` only when the list changed (comparing `id`, or `id` and `label`). */
+  protected setBackgroundWork(id: string, work: AgentBackgroundWork[], compare: 'id' | 'id-and-label' = 'id'): boolean {
+    const thread = this.threads.get(id); if (!thread) return false
+    const before = thread.backgroundWork
+    if (!before?.length && !work.length) return false
+    if (before && before.length === work.length && before.every((item, index) => item.id === work[index]!.id && (compare === 'id' || item.label === work[index]!.label))) return false
+    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
+    this.changed(id)
+    return true
+  }
+
+  /**
+   * Records or updates a turn activity row anchored to `turnId` (or the thread's newest user message) and marks the
+   * thread changed. Sets `afterMessageId` only when the turn matches the newest logged user message.
+   */
+  protected markThreadTurn(id: string, provider: string, status: AgentActivity['status'], turnId?: string, error?: string, ownServer?: OwnServerTurn): void {
+    const thread = this.threads.get(id); if (!thread) return
+    const last = this.log.lastUserMessageId(id)
+    const turn = turnId ?? last
+    if (turn === undefined) return
+    thread.activities = markTurnActivity(thread.activities, {
+      provider, turnId: turn, status, ...(last === turn ? { afterMessageId: turn } : {}),
+      ...(error !== undefined ? { error } : {}), ...(ownServer !== undefined ? { ownServer } : {}),
+    })
+    this.changed(id)
+  }
 
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {
     this.listeners.add(listener)

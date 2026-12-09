@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentHostSnapshot, AgentThread } from '../../../src/shared/agents'
+import type { AgentActivity, OwnServerTurn } from '../../../src/shared/agentActivity'
+import type { AgentBackgroundWork } from '../../../src/shared/agentMonitoring'
 import type { BrowserAgentTools } from '../../../src/main/agents/browserAgentServer'
 import type { AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles } from '../../../src/main/agents/host'
 import { ProviderHostBase, type ProviderHostBaseOptions } from '../../../src/main/agents/providerHostBase'
@@ -135,6 +137,14 @@ class FakeProviderHost extends ProviderHostBase {
 
   threadsMap(): Map<string, AgentThread> {
     return this.threads
+  }
+
+  updateBackgroundWork(id: string, work: AgentBackgroundWork[], compare: 'id' | 'id-and-label' = 'id'): boolean {
+    return this.setBackgroundWork(id, work, compare)
+  }
+
+  recordTurn(id: string, provider: string, status: AgentActivity['status'], turnId?: string, error?: string, ownServer?: OwnServerTurn): void {
+    this.markThreadTurn(id, provider, status, turnId, error, ownServer)
   }
 }
 
@@ -379,5 +389,90 @@ describe('ProviderHostBase', () => {
     expect(large.burst.threadValuesScans).toBe(small.burst.threadValuesScans)
     expect(small.burst.threadValuesVisits).toBeLessThanOrEqual(small.burst.threadValuesScans * 20)
     expect(large.burst.threadValuesVisits).toBeLessThanOrEqual(large.burst.threadValuesScans * 200)
+  })
+
+  it('updates backgroundWork through setBackgroundWork only on real changes and deletes empty lists', () => {
+    const host = new FakeProviderHost()
+    host.seedThread(makeThread('t-1'))
+
+    const changes: AgentHostChanges[] = []
+    const off = host.subscribeActivityChanges(c => changes.push(c), { historyFromEvents: true })
+    host.publish(false)
+    changes.length = 0
+
+    // Missing thread and empty -> empty (including stored []) are no-ops (never mark the thread changed).
+    expect(host.updateBackgroundWork('missing', [])).toBe(false)
+    expect(host.updateBackgroundWork('t-1', [])).toBe(false)
+    host.threadsMap().get('t-1')!.backgroundWork = []
+    expect(host.updateBackgroundWork('t-1', [])).toBe(false)
+    expect(host.threadsMap().get('t-1')?.backgroundWork).toEqual([])
+    delete host.threadsMap().get('t-1')!.backgroundWork
+    host.publish(false)
+    expect(changes.at(-1)?.upserts).toEqual([])
+    expect(host.threadsMap().get('t-1')?.backgroundWork).toBeUndefined()
+
+    // Non-empty work sets the property and emits a thread upsert.
+    const itemA: AgentBackgroundWork = { id: 'bg-1', type: 'command', label: 'npm test' }
+    const itemB: AgentBackgroundWork = { id: 'bg-2', type: 'subagent', label: 'Review' }
+    expect(host.updateBackgroundWork('t-1', [itemA])).toBe(true)
+    expect(host.threadsMap().get('t-1')?.backgroundWork).toEqual([itemA])
+    host.publish(false)
+    expect(changes.at(-1)?.upserts.map(t => t.id)).toEqual(['t-1'])
+
+    // Same id with changed label is ignored in 'id' mode, and published in 'id-and-label' mode.
+    const itemARenamed: AgentBackgroundWork = { id: 'bg-1', type: 'command', label: 'npm test --watch' }
+    expect(host.updateBackgroundWork('t-1', [itemARenamed], 'id')).toBe(false)
+    host.publish(false)
+    expect(changes.at(-1)?.upserts).toEqual([])
+    expect(host.updateBackgroundWork('t-1', [itemARenamed], 'id-and-label')).toBe(true)
+    expect(host.threadsMap().get('t-1')?.backgroundWork).toEqual([itemARenamed])
+    host.publish(false)
+    expect(changes.at(-1)?.upserts.map(t => t.id)).toEqual(['t-1'])
+
+    // Length and order changes are detected and published.
+    expect(host.updateBackgroundWork('t-1', [itemARenamed, itemB])).toBe(true)
+    expect(host.updateBackgroundWork('t-1', [itemB, itemARenamed])).toBe(true)
+    expect(host.threadsMap().get('t-1')?.backgroundWork).toEqual([itemB, itemARenamed])
+
+    // Clearing deletes thread.backgroundWork rather than leaving an empty array.
+    expect(host.updateBackgroundWork('t-1', [])).toBe(true)
+    expect('backgroundWork' in host.threadsMap().get('t-1')!).toBe(false)
+    host.publish(false)
+    expect(changes.at(-1)?.upserts.map(t => t.id)).toEqual(['t-1'])
+
+    off()
+    host.disconnect()
+  })
+
+  it('records turn activity rows through markThreadTurn with anchor, error, and ownServer metadata', () => {
+    const host = new FakeProviderHost()
+    host.seedThread(makeThread('t-1'))
+
+    // No-op when thread is missing or no user message / explicit turnId exists.
+    host.recordTurn('missing', 'grok', 'running')
+    host.recordTurn('t-1', 'grok', 'running')
+    expect(host.threadsMap().get('t-1')?.activities).toBeUndefined()
+
+    // Defaults to the latest logged user message and sets afterMessageId when matching.
+    host.recordMessage('t-1', 'u-1', 'user', 'Build it')
+    host.recordTurn('t-1', 'opencode', 'running', undefined, undefined, { name: 'Spark', model: 'DeepSeek', host: 'spark.local' })
+    expect(host.threadsMap().get('t-1')?.activities).toEqual([
+      expect.objectContaining({
+        id: 'opencode-turn-u-1',
+        kind: 'turn',
+        status: 'running',
+        afterMessageId: 'u-1',
+        ownServer: { name: 'Spark', model: 'DeepSeek', host: 'spark.local' },
+      }),
+    ])
+
+    // Explicit older turnId updates that turn without anchoring it to a newer user message, and records error.
+    host.recordMessage('t-1', 'u-2', 'user', 'Follow-up')
+    host.recordTurn('t-1', 'muse', 'failed', 'u-1', 'Turn stopped')
+    const museRow = host.threadsMap().get('t-1')?.activities?.find(a => a.id === 'muse-turn-u-1')
+    expect(museRow).toMatchObject({ status: 'failed', error: 'Turn stopped' })
+    expect(museRow?.afterMessageId).toBeUndefined()
+
+    host.disconnect()
   })
 })

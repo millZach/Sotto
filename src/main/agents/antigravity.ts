@@ -649,11 +649,7 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     const commands = this.backgroundCommands.get(id)?.working ?? []
     const tasks = this.backgroundTasks.get(id)?.working(activeSubagents, commands, turnRunning) ?? []
     const work = mergeAntigravityBackgroundWork([...subagents, ...commands, ...tasks])
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id && item.label === work[index]!.label)) return false
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id)
-    return true
+    return this.setBackgroundWork(id, work, 'id-and-label')
   }
   private watchBackground(id: string): void {
     const pid = this.connections.get(id)?.rpc.pid
