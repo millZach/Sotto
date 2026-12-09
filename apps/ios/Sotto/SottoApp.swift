@@ -54,6 +54,25 @@ private enum FixtureResetChannel {
 
     @MainActor static func isCurrentReset(epoch: Int) -> Bool { epoch == inFlightEpoch }
 
+    /// Writes the bare epoch integer atomically to `<resetPath>.ack` on the next main runloop turn after SwiftUI
+    /// mounts the new epoch overlay, so `FocusJourneyTests` can wait for reset completion on the local filesystem
+    /// before checking the `ui-fixture-epoch-<n>` accessibility marker. Keep the `.ack` suffix and bare-epoch format
+    /// in sync with `FocusJourneyTests.fixtureResetAckFile(for:)`.
+    @MainActor static func acknowledgeReset(epoch: Int, resetPath: String?) {
+        guard let resetPath, epoch > 0 else { return }
+        let ackURL = URL(fileURLWithPath: resetPath + ".ack")
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                guard epoch == inFlightEpoch else { return }
+                do {
+                    try Data("\(epoch)".utf8).write(to: ackURL, options: .atomic)
+                } catch {
+                    NSLog("ui-fixture-reset: failed to write ack for epoch %ld: %@", epoch, String(describing: error))
+                }
+            }
+        }
+    }
+
     /// Dismisses any visible software keyboard while the current view hierarchy is still mounted and waits for
     /// `keyboardDidHideNotification` (capped at 1 s) before tearing down `RootView`, so iOS's remote keyboard
     /// transition cannot leave UIKit's animation counter non-zero on non-Reduce-Motion simulators.
@@ -210,8 +229,13 @@ private enum FixtureResetChannel {
                     .overlay(alignment: .topLeading) {
                         if fixtureEpoch > 0 {
                             // Drawn all but invisibly so XCUITest sees the new epoch once SwiftUI renders the reset tree.
-                            Text(verbatim: "ui-fixture-epoch-\(fixtureEpoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
-                                .accessibilityIdentifier("ui-fixture-epoch-\(fixtureEpoch)")
+                            let epoch = fixtureEpoch
+                            Text(verbatim: "ui-fixture-epoch-\(epoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
+                                .accessibilityIdentifier("ui-fixture-epoch-\(epoch)")
+                                .id(epoch)
+                                .onAppear {
+                                    FixtureResetChannel.acknowledgeReset(epoch: epoch, resetPath: Self.fixtureResetPath)
+                                }
                         }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: FixtureResetChannel.localNotification)) { _ in
