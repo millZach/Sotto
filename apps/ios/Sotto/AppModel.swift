@@ -2061,13 +2061,13 @@ struct WatcherPageWatch: Equatable {
     #if DEBUG && os(iOS)
     /// The journey that reads what a Watch press said holds it up (`--ui-watch-notice-stays`): a look at the page can take
     /// longer on a loaded simulator than the eight seconds it lasts.
-    private static let watchNoticeStays = ProcessInfo.processInfo.arguments.contains("--ui-watch-notice-stays")
+    private static var watchNoticeStays: Bool { DebugFlags.watchNoticeStays }
     /// The journey that reads the line over Watcher's box holds its Codex back (`--ui-watcher-permission-unconfirmed`): a
     /// look at Watcher's page can outlast the while before Codex confirms.
-    private static let watcherPermissionUnconfirmed = ProcessInfo.processInfo.arguments.contains("--ui-watcher-permission-unconfirmed")
+    private static var watcherPermissionUnconfirmed: Bool { DebugFlags.watcherPermissionUnconfirmed }
     /// The measuring journeys' comparison (`--ui-publish-everything`): every change published on the whole model, as the
     /// app did before the draft and detail stores, and before a computer's unchanged state was left unpublished.
-    private static let publishesEverything = ProcessInfo.processInfo.arguments.contains("--ui-publish-everything")
+    private static var publishesEverything: Bool { DebugFlags.publishesEverything }
     #else
     private static let publishesEverything = false
     private static let watchNoticeStays = false
@@ -2351,6 +2351,17 @@ struct WatcherPageWatch: Equatable {
     #if DEBUG && os(iOS)
     /// Simulator journeys use in-memory display data; this code is absent from Release.
     private var isUIFixture = false
+    /// Background fixture tasks (streaming, Watcher ticks, delayed confirmations) cancelled on an in-process fixture reset.
+    private var fixtureTasks: [Task<Void, Never>] = []
+    private var fixtureStopped = false
+    /// Stops background fixture tasks and clears static fixture hooks before an in-process UI fixture reset.
+    func stopForFixtureReset() {
+        fixtureStopped = true
+        detailReload?.cancel()
+        for task in fixtureTasks { task.cancel() }
+        fixtureTasks.removeAll()
+        Self.fixtureNotesAnswered = nil
+    }
     /// The fixture hands a thread's messages over a moment after it opens, as a computer does over the network.
     private var fixtureSlowDetail = false
     /// The reconnecting journey: a moment after a thread opens, its computer loses its connection and is tried again.
@@ -2385,7 +2396,8 @@ struct WatcherPageWatch: Equatable {
     private var benchBackgroundStopped = false
     private func loadUIFixture() {
         isUIFixture = true
-        if ProcessInfo.processInfo.arguments.contains("--reset-ui-preferences"), let bundle = Bundle.main.bundleIdentifier {
+        let arguments = DebugFlags.arguments
+        if arguments.contains("--reset-ui-preferences"), let bundle = Bundle.main.bundleIdentifier {
             UserDefaults.standard.removePersistentDomain(forName: bundle)
         }
         func decode<T: Decodable>(_ type: T.Type, _ object: Any) -> T {
@@ -2394,7 +2406,6 @@ struct WatcherPageWatch: Equatable {
         }
         let laptop = "11111111-1111-4111-8111-111111111111"
         let studio = "22222222-2222-4222-8222-222222222222"
-        let arguments = ProcessInfo.processInfo.arguments
         if arguments.contains("--ui-light") {
             UserDefaults.standard.set("light", forKey: PhonePreferenceKey.appearance)
         }
@@ -2662,7 +2673,7 @@ struct WatcherPageWatch: Equatable {
     /// list confirms it, in the order `--ui-send-order` names (`message-first`, `confirm-first` or `together`), as the two
     /// are separate pushes. The thread works, and a moment later a step and the answer arrive and it rests.
     private func deliverFixtureReply(_ text: String, operation: PendingOperation) async {
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = DebugFlags.arguments
         let order = arguments.firstIndex(of: "--ui-send-order").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil } ?? "message-first"
         let ref = ThreadRef(hostID: operation.hostID, threadID: operation.threadID)
         dispatchingOperations[operation.id] = .some(nil)
@@ -2693,15 +2704,18 @@ struct WatcherPageWatch: Equatable {
             setStatus("running")
         }
         try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !fixtureStopped else { return }
         switch order {
-        case "confirm-first": confirmed(); try? await Task.sleep(nanoseconds: 150_000_000); joined()
+        case "confirm-first": confirmed(); try? await Task.sleep(nanoseconds: 150_000_000); guard !fixtureStopped else { return }; joined()
         case "together": joined(); confirmed()
-        default: joined(); try? await Task.sleep(nanoseconds: 150_000_000); confirmed()
+        default: joined(); try? await Task.sleep(nanoseconds: 150_000_000); guard !fixtureStopped else { return }; confirmed()
         }
         try? await Task.sleep(nanoseconds: 900_000_000)
+        guard !fixtureStopped else { return }
         SendWatch.mark("step")
         apply(activities: [["id": "sent-step-" + operation.id, "sequence": 900_000, "kind": "command", "status": "completed", "title": "Read project notes", "startedAt": stamp()]])
         try? await Task.sleep(nanoseconds: 700_000_000)
+        guard !fixtureStopped else { return }
         SendWatch.mark("answer")
         apply(messages: [["id": "answer-" + operation.id, "role": "assistant", "text": "Done. The notes say nothing has changed since the last pass, so there is nothing more to do here.", "createdAt": stamp()]])
         setStatus("idle")
@@ -2713,11 +2727,11 @@ struct WatcherPageWatch: Equatable {
               let shell = try? JSONDecoder().decode(Shell.self, from: JSONSerialization.data(withJSONObject: object)) else { return }
         let ref = ThreadRef(hostID: host, threadID: threadID)
         let words = "The drawer’s chord is next, then the tests run again and the branch is ready for review.".split(separator: " ")
-        Task { [weak self] in
+        let task = Task { [weak self] in
             var sequence = 0
-            while true {
+            while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 50_000_000)
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 sequence += 1
                 push(.shell(shell), from: host, sequence: sequence)
                 guard selected == ref, let detail = openDetail else { continue }
@@ -2731,6 +2745,7 @@ struct WatcherPageWatch: Equatable {
                 detailVersion += 1
             }
         }
+        fixtureTasks.append(task)
     }
     /// The iPhone benchmarks' computer (`docs/perf/2026-10-31-iphone-benchmarks.md`). The laptop's list becomes
     /// `--bench-threads` records and a long thread of `--bench-turns` turns, sent as wire bytes the way a host that
@@ -3270,14 +3285,16 @@ struct WatcherPageWatch: Equatable {
         try? await Task.sleep(nanoseconds: 300_000_000)
         changeFixtureWatcher(on: hostID) { $0["runtimeMode"] = mode }
         guard !Self.watcherPermissionUnconfirmed else { return }
-        Task { [weak self] in
+        let task = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled else { return }
             self?.changeFixtureWatcher(on: hostID) { page in
                 guard var current = page["current"] as? [String: Any] else { return }
                 current["runtimeMode"] = page["runtimeMode"]
                 page["current"] = current
             }
         }
+        fixtureTasks.append(task)
     }
     /// The laptop takes a change from Watcher's box a moment after it is made: the effort or speed on Watcher's thread, or
     /// another provider's model, which starts a new Watcher there.
@@ -3354,7 +3371,7 @@ struct WatcherPageWatch: Equatable {
     /// A pull to refresh reads nothing new from the fixture's computer, except in the journey that checks a reader of
     /// earlier messages keeps their place: there Watcher says something new each time.
     private func refreshFixtureWatcher(on hostID: String) {
-        guard ProcessInfo.processInfo.arguments.contains("--ui-watcher-refresh-news") else { return }
+        guard DebugFlags.arguments.contains("--ui-watcher-refresh-news") else { return }
         appendFixtureWatcherMessage(["id": "refresh-" + UUID().uuidString, "role": "assistant",
                                      "createdAt": ISO8601DateFormatter().string(from: Date()),
                                      "text": "Nothing new needs you. Babysit #845 release notes is still waiting for its checks."], on: hostID)
@@ -3365,10 +3382,10 @@ struct WatcherPageWatch: Equatable {
         let id = "writing-" + UUID().uuidString
         appendFixtureWatcherMessage(["id": id, "role": "assistant", "createdAt": ISO8601DateFormatter().string(from: Date()),
                                      "text": "Checking the threads I watch."], on: hostID)
-        Task { [weak self] in
+        let task = Task { [weak self] in
             for tick in 1...240 {
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
                 changeFixtureWatcher(on: hostID) { page in
                     if tick == 3, let cards { page["needsYou"] = cards }
                     guard var conversation = page["conversation"] as? [String: Any],
@@ -3381,12 +3398,14 @@ struct WatcherPageWatch: Equatable {
                 }
             }
         }
+        fixtureTasks.append(task)
     }
     /// The Darwin notification the two-card journey posts when the laptop should answer Babysit #845 release notes's
     /// permission. The journey decides when, so the card leaves only once the reader is held on the question above it.
     private static let fixtureNotesAnsweredSignal = "app.sotto.ui.watcher-notes-answered"
     /// What the signal does, as a C callback can't hold the model.
     private static var fixtureNotesAnswered: (() -> Void)?
+    private static var fixtureNotesObserverRegistered = false
     /// The laptop answers Babysit #845 release notes's permission when the journey signals it: the card leaves Watcher's
     /// page on its own, as a card answered elsewhere does, and Watcher's conversation and its revision stay as they are.
     private func answerFixtureNotesWhenAsked(on hostID: String) {
@@ -3396,6 +3415,8 @@ struct WatcherPageWatch: Equatable {
                 page["needsYou"] = cards.filter { (($0["request"] as? [String: Any])?["id"] as? String) != "notes-publish" }
             }
         }
+        guard !Self.fixtureNotesObserverRegistered else { return }
+        Self.fixtureNotesObserverRegistered = true
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in
             Task { @MainActor in AppModel.fixtureNotesAnswered?() }
         }, Self.fixtureNotesAnsweredSignal as CFString, nil, .deliverImmediately)
@@ -3413,18 +3434,21 @@ struct WatcherPageWatch: Equatable {
     private func sendToFixtureWatcher(_ text: String, on hostID: String) async {
         let stamp = ISO8601DateFormatter()
         // The send journeys: the words are on their way a moment, and Watcher works until it answers.
-        let journey = ProcessInfo.processInfo.arguments.contains("--ui-send-order")
+        let journey = DebugFlags.arguments.contains("--ui-send-order")
         if journey { SendWatch.mark("sending"); try? await Task.sleep(nanoseconds: 300_000_000); SendWatch.mark("message-joined") }
         // The first message spends the handover offer, carried or not, and a Watcher that has said something can be replaced.
         changeFixtureWatcher(on: hostID) { $0["handoverOffered"] = false; $0["newWatcher"] = "available" }
         appendFixtureWatcherMessage(["id": "phone-" + UUID().uuidString, "role": "user", "text": text, "createdAt": stamp.string(from: Date())], on: hostID)
         if journey { changeFixtureWatcher(on: hostID) { $0["working"] = true } }
-        Task { [weak self] in
+        let watcherIdle = DebugFlags.arguments.contains("--ui-send-watcher-idle")
+        let task = Task { [weak self] in
             try? await Task.sleep(nanoseconds: journey ? 1_500_000_000 : 700_000_000)
+            guard !Task.isCancelled else { return }
             if journey { SendWatch.mark("answer") }
             self?.answerFixtureWatcher(on: hostID)
-            if journey, ProcessInfo.processInfo.arguments.contains("--ui-send-watcher-idle") { self?.changeFixtureWatcher(on: hostID) { $0["working"] = false } }
+            if journey, watcherIdle { self?.changeFixtureWatcher(on: hostID) { $0["working"] = false } }
         }
+        fixtureTasks.append(task)
     }
     private func answerFixtureWatcher(on hostID: String) {
         let stamp = ISO8601DateFormatter()
@@ -3960,7 +3984,7 @@ struct WatcherPageWatch: Equatable {
         // A video's temporary copy that a crash or a force quit left is removed at launch.
         videoCopies.removeAll()
         #if DEBUG && os(iOS)
-        if ProcessInfo.processInfo.arguments.contains("--ui-fixture") {
+        if DebugFlags.arguments.contains("--ui-fixture") {
             loadUIFixture()
             return
         }
@@ -4463,12 +4487,13 @@ struct WatcherPageWatch: Equatable {
             let detail = ref.flatMap { fixtureDetails[$0.id] }
             if fixtureSlowDetail, let ref {
                 try? await Task.sleep(nanoseconds: 800_000_000)
-                guard selected == ref else { return }
+                guard !fixtureStopped, selected == ref else { return }
             }
+            guard !fixtureStopped else { return }
             openDetail = detail
             if fixtureReconnecting, let ref, detail != nil {
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                guard selected == ref else { return }
+                guard !fixtureStopped, selected == ref else { return }
                 // As `connect` does when a computer that was online is tried again: the thread as last read stays.
                 holdDetail()
                 update(ref.hostID) { $0.status = .connecting; $0.mayAnswer = false }
@@ -5805,7 +5830,7 @@ struct WatcherPageWatch: Equatable {
     func folders(_ hostID: String, path: JSONValue? = nil) async throws -> FolderResult {
         #if DEBUG && os(iOS)
         if isUIFixture {
-            if ProcessInfo.processInfo.arguments.contains("--ui-folder-timeout") { throw ClientError.readTimedOut }
+            if DebugFlags.arguments.contains("--ui-folder-timeout") { throw ClientError.readTimedOut }
             let target = path?.string ?? "D:\\Engineering"
             let top = path == .null
             let children: [[String: Any]] = top ? [["name": "D:", "path": "D:\\", "git": false]]

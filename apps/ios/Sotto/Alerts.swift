@@ -30,6 +30,15 @@ private let alertWatcherKey = "watcher"
     func open(_ ref: ThreadRef, watcher: Bool = false) {
         if let model { model.openFromAlert(ref, watcher: watcher) } else { waiting = (ref, watcher) }
     }
+    #if DEBUG && os(iOS)
+    /// Clears pending/delivered local notifications and any buffered alert tap between in-process UI fixture journeys.
+    func resetForFixture() {
+        waiting = nil
+        let center = UNUserNotificationCenter.current()
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
+    }
+    #endif
 
     func permission() async -> AlertPermission {
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus

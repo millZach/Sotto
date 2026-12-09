@@ -8,6 +8,13 @@ import UIKit
     private static let fixture = ["--ui-fixture", "--reset-ui-preferences"]
 
     private static var needsPortraitSettle = false
+    /// Set whenever a journey rotates the simulator so teardown forces a clean cold launch for the next journey even
+    /// after rotating back to portrait.
+    private static var rotatedDuringTest = false
+    /// Whether the running app process is a clean `--ui-still` fixture that subsequent journeys can reset in-process
+    /// via `sotto-share://ui-fixture-reset` instead of terminating and cold-launching Sotto.
+    private static var reusableFixtureRunning = false
+    private static var fixtureEpoch = 0
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -18,8 +25,16 @@ import UIKit
     }
 
     override func tearDownWithError() throws {
-        // Each journey stops its own copy of Sotto, so the next journey's launch never has to stop one first.
+        // Keep a clean reusable fixture process alive so the next journey can reset in-process without a cold launch.
+        // Terminate after any failure, orientation change, or non-reusable launch so state never leaks between journeys.
+        if Self.reusableFixtureRunning && testRun?.hasSucceeded == true && !Self.needsPortraitSettle
+            && !Self.rotatedDuringTest && !XCUIDevice.shared.orientation.isLandscape {
+            return
+        }
         if appIsRunning { app.terminate(); _ = app.wait(for: .notRunning, timeout: 20) }
+        Self.reusableFixtureRunning = false
+        Self.fixtureEpoch = 0
+        Self.rotatedDuringTest = false
     }
 
     private var appIsRunning: Bool {
@@ -29,29 +44,87 @@ import UIKit
         }
     }
 
-    /// Starts a fresh copy of Sotto with these arguments once any earlier copy has stopped, and waits for Threads.
-    /// Functional journeys default to `--ui-still` so looping visual animations don't stall XCUITest's idle checks;
-    /// opt-in CPU measurement journeys pass `still: false` so they measure the live animations.
-    private func launch(_ arguments: [String], opensOnThreads: Bool = true, still: Bool = true) {
-        if appIsRunning {
-            app.terminate()
-            XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "The earlier copy of Sotto must stop before the next launch")
-        }
-        let stillArg = still && !arguments.contains("--ui-still") ? ["--ui-still"] : []
-        // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
-        app.launchArguments = arguments + stillArg + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        // No copy of the app's log lines on its stderr. XCTest answers each look from inside the app and logs every
-        // attribute it reads there; with Xcode's copy to stderr on, each line was a write the app's main thread waited on,
-        // and on CI's loaded runners one look took 10 to 30 seconds and failed a different journey each run (#2067).
-        app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
-        app.launch()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
+    /// Whether a launch configuration starts a clean `--ui-still` fixture process that subsequent journeys may reuse.
+    /// Keep the exclusion list in sync with `SottoApp.startedReusableFixture` and `SottoApp.handleFixtureReset`.
+    private func canKeepProcessForReuse(_ arguments: [String], still: Bool) -> Bool {
+        still
+            && arguments.contains("--ui-fixture")
+            && !arguments.contains("-UIPreferredContentSizeCategoryName")
+            && !arguments.contains("--ui-files")
+            && !arguments.contains("--ui-shared")
+            && !arguments.contains { $0.hasPrefix("--bench-") }
+            && app.launchEnvironment["SOTTO_BENCH_FILE"] == nil
+            && app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] == nil
+            && !Self.needsPortraitSettle
+            && !Self.rotatedDuringTest
+    }
+
+    /// Whether this call can reset an already-running reusable fixture process in-process. Journeys that omit
+    /// `--reset-ui-preferences` (such as `testAppearanceAndLargerTextPersist`'s second launch) cold-launch instead
+    /// to verify persistence across a real restart.
+    private func canResetInProcess(_ arguments: [String], still: Bool) -> Bool {
+        Self.reusableFixtureRunning
+            && canKeepProcessForReuse(arguments, still: still)
+            && arguments.contains("--reset-ui-preferences")
+            && app.state == .runningForeground
+    }
+
+    private func fixtureResetURL(epoch: Int, arguments: [String]) -> URL? {
+        guard let data = try? JSONEncoder().encode(arguments),
+              let encoded = String(data: data, encoding: .utf8) else { return nil }
+        var components = URLComponents()
+        components.scheme = "sotto-share"
+        components.host = "ui-fixture-reset"
+        components.queryItems = [
+            URLQueryItem(name: "epoch", value: "\(epoch)"),
+            URLQueryItem(name: "args", value: encoded),
+        ]
+        return components.url
+    }
+
+    private func finishLaunch(opensOnThreads: Bool) {
         if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 20)) }
         let windowFrame = app.windows.firstMatch.frame
         if Self.needsPortraitSettle || windowFrame.width > windowFrame.height {
             waitForRenderedOrientation(landscape: false)
             Self.needsPortraitSettle = false
         }
+    }
+
+    /// Starts a fresh copy of Sotto with these arguments (or resets the running fixture in-process when safe), and
+    /// waits for Threads. Functional journeys default to `--ui-still` so looping visual animations don't stall
+    /// XCUITest's idle checks; opt-in CPU measurement journeys pass `still: false` so they measure the live animations.
+    private func launch(_ arguments: [String], opensOnThreads: Bool = true, still: Bool = true) {
+        let stillArg = still && !arguments.contains("--ui-still") ? ["--ui-still"] : []
+        let fixtureArgs = arguments + stillArg
+        if canResetInProcess(arguments, still: still) {
+            let nextEpoch = Self.fixtureEpoch + 1
+            if let resetURL = fixtureResetURL(epoch: nextEpoch, arguments: fixtureArgs) {
+                app.open(resetURL)
+                if byID("ui-fixture-epoch-\(nextEpoch)").waitForPresence(timeout: 10) {
+                    Self.fixtureEpoch = nextEpoch
+                    finishLaunch(opensOnThreads: opensOnThreads)
+                    return
+                }
+                print("ui-fixture-reset: epoch \(nextEpoch) timed out; falling back to cold launch")
+            }
+        }
+        if appIsRunning {
+            app.terminate()
+            XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "The earlier copy of Sotto must stop before the next launch")
+        }
+        Self.reusableFixtureRunning = false
+        Self.fixtureEpoch = 0
+        // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
+        app.launchArguments = fixtureArgs + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        // No copy of the app's log lines on its stderr. XCTest answers each look from inside the app and logs every
+        // attribute it reads there; with Xcode's copy to stderr on, each line was a write the app's main thread waited on,
+        // and on CI's loaded runners one look took 10 to 30 seconds and failed a different journey each run (#2067).
+        app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
+        Self.reusableFixtureRunning = canKeepProcessForReuse(arguments, still: still)
+        finishLaunch(opensOnThreads: opensOnThreads)
     }
 
     private func row(_ id: String) -> XCUIElement { app.buttons["thread-\(laptop)/\(id)"] }
@@ -2770,6 +2843,8 @@ import UIKit
     /// Cold launch time into the fixture's Threads view, for before/after startup comparisons.
     func testLaunchPerformance() throws {
         try skipUnlessMeasuring()
+        Self.reusableFixtureRunning = false
+        Self.fixtureEpoch = 0
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         app.launchArguments = Self.fixture + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -3032,6 +3107,7 @@ import UIKit
         search.typeText("\n")
 
         Self.needsPortraitSettle = true
+        Self.rotatedDuringTest = true
         XCUIDevice.shared.orientation = .landscapeLeft
         waitForRenderedOrientation(landscape: true)
         capture("focus-landscape")

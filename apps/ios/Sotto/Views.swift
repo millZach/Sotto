@@ -542,7 +542,7 @@ struct MainTabs: View {
     /// Captures of the UI fixture open a page at launch: `--ui-open-thread <id>` opens one of the laptop's threads, and
     /// `--ui-open-watcher` the Watcher tab and `--ui-open-settings` Settings.
     private func openForCapture() {
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = DebugFlags.arguments
         if let index = arguments.firstIndex(of: "--ui-open-thread"), index + 1 < arguments.count {
             threadPath = NavigationPath([ThreadRoute(ref: ThreadRef(hostID: "11111111-1111-4111-8111-111111111111", threadID: arguments[index + 1]))])
         }

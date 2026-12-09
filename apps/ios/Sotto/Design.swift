@@ -1486,13 +1486,30 @@ struct CardSurface: ViewModifier {
 }
 
 /// The switch the UI journeys use to measure what the looping animations cost: `--ui-still` stops every one of them.
-/// Debug builds only.
+/// Debug builds only. Flags are cached as O(1) booleans so hot update paths and view bodies never scan launch arguments.
 enum DebugFlags {
     #if DEBUG
-    static let still = ProcessInfo.processInfo.arguments.contains("--ui-still")
+    static let fixtureResetHost = "ui-fixture-reset"
+    /// Active UI journey arguments; defaults to process launch arguments and updates only via `setArguments(_:)`.
+    private(set) static var arguments: [String] = ProcessInfo.processInfo.arguments
+    private(set) static var still = ProcessInfo.processInfo.arguments.contains("--ui-still")
     /// The journeys that read the settings pill over and over keep the reply box full (`--ui-reply-box-stays-full`), so
     /// they stay about the pill. `testTheReplyBoxGoesSmall...` and its Watcher twin read the small box itself.
-    static let replyBoxStaysFull = ProcessInfo.processInfo.arguments.contains("--ui-reply-box-stays-full")
+    private(set) static var replyBoxStaysFull = ProcessInfo.processInfo.arguments.contains("--ui-reply-box-stays-full")
+    /// The simulator journeys that pass `--ui-end-probe` read where the conversation's end sits from `EndProbe`.
+    private(set) static var probesEnd = ProcessInfo.processInfo.arguments.contains("--ui-end-probe")
+    private(set) static var watchNoticeStays = ProcessInfo.processInfo.arguments.contains("--ui-watch-notice-stays")
+    private(set) static var watcherPermissionUnconfirmed = ProcessInfo.processInfo.arguments.contains("--ui-watcher-permission-unconfirmed")
+    private(set) static var publishesEverything = ProcessInfo.processInfo.arguments.contains("--ui-publish-everything")
+    static func setArguments(_ newArguments: [String]) {
+        arguments = newArguments
+        still = newArguments.contains("--ui-still")
+        replyBoxStaysFull = newArguments.contains("--ui-reply-box-stays-full")
+        probesEnd = newArguments.contains("--ui-end-probe")
+        watchNoticeStays = newArguments.contains("--ui-watch-notice-stays")
+        watcherPermissionUnconfirmed = newArguments.contains("--ui-watcher-permission-unconfirmed")
+        publishesEverything = newArguments.contains("--ui-publish-everything")
+    }
     #else
     static let still = false
     static let replyBoxStaysFull = false
