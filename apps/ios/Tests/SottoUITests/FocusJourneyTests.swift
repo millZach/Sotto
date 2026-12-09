@@ -87,55 +87,60 @@ import UIKit
         add(attachment)
     }
     private func reveal(_ element: XCUIElement, swipingDown: Bool = false, fullyVisible: Bool = false) {
+        if !fullyVisible && element.exists && element.isHittable { return }
         var down = swipingDown
         var steps: [String] = []
         var lastViewport = CGRect.null
-        for attempt in 0..<40 {
-            if element.exists && element.isHittable && !fullyVisible { return }
-            // A full-window fling can skip a whole card. Keep each drag inside the foreground
-            // scroll view, clear of the pinned search/header and the tabs' bar.
-            guard let scroll = app.scrollViews.allElementsBoundByIndex.last(where: { $0.isHittable }) else {
-                steps.append("No hittable scroll view on attempt \(attempt)")
-                break
-            }
+        // A full-window fling can skip a whole card. Keep each drag inside the foreground
+        // scroll view, clear of the pinned search/header and the tabs' bar, reading the
+        // invariant viewport and drag geometry once before looping.
+        if let scroll = app.scrollViews.allElementsBoundByIndex.last(where: { $0.isHittable }) {
             let window = app.windows.firstMatch
-            var visible = scroll.frame.intersection(window.frame)
+            let windowFrame = window.frame
+            var visible = scroll.frame.intersection(windowFrame)
             let tab = app.tab("Threads")
-            if tab.exists && tab.frame.minY > visible.minY {
-                visible.size.height = min(visible.maxY, tab.frame.minY) - visible.minY
-            }
-            guard !visible.isNull, visible.width > 20, visible.height > 40 else {
-                steps.append("No usable scroll viewport: \(visible)")
-                break
-            }
-            lastViewport = visible.insetBy(dx: 0, dy: 12)
-            if element.exists && element.isHittable && lastViewport.contains(element.frame) { return }
-            if element.exists {
-                let target = element.frame
-                if !target.isEmpty {
-                    if fullyVisible {
-                        if target.minY < lastViewport.minY { down = true }
-                        else if target.maxY > lastViewport.maxY { down = false }
-                    } else {
-                        if target.maxY <= visible.minY + 12 { down = true }
-                        else if target.minY >= visible.maxY - 12 { down = false }
-                    }
+            if tab.exists {
+                let tabMinY = tab.frame.minY
+                if tabMinY > visible.minY {
+                    visible.size.height = min(visible.maxY, tabMinY) - visible.minY
                 }
-                steps.append("\(attempt): target \(target), viewport \(visible), down \(down)")
-            } else {
-                steps.append("\(attempt): target not materialized, viewport \(visible), down \(down)")
             }
-            let distance = min(120, visible.height * 0.3)
-            let direction: CGFloat = down ? 1 : -1
-            let origin = window.coordinate(withNormalizedOffset: .zero)
-            // Drag in the page's leading margin, where no control sits: a drag that starts on a slider moves the slider,
-            // not the page. Settings' Glow slider came to sit under the viewport's middle once Glass added a third row of
-            // theme tiles, and forty drags in a row moved only the slider (#1752).
-            let x = visible.minX + 10 - window.frame.minX
-            let y = visible.midY - window.frame.minY
-            let start = origin.withOffset(CGVector(dx: x, dy: y - direction * distance / 2))
-            let end = origin.withOffset(CGVector(dx: x, dy: y + direction * distance / 2))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+            if !visible.isNull, visible.width > 20, visible.height > 40 {
+                lastViewport = visible.insetBy(dx: 0, dy: 12)
+                let distance = min(240, visible.height * 0.48)
+                let origin = window.coordinate(withNormalizedOffset: .zero)
+                // Drag in the page's leading margin, where no control sits: a drag that starts on a slider moves the slider,
+                // not the page. Settings' Glow slider came to sit under the viewport's middle once Glass added a third row of
+                // theme tiles, and forty drags in a row moved only the slider (#1752).
+                let x = visible.minX + 10 - windowFrame.minX
+                let y = visible.midY - windowFrame.minY
+                for attempt in 0..<40 {
+                    if element.exists {
+                        let target = element.frame
+                        if element.isHittable && (!fullyVisible || lastViewport.contains(target)) { return }
+                        if !target.isEmpty {
+                            if fullyVisible {
+                                if target.minY < lastViewport.minY { down = true }
+                                else if target.maxY > lastViewport.maxY { down = false }
+                            } else {
+                                if target.maxY <= visible.minY + 12 { down = true }
+                                else if target.minY >= visible.maxY - 12 { down = false }
+                            }
+                        }
+                        steps.append("\(attempt): target \(target), viewport \(visible), down \(down)")
+                    } else {
+                        steps.append("\(attempt): target not materialized, viewport \(visible), down \(down)")
+                    }
+                    let direction: CGFloat = down ? 1 : -1
+                    let start = origin.withOffset(CGVector(dx: x, dy: y - direction * distance / 2))
+                    let end = origin.withOffset(CGVector(dx: x, dy: y + direction * distance / 2))
+                    start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+                }
+            } else {
+                steps.append("No usable scroll viewport: \(visible)")
+            }
+        } else {
+            steps.append("No hittable scroll view")
         }
         let reached = element.exists && element.isHittable && (!fullyVisible || lastViewport.contains(element.frame))
         if reached { return }
@@ -334,33 +339,39 @@ import UIKit
     /// Scrolls the open thread's conversation until `target` can be pressed. Each drag stays inside the page, clear of
     /// the native scrollbar and the back gesture's edge, between the bar and the reply box.
     private func scrollThread(to target: XCUIElement, towardStart: Bool) {
+        if target.exists && target.isHittable { return }
         let window = app.windows.firstMatch
+        let windowFrame = window.frame
         let origin = window.coordinate(withNormalizedOffset: .zero)
+        let top = threadTop + 16
+        let reply = byID("thread-reply")
+        // Scrolling can shrink the reply box (moving its minY down) but never grows it, so the initial bottom stays clear of it.
+        let bottom = (reply.exists ? reply.frame.minY : windowFrame.maxY - 120) - 32
         var down = towardStart
         var steps: [String] = []
-        for attempt in 0..<40 {
-            if target.exists && target.isHittable { return }
-            let top = threadTop + 16
-            let reply = byID("thread-reply")
-            let bottom = (reply.exists ? reply.frame.minY : window.frame.maxY - 120) - 32
-            guard bottom - top > 60 else { steps.append("No room to drag: \(top) to \(bottom)"); break }
-            if target.exists {
-                let frame = target.frame
-                if !frame.isEmpty {
-                    if frame.maxY <= top { down = true } else if frame.minY >= bottom { down = false }
-                }
-                steps.append("\(attempt): target \(frame), between \(top) and \(bottom), down \(down)")
-            } else {
-                steps.append("\(attempt): target not materialized, between \(top) and \(bottom), down \(down)")
-            }
+        if bottom - top > 60 {
             // Shorter than the space it drags in, so nothing can pass from below that space to above it unseen.
-            let distance = min(220, (bottom - top) * 0.45)
-            let direction: CGFloat = down ? 1 : -1
-            let x = window.frame.width - 32
-            let middle = (top + bottom) / 2 - window.frame.minY
-            let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
-            let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+            let distance = min(300, (bottom - top) * 0.55)
+            let x = windowFrame.width - 32
+            let middle = (top + bottom) / 2 - windowFrame.minY
+            for attempt in 0..<40 {
+                if target.exists {
+                    if target.isHittable { return }
+                    let frame = target.frame
+                    if !frame.isEmpty {
+                        if frame.maxY <= top { down = true } else if frame.minY >= bottom { down = false }
+                    }
+                    steps.append("\(attempt): target \(frame), between \(top) and \(bottom), down \(down)")
+                } else {
+                    steps.append("\(attempt): target not materialized, between \(top) and \(bottom), down \(down)")
+                }
+                let direction: CGFloat = down ? 1 : -1
+                let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
+                let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+            }
+        } else {
+            steps.append("No room to drag: \(top) to \(bottom)")
         }
         if target.exists && target.isHittable { return }
         explain("unreachable-in-thread", steps.joined(separator: "\n"))
@@ -519,7 +530,7 @@ import UIKit
         origin.withOffset(CGVector(dx: x, dy: low - window.frame.minY))
             .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: x, dy: high - window.frame.minY)),
                    withVelocity: .slow, thenHoldForDuration: 0.1)
-        let keyboardClosed = app.keyboards.firstMatch.waitForNonExistence(timeout: 5)
+        let keyboardClosed = waitUntilGone(app.keyboards.firstMatch, timeout: 5)
         XCTAssertTrue(keyboardClosed, "Scrolling the list closes search's keyboard")
         capture("search-after-scroll-keyboard")
         reveal(search, swipingDown: true)
@@ -631,7 +642,10 @@ import UIKit
         // The window's ten turns stand about 15,000 points tall on the large iPhone, more than the slow drags below cover,
         // so quick flicks bring the button near first (run 43370485698).
         let conversation = app.scrollViews.containing(.staticText, identifier: "thread-title").firstMatch
-        for _ in 0..<30 where show.frame.maxY < threadTop - 600 { conversation.swipeDown(velocity: .fast) }
+        let topThreshold = threadTop - 600
+        // Faster than `.fast` so crossing the 15,000-point window takes fewer flicks; `scrollThread` below settles onto the button.
+        let fastFlick = XCUIGestureVelocity(rawValue: 4000)
+        for _ in 0..<30 where show.frame.maxY < topThreshold { conversation.swipeDown(velocity: fastFlick) }
         scrollThread(to: show, towardStart: true)
         XCTAssertTrue(show.isHittable, "Show earlier messages can be pressed at the top of the thread")
         // The questions above the window, the thread's first thirty: the press brings them. The page now opens on them
@@ -808,7 +822,7 @@ import UIKit
         // Back up past the latest turns' pictures, so the tiles at the end let go of theirs, then down again by dragging,
         // as a reader does, until the end is in view, and once more against it so the page rests there.
         let drag = threadDragGeometry(above: reply)
-        for _ in 0..<12 { dragThread(towardEnd: false, using: drag) }
+        for _ in 0..<10 { dragThread(towardEnd: false, using: drag) }
         capture("thread-pictures-read-back")
         XCTAssertTrue(endProbe().away, "Reading back up leaves the end, and nothing pulls the reader down (" + endProbe().words + ")")
         var drags = 0
@@ -844,7 +858,7 @@ import UIKit
         let windowFrame = window.frame
         let origin = window.coordinate(withNormalizedOffset: .zero)
         let top = threadTop + 16, bottom = dock.frame.minY - 32
-        let distance = min(220, (bottom - top) * 0.45)
+        let distance = min(290, (bottom - top) * 0.58)
         let x = windowFrame.width - 32, middle = (top + bottom) / 2 - windowFrame.minY
         return ThreadDragGeometry(origin: origin, x: x, middle: middle, distance: distance)
     }
@@ -972,7 +986,7 @@ import UIKit
             origin.withOffset(CGVector(dx: 8, dy: middle - window.frame.minY))
                 .press(forDuration: 0.05, thenDragTo: origin.withOffset(CGVector(dx: 8, dy: window.frame.height - 24)),
                        withVelocity: .default, thenHoldForDuration: 0)
-            if keyboard.waitForNonExistence(timeout: 5) { break }
+            if waitUntilGone(keyboard, timeout: 5) { break }
         }
         XCTAssertTrue(waitUntilGone(keyboard), "Dragging the conversation down into the keyboard puts it away")
 
@@ -1267,7 +1281,7 @@ import UIKit
             let from = origin.withOffset(CGVector(dx: x, dy: (band.top + band.bottom) / 2 - window.frame.minY))
             let to = origin.withOffset(CGVector(dx: x, dy: window.frame.height - 24))
             from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .default, thenHoldForDuration: 0)
-            if keyboard.waitForNonExistence(timeout: 5) { break }
+            if waitUntilGone(keyboard, timeout: 5) { break }
         }
         XCTAssertTrue(waitUntilGone(keyboard), "Dragging the conversation down into the keyboard puts it away")
     }
@@ -1390,7 +1404,9 @@ import UIKit
     /// indicator, and moves the page no farther than the target needs, so it settles rather than passing back and forth.
     private func revealInWatcher(_ target: XCUIElement) {
         let window = app.windows.firstMatch
+        let windowFrame = window.frame
         let origin = window.coordinate(withNormalizedOffset: .zero)
+        var band = watcherBand
         var down = true
         var steps: [String] = []
         var settling = 0
@@ -1398,38 +1414,50 @@ import UIKit
             if frame.height <= band.bottom - band.top { return frame.minY >= band.top && frame.maxY <= band.bottom }
             return frame.minY >= band.top && frame.minY <= band.bottom - 60
         }
-        for attempt in 0..<40 {
-            let band = watcherBand
-            guard band.bottom - band.top > 60 else { steps.append("No room to drag: \(band.top) to \(band.bottom)"); break }
-            var needed: CGFloat = 120
-            if target.exists {
-                let frame = target.frame
-                if placed(frame, band) {
-                    if target.isHittable { return }
-                    // A page still settling after a drag can't be pressed yet; give it a moment, a few times at most.
-                    steps.append("\(attempt): target \(frame) is in place but can't be pressed yet")
-                    settling += 1
-                    if settling > 3 { break }
-                    let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in target.isHittable }, object: nil)
-                    _ = XCTWaiter.wait(for: [ready], timeout: 2)
-                    continue
-                }
-                if !frame.isEmpty {
-                    let fits = frame.height <= band.bottom - band.top
-                    if frame.minY < band.top { down = true; needed = band.top - frame.minY }
-                    else { down = false; needed = fits ? frame.maxY - band.bottom : frame.minY - (band.bottom - 60) }
-                }
-                steps.append("\(attempt): target \(frame), between \(band.top) and \(band.bottom), down \(down)")
-            } else {
-                steps.append("\(attempt): target not materialized, between \(band.top) and \(band.bottom), down \(down)")
-            }
-            let distance = min(220, (band.bottom - band.top) * 0.45, max(needed + 16, 40))
-            let direction: CGFloat = down ? 1 : -1
+        if band.bottom - band.top > 60 {
             let x = watcherDragX
-            let middle = (band.top + band.bottom) / 2 - window.frame.minY
-            let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
-            let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+            for attempt in 0..<40 {
+                let maxDistance = min(300, (band.bottom - band.top) * 0.55)
+                let middle = (band.top + band.bottom) / 2 - windowFrame.minY
+                var needed: CGFloat = 120
+                if target.exists {
+                    let frame = target.frame
+                    if placed(frame, band) {
+                        // Re-read the band once before accepting placement so a toast that appeared mid-scroll cannot hide the target.
+                        let liveBand = watcherBand
+                        if liveBand.bottom - liveBand.top <= 60 {
+                            steps.append("No room to drag: \(liveBand.top) to \(liveBand.bottom)")
+                            break
+                        }
+                        band = liveBand
+                        if placed(frame, band) {
+                            if target.isHittable { return }
+                            // A page still settling after a drag can't be pressed yet; give it a moment, a few times at most.
+                            steps.append("\(attempt): target \(frame) is in place but can't be pressed yet")
+                            settling += 1
+                            if settling > 3 { break }
+                            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in target.isHittable }, object: nil)
+                            _ = XCTWaiter.wait(for: [ready], timeout: 2)
+                            continue
+                        }
+                    }
+                    if !frame.isEmpty {
+                        let fits = frame.height <= band.bottom - band.top
+                        if frame.minY < band.top { down = true; needed = band.top - frame.minY }
+                        else { down = false; needed = fits ? frame.maxY - band.bottom : frame.minY - (band.bottom - 60) }
+                    }
+                    steps.append("\(attempt): target \(frame), between \(band.top) and \(band.bottom), down \(down)")
+                } else {
+                    steps.append("\(attempt): target not materialized, between \(band.top) and \(band.bottom), down \(down)")
+                }
+                let distance = min(maxDistance, max(needed + 16, 40))
+                let direction: CGFloat = down ? 1 : -1
+                let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
+                let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
+                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+            }
+        } else {
+            steps.append("No room to drag: \(band.top) to \(band.bottom)")
         }
         let reached = target.exists && target.isHittable && placed(target.frame, watcherBand)
         if reached { return }
