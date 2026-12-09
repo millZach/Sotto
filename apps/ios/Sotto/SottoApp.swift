@@ -11,10 +11,20 @@ private enum FixtureResetChannel {
     static let darwinName = "app.sotto.ui.fixture-reset"
     static let localNotification = Notification.Name("SottoFixtureResetRequested")
     @MainActor private static var registered = false
+    @MainActor private static var inFlightEpoch = 0
+    @MainActor private static var keyboardVisible = false
+    @MainActor private static var nextWaiterID = 0
+    @MainActor private static var keyboardHideWaiters: [Int: CheckedContinuation<Void, Never>] = [:]
 
     @MainActor static func startIfNeeded() {
         guard !registered else { return }
         registered = true
+        _ = NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { FixtureResetChannel.keyboardVisible = true }
+        }
+        _ = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { FixtureResetChannel.keyboardDidHide() }
+        }
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             nil,
@@ -27,6 +37,49 @@ private enum FixtureResetChannel {
             nil,
             .deliverImmediately
         )
+    }
+
+    @MainActor private static func keyboardDidHide() {
+        keyboardVisible = false
+        let waiters = keyboardHideWaiters
+        keyboardHideWaiters.removeAll()
+        for continuation in waiters.values { continuation.resume() }
+    }
+
+    @MainActor static func beginReset(epoch: Int) -> Bool {
+        guard epoch > inFlightEpoch else { return false }
+        inFlightEpoch = epoch
+        return true
+    }
+
+    @MainActor static func isCurrentReset(epoch: Int) -> Bool { epoch == inFlightEpoch }
+
+    /// Dismisses any visible software keyboard while the current view hierarchy is still mounted and waits for
+    /// `keyboardDidHideNotification` (capped at 1 s) before tearing down `RootView`, so iOS's remote keyboard
+    /// transition cannot leave UIKit's animation counter non-zero on non-Reduce-Motion simulators.
+    @MainActor static func dismissKeyboardAndWait() async {
+        let wasVisible = keyboardVisible
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.endEditing(true)
+            }
+        }
+        guard wasVisible else { return }
+        if keyboardVisible {
+            nextWaiterID &+= 1
+            let id = nextWaiterID
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                keyboardHideWaiters[id] = continuation
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1))
+                    if let pending = keyboardHideWaiters.removeValue(forKey: id) {
+                        pending.resume()
+                    }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(50))
     }
 }
 #endif
@@ -89,28 +142,24 @@ private enum FixtureResetChannel {
               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let request = try? JSONDecoder().decode(FixtureResetRequest.self, from: data),
               request.epoch > fixtureEpoch,
-              Self.isReusableFixtureArgs(request.args, requireReset: true) else { return }
-        UIView.performWithoutAnimation {
-            for scene in UIApplication.shared.connectedScenes {
-                guard let windowScene = scene as? UIWindowScene else { continue }
-                for window in windowScene.windows {
-                    window.endEditing(true)
-                }
+              Self.isReusableFixtureArgs(request.args, requireReset: true),
+              FixtureResetChannel.beginReset(epoch: request.epoch) else { return }
+        Task { @MainActor in
+            await FixtureResetChannel.dismissKeyboardAndWait()
+            guard request.epoch > fixtureEpoch, FixtureResetChannel.isCurrentReset(epoch: request.epoch) else { return }
+            files.background()
+            previews.resetForFixture()
+            AlertCenter.shared.resetForFixture()
+            resetThreadViewFixtureCaches()
+            model.stopForFixtureReset()
+            SendWatch.resetForFixture(reportPath: request.sendWatchFile)
+            DebugFlags.setArguments(request.args)
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                model = AppModel()
+                fixtureEpoch = request.epoch
             }
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
-        files.background()
-        previews.resetForFixture()
-        AlertCenter.shared.resetForFixture()
-        resetThreadViewFixtureCaches()
-        model.stopForFixtureReset()
-        SendWatch.resetForFixture(reportPath: request.sendWatchFile)
-        DebugFlags.setArguments(request.args)
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            model = AppModel()
-            fixtureEpoch = request.epoch
         }
     }
     #endif
