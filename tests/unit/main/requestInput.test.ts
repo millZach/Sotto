@@ -5,9 +5,9 @@ import { AGENT_TEXT_MAX } from '../../../src/shared/agents'
 import { classifyRiskyAction } from '../../../src/main/agents/authority'
 import { claudePending } from '../../../src/main/agents/providers/claude/claudeRequests'
 import { pendingRequest } from '../../../src/main/agents/providers/codex/codexRequests'
-import { deepseekPending } from '../../../src/main/agents/deepseekRequests'
 import { grokPending } from '../../../src/main/agents/grokRequests'
 import { museApprovalPending, type MuseApproval } from '../../../src/main/agents/museRequests'
+import { ownServerPending } from '../../../src/main/agents/ownServerAcpHost'
 import { commandCard, readableFields, toolInputCard } from '../../../src/main/agents/requestInput'
 
 const SUMMARY = 'Download recent benchmark artifacts and tabulate key scenarios'
@@ -56,7 +56,7 @@ describe('a command on its permission card (ADR-0185)', () => {
   })
 
   it('takes DeepSeek Harness’s description first, and keeps its reason and sandbox in words', () => {
-    const ask = (rawInput: Record<string, unknown>, title?: string) => deepseekPending(1, 'session/request_permission', { sessionId: 's', options: [{ optionId: 'o', name: 'Allow', kind: 'allow_once' }], toolCall: { toolCallId: 't' } }, 'thread', { rawInput, title })!.request.context!
+    const ask = (rawInput: Record<string, unknown>, title?: string) => ownServerPending({ id: 'deepseek', name: 'DeepSeek', mergeToolCall: false, sandboxBoundary: true }, 1, 'session/request_permission', { sessionId: 's', options: [{ optionId: 'o', name: 'Allow', kind: 'allow_once' }], toolCall: { toolCallId: 't' } }, 'thread', { rawInput, title })!.request.context!
     expect(ask({ command: 'x', description: 'Build it', sandbox_permissions: 'workspace-write', justification: 'Needs to write' }))
       .toMatchObject({ command: 'x', summary: 'Build it', details: 'Sandbox it asks for: workspace-write\nThe model’s reason: Needs to write' })
     expect(ask({ command: 'x', justification: 'Needs to write' })).toMatchObject({ summary: 'Needs to write' })
@@ -142,7 +142,7 @@ describe('any other request on its permission card (ADR-0185)', () => {
 
 describe('the words an adapter writes', () => {
   it('need no language, since the headless host sets none', () => {
-    for (const file of ['requestInput', 'providers/claude/claudeRequests', 'providers/codex/codexRequests', 'deepseekRequests', 'hermesRequests', 'ownServerAcpHost', 'devinRequests', 'grokRequests', 'museRequests']) {
+    for (const file of ['requestInput', 'providers/claude/claudeRequests', 'providers/codex/codexRequests', 'ownServerAcpHost', 'devinRequests', 'grokRequests', 'museRequests']) {
       expect(readFileSync(join('src/main/agents', `${file}.ts`), 'utf8'), file).not.toContain('@lingui')
     }
   })
