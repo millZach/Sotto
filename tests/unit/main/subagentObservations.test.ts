@@ -426,10 +426,12 @@ describe('observational subagent roster metadata', () => {
       let rows = run(projection, [launch, started, launched, progress('Implement: #311 311-lane', [agent(1, 'progress', { agentId: 'a1f2', startedAt: t0 })])])
       const child = task(rows).agents![1]!
       expect(child.model).toBeUndefined()
-      expect(projection.modelTargets()).toEqual([{ id: child.id, transcript: { runId: 'wf_81b798e8-536', agentId: 'a1f2' }, settled: false }])
-      rows = projection.applyModel(rows, child.id, 'claude-opus-5-5')
+      const expected = { id: child.id, assignmentId: expect.any(String), transcript: { runId: 'wf_81b798e8-536', agentId: 'a1f2' }, settled: false }
+      expect(projection.transcriptTargets()).toEqual([{ ...expected, needsModel: true }])
+      rows = projection.applyTranscript(rows, child.id, { model: 'claude-opus-5-5' })
       expect(task(rows).agents!.map(agent => agent.model)).toEqual([undefined, 'claude-opus-5-5'])
-      expect(projection.modelTargets()).toEqual([])
+      // The transcript stays watched for live child steps, with `needsModel` cleared once the model is known.
+      expect(projection.transcriptTargets()).toEqual([{ ...expected, needsModel: false }])
       rows.forEach(row => agentActivitySchema.parse(row))
     })
   })
@@ -439,10 +441,11 @@ describe('observational subagent roster metadata', () => {
     let rows = background.apply([], claudeTool('launch', { description: 'Review tests', prompt: 'Check assertions', run_in_background: true }), 'turn', 'message', '/p')
     rows = background.apply(rows, { type: 'system', subtype: 'task_started', task_id: 'a3a0e66ba6fe555ae', tool_use_id: 'launch', task_type: 'local_agent', timestamp }, 'turn', 'message', '/p')
     const agent = rows[0]!.agents![0]!
-    expect(background.modelTargets()).toEqual([{ id: agent.id, transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: false }])
+    const expected = { id: agent.id, assignmentId: 'claude-tool-launch', transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: false }
+    expect(background.transcriptTargets()).toEqual([{ ...expected, needsModel: true }])
     const launched = background.apply(rows, { type: 'user', timestamp, tool_use_result: { status: 'async_launched', isAsync: true, agentId: 'a3a0e66ba6fe555ae', resolvedModel: 'claude-opus-5-5' }, message: { content: [{ type: 'tool_result', tool_use_id: 'launch', content: 'Launched' }] } }, 'turn', 'message', '/p')
     expect(launched.filter(row => row.agents?.length).map(row => row.agents![0]!.model)).toEqual(['claude-opus-5-5', 'claude-opus-5-5'])
-    expect(background.modelTargets()).toEqual([])
+    expect(background.transcriptTargets()).toEqual([{ ...expected, needsModel: false }])
     // A future CLI that names the model on the task start is taken as it comes.
     const started = new ClaudeActivity().apply([], { type: 'system', subtype: 'task_started', task_id: 'task', task_type: 'local_agent', model: 'claude-future', timestamp }, 'turn', 'message', '/p')
     expect(started[0]!.agents![0]!.model).toBe('claude-future')
@@ -455,8 +458,9 @@ describe('observational subagent roster metadata', () => {
     const quiet = new ClaudeActivity()
     let silent = quiet.apply([], claudeTool('launch', { prompt: 'Check assertions', run_in_background: true }), 'turn', 'message', '/p')
     silent = quiet.apply(silent, { type: 'user', timestamp, toolUseResult: { status: 'async_launched', isAsync: true, agentId: 'a3a0e66ba6fe555ae' }, message: { content: [{ type: 'tool_result', tool_use_id: 'launch', content: 'Launched' }] } }, 'turn', 'message', '/p')
-    expect(quiet.modelTargets()).toEqual([{ id: silent[0]!.agents![0]!.id, transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: false }])
-    silent = quiet.applyModel(silent, silent[0]!.agents![0]!.id, 'claude-opus-5-5')
+    const quietAgent = silent[0]!.agents![0]!
+    expect(quiet.transcriptTargets()).toEqual([{ id: quietAgent.id, assignmentId: 'claude-tool-launch', transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: false, needsModel: true }])
+    silent = quiet.applyTranscript(silent, quietAgent.id, { model: 'claude-opus-5-5' })
     expect(silent).toHaveLength(1)
     expect(silent[0]!.agents![0]).toMatchObject({ status: 'running', model: 'claude-opus-5-5' })
   })
@@ -470,13 +474,14 @@ describe('observational subagent roster metadata', () => {
     rows = projection.apply(rows, { type: 'assistant', timestamp, parent_tool_use_id: 'launch', message: { model: '<synthetic>', content: [] } }, 'turn', 'message', '/p')
     expect(rows.flatMap(row => row.agents ?? []).map(agent => agent.model)).not.toContain('<synthetic>')
     const id = rows[0]!.agents![0]!.id
-    expect(projection.modelTargets()).toEqual([{ id, transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: false }])
+    const base = { id, assignmentId: 'claude-tool-launch', transcript: { agentId: 'a3a0e66ba6fe555ae' } }
+    expect(projection.transcriptTargets()).toEqual([{ ...base, settled: false, needsModel: true }])
     // A stopped agent that never named a model is still read, but marked settled so the reader gives up.
     rows = projection.apply(rows, { type: 'system', subtype: 'task_notification', task_id: 'a3a0e66ba6fe555ae', tool_use_id: 'launch', status: 'completed', timestamp }, 'turn', 'message', '/p')
-    expect(projection.modelTargets()).toEqual([{ id, transcript: { agentId: 'a3a0e66ba6fe555ae' }, settled: true }])
+    expect(projection.transcriptTargets()).toEqual([{ ...base, settled: true, needsModel: true }])
     rows = projection.apply(rows, { type: 'user', timestamp, tool_use_result: { status: 'async_launched', isAsync: true, agentId: 'a3a0e66ba6fe555ae', resolvedModel: 'claude-opus-5-5' }, message: { content: [{ type: 'tool_result', tool_use_id: 'launch', content: 'Launched' }] } }, 'turn', 'message', '/p')
     expect(rows.filter(row => row.agents?.length).map(row => row.agents![0]!.model)).toEqual(['claude-opus-5-5', 'claude-opus-5-5'])
-    expect(projection.modelTargets()).toEqual([])
+    expect(projection.transcriptTargets()).toEqual([{ ...base, settled: true, needsModel: false }])
   })
 
   it('waits for streamed Agent input before identifying a resumed child and resolves durable hashed aliases', () => {

@@ -8,7 +8,7 @@ import { object, type ClaudeFrame } from './claudeProtocol'
 import { claudeText } from './claudeSessionLog'
 import { ClaudeThinking, THINKING_BLOCKS, claudeNarration, claudeThinkingId, claudeThinkingRow } from './claudeThinking'
 import { thinkingSettledAs } from '../../thinkingActivity'
-import { CLAUDE_TRANSCRIPT_ID, claudeToolStep, type ClaudeModelTarget, type ClaudeSubagentTranscript, type ClaudeSubagentTranscriptUpdate, type ClaudeTranscriptTarget } from './claudeSubagentModels'
+import { CLAUDE_TRANSCRIPT_ID, claudeToolStep, type ClaudeSubagentTranscript, type ClaudeSubagentTranscriptUpdate, type ClaudeTranscriptTarget } from './claudeSubagentModels'
 
 const text = (value: unknown): string | undefined => typeof value === 'string' ? value.slice(0, MAX_ACTIVITY_TEXT) : undefined
 const agentAliasId = (id: string): string => `claude-agent-alias-${createHash('sha256').update(id).digest('hex')}`
@@ -485,16 +485,6 @@ export class ClaudeActivity {
     for (const id of this.workflowMembers.keys()) { if (this.workflowMembers.size <= MAX_TRANSCRIPT_TARGETS * 4) break; this.workflowMembers.delete(id) }
     return list
   }
-  /** Agents still missing a model whose own transcript may name it, newest first. */
-  modelTargets(): ClaudeModelTarget[] {
-    const targets: ClaudeModelTarget[] = []
-    for (const [id, entry] of this.transcripts) {
-      const agent = this.current(id, entry)
-      if (agent?.model) continue
-      targets.push({ id, transcript: entry.transcript, settled: agent?.status !== 'running' })
-    }
-    return targets.reverse()
-  }
   /** Watched agents whose own transcript is tailed for live child steps and (if missing) resolved model, newest first. */
   transcriptTargets(): ClaudeTranscriptTarget[] {
     const targets: ClaudeTranscriptTarget[] = []
@@ -509,14 +499,6 @@ export class ClaudeActivity {
       })
     }
     return targets.reverse()
-  }
-  /** A model read from an agent's own transcript, given to the rows that already show that agent. */
-  applyModel(previous: AgentActivity[], id: string, model: string): AgentActivity[] {
-    const entry = this.transcripts.get(id)
-    if (!entry || this.current(id, entry)?.model) return previous
-    const rows: AgentActivity[] = []
-    this.patchModel(previous, rows, id, model.slice(0, 512), entry)
-    return rows.length ? mergeAgentActivities(previous, rows) : previous
   }
   /** Live steps and/or resolved model read from an agent's own transcript, patched onto the rows that show it. */
   applyTranscript(previous: AgentActivity[], id: string, update: ClaudeSubagentTranscriptUpdate): AgentActivity[] {
