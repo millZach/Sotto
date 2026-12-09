@@ -278,6 +278,88 @@ describe('createThreadReassembly', () => {
     const renamed = { ...a, title: 'Renamed' }
     expect(reassemble({ revision: 3, base: 1, changed: [renamed] })).toEqual([renamed])
   })
+
+  it('handles 0, 1, 2, and 3+ in-place updates with ascending lastReplaced and isolated copies', () => {
+    const reassemble = createThreadReassembly()
+    const a = agentThread({ id: 'a', title: 'A' })
+    const b = agentThread({ id: 'b', title: 'B' })
+    const c = agentThread({ id: 'c', title: 'C' })
+    const d = agentThread({ id: 'd', title: 'D' })
+    const input = [a, b, c, d]
+    const seeded = reassemble({ revision: 1, base: null, changed: input })!
+    // Mutating caller input or returned array does not corrupt held state.
+    input.push(agentThread({ id: 'extra' }))
+    seeded.pop()
+    expect(reassemble.current()).toEqual([a, b, c, d])
+    expect(reassemble.lastReplaced()).toBeUndefined()
+
+    // 0 changed records (with empty removed array) keeps order and sets lastReplaced to [].
+    expect(reassemble({ revision: 2, base: 1, changed: [], removed: [] })).toEqual([a, b, c, d])
+    expect(reassemble.lastReplaced()).toEqual([])
+
+    // 1 changed record updates in place and keeps unchanged object identity.
+    const b2 = { ...b, title: 'B2' }
+    const afterOne = reassemble({ revision: 3, base: 2, changed: [b2] })!
+    expect(afterOne).toEqual([a, b2, c, d])
+    expect(afterOne[0]).toBe(a)
+    expect(afterOne[1]).toBe(b2)
+    expect(reassemble.lastReplaced()).toEqual([1])
+
+    // 2 changed records in reverse order still yield ascending lastReplaced.
+    const d2 = { ...d, title: 'D2' }
+    const a2 = { ...a, title: 'A2' }
+    const afterTwo = reassemble({ revision: 4, base: 3, changed: [d2, a2] })!
+    expect(afterTwo).toEqual([a2, b2, c, d2])
+    expect(reassemble.lastReplaced()).toEqual([0, 3])
+
+    // 3+ changed records in arbitrary order yield ascending lastReplaced; duplicates are rejected without mutating held.
+    const c2 = { ...c, title: 'C2' }
+    expect(reassemble({ revision: 5, base: 4, changed: [c2, c2] })).toBeUndefined()
+    expect(reassemble({ revision: 5, base: 4, changed: [d2, c2, d2] })).toBeUndefined()
+    expect(reassemble.lastReplaced()).toEqual([0, 3])
+
+    const a3 = { ...a2, title: 'A3' }
+    const b3 = { ...b2, title: 'B3' }
+    const afterThree = reassemble({ revision: 5, base: 4, changed: [c2, a3, b3] })!
+    expect(afterThree).toEqual([a3, b3, c2, d2])
+    expect(reassemble.lastReplaced()).toEqual([0, 1, 2])
+
+    // peek does not advance revision or overwrite held state or lastReplaced.
+    const d3 = { ...d2, title: 'D3' }
+    const peeked = reassemble.peek({ revision: 6, base: 5, changed: [d3, a2] })!
+    expect(peeked).toEqual([a2, b3, c2, d3])
+    expect(reassemble.current()).toEqual([a3, b3, c2, d2])
+    expect(reassemble.lastReplaced()).toEqual([0, 1, 2])
+  })
+
+  it('handles reorders, removals, additions, duplicate-ID base seeds, and peekOnArrival', async () => {
+    const reassemble = createThreadReassembly()
+    const a = agentThread({ id: 'a', title: 'A' })
+    const b = agentThread({ id: 'b', title: 'B' })
+    const c = agentThread({ id: 'c', title: 'C' })
+
+    // Duplicate IDs in a base:null seed reject an in-place delta and allow an order delta that deduplicates.
+    expect(reassemble({ revision: 1, base: null, changed: [a, { ...a, title: 'A2' }] })).toHaveLength(2)
+    expect(reassemble({ revision: 2, base: 1, changed: [] })).toBeUndefined()
+    const deduped = reassemble({ revision: 2, base: 1, changed: [b], order: ['a', 'b'] })!
+    expect(deduped.map(t => `${t.id}:${t.title}`)).toEqual(['a:A2', 'b:B'])
+    expect(reassemble.lastReplaced()).toBeUndefined()
+
+    // Reorder + add + remove clears lastReplaced and isolates caller order mutations.
+    const nextOrder = ['c', 'a']
+    const reordered = reassemble({ revision: 3, base: 2, changed: [c], removed: ['b'], order: nextOrder })!
+    nextOrder.push('mutated')
+    expect(reordered).toEqual([c, { ...a, title: 'A2' }])
+    expect(reassemble.lastReplaced()).toBeUndefined()
+
+    // peekOnArrival waits for revision 4 and resolves via the fast path once revision 4 lands.
+    const c2 = { ...c, title: 'C2' }
+    const a3 = { ...a, title: 'A3' }
+    const waiting = reassemble.peekOnArrival({ revision: 5, base: 4, changed: [a3] }, 500)
+    expect(reassemble({ revision: 4, base: 3, changed: [c2] })).toEqual([c2, { ...a, title: 'A2' }])
+    await expect(waiting).resolves.toEqual([c2, a3])
+    expect(reassemble.current()).toEqual([c2, { ...a, title: 'A2' }])
+  })
 })
 
 describe('createStateSharing with records the page hands back', () => {
