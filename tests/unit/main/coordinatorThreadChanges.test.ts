@@ -360,15 +360,24 @@ const keptOf = (seen: Downstream): string[] => [...(seen.control as unknown as {
 const markedIn = (seen: Downstream, threadId: string): boolean => seen.control.broadcastShell().host.threads.find(item => item.id === threadId)?.prototypeReady !== undefined
 
 /**
+ * Waits for every named session's async page search to mark the changed coordinator, then brings both coordinators
+ * back into agreement (#3064). Calling `agree` alone after a page-naming reply can pass while both coordinators are
+ * still awaiting `foundPages` and neither has marked the threads yet.
+ */
+async function waitForMarks(made: Stack, sessions: readonly string[], label = `${sessions.length} threads`): Promise<void> {
+  await agree(made, `${label} replying with a page`)
+  await expect.poll(() => sessions.every(session => markedIn(made.changed, made.sotto(session))), { timeout: 20_000 }).toBe(true)
+  await agree(made, `${label} marked`)
+}
+
+/**
  * Each session replies naming a page, all in one publication, dated now, and both coordinators find the pages and mark
  * the threads. A mark is taken as each search ends, in the order the searches began, which is display order.
  */
 async function markWithPages(made: Stack, sessions: readonly string[]): Promise<void> {
   for (const session of sessions) made.adapter.log.add(session, { id: `page-of-${session}`, role: 'assistant', text: 'The mock-up is ready: mock.html', createdAt: new Date().toISOString() })
   made.publish(...sessions)
-  await agree(made, `${sessions.length} threads replying with a page`)
-  await expect.poll(() => sessions.every(session => markedIn(made.changed, made.sotto(session))), { timeout: 20_000 }).toBe(true)
-  await agree(made, `${sessions.length} threads marked`)
+  await waitForMarks(made, sessions)
 }
 
 /** Moves the clock on by `ms` and runs every prototype question timer that is due, on both coordinators. */
@@ -665,7 +674,7 @@ describe('the coordinator at its limits', () => {
     const reply = (session: string, id: string, words: string): void => { adapter.log.add(session, { id, role: 'assistant', text: words, createdAt: new Date().toISOString() }); publish(session) }
     reply(a, 'a-page', 'The mock-up is ready: mock.html')
     reply(b, 'b-page', 'The other mock-up is ready: other.html')
-    await agree(made, 'both threads marked')
+    await waitForMarks(made, [a, b], 'both threads')
     expect(changed.control.broadcastShell().host.threads.find(item => item.id === sotto(a))?.prototypeReady).toBeDefined()
     at(b).archivedAt = AT; publish(b)
     reply(a, 'a-plain', 'Nothing else to show.')
@@ -687,7 +696,7 @@ describe('the coordinator at its limits', () => {
     const { adapter, changed, whole, sotto, publish } = made
     for (const each of [changed, whole]) await each.control.command({ type: 'connect' })
     adapter.log.add('s4', { id: 'page', role: 'assistant', text: 'The mock-up is ready: mock.html', createdAt: new Date().toISOString() }); publish('s4')
-    await agree(made, 's4 marked')
+    await waitForMarks(made, ['s4'], 's4')
     for (const each of [changed, whole]) {
       const marked = each.control.broadcastShell().host.threads.find(item => item.id === sotto('s4'))!
       each.control.questionPageOpened(marked.prototypeReady!.pages[0]!.token)
