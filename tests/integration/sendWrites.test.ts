@@ -42,13 +42,16 @@ it('shows a Codex reply’s words while a save of the thread store is held open'
     const words = 'Synthetic words while the store is held'
     const seen: ThreadHostEvent[] = []
     const unsubscribe = f.adapter.subscribeEvents(event => { if (JSON.stringify(event).includes(words)) seen.push(event) })
-    const heldFrom = performance.now()
     const release = recorder.hold('codex-threads.json')
+    const heldFrom = performance.now()
     try {
+      // Trigger a thread-store save and wait until its `handle.sync()` is actually held open before streaming
+      // `words`, so the test proves words arrive while a `codex-threads.json` sync is blocked rather than racing
+      // `mkdir`/`open`/`writeFile` on a loaded runner (#1486).
+      await f.carriedOut(await f.action(threadId, { type: 'say', text: 'Opening words' }))
+      await expect.poll(() => recorder.since(heldFrom)['codex-threads.json'] ?? 0, { timeout: 15_000 }).toBeGreaterThan(0)
       await f.driver.completeTurn(threadId, words)
       await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0)
-      // A save of the thread store had started and was still held when the words arrived.
-      expect(recorder.since(heldFrom)['codex-threads.json']).toBeGreaterThan(0)
     } finally { release(); unsubscribe() }
   } finally { await f.cleanup() }
 })
