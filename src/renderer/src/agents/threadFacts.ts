@@ -88,6 +88,15 @@ const parse = (value: string | null | undefined): number => {
   return Date.parse(value)
 }
 
+function maxFinite2(a: number, b: number): number {
+  if (Number.isFinite(a)) return Number.isFinite(b) && b > a ? b : a
+  return Number.isFinite(b) ? b : Number.NaN
+}
+
+function maxFinite4(a: number, b: number, c: number, d: number): number {
+  return maxFinite2(maxFinite2(a, b), maxFinite2(c, d))
+}
+
 /** Other names a label may give a provider than its id or its name: its company's, or ChatGPT for Codex. */
 const OTHER_NAMES: Readonly<Record<string, ProviderKey>> = {
   anthropic: 'claude', openai: 'codex', chatgpt: 'codex', xai: 'grok', cognition: 'devin', meta: 'muse',
@@ -195,9 +204,7 @@ function describe(thread: AgentThread, inputs: RowInputs, now: number, continued
   const pending = closed ? undefined : thread.requests.find(request => request.kind === 'permission') ?? thread.requests[0]
   const decision: ThreadRequestView | undefined = pending === undefined ? undefined : { requestId: pending.id, kind: pending.kind, text: pending.text }
   const attention = !closed && thread.requests.length > 0
-  const activityAt = [parse(thread.updatedAt), parse(thread.settledAt), parse(thread.archivedAt),
-    parse(lastMessageAt)]
-    .reduce((latest, at) => Number.isFinite(at) && (!Number.isFinite(latest) || at > latest) ? at : latest, Number.NaN)
+  const activityAt = maxFinite4(parse(thread.updatedAt), parse(thread.settledAt), parse(thread.archivedAt), parse(lastMessageAt))
 
   let state_: ThreadRowState
   let stateLabel: string
@@ -378,28 +385,59 @@ export function threadDescriber(): ThreadDescriber {
     if (describedFor !== heldFor) { held = new Map(); heldFor = describedFor }
     const { host } = state
     const projects = new Map<string, AgentProject>()
-    for (const project of host.projects) if (!projects.has(project.id)) projects.set(project.id, project)
-    const catalogs = new Map<string | undefined, readonly AgentModel[]>()
+    for (let i = 0; i < host.projects.length; i++) {
+      const project = host.projects[i]!
+      if (!projects.has(project.id)) projects.set(project.id, project)
+    }
+    // Mirrors `isThreadProviderConnected` and `hostForThread` in `src/shared/agents.ts` once per update instead of per thread.
+    let connectedProviders: Set<string> | undefined
+    if (host.providers !== undefined) {
+      connectedProviders = new Set<string>()
+      for (let i = 0; i < host.providers.length; i++) {
+        const provider = host.providers[i]!
+        if (provider.connection === 'connected') connectedProviders.add(provider.id)
+      }
+    }
+    const hasClientHosts = (host.clientHosts?.length ?? 0) > 0
+    const catalogs = hasClientHosts ? new Map<string | undefined, readonly AgentModel[]>() : undefined
     const next = new Map<string, DescribedRow>()
-    let same = host.threads.length === last.length
-    const rows = host.threads.map((thread, index) => {
-      let models = catalogs.get(thread.hostId)
-      if (models === undefined) { models = hostForThread(host, thread).models; catalogs.set(thread.hostId, models) }
-      const inputs: RowInputs = { project: projects.get(thread.projectId), models, hostName: host.name, connected: isThreadProviderConnected(host, thread) }
+    const threads = host.threads
+    let rows: ThreadRow[] | undefined = threads.length === last.length ? undefined : new Array<ThreadRow>(threads.length)
+    for (let index = 0; index < threads.length; index++) {
+      const thread = threads[index]!
+      let models: readonly AgentModel[]
+      if (catalogs === undefined) {
+        models = host.models
+      } else {
+        const cachedModels = catalogs.get(thread.hostId)
+        if (cachedModels !== undefined) models = cachedModels
+        else { models = hostForThread(host, thread).models; catalogs.set(thread.hostId, models) }
+      }
+      const project = projects.get(thread.projectId)
+      const connected = thread.clientConnected !== undefined
+        ? thread.clientConnected
+        : (connectedProviders !== undefined && thread.providerId ? connectedProviders.has(thread.providerId) : host.connected)
       const previous = held.get(thread.id)
-      const kept = previous !== undefined && previous.thread === thread && previous.project === inputs.project && previous.models === models
-        && previous.hostName === inputs.hostName && previous.connected === inputs.connected && (previous.now === undefined || previous.now === now)
-      let entry = previous!
-      if (!kept) {
+      const kept = previous !== undefined && previous.thread === thread && previous.project === project && previous.models === models
+        && previous.hostName === host.name && previous.connected === connected && (previous.now === undefined || previous.now === now)
+      let entry: DescribedRow
+      if (kept) {
+        entry = previous
+      } else {
+        const inputs: RowInputs = { project, models, hostName: host.name, connected }
         const fresh = describe(thread, inputs, now, continued)
         entry = { ...inputs, thread, now: fresh.state === 'working' ? now : undefined, row: previous === undefined ? fresh : share(previous.row, fresh) }
       }
       next.set(thread.id, entry)
-      if (entry.row !== last[index]) same = false
-      return entry.row
-    })
+      if (rows !== undefined) {
+        rows[index] = entry.row
+      } else if (entry.row !== last[index]) {
+        rows = last.slice()
+        rows[index] = entry.row
+      }
+    }
     held = next
-    if (!same) last = rows
+    if (rows !== undefined) last = rows
     return last
   }
 }
@@ -414,12 +452,17 @@ export function describeThread(state: AgentState, thread: AgentThread, now: numb
     hostName: host.name, connected: isThreadProviderConnected(host, thread) }, now, false)
 }
 
-/** A row matches when the query appears anywhere in it: title, project, provider, sentence or your last message. */
-function matchesThreadQuery(row: ThreadRow, query: string): boolean {
-  const needle = query.trim().toLocaleLowerCase()
-  if (needle === '') return true
-  return [row.thread.title, row.project?.title ?? '', row.provider, row.model?.name ?? '', row.sentence, row.lastMessage?.text ?? '']
-    .some(field => field.toLocaleLowerCase().includes(needle))
+/** A row matches when the pre-lowercased non-empty needle appears in title, project, provider, model, sentence or last message. */
+function matchesThreadNeedle(row: ThreadRow, needle: string): boolean {
+  if (row.thread.title.toLocaleLowerCase().includes(needle)) return true
+  const projectTitle = row.project?.title
+  if (projectTitle && projectTitle.toLocaleLowerCase().includes(needle)) return true
+  if (row.provider.toLocaleLowerCase().includes(needle)) return true
+  const modelName = row.model?.name
+  if (modelName && modelName.toLocaleLowerCase().includes(needle)) return true
+  if (row.sentence.toLocaleLowerCase().includes(needle)) return true
+  const lastText = row.lastMessage?.text
+  return lastText ? lastText.toLocaleLowerCase().includes(needle) : false
 }
 
 /**
@@ -427,15 +470,26 @@ function matchesThreadQuery(row: ThreadRow, query: string): boolean {
  * in the thread (`wordOnly`, those found only there); `listed` adds pending requests, which stay visible whatever you type.
  */
 export function listThreads(rows: readonly ThreadRow[], query: string, words?: ReadonlyMap<string, unknown>): { readonly matching: ThreadRow[]; readonly listed: ThreadRow[]; readonly wordOnly: ReadonlySet<string> } {
+  const trimmed = query.trim()
+  if (trimmed === '') return { matching: rows.slice(), listed: rows.slice(), wordOnly: NO_WORD_ONLY }
+  const needle = trimmed.toLocaleLowerCase()
   const wordOnly = new Set<string>()
-  const matching = rows.filter(row => {
-    if (matchesThreadQuery(row, query)) return true
-    if (query.trim() === '' || !words?.has(row.thread.id)) return false
-    wordOnly.add(row.thread.id)
-    return true
-  })
-  const matched = new Set(matching)
-  return { matching, listed: rows.filter(row => row.attention || matched.has(row)), wordOnly }
+  const matching: ThreadRow[] = []
+  const listed: ThreadRow[] = []
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!
+    if (matchesThreadNeedle(row, needle)) {
+      matching.push(row)
+      listed.push(row)
+    } else if (words?.has(row.thread.id)) {
+      wordOnly.add(row.thread.id)
+      matching.push(row)
+      listed.push(row)
+    } else if (row.attention) {
+      listed.push(row)
+    }
+  }
+  return { matching, listed, wordOnly }
 }
 
 const NO_WORD_ONLY: ReadonlySet<string> = new Set()
@@ -510,15 +564,21 @@ export interface WorkspaceOrganization {
   readonly wordOnly?: ReadonlySet<string>
 }
 
-const byActivity = (first: { readonly activityAt: number; readonly id: string }, second: { readonly activityAt: number; readonly id: string }): number => {
-  const firstAt = Number.isFinite(first.activityAt) ? first.activityAt : Number.NEGATIVE_INFINITY
-  const secondAt = Number.isFinite(second.activityAt) ? second.activityAt : Number.NEGATIVE_INFINITY
-  return (secondAt - firstAt) || first.id.localeCompare(second.id)
+function compareActivity(firstAt: number, firstId: string, secondAt: number, secondId: string): number {
+  const a = Number.isFinite(firstAt) ? firstAt : Number.NEGATIVE_INFINITY
+  const b = Number.isFinite(secondAt) ? secondAt : Number.NEGATIVE_INFINITY
+  if (b !== a) return b - a
+  return firstId === secondId ? 0 : firstId.localeCompare(secondId)
 }
+
+const byActivity = (first: { readonly activityAt: number; readonly id: string }, second: { readonly activityAt: number; readonly id: string }): number =>
+  compareActivity(first.activityAt, first.id, second.activityAt, second.id)
 
 /** Whether a thread is a delegated child rather than a top-level thread (a swarm lead keeps its own row while swarms are on). */
 const isDelegatedChild = (thread: Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>, swarms: boolean): boolean =>
   typeof thread.delegatedBy === 'string' && thread.delegatedBy.trim() !== '' && !(swarms && thread.swarm?.leadThreadId === thread.id)
+
+const NO_TOPS: ReadonlyMap<string, string> = new Map()
 
 /**
  * Where each delegated thread is reached from (ADR-0081, matching iPhone #2866): the top of its delegation, the thread at
@@ -528,16 +588,33 @@ const isDelegatedChild = (thread: Pick<AgentThread, 'id' | 'delegatedBy' | 'swar
  * keeps them out of top-level Open/Recent/Settled and surfaces them only in Needs you when they wait on the user.
  */
 export function delegationTops(threads: readonly Pick<AgentThread, 'id' | 'delegatedBy' | 'swarm'>[], swarms = false): ReadonlyMap<string, string> {
+  let delegatedIndices: number[] | undefined
+  for (let i = 0; i < threads.length; i++) {
+    if (isDelegatedChild(threads[i]!, swarms)) {
+      (delegatedIndices ??= []).push(i)
+    }
+  }
+  if (delegatedIndices === undefined) return NO_TOPS
   // A swarm lead has its own row, even when another thread delegated the swarm. Its angles remain under that lead.
-  const parents = new Map<string, string | undefined>(threads.map(thread => [thread.id, isDelegatedChild(thread, swarms) ? thread.delegatedBy : undefined]))
+  const parents = new Map<string, string | undefined>()
+  for (let i = 0; i < threads.length; i++) {
+    const thread = threads[i]!
+    parents.set(thread.id, isDelegatedChild(thread, swarms) ? thread.delegatedBy : undefined)
+  }
   const tops = new Map<string, string>()
-  for (const thread of threads) {
+  for (let i = 0; i < delegatedIndices.length; i++) {
+    const thread = threads[delegatedIndices[i]!]!
     const parent = parents.get(thread.id)
     if (parent === undefined || !parents.has(parent)) continue
-    const seen = new Set([thread.id])
     let top = parent
+    let up = parents.get(top)
+    if (up === undefined || !parents.has(up)) {
+      if (top !== thread.id) tops.set(thread.id, top)
+      continue
+    }
+    const seen = new Set<string>([thread.id])
     let loop = false
-    for (let up = parents.get(top); up !== undefined && parents.has(up); up = parents.get(top)) {
+    for (; up !== undefined && parents.has(up); up = parents.get(top)) {
       if (seen.has(top)) { loop = true; break }
       seen.add(top)
       top = up
@@ -558,7 +635,14 @@ const needRank = (row: Pick<ThreadRow, 'state' | 'waitingFor'>): number => row.w
  * working too. An orphaned delegated thread (no listed parent) stays out of `listed` (Open/Working now/Recent/Settled) and
  * enters `needsRows` only while it waits on the user, so no request is ever stranded.
  */
-function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>, now: number, swarms: boolean): { readonly listed: ThreadRow[]; readonly needsRows: ThreadRow[] } {
+function withoutDelegated(rows: readonly ThreadRow[], tops: ReadonlyMap<string, string>, now: number, swarms: boolean): { readonly listed: readonly ThreadRow[]; readonly needsRows: readonly ThreadRow[] } {
+  if (tops.size === 0) {
+    let hasOrphan = false
+    for (let i = 0; i < rows.length; i++) {
+      if (isDelegatedChild(rows[i]!.thread, swarms)) { hasOrphan = true; break }
+    }
+    if (!hasOrphan) return { listed: rows, needsRows: rows }
+  }
   const waiting = new Map<string, ThreadRow>()
   const working = new Map<string, { stateLabel: string; workingSince: number }>()
   const waitingLabel = t({ message: 'Waiting', comment: 'A thread row\'s state: a command it started is still running.' })
@@ -636,7 +720,7 @@ export interface NeedsYouQueue {
   readonly oldestBlockingWait: string
 }
 
-/** The queue with nobody in it, for a sidebar whose rows have not been described yet. */
+/** The queue with nobody in it, returned before rows are described and by `describeNeedsYou` when nothing needs the user. */
 export const EMPTY_NEEDS_YOU: NeedsYouQueue = { entries: [], shown: [], overflow: { approval: 0, question: 0, failed: 0, total: 0 }, oldestBlockingWait: '' }
 
 /**
@@ -647,52 +731,89 @@ export const EMPTY_NEEDS_YOU: NeedsYouQueue = { entries: [], shown: [], overflow
  * already settled (seen failures, finishes, prototypes) never reaches this list.
  */
 export function describeNeedsYou(rows: readonly ThreadRow[], now: number): NeedsYouQueue {
-  const entries = rows.filter(row => row.state === 'needs').map((row): NeedsYouEntry => {
+  let entries: NeedsYouEntry[] | undefined
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!
+    if (row.state !== 'needs') continue
     const kind: NeedsYouKind = row.waitingFor ?? 'failed'
     const delegated = row.waitingIn !== undefined
     const request = delegated || row.request === undefined ? undefined
       : row.thread.requests.find(item => item.id === row.request!.requestId)
     const waitingSince = kind === 'failed' ? parse(row.thread.failureSince) : parse(request?.since)
-    return {
+    ;(entries ??= []).push({
       row, kind, request, waitingSince,
       wait: Number.isFinite(waitingSince) ? elapsedLabel(waitingSince, now) : '',
       waited: Number.isFinite(waitingSince) && now - waitingSince >= 60_000,
       action: delegated ? 'open' : kind === 'failed' ? 'dismiss' : request !== undefined ? 'answer' : 'open',
-    }
-  }).sort((first, second) => {
+    })
+  }
+  if (entries === undefined) return EMPTY_NEEDS_YOU
+  entries.sort((first, second) => {
     const rank = needRank(second.row) - needRank(first.row)
     if (rank !== 0) return rank
-    const at = (entry: NeedsYouEntry): number => Number.isFinite(entry.waitingSince) ? entry.waitingSince
-      : Number.isFinite(entry.row.activityAt) ? entry.row.activityAt : Number.POSITIVE_INFINITY
-    return (at(first) - at(second)) || first.row.thread.id.localeCompare(second.row.thread.id)
+    const firstAt = Number.isFinite(first.waitingSince) ? first.waitingSince
+      : Number.isFinite(first.row.activityAt) ? first.row.activityAt : Number.POSITIVE_INFINITY
+    const secondAt = Number.isFinite(second.waitingSince) ? second.waitingSince
+      : Number.isFinite(second.row.activityAt) ? second.row.activityAt : Number.POSITIVE_INFINITY
+    if (firstAt !== secondAt) return firstAt - secondAt
+    return first.row.thread.id === second.row.thread.id ? 0 : first.row.thread.id.localeCompare(second.row.thread.id)
   })
   // What holds an agent still stands first, three of it, and failed turns rest under it, two of them (Zach's pick C,
   // November 5, 2026); the rest are counted.
-  const blocking = entries.filter(entry => entry.kind !== 'failed'), failures = entries.filter(entry => entry.kind === 'failed')
-  const shown = [...blocking.slice(0, NEEDS_YOU_SHOWN_MAX), ...failures.slice(0, NEEDS_YOU_FAILED_SHOWN_MAX)]
-  const rest = entries.filter(entry => !shown.includes(entry))
-  const oldestBlocking = blocking.filter(entry => entry.waited).reduce<NeedsYouEntry | undefined>((oldest, entry) => oldest === undefined || entry.waitingSince < oldest.waitingSince ? entry : oldest, undefined)
+  const shownBlocking: NeedsYouEntry[] = []
+  const shownFailures: NeedsYouEntry[] = []
+  let overflowApproval = 0
+  let overflowQuestion = 0
+  let overflowFailed = 0
+  let oldestBlocking: NeedsYouEntry | undefined
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!
+    if (entry.kind !== 'failed') {
+      if (entry.waited && (oldestBlocking === undefined || entry.waitingSince < oldestBlocking.waitingSince)) {
+        oldestBlocking = entry
+      }
+      if (shownBlocking.length < NEEDS_YOU_SHOWN_MAX) shownBlocking.push(entry)
+      else if (entry.kind === 'approval') overflowApproval++
+      else overflowQuestion++
+    } else if (shownFailures.length < NEEDS_YOU_FAILED_SHOWN_MAX) {
+      shownFailures.push(entry)
+    } else {
+      overflowFailed++
+    }
+  }
+  const shown = shownFailures.length ? [...shownBlocking, ...shownFailures] : shownBlocking
   return {
     entries,
     shown,
     overflow: {
-      approval: rest.filter(entry => entry.kind === 'approval').length,
-      question: rest.filter(entry => entry.kind === 'question').length,
-      failed: rest.filter(entry => entry.kind === 'failed').length,
-      total: rest.length,
+      approval: overflowApproval,
+      question: overflowQuestion,
+      failed: overflowFailed,
+      total: overflowApproval + overflowQuestion + overflowFailed,
     },
     oldestBlockingWait: oldestBlocking?.wait ?? '',
   }
 }
 
 function folder(id: string, project: AgentProject | undefined, rows: readonly ThreadRow[], settled: boolean, wordOnly: ReadonlySet<string> = NO_WORD_ONLY): ProjectFolder {
-  const sorted = [...rows].sort((first, second) => titleMatchesFirst(wordOnly, first, second)
-    || byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+  const sorted = rows.slice().sort((first, second) => titleMatchesFirst(wordOnly, first, second)
+    || compareActivity(first.activityAt, first.thread.id, second.activityAt, second.thread.id))
+  let working = 0
+  let needs = 0
+  let activityAt = Number.NaN
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!
+    if (row.state === 'working') working++
+    else if (row.state === 'needs') needs++
+    if (Number.isFinite(row.activityAt) && (!Number.isFinite(activityAt) || row.activityAt > activityAt)) {
+      activityAt = row.activityAt
+    }
+  }
   return {
     id, project, title: project?.title ?? rows[0]?.provider ?? t`Project`, settled, rows: sorted,
-    working: rows.filter(row => row.state === 'working').length,
-    needs: rows.filter(row => row.state === 'needs').length,
-    activityAt: rows.reduce((latest, row) => Number.isFinite(row.activityAt) && (!Number.isFinite(latest) || row.activityAt > latest) ? row.activityAt : latest, Number.NaN),
+    working,
+    needs,
+    activityAt,
   }
 }
 
@@ -714,7 +835,7 @@ export function holdSettledRows(open: readonly ProjectFolder[], settled: readonl
   const placed = new Map<string, string>()
   for (const { row, home } of back) {
     const base = folders.get(home.id) ?? { ...home, rows: [], working: 0, needs: 0, activityAt: Number.NaN }
-    const rows = [...base.rows, row].sort((first, second) => byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+    const rows = [...base.rows, row].sort((first, second) => compareActivity(first.activityAt, first.thread.id, second.activityAt, second.thread.id))
     const activityAt = Number.isFinite(row.activityAt) && (!Number.isFinite(base.activityAt) || row.activityAt > base.activityAt) ? row.activityAt : base.activityAt
     folders.set(home.id, { ...base, rows, activityAt })
     placed.set(row.thread.id, home.id)
@@ -741,20 +862,28 @@ export interface StatusGroups {
  */
 export type StatusGroupName = keyof StatusGroups
 export function groupByStatus(open: readonly ProjectFolder[], pinned?: ReadonlyMap<string, StatusGroupName>, wordOnly: ReadonlySet<string> = NO_WORD_ONLY): StatusGroups {
-  const rows = open.flatMap(item => item.rows)
   // Each row's time read once, not on every comparison.
-  const moved = new Map(rows.map(row => {
-    const { lastMessageAt, runningTurnStartedAt } = threadSummaryOf(row.thread)
-    const times = [parse(lastMessageAt), parse(runningTurnStartedAt)].filter(Number.isFinite)
-    return [row, times.length ? Math.max(...times) : Number.NaN]
-  }))
-  const order = (first: ThreadRow, second: ThreadRow): number => titleMatchesFirst(wordOnly, first, second) || Number(second.connected) - Number(first.connected)
-    || byActivity({ activityAt: moved.get(first)!, id: first.thread.id }, { activityAt: moved.get(second)!, id: second.thread.id })
-  const groupOf = (row: ThreadRow): StatusGroupName => pinned?.get(row.thread.id) ?? (row.state === 'working' && row.connected ? 'working' : 'recent')
-  return {
-    working: rows.filter(row => groupOf(row) === 'working').sort(order),
-    recent: rows.filter(row => groupOf(row) === 'recent').sort(order),
+  const moved = new Map<ThreadRow, number>()
+  const working: ThreadRow[] = []
+  const recent: ThreadRow[] = []
+  for (let i = 0; i < open.length; i++) {
+    const folderRows = open[i]!.rows
+    for (let j = 0; j < folderRows.length; j++) {
+      const row = folderRows[j]!
+      const { lastMessageAt, runningTurnStartedAt } = threadSummaryOf(row.thread)
+      moved.set(row, maxFinite2(parse(lastMessageAt), parse(runningTurnStartedAt)))
+      const group = pinned?.get(row.thread.id) ?? (row.state === 'working' && row.connected ? 'working' : 'recent')
+      if (group === 'working') working.push(row)
+      else recent.push(row)
+    }
   }
+  const order = (first: ThreadRow, second: ThreadRow): number =>
+    titleMatchesFirst(wordOnly, first, second)
+    || Number(second.connected) - Number(first.connected)
+    || compareActivity(moved.get(first)!, first.thread.id, moved.get(second)!, second.thread.id)
+  working.sort(order)
+  recent.sort(order)
+  return { working, recent }
 }
 
 /**
@@ -762,7 +891,13 @@ export function groupByStatus(open: readonly ProjectFolder[], pinned?: ReadonlyM
  * November 10, 2026).
  */
 export function snoozedShelfRows(folders: readonly ProjectFolder[], wordOnly: ReadonlySet<string> = NO_WORD_ONLY): ThreadRow[] {
-  return folders.flatMap(item => item.rows).sort((first, second) => titleMatchesFirst(wordOnly, first, second) || byActivity({ activityAt: first.activityAt, id: first.thread.id }, { activityAt: second.activityAt, id: second.thread.id }))
+  const rows: ThreadRow[] = []
+  for (let i = 0; i < folders.length; i++) {
+    const folderRows = folders[i]!.rows
+    for (let j = 0; j < folderRows.length; j++) rows.push(folderRows[j]!)
+  }
+  return rows.sort((first, second) => titleMatchesFirst(wordOnly, first, second)
+    || compareActivity(first.activityAt, first.thread.id, second.activityAt, second.thread.id))
 }
 
 /**
@@ -773,8 +908,12 @@ export function snoozedShelfRows(folders: readonly ProjectFolder[], wordOnly: Re
 export function settledAtOf(row: Pick<ThreadRow, 'thread' | 'project' | 'settledBy'>): number {
   if (row.settledBy === null) return Number.NaN
   const { thread } = row
-  return [parse(thread.workspaceSettledAt), parse(row.project?.workspaceSettledAt), parse(thread.archivedAt), isThreadSettled(thread) ? parse(thread.settledAt) : Number.NaN]
-    .reduce((latest, at) => Number.isFinite(at) && (!Number.isFinite(latest) || at > latest) ? at : latest, Number.NaN)
+  return maxFinite4(
+    parse(thread.workspaceSettledAt),
+    parse(row.project?.workspaceSettledAt),
+    parse(thread.archivedAt),
+    isThreadSettled(thread) ? parse(thread.settledAt) : Number.NaN,
+  )
 }
 
 /** One row of the Settled shelf by status, with when it was settled, which orders it and is the time it shows. */
@@ -794,9 +933,18 @@ export const SETTLED_SHELF_PAGE = 30
  * settlement names no time comes last. A settled project with no thread has no row here.
  */
 export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: ReadonlySet<string> = NO_WORD_ONLY): SettledShelfRow[] {
-  return folders.flatMap(item => item.rows).map(row => ({ row, settledAt: settledAtOf(row) }))
-    .sort((first, second) => titleMatchesFirst(wordOnly, first.row, second.row) || byActivity({ activityAt: first.settledAt, id: '' }, { activityAt: second.settledAt, id: '' })
-      || byActivity({ activityAt: first.row.activityAt, id: first.row.thread.id }, { activityAt: second.row.activityAt, id: second.row.thread.id }))
+  const entries: SettledShelfRow[] = []
+  for (let i = 0; i < folders.length; i++) {
+    const folderRows = folders[i]!.rows
+    for (let j = 0; j < folderRows.length; j++) {
+      const row = folderRows[j]!
+      entries.push({ row, settledAt: settledAtOf(row) })
+    }
+  }
+  return entries.sort((first, second) =>
+    titleMatchesFirst(wordOnly, first.row, second.row)
+    || compareActivity(first.settledAt, '', second.settledAt, '')
+    || compareActivity(first.row.activityAt, first.row.thread.id, second.row.activityAt, second.row.thread.id))
 }
 
 /**
@@ -811,38 +959,59 @@ export function settledShelfRows(folders: readonly ProjectFolder[], wordOnly: Re
 export function organizeWorkspace(state: { readonly host: { readonly threads: readonly AgentThread[]; readonly projects: readonly AgentProject[] } }, allRows: readonly ThreadRow[], query: string, activeProjectId: string | null = null, delegation = false, now: number = Date.now(), swarms = false, snoozes?: ReadonlyMap<string, number>, words?: ReadonlyMap<string, unknown>): WorkspaceOrganization {
   const tops = delegation ? delegationTops(state.host.threads, swarms) : undefined
   const { listed: rows, needsRows } = delegation ? withoutDelegated(allRows, tops!, now, swarms) : { listed: allRows, needsRows: allRows }
-  const { matching, listed, wordOnly } = listThreads(rows, query, words)
-  const isListed = new Set(listed)
-  const needle = query.trim().toLocaleLowerCase()
+  const trimmed = query.trim()
+  const needle = trimmed === '' ? '' : trimmed.toLocaleLowerCase()
+  let matchingCount = rows.length
+  let isListed: Set<ThreadRow> | undefined
+  let wordOnly: ReadonlySet<string> = NO_WORD_ONLY
+  if (needle !== '') {
+    const found = listThreads(rows, query, words)
+    matchingCount = found.matching.length
+    isListed = new Set(found.listed)
+    wordOnly = found.wordOnly
+  }
   const projectMatches = (project: AgentProject): boolean => needle !== '' && `${project.title} ${project.path}`.toLocaleLowerCase().includes(needle)
-  const projects = new Map(state.host.projects.map(project => [project.id, project]))
+  const projects = new Map<string, AgentProject>()
+  for (let i = 0; i < state.host.projects.length; i++) {
+    const project = state.host.projects[i]!
+    projects.set(project.id, project)
+  }
   const threadsByProject = new Map<string, ThreadRow[]>()
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!
     const held = threadsByProject.get(row.thread.projectId)
     if (held === undefined) threadsByProject.set(row.thread.projectId, [row]); else held.push(row)
   }
-  const ids = new Set([...projects.keys(), ...threadsByProject.keys()])
   const open: ProjectFolder[] = []
   const snoozed: ProjectFolder[] = []
   const settled: ProjectFolder[] = []
-  for (const id of ids) {
-    const project = projects.get(id)
+  const hasSnoozes = (snoozes?.size ?? 0) > 0
+  const visitProject = (id: string, project: AgentProject | undefined): void => {
     const all = threadsByProject.get(id) ?? []
     const nameMatch = project !== undefined && projectMatches(project)
-    const shown = nameMatch ? all : all.filter(row => isListed.has(row))
+    const shown = isListed === undefined || nameMatch ? all : all.filter(row => isListed.has(row))
     if (isWorkspaceThreadSettled({ workspaceSettledAt: null }, project)) {
       if (shown.length || nameMatch || (needle === '' && all.length === 0)) settled.push(folder(id, project, shown, true, wordOnly))
-      continue
+      return
     }
-    const unsettled = shown.filter(row => row.settledBy === null)
-    const asleep = snoozes?.size ? unsettled.filter(row => isSnoozed(row, snoozes, now)) : []
-    const openRows = asleep.length ? unsettled.filter(row => !asleep.includes(row)) : unsettled
-    const settledRows = shown.filter(row => row.settledBy !== null)
+    const openRows: ThreadRow[] = []
+    const asleep: ThreadRow[] = []
+    const settledRows: ThreadRow[] = []
+    for (let i = 0; i < shown.length; i++) {
+      const row = shown[i]!
+      if (row.settledBy !== null) settledRows.push(row)
+      else if (hasSnoozes && isSnoozed(row, snoozes, now)) asleep.push(row)
+      else openRows.push(row)
+    }
     const emptyOpen = needle === '' && (all.length === 0 || id === activeProjectId) && openRows.length === 0
     if (openRows.length || emptyOpen || (nameMatch && !settledRows.length && !asleep.length)) open.push(folder(id, project, openRows, false, wordOnly))
     if (asleep.length) snoozed.push(folder(id, project, asleep, false, wordOnly))
     if (settledRows.length) settled.push(folder(id, project, settledRows, false, wordOnly))
   }
-  const ordered = (folders: ProjectFolder[]): ProjectFolder[] => folders.sort((first, second) => byActivity(first, second))
-  return { open: ordered(open), ...snoozes?.size ? { snoozed: ordered(snoozed) } : {}, settled: ordered(settled), needsYou: describeNeedsYou(needsRows, now), matching: matching.length, ...(tops ? { listedAs: tops } : {}), ...(wordOnly.size ? { wordOnly } : {}) }
+  for (const [id, project] of projects) visitProject(id, project)
+  for (const id of threadsByProject.keys()) if (!projects.has(id)) visitProject(id, undefined)
+  open.sort(byActivity)
+  settled.sort(byActivity)
+  if (hasSnoozes) snoozed.sort(byActivity)
+  return { open, ...hasSnoozes ? { snoozed } : {}, settled, needsYou: describeNeedsYou(needsRows, now), matching: matchingCount, ...(tops ? { listedAs: tops } : {}), ...(wordOnly.size ? { wordOnly } : {}) }
 }
