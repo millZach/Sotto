@@ -83,63 +83,15 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 while IFS="$(printf '\t')" read -r size device_type runtime; do
     device_id=$(xcrun simctl create "Sotto Focus $size" "$device_type" "$runtime")
-    # Large-device journeys also exercise the operating system's reduced-motion setting.
-    # Seed com.apple.Accessibility.plist before the first boot so SpringBoard picks up ReduceMotionEnabled on boot 1
-    # instead of paying a second 3-6 minute cold boot. Verify after boot and fall back to a restart if needed.
-    if [ "$size" = large ] && xcrun simctl list devices --json > "$run_dir/devices-created.json" 2>/dev/null; then
-        python3 - "$device_id" "$run_dir/devices-created.json" <<'PY' || echo "Could not seed reduced motion before boot; will apply after boot."
-import json
-import plistlib
-import sys
-from pathlib import Path
-
-udid, meta_path = sys.argv[1], Path(sys.argv[2])
-devices = json.loads(meta_path.read_text()).get("devices", {})
-data_path = None
-for group in devices.values():
-    for dev in group:
-        if dev.get("udid") == udid:
-            data_path = dev.get("dataPath")
-            break
-    if data_path:
-        break
-if not data_path:
-    print(f"Could not find dataPath for simulator {udid}; will apply reduced motion after boot.")
-    sys.exit(0)
-prefs = Path(data_path) / "Library" / "Preferences"
-prefs.mkdir(parents=True, exist_ok=True)
-plist_path = prefs / "com.apple.Accessibility.plist"
-payload = {}
-if plist_path.exists():
-    try:
-        with plist_path.open("rb") as fh:
-            loaded = plistlib.load(fh)
-        if isinstance(loaded, dict):
-            payload = loaded
-    except (plistlib.InvalidFileException, OSError):
-        payload = {}
-payload["ReduceMotionEnabled"] = True
-with plist_path.open("wb") as fh:
-    plistlib.dump(payload, fh, fmt=plistlib.FMT_BINARY)
-PY
-    fi
     xcrun simctl boot "$device_id"
     xcrun simctl bootstatus "$device_id" -b
+    # Large-device screenshots also exercise the operating system's reduced-motion setting.
     if [ "$size" = large ]; then
-        reduced_motion=$(xcrun simctl spawn "$device_id" defaults read com.apple.Accessibility ReduceMotionEnabled 2>/dev/null | tr -d '[:space:]' || true)
-        case "$reduced_motion" in
-            1|true|TRUE|YES|yes)
-                echo "Large simulator booted with ReduceMotionEnabled=$reduced_motion; skipping second boot."
-                ;;
-            *)
-                echo "Large simulator ReduceMotionEnabled='$reduced_motion' after first boot; applying preference and restarting."
-                xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES
-                # Relaunch the simulator so SpringBoard applies the accessibility preference.
-                xcrun simctl shutdown "$device_id"
-                xcrun simctl boot "$device_id"
-                xcrun simctl bootstatus "$device_id" -b
-                ;;
-        esac
+        xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES
+        # Relaunch the simulator so SpringBoard applies the accessibility preference.
+        xcrun simctl shutdown "$device_id"
+        xcrun simctl boot "$device_id"
+        xcrun simctl bootstatus "$device_id" -b
         xcrun simctl ui "$device_id" content_size accessibility-large
         xcrun simctl ui "$device_id" content_size > "$run_dir/large-content-size.txt"
         grep -qi 'accessibility-large' "$run_dir/large-content-size.txt"
