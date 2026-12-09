@@ -32,21 +32,18 @@ import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './att
 import { BackgroundCommandWatch } from './backgroundCommandWatch'
 import { markCompactionActivity, type CompactionMark } from './compactionActivity'
 import { childProcesses, type ChildProcessRow } from './detachedRunScan'
-import type { AgentHostCommand, AgentHostResult, AgentSkillScope, PromptImage, ShortTextPrompt, WatcherLaunchProfile } from './host'
-import { watcherMayWrite } from './host'
+import type { AgentHostCommand, AgentHostResult, PromptImage, ShortTextPrompt, WatcherLaunchProfile } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { questionInstructions } from './questionInstructions'
 import { busyHolds, type SessionBusyHold } from './sessionReaper'
-import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import type { UsageHistorySink } from './usageHistory/sink'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers } from './threadToolServer'
 import { antigravityOwnMcpConfig, readAntigravityOwnServers, readAntigravityUserServers, type AntigravitySessionServer, type AntigravityStdioServer } from './antigravityUserServers'
-import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
 import { watcherThreadTools } from './watcherProviderTools'
@@ -293,7 +290,6 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
   private readonly readingMedia = new Set<string>()
   private readonly pendingReads = new Map<string, AntigravityReadCallInfo>()
   private facts = new Map<string, AntigravityModelFacts>()
-  private commands: AgentSkillCatalog['skills'] | undefined
   private executable: string | undefined
   private appendsSystemPrompt = false
   readonly folders: AntigravityFolders
@@ -336,6 +332,7 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
   protected override isConnectDetailError(error: unknown): boolean { return this.isUncertainError(error) }
   protected isRejectedError(error: unknown): boolean { return error instanceof AntigravityRejected }
   protected createUncertainError(message: string): Error { return new AntigravityUncertain(message) }
+  protected override get noSkillsMessage(): string { return 'Antigravity has not listed its skills yet. Open an Antigravity thread, then try again.' }
   protected declinePending(pending: Pending): unknown { return antigravityDecline(pending) }
   protected override working(id: string): boolean { return this.foregroundWorking(id) || this.backgroundWorking(id) }
   protected override whyReaperBusy(id: string): readonly SessionBusyHold[] { return busyHolds({ busy: this.foregroundWorking(id), request: this.asking(id), background: this.backgroundWorking(id) }) }
@@ -1507,25 +1504,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     return pending
   }
 
-  // ---- Skills and short text -----------------------------------------------------------------------------------------
+  // ---- Short text ----------------------------------------------------------------------------------------------------
 
-  /** Antigravity's skills and commands, as `/name`, from what the thread's session listed (`available_commands_update`). */
-  async listThreadSkills(threadId: string, forceReload = false, scope?: AgentSkillScope): Promise<AgentSkillCatalog> {
-    void forceReload
-    if (this.aliases[threadId]) await this.checkLaunchProfile(threadId)
-    const alias = this.aliases[threadId]
-    const cwd = alias?.cwd ?? (scope?.providerId === 'antigravity' ? scope.workingDirectory : undefined) ?? ''
-    if (!this.state.connected) return { threadId, providerId: 'antigravity', cwd, status: 'error', skills: [], errors: [], error: 'Connect Antigravity to read its skills.' }
-    let skills = this.connections.get(threadId)?.commands
-    if (!skills && alias?.antigravitySessionId) {
-      const connection = await this.open(threadId).catch(() => undefined)
-      for (let waited = 0; connection && !connection.commands && waited < 3_000; waited += 100) await new Promise(resolve => setTimeout(resolve, 100))
-      skills = connection?.commands
-    }
-    skills ??= this.commands
-    if (!skills) return { threadId, providerId: 'antigravity', cwd, status: 'error', skills: [], errors: [], error: 'Antigravity has not listed its skills yet. Open an Antigravity thread, then try again.' }
-    return { threadId, providerId: 'antigravity', cwd, status: 'ready', errors: [], skills: skills.map(skill => ({ ...skill })) }
-  }
   /**
    * Sotto's short text on Antigravity (ADR-0026), as T3's text helper runs it: one prompt in a session of its own, with
    * no tool servers, in `default` mode, on the thread's model at its least effort. It runs in the thread's own folder, as
@@ -1533,50 +1513,22 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
    * no tools: every request is answered `cancelled`, and a tool call that shows anyway stops the call, which then writes
    * nothing. The side session's own files are removed afterwards, so `agy` keeps no conversation of it.
    */
-  async writeShortText(id: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
-    const generation = this.generation
-    if (await this.checkLaunchProfile(id) && !watcherMayWrite(prompt.purpose)) return null
-    const alias = this.aliases[id], executable = this.executable
-    if (!this.state.connected || !executable || !alias?.antigravitySessionId) return null
-    const cwd = await existingWorkingDirectory(alias.cwd)
-    this.assertGeneration(generation)
-    const signIn = await this.signInNow()
-    let text = ''
-    let sessionId: string | undefined
-    let tooled = false
-    const stop = (rpc: AntigravityRpc): void => {
-      if (tooled) return
-      tooled = true
-      if (sessionId) { try { rpc.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }) } catch { /* A closed pipe runs nothing more. */ } }
-    }
-    const writer = this.spawn(executable, antigravityArguments(this.folders), cwd, signIn, (frame, rpc) => {
-      if (frame.method && frame.id !== undefined) { void rpc.reply(frame.id, antigravityDecline()).catch(() => undefined); stop(rpc); return }
-      const params = record(frame.params), update = record(params?.update), content = record(update?.content)
-      if (frame.method !== 'session/update' || !sessionId || params?.sessionId !== sessionId) return
-      if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') { stop(rpc); return }
-      if (!tooled && update?.sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') text += content.text
-    }, () => undefined)
-    const abort = (): void => writer.close()
-    signal?.addEventListener('abort', abort, { once: true })
-    const timer = setTimeout(abort, SIDE_WRITING_TIMEOUT_MS); timer.unref()
-    try {
-      if (signal?.aborted) return null
-      await this.handshake(writer, signIn)
-      const side = { rpc: writer, nonce: '', clientRevision: this.clientRevision, watcher: false, client: undefined as unknown as AntigravityClient, closing: false,
-        model: undefined, effort: undefined, mode: undefined, effortOption: undefined, modeIsOption: false, offersAuto: false, commands: undefined } as Connection
-      await writer.request('session/new', { cwd, mcpServers: [] }, value => { const answer = sessionNewSchema.parse(value); sessionId = answer.sessionId; this.readSettings(side, answer) })
-      await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)), 'approval-required')
-      let ended = ''
-      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = acpPromptAnswerSchema.parse(value).stopReason }, true)
-      if (tooled || ended !== 'end_turn') return null
-      return text.trim() || null
-    } catch (error) {
-      if (signal?.aborted) return null
-      throw new Error('Antigravity could not write this text. Nothing else changed.', { cause: error })
-    } finally {
-      clearTimeout(timer); signal?.removeEventListener('abort', abort); writer.close()
-      await writer.closed; await this.removeScratchSession(undefined, sessionId)
-    }
+  writeShortText(id: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    return this.runShortText(id, prompt, signal, {
+      target: () => this.executable,
+      prepare: () => this.signInNow(),
+      spawn: (executable, cwd, signIn, receive) => this.spawn(executable, antigravityArguments(this.folders), cwd, signIn, receive, () => undefined),
+      startSession: async (writer, alias, cwd, signIn, setSessionId) => {
+        await this.handshake(writer, signIn)
+        const side = { rpc: writer, nonce: '', clientRevision: this.clientRevision, watcher: false, client: undefined as unknown as AntigravityClient, closing: false,
+          model: undefined, effort: undefined, mode: undefined, effortOption: undefined, modeIsOption: false, offersAuto: false, commands: undefined } as Connection
+        let sessionId: string | undefined
+        await writer.request('session/new', { cwd, mcpServers: [] }, value => { const answer = sessionNewSchema.parse(value); sessionId = setSessionId(answer.sessionId); this.readSettings(side, answer) })
+        await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)), 'approval-required')
+      },
+      stopBeforeSession: true,
+      afterClose: async (writer, sessionId) => { await writer.closed; await this.removeScratchSession(undefined, sessionId) },
+    })
   }
 }
 

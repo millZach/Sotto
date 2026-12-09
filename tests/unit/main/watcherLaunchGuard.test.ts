@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgentHostSnapshot, AgentRuntimeMode, AgentThread } from '../../../src/shared/agents'
+import type { AgentSkillCatalog } from '../../../src/shared/agentSkills'
 import { AtomicJsonStore } from '../../../src/main/storage/atomicJsonStore'
 import { AcpThreadIndex, type AcpLiveTurn, type AcpOrigin } from '../../../src/main/agents/acpAdapterState'
 import type { AcpAliasRecord, AcpNewAliasBase, AcpPendingRequest, AcpPreparedSend, AcpRpcHandle, AcpSessionConnection } from '../../../src/main/agents/acpSessionHost'
@@ -14,16 +15,21 @@ import { DeepSeekAcpHost } from '../../../src/main/agents/deepseek'
 import { GrokAcpHost } from '../../../src/main/agents/grok'
 import { GrokUncertain } from '../../../src/main/agents/grokRpc'
 import { HermesAcpHost } from '../../../src/main/agents/hermes'
-import type { AgentHostCommand, ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
+import type { AgentHostCommand, ShortTextPrompt, ThreadLaunchProfiles, WatcherLaunchProfile } from '../../../src/main/agents/host'
 import { MuseMspHost } from '../../../src/main/agents/muse'
 import { MuseUncertain } from '../../../src/main/agents/museRpc'
+import { SIDE_WRITING_TIMEOUT_MS } from '../../../src/main/agents/sideWriting'
+import type { AcpFrame } from '../../../src/main/agents/stdioJsonRpc'
+import * as threadWorktrees from '../../../src/main/agents/threadWorktrees'
 import {
   finishWatcherProfileRevocation,
   resolveWatcherLaunchProfile,
   verifyWatcherLaunchProfile,
   WatcherAcpSessionHost,
+  type AcpShortTextRpc,
   type WatcherLaunchContext,
   type WatcherLaunchEntry,
+  type WatcherShortTextOptions,
 } from '../../../src/main/agents/watcherLaunchGuard'
 import { WatcherProfileRefusal } from '../../../src/main/agents/watcherProfile'
 
@@ -87,14 +93,17 @@ interface TestAlias extends AcpAliasRecord {
   origins: AcpOrigin[]
   answeredRequestIds: string[]
 }
-interface TestConnection extends AcpSessionConnection<AcpRpcHandle> { readonly watcher: boolean }
+interface TestConnection extends AcpSessionConnection<AcpShortTextRpc> {
+  readonly watcher: boolean
+  commands?: AgentSkillCatalog['skills'] | undefined
+}
 class TestWatcherUncertain extends Error {}
 class TestWatcherRejected extends Error {}
 
 class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   TestAlias,
   AcpThreadIndex<AcpOrigin, TestAlias>,
-  AcpRpcHandle,
+  AcpShortTextRpc,
   TestConnection,
   AcpLiveTurn<AcpOrigin>,
   AcpPendingRequest<TestConnection>
@@ -102,11 +111,11 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   readonly closedRpcs: AcpRpcHandle[] = []
   private rpcSeq = 0
 
-  constructor(dir: string) {
+  constructor(dir: string, providerId = 'test-watcher-acp', name = 'TestWatcherAcp') {
     super({
-      providerId: 'test-watcher-acp',
+      providerId,
       state: {
-        connected: false, name: 'TestWatcherAcp', version: '1.0', projects: [], models: [], threads: [],
+        connected: false, name, version: '1.0', projects: [], models: [], threads: [],
         capabilities: { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true, configureThread: false, skills: false },
       },
       aliasStore: new AtomicJsonStore(join(dir, 'aliases.json'), v => v as Record<string, TestAlias>, () => ({})),
@@ -143,12 +152,13 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
     return { outcome: { outcome: 'selected', optionId: 'allow' } }
   }
   protected override async load(id: string): Promise<TestConnection> {
-    const rpc: AcpRpcHandle = {
+    const rpc: AcpShortTextRpc = {
       pid: ++this.rpcSeq,
       closed: Promise.resolve(),
       close: () => { this.closedRpcs.push(rpc) },
       write: () => undefined,
       reply: async () => undefined,
+      request: async () => undefined,
     }
     const connection: TestConnection = { rpc, clientRevision: 0, closing: false, watcher: true }
     this.processes.add(rpc)
@@ -159,10 +169,27 @@ class FakeWatcherAcpHost extends WatcherAcpSessionHost<
   protected endTurn(): void { /* no-op */ }
   protected declinePending(): unknown { return { outcome: { outcome: 'cancelled' } } }
 
-  seedWatcherThread(id: string, profile: WatcherLaunchProfile): void {
-    this.aliases[id] = { projectId: 'p-1', cwd: '/repo', title: 'Watcher', modelId: 'm-1', runtimeMode: 'approval-required', turns: 0, origins: [], answeredRequestIds: [], sessionId: `sess-${id}` }
+  seedWatcherThread(id: string, profile: WatcherLaunchProfile, cwd = '/repo'): void {
+    this.aliases[id] = { projectId: 'p-1', cwd, title: 'Watcher', modelId: 'm-1', runtimeMode: 'approval-required', turns: 0, origins: [], answeredRequestIds: [], sessionId: `sess-${id}` }
     this.thread(id)
     this.knownLaunchProfiles.set(id, profile)
+  }
+
+  seedOrdinaryThread(id: string, cwd: string): void {
+    this.aliases[id] = { projectId: 'p-1', cwd, title: 'Thread', modelId: 'm-1', runtimeMode: 'approval-required', turns: 0, origins: [], answeredRequestIds: [], sessionId: `sess-${id}` }
+    this.thread(id)
+  }
+
+  deleteAlias(id: string): void { delete this.aliases[id] }
+  setFallbackCommands(commands: AgentSkillCatalog['skills'] | undefined): void { this.commands = commands }
+  bumpGeneration(): void { this.generation += 1 }
+  assertCurrentGeneration(generation: number): void { this.assertGeneration(generation) }
+
+  invokeShortText<Target, Prepared = void>(
+    id: string, prompt: ShortTextPrompt, signal: AbortSignal | undefined,
+    options: WatcherShortTextOptions<TestAlias, AcpShortTextRpc, Target, Prepared>,
+  ): Promise<string | null> {
+    return this.runShortText(id, prompt, signal, options)
   }
 
   async startSession(id: string): Promise<TestConnection> { return this.load(id) }
@@ -542,6 +569,251 @@ describe('watcherLaunchGuard', () => {
     await expect(host.execute({
       type: 'answer', commandId: 'cmd-w-ans', threadId: 'w-1', requestId: 'req-w1', answer: '', approved: true, permissionChoice: 'always',
     })).rejects.toThrow('Watcher cannot remember this permission grant. Allow this request once, or deny it.')
+
+    host.disconnect()
+    await host.closed()
+  })
+
+  it('lists native skills with connection cache, open-and-poll, host fallback, alias re-read, and provider wording', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-acp-skills-'))
+    tempDirs.push(dir)
+    const cursorHost = new FakeWatcherAcpHost(join(dir, 'cursor'), 'cursor', 'Cursor')
+    const agyHost = new AntigravityAcpHost(join(dir, 'agy'))
+    const profileFor = vi.fn<ThreadLaunchProfiles['profileFor']>(async () => undefined)
+    cursorHost.useLaunchProfiles({ profileFor })
+
+    // Disconnected error and scope cwd matching; missing alias skips checkLaunchProfile.
+    await expect(cursorHost.listThreadSkills('missing', false, { providerId: 'cursor', workingDirectory: '/scope', projectPath: '/scope' }))
+      .resolves.toMatchObject({ providerId: 'cursor', cwd: '/scope', status: 'error', error: 'Connect Cursor to read its skills.' })
+    await expect(cursorHost.listThreadSkills('missing', false, { providerId: 'antigravity', workingDirectory: '/other', projectPath: '/other' }))
+      .resolves.toMatchObject({ providerId: 'cursor', cwd: '', status: 'error' })
+    expect(profileFor).not.toHaveBeenCalled()
+
+    await cursorHost.connect()
+    await expect(cursorHost.listThreadSkills('missing'))
+      .resolves.toMatchObject({ status: 'error', error: 'Cursor has not listed its skills yet. Open a Cursor thread, then try again.' })
+    expect((agyHost as unknown as { noSkillsMessage: string }).noSkillsMessage)
+      .toBe('Antigravity has not listed its skills yet. Open an Antigravity thread, then try again.')
+
+    // Alias is checked through checkLaunchProfile and re-read after the await.
+    cursorHost.seedOrdinaryThread('vanishing', dir)
+    profileFor.mockImplementationOnce(async () => { cursorHost.deleteAlias('vanishing'); return undefined })
+    await expect(cursorHost.listThreadSkills('vanishing', false, { providerId: 'cursor', workingDirectory: '/fallback-cwd', projectPath: '/fallback-cwd' }))
+      .resolves.toMatchObject({ cwd: '/fallback-cwd', status: 'error' })
+    expect(profileFor).toHaveBeenCalledWith('vanishing')
+
+    // Open-and-poll path waits for connection.commands arriving after open().
+    vi.useFakeTimers()
+    cursorHost.seedOrdinaryThread('polled', dir)
+    const polledSkill = { name: 'ship', path: 'cursor:/ship', description: 'Ship', scope: 'system' as const, enabled: true, userInvocable: true, invocation: '/ship', nativeSource: 'cursor' }
+    const polling = cursorHost.listThreadSkills('polled')
+    await vi.advanceTimersByTimeAsync(150)
+    const openedConn = cursorHost.liveConnection('polled')
+    expect(openedConn).toBeDefined()
+    openedConn!.commands = [polledSkill]
+    await vi.advanceTimersByTimeAsync(100)
+    const fromPoll = await polling
+    expect(fromPoll).toMatchObject({ cwd: dir, status: 'ready', skills: [polledSkill] })
+    expect(fromPoll.skills[0]).not.toBe(polledSkill)
+    vi.useRealTimers()
+
+    // Host fallback is used when the thread has no session commands, and cached connection commands take precedence.
+    const fallbackSkill = { name: 'review', path: 'cursor:/review', description: 'Review', scope: 'system' as const, enabled: true, userInvocable: true, invocation: '/review', nativeSource: 'cursor' }
+    cursorHost.setFallbackCommands([fallbackSkill])
+    const fromFallback = await cursorHost.listThreadSkills('missing')
+    expect(fromFallback).toMatchObject({ status: 'ready', skills: [fallbackSkill] })
+    expect(fromFallback.skills[0]).not.toBe(fallbackSkill)
+
+    cursorHost.seedOrdinaryThread('t-1', dir)
+    const conn = await cursorHost.startSession('t-1')
+    const liveSkill = { name: 'plan', path: 'cursor:/plan', description: 'Plan', scope: 'user' as const, enabled: true, userInvocable: true, invocation: '/plan', nativeSource: 'cursor' }
+    conn.commands = [liveSkill]
+    const fromConn = await cursorHost.listThreadSkills('t-1')
+    expect(fromConn).toMatchObject({ cwd: dir, status: 'ready', skills: [liveSkill] })
+    expect(fromConn.skills[0]).not.toBe(liveSkill)
+
+    cursorHost.disconnect()
+    agyHost.disconnect()
+    await cursorHost.closed()
+    await agyHost.closed()
+  })
+
+  function createShortTextWriter(
+    behavior: (receive: (frame: AcpFrame, rpc: AcpShortTextRpc) => void, rpc: AcpShortTextRpc) => Promise<string | void>,
+  ) {
+    const writes: unknown[] = []
+    const replies: Array<{ id: string | number; result: unknown }> = []
+    const close = vi.fn()
+    const afterClose = vi.fn(async () => undefined)
+    let receiveFrame: ((frame: AcpFrame, rpc: AcpShortTextRpc) => void) | undefined
+    const rpc: AcpShortTextRpc = {
+      pid: 42,
+      closed: Promise.resolve(),
+      close,
+      write: frame => { writes.push(frame) },
+      reply: async (id, result) => { replies.push({ id, result }) },
+      request: async (method, _params, apply) => {
+        if (method === 'session/prompt') {
+          const stopReason = await behavior(receiveFrame!, rpc)
+          await apply?.({ stopReason: stopReason ?? 'end_turn' })
+        }
+      },
+    }
+    return {
+      writes, replies, close, afterClose, rpc,
+      receive: (frame: AcpFrame) => receiveFrame!(frame, rpc),
+      options: (extra: Partial<WatcherShortTextOptions<TestAlias, AcpShortTextRpc, string>> = {}): WatcherShortTextOptions<TestAlias, AcpShortTextRpc, string> => ({
+        target: () => 'fake-bin',
+        prepare: async () => undefined,
+        spawn: (_target, _cwd, _prepared, receive) => { receiveFrame = receive; return rpc },
+        startSession: async (_writer, _alias, _cwd, _prepared, setSessionId) => { setSessionId('side-1') },
+        afterClose,
+        ...extra,
+      }),
+    }
+  }
+
+  it('checks Watcher profile before disconnected or missing-target early returns and orders cwd, generation, and prepare', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-acp-short-order-'))
+    tempDirs.push(dir)
+    const host = new FakeWatcherAcpHost(dir, 'cursor', 'Cursor')
+    const profileFor = vi.fn<ThreadLaunchProfiles['profileFor']>(async () => undefined)
+    host.useLaunchProfiles({ profileFor })
+    host.seedOrdinaryThread('t-1', dir)
+
+    // Disconnected and missing target still run checkLaunchProfile first.
+    const unused = createShortTextWriter(async () => undefined)
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, unused.options())).resolves.toBeNull()
+    expect(profileFor).toHaveBeenCalledTimes(1)
+
+    await host.connect()
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, unused.options({ target: () => undefined }))).resolves.toBeNull()
+    expect(profileFor).toHaveBeenCalledTimes(2)
+
+    // Watcher threads refuse non-allowed purposes before spawning, and allow next-prompt.
+    profileFor.mockImplementation(async id => id === 'w-1' ? VALID_PROFILE : undefined)
+    host.seedWatcherThread('w-1', VALID_PROFILE, dir)
+    const spawnSpy = vi.fn(unused.options().spawn)
+    await expect(host.invokeShortText('w-1', { purpose: 'thread-title', instruction: 'Name it', material: 'Body' }, undefined, unused.options({ spawn: spawnSpy }))).resolves.toBeNull()
+    expect(spawnSpy).not.toHaveBeenCalled()
+    const watcherAllowed = createShortTextWriter(async (receive, rpc) => {
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Next prompt' } } } }, rpc)
+    })
+    await expect(host.invokeShortText('w-1', { purpose: 'next-prompt', instruction: 'Draft next', material: 'Body' }, undefined, watcherAllowed.options())).resolves.toBe('Next prompt')
+
+    // Ordering: existingWorkingDirectory -> assertGeneration -> prepare (including generation change during prepare).
+    const order: string[] = []
+    const cwdSpy = vi.spyOn(threadWorktrees, 'existingWorkingDirectory').mockImplementation(async p => { order.push('cwd'); return p })
+    try {
+      await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, unused.options({
+        prepare: async generation => {
+          order.push('prepare')
+          host.bumpGeneration()
+          host.assertCurrentGeneration(generation)
+        },
+      }))).rejects.toBeInstanceOf(TestWatcherUncertain)
+      expect(order).toEqual(['cwd', 'prepare'])
+    } finally { cwdSpy.mockRestore() }
+
+    host.disconnect()
+    await host.closed()
+  })
+
+  it('trims short text, cancels on tool calls or non-end_turn, and honours stopBeforeSession', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-acp-short-frames-'))
+    tempDirs.push(dir)
+    const host = new FakeWatcherAcpHost(dir, 'cursor', 'Cursor')
+    await host.connect()
+    host.seedOrdinaryThread('t-1', dir)
+
+    const ok = createShortTextWriter(async (receive, rpc) => {
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '  Short ' } } } }, rpc)
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'title \n' } } } }, rpc)
+    })
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, ok.options())).resolves.toBe('Short title')
+    expect(ok.close).toHaveBeenCalledOnce()
+    expect(ok.afterClose).toHaveBeenCalledWith(ok.rpc, 'side-1')
+
+    const nonEndTurn = createShortTextWriter(async (receive, rpc) => {
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Cut' } } } }, rpc)
+      return 'max_tokens'
+    })
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, nonEndTurn.options())).resolves.toBeNull()
+
+    const toolCall = createShortTextWriter(async (receive, rpc) => {
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial' } } } }, rpc)
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'tool_call' } } }, rpc)
+      receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'tool_call_update' } } }, rpc)
+    })
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, toolCall.options())).resolves.toBeNull()
+    expect(toolCall.writes).toEqual([{ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'side-1' } }])
+
+    for (const stopBeforeSession of [true, false]) {
+      const preSession = createShortTextWriter(async (receive, rpc) => {
+        receive({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'side-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Kept' } } } }, rpc)
+      })
+      const result = await host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, preSession.options({
+        stopBeforeSession,
+        startSession: async (_writer, _alias, _cwd, _prepared, setSessionId) => {
+          preSession.receive({ jsonrpc: '2.0', id: 11, method: 'session/request_permission', params: {} })
+          setSessionId('side-1')
+        },
+      }))
+      expect(preSession.replies).toEqual([{ id: 11, result: { outcome: { outcome: 'cancelled' } } }])
+      expect(result).toBe(stopBeforeSession ? null : 'Kept')
+    }
+
+    host.disconnect()
+    await host.closed()
+  })
+
+  it('handles pre-abort, mid-call abort, SIDE_WRITING_TIMEOUT_MS timeout, and wrapped errors with cleanup', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-watcher-acp-short-abort-'))
+    tempDirs.push(dir)
+    const host = new FakeWatcherAcpHost(dir, 'cursor', 'Cursor')
+    await host.connect()
+    host.seedOrdinaryThread('t-1', dir)
+
+    // Pre-aborted signal returns null and still runs cleanup.
+    const preAborted = createShortTextWriter(async () => undefined)
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, AbortSignal.abort(), preAborted.options())).resolves.toBeNull()
+    expect(preAborted.close).toHaveBeenCalledOnce()
+    expect(preAborted.afterClose).toHaveBeenCalledWith(preAborted.rpc, undefined)
+
+    // Mid-call abort closes the writer, swallows the close error, and returns null.
+    const controller = new AbortController()
+    let rejectPrompt!: (error: Error) => void
+    const midAbort = createShortTextWriter(() => new Promise<void>((_resolve, reject) => { rejectPrompt = reject }))
+    midAbort.close.mockImplementation(() => rejectPrompt(new Error('closed on abort')))
+    const pendingAbort = host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, controller.signal, midAbort.options())
+    await vi.waitFor(() => expect(rejectPrompt).toBeTypeOf('function'))
+    controller.abort()
+    await expect(pendingAbort).resolves.toBeNull()
+    expect(midAbort.afterClose).toHaveBeenCalledWith(midAbort.rpc, 'side-1')
+
+    // Timeout closes the writer after SIDE_WRITING_TIMEOUT_MS and wraps the error.
+    vi.useFakeTimers()
+    const cwdSpy = vi.spyOn(threadWorktrees, 'existingWorkingDirectory').mockResolvedValue(dir)
+    try {
+      let rejectTimeout!: (error: Error) => void
+      const timedOut = createShortTextWriter(() => new Promise<void>((_resolve, reject) => { rejectTimeout = reject }))
+      timedOut.close.mockImplementation(() => rejectTimeout(new Error('closed on timeout')))
+      const pendingTimeout = host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, timedOut.options())
+      const timeoutHandled = expect(pendingTimeout).rejects.toMatchObject({ message: 'Cursor could not write this text. Nothing else changed.' })
+      await vi.advanceTimersByTimeAsync(SIDE_WRITING_TIMEOUT_MS)
+      await timeoutHandled
+      expect(timedOut.afterClose).toHaveBeenCalledWith(timedOut.rpc, 'side-1')
+    } finally {
+      cwdSpy.mockRestore()
+      vi.useRealTimers()
+    }
+
+    // Non-abort errors wrap with the provider's plain-English message and preserve cause.
+    const boom = new Error('wire broken')
+    const failed = createShortTextWriter(async () => { throw boom })
+    await expect(host.invokeShortText('t-1', { instruction: 'Name it', material: 'Body' }, undefined, failed.options()))
+      .rejects.toMatchObject({ message: 'Cursor could not write this text. Nothing else changed.', cause: boom })
+    expect(failed.afterClose).toHaveBeenCalledWith(failed.rpc, 'side-1')
 
     host.disconnect()
     await host.closed()
