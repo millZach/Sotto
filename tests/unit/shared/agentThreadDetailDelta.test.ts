@@ -4,7 +4,7 @@
  * holds after applying one.
  */
 import { describe, expect, it } from 'vitest'
-import { applyAgentThreadDetailDelta, diffAgentThreadDetail, foldAgentThreadDetailUpdates, mergeAgentThreadDetailUpdates, withAppendsWhole } from '../../../src/shared/agentThreadDetail'
+import { agentActivitySignature, applyAgentThreadDetailDelta, diffAgentThreadDetail, diffAgentThreadDetailWithApplied, foldAgentThreadDetailUpdates, mergeAgentThreadDetailUpdates, withAppendsWhole } from '../../../src/shared/agentThreadDetail'
 import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentActivityDelta, AgentMessage, AgentThreadDetail, AgentThreadDetailDelta, AgentThreadDetailUpdate } from '../../../src/shared/agents'
 
@@ -339,5 +339,176 @@ describe('a record whose output or text only grew', () => {
     expect(withAppendsWhole(plain, now)).toBe(plain)
     // A history without the record cannot say it whole; the reader misses the update and reads the thread whole after it.
     expect(withAppendsWhole(delta, [record('one')])).toBeNull()
+  })
+})
+
+describe('hot-path parity for signatures, message deltas, and single-tail diffs', () => {
+  it('produces byte-for-byte identical agentActivitySignature values across minimal and full records', () => {
+    const referenceSignature = (item: AgentActivity): string => {
+      const sz = (v: string | undefined): number => (v === undefined ? -1 : v.length)
+      return [
+        item.turnId, item.sequence, item.afterMessageId ?? '', item.parentId ?? '', item.kind, item.status,
+        item.title.length, sz(item.text), sz(item.command), sz(item.cwd), sz(item.output), sz(item.error),
+        item.exitCode ?? '', item.startedAt ?? '', item.completedAt ?? '', item.timingSource ?? '', item.durationMs ?? '',
+        item.context?.before ?? '', item.context?.after ?? '', item.truncated === true ? '1' : '', item.taskUpdatesExcluded === true ? '1' : '',
+        item.denied === true ? '1' : '',
+        (item.changes ?? []).map(c => `${c.path.length}:${c.kind.length}:${sz(c.diff)}:${c.diff?.slice(0, 3) ?? ''}`).join('~'),
+        (item.steps ?? []).map(s => `${s.text.length}:${s.status}:${sz(s.active)}`).join('~'),
+        (item.agents ?? []).map(a => `${a.id}:${a.status}:${sz(a.message)}`).join('~'),
+        ...item.media ? [item.media.map(m => m.callouts ? `${m.digest}:${m.callouts.length}` : m.digest).join('~')] : [],
+        ...item.generates ? [item.generates] : [],
+        ...item.cut ? [`${item.cut.output ?? ''}:${item.cut.text ?? ''}:${(item.cut.diffs ?? []).map(d => `${d.index}=${d.bytes}`).join(',')}`] : [],
+        ...item.ownServer ? [`${item.ownServer.name.length}:${item.ownServer.model.length}:${item.ownServer.host.length}:${item.ownServer.attempt ?? ''}:${item.ownServer.attempts ?? ''}:${item.ownServer.failure ?? ''}`] : [],
+      ].join('|')
+    }
+    const samples: AgentActivity[] = [
+      record('min'),
+      record('empty-arrays', { changes: [], steps: [], agents: [], media: [], cut: { diffs: [] } }),
+      record('full', {
+        afterMessageId: 'm-1',
+        parentId: 'p-1',
+        kind: 'file-change',
+        status: 'failed',
+        text: 'note',
+        command: 'npm test',
+        cwd: '/repo',
+        output: 'out',
+        error: 'err',
+        exitCode: 1,
+        startedAt: '2026-12-08T00:00:00.000Z',
+        completedAt: '2026-12-08T00:00:05.000Z',
+        timingSource: 'provider',
+        durationMs: 5000,
+        context: { before: 100, after: 200 },
+        truncated: true,
+        taskUpdatesExcluded: true,
+        denied: true,
+        changes: [
+          { path: 'a.ts', kind: 'edit', diff: '@@ -1 +1 @@\n-a\n+b' },
+          { path: 'b.ts', kind: 'create' },
+        ],
+        steps: [
+          { text: 'Build', status: 'completed' },
+          { text: 'Test', status: 'running', active: 'Running tests' },
+        ],
+        agents: [
+          { id: 'sub-1', status: 'running', message: 'Scanning' },
+          { id: 'sub-2', status: 'completed' },
+        ],
+        media: [
+          { digest: 'dig-1' } as unknown as NonNullable<AgentActivity['media']>[number],
+          { digest: 'dig-2', callouts: [{ x: 1, y: 2 }] } as unknown as NonNullable<AgentActivity['media']>[number],
+        ],
+        generates: 'image',
+        cut: { output: 9999, text: 444, diffs: [{ index: 0, bytes: 1200 }, { index: 1, bytes: 800 }] },
+        ownServer: { name: 'Sparks', model: 'DeepSeek', host: 'spark:8888', attempt: 2, attempts: 5, failure: 'timeout' },
+      }),
+    ]
+    for (const sample of samples) {
+      expect(agentActivitySignature(sample), sample.id).toBe(referenceSignature(sample))
+    }
+  })
+
+  it('handles frozen vs unfrozen empty message deltas, >8 message/activity map paths, and duplicate IDs', () => {
+    const unfrozenMessages = [message('m0', 'a'), message('m1', 'b')]
+    const unfrozenBase = base(unfrozenMessages, [record('a0')])
+    const noMsgDelta: AgentThreadDetailDelta = { threadId: 'workshop', baseRevision: 4, revision: 5, messageDeltas: [], activityDeltas: [] }
+    const fromUnfrozen = applyAgentThreadDetailDelta(unfrozenBase, noMsgDelta)!
+    expect(fromUnfrozen.messages).not.toBe(unfrozenMessages)
+    expect(fromUnfrozen.messages).toEqual(unfrozenMessages)
+
+    const frozenMessages = Object.freeze([message('m0', 'a'), message('m1', 'b')])
+    const frozenBase = base(frozenMessages as AgentMessage[], [record('a0')])
+    const fromFrozen = applyAgentThreadDetailDelta(frozenBase, noMsgDelta)!
+    expect(fromFrozen.messages).toBe(frozenMessages)
+
+    // Duplicate message ID updates the last occurrence, matching Map insertion order.
+    const dupBase = base([message('dup', 'first'), message('dup', 'second')])
+    const dupApplied = applyAgentThreadDetailDelta(dupBase, {
+      threadId: 'workshop', baseRevision: 4, revision: 5,
+      messageDeltas: [{ id: 'dup', appendText: '!' }], activityDeltas: [],
+    })!
+    expect(dupApplied.messages.map(m => m.text)).toEqual(['first', 'second!'])
+    expect(applyAgentThreadDetailDelta(dupBase, {
+      threadId: 'workshop', baseRevision: 4, revision: 5,
+      messageDeltas: [{ id: 'missing', appendText: '!' }], activityDeltas: [],
+    })).toBeNull()
+
+    // > FEW_RECORDS (8): 12 message deltas and 12 activity deltas exercise the Map branches cleanly.
+    const manyMsgs = Array.from({ length: 12 }, (_, i) => message(`m${i}`, `v${i}`))
+    const manyActs = Array.from({ length: 12 }, (_, i) => record(`a${i}`, { output: `o${i}` }))
+    const manyBase = base(manyMsgs, manyActs)
+    const manyDelta: AgentThreadDetailDelta = {
+      threadId: 'workshop',
+      baseRevision: 4,
+      revision: 5,
+      messageDeltas: [
+        ...Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, appendText: '+' })),
+        ...Array.from({ length: 4 }, (_, i) => ({ message: message(`m${i + 6}`, `replaced-${i}`) })),
+        { message: message('m12', 'new-12') },
+        { message: message('m13', 'new-13') },
+      ],
+      activityDeltas: [
+        { id: 'a0', removed: true },
+        ...Array.from({ length: 5 }, (_, i) => ({ id: `a${i + 1}`, appendOutput: '+' })),
+        ...Array.from({ length: 4 }, (_, i) => ({ record: record(`a${i + 6}`, { title: `updated-${i}` }) })),
+        { record: record('a12', { title: 'new-12' }) },
+        { record: record('a13', { title: 'new-13' }) },
+      ],
+    }
+    const manyApplied = applyAgentThreadDetailDelta(manyBase, manyDelta)!
+    expect(manyApplied.messages).toHaveLength(14)
+    expect(manyApplied.messages[0]!.text).toBe('v0+')
+    expect(manyApplied.messages[6]!.text).toBe('replaced-0')
+    expect(manyApplied.messages[13]!.id).toBe('m13')
+    expect(manyApplied.activities).toHaveLength(13)
+    expect(manyApplied.activities![0]!.id).toBe('a1')
+    expect(manyApplied.activities![0]!.output).toBe('o1+')
+    expect(manyApplied.activities![5]!.title).toBe('updated-0')
+    expect(manyApplied.activities![12]!.id).toBe('a13')
+
+    // Missing append target on > FEW_RECORDS branches returns null.
+    expect(applyAgentThreadDetailDelta(manyBase, {
+      ...manyDelta,
+      messageDeltas: [...manyDelta.messageDeltas, { id: 'missing-msg', appendText: 'x' }],
+    })).toBeNull()
+    expect(applyAgentThreadDetailDelta(manyBase, {
+      ...manyDelta,
+      activityDeltas: [...manyDelta.activityDeltas, { id: 'missing-act', appendOutput: 'x' }],
+    })).toBeNull()
+  })
+
+  it('returns matching delta and applied snapshot from diffAgentThreadDetailWithApplied across single-tail activity transitions', () => {
+    const shared = record('a0', { status: 'completed', output: 'done' })
+    const tail = record('a1', { status: 'running', output: 'ab' })
+    const held = base([message('m0', 'hi')], [shared, tail])
+
+    // Single-tail append
+    const appended = diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared, { ...tail, output: 'abcd' }] }, 5)!
+    expect(appended.delta.activityDeltas).toEqual([{ id: 'a1', appendOutput: 'cd' }])
+    expect(appended.applied).toEqual(applyAgentThreadDetailDelta(held, appended.delta))
+
+    // Single-tail add
+    const added = diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared, tail, record('a2')] }, 5)!
+    expect(added.delta.activityDeltas).toEqual([{ record: record('a2') }])
+    expect(added.applied).toEqual(applyAgentThreadDetailDelta(held, added.delta))
+
+    // Single-tail remove
+    const removed = diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared] }, 5)!
+    expect(removed.delta.activityDeltas).toEqual([{ id: 'a1', removed: true }])
+    expect(removed.applied).toEqual(applyAgentThreadDetailDelta(held, removed.delta))
+
+    // Single-tail replace with different ID
+    const replaced = diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared, record('a2')] }, 5)!
+    expect(replaced.delta.activityDeltas).toEqual([{ id: 'a1', removed: true }, { record: record('a2') }])
+    expect(replaced.applied).toEqual(applyAgentThreadDetailDelta(held, replaced.delta))
+
+    // Single-tail equal signature under new identity -> empty delta
+    const unchanged = diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared, { ...tail }] }, 5)!
+    expect(unchanged.delta.activityDeltas).toEqual([])
+    expect(unchanged.applied).toEqual(applyAgentThreadDetailDelta(held, unchanged.delta))
+
+    // Duplicate activity ID in single-tail add cannot be represented without losing length -> returns null.
+    expect(diffAgentThreadDetailWithApplied(held, { messages: held.messages, activities: [shared, tail, record('a0')] }, 5)).toBeNull()
   })
 })

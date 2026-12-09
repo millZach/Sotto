@@ -19,24 +19,61 @@ export function isAgentThreadDetailDelta(update: AgentThreadDetailUpdate): updat
  * body adds the whole sizes its `cut` names; a record without one has the signature it always had.
  */
 export function agentActivitySignature(record: AgentActivity): string {
-  return [record.turnId, record.sequence, record.afterMessageId ?? '', record.parentId ?? '', record.kind, record.status,
-    record.title.length, size(record.text), size(record.command), size(record.cwd), size(record.output), size(record.error),
-    record.exitCode ?? '', record.startedAt ?? '', record.completedAt ?? '', record.timingSource ?? '', record.durationMs ?? '',
-    record.context?.before ?? '', record.context?.after ?? '', record.truncated === true ? '1' : '', record.taskUpdatesExcluded === true ? '1' : '',
-    // A failed change reread as one the user denied (#2159) keeps its status, so the mark itself is what changed.
-    record.denied === true ? '1' : '',
-    // Its first characters too: a diff that changed form, such as a before and after placed on its lines, can keep its length.
-    (record.changes ?? []).map(change => `${change.path.length}:${change.kind.length}:${size(change.diff)}:${change.diff?.slice(0, 3) ?? ''}`).join('~'),
-    (record.steps ?? []).map(step => `${step.text.length}:${step.status}:${size(step.active)}`).join('~'),
-    (record.agents ?? []).map(agent => `${agent.id}:${agent.status}:${size(agent.message)}`).join('~'),
-    // A picture the step captured (ADR-0170) is named by its digest; a record that gained one is sent again.
-    ...record.media ? [record.media.map(item => item.callouts ? `${item.digest}:${item.callouts.length}` : item.digest).join('~')] : [],
-    ...record.generates ? [record.generates] : [],
-    // A cut body's kept part can stay the same length as its whole grows, so its whole size is part of what changed.
-    ...record.cut ? [`${record.cut.output ?? ''}:${record.cut.text ?? ''}:${(record.cut.diffs ?? []).map(item => `${item.index}=${item.bytes}`).join(',')}`] : [],
-    // A turn on one of the user's own servers (ADR-0124) changes its try and its failure while its status stays the same.
-    ...record.ownServer ? [`${record.ownServer.name.length}:${record.ownServer.model.length}:${record.ownServer.host.length}:${record.ownServer.attempt ?? ''}:${record.ownServer.attempts ?? ''}:${record.ownServer.failure ?? ''}`] : [],
-  ].join('|')
+  let changes = ''
+  if (record.changes && record.changes.length > 0) {
+    for (let i = 0; i < record.changes.length; i++) {
+      const change = record.changes[i]!
+      if (i > 0) changes += '~'
+      changes += `${change.path.length}:${change.kind.length}:${size(change.diff)}:${change.diff ? change.diff.slice(0, 3) : ''}`
+    }
+  }
+  let steps = ''
+  if (record.steps && record.steps.length > 0) {
+    for (let i = 0; i < record.steps.length; i++) {
+      const step = record.steps[i]!
+      if (i > 0) steps += '~'
+      steps += `${step.text.length}:${step.status}:${size(step.active)}`
+    }
+  }
+  let agents = ''
+  if (record.agents && record.agents.length > 0) {
+    for (let i = 0; i < record.agents.length; i++) {
+      const agent = record.agents[i]!
+      if (i > 0) agents += '~'
+      agents += `${agent.id}:${agent.status}:${size(agent.message)}`
+    }
+  }
+  // A failed change reread as one the user denied (#2159) keeps its status, so the mark itself is what changed.
+  // A diff's first characters catch form changes that keep its length (e.g. placed hunks).
+  let out = `${record.turnId}|${record.sequence}|${record.afterMessageId ?? ''}|${record.parentId ?? ''}|${record.kind}|${record.status}|${record.title.length}|${size(record.text)}|${size(record.command)}|${size(record.cwd)}|${size(record.output)}|${size(record.error)}|${record.exitCode ?? ''}|${record.startedAt ?? ''}|${record.completedAt ?? ''}|${record.timingSource ?? ''}|${record.durationMs ?? ''}|${record.context?.before ?? ''}|${record.context?.after ?? ''}|${record.truncated === true ? '1' : ''}|${record.taskUpdatesExcluded === true ? '1' : ''}|${record.denied === true ? '1' : ''}|${changes}|${steps}|${agents}`
+  // A picture the step captured (ADR-0170) is named by its digest; a record that gained one is sent again.
+  if (record.media) {
+    let media = ''
+    for (let i = 0; i < record.media.length; i++) {
+      const item = record.media[i]!
+      if (i > 0) media += '~'
+      media += item.callouts ? `${item.digest}:${item.callouts.length}` : item.digest
+    }
+    out += `|${media}`
+  }
+  if (record.generates) out += `|${record.generates}`
+  // A cut body's kept part can stay the same length as its whole grows, so its whole size is part of what changed.
+  if (record.cut) {
+    let diffs = ''
+    if (record.cut.diffs && record.cut.diffs.length > 0) {
+      for (let i = 0; i < record.cut.diffs.length; i++) {
+        const item = record.cut.diffs[i]!
+        if (i > 0) diffs += ','
+        diffs += `${item.index}=${item.bytes}`
+      }
+    }
+    out += `|${record.cut.output ?? ''}:${record.cut.text ?? ''}:${diffs}`
+  }
+  // A turn on one of the user's own servers (ADR-0124) changes its try and its failure while its status stays the same.
+  if (record.ownServer) {
+    out += `|${record.ownServer.name.length}:${record.ownServer.model.length}:${record.ownServer.host.length}:${record.ownServer.attempt ?? ''}:${record.ownServer.attempts ?? ''}:${record.ownServer.failure ?? ''}`
+  }
+  return out
 }
 function size(value: string | undefined): number { return value === undefined ? -1 : value.length }
 
@@ -79,28 +116,37 @@ function grown(record: AgentActivity, output: string | undefined, text: string |
 }
 function isAppend(item: AgentActivityDelta): item is AgentActivityAppend { return !('record' in item) && !('removed' in item) }
 
+export interface DiffedAgentThreadDetail {
+  readonly delta: AgentThreadDetailDelta
+  readonly applied: AgentThreadDetail
+}
+
 /**
- * The delta from the detail a window holds to the history a thread now has, or null when no delta can
- * say it — a message removed, renumbered or reordered, an activity record that would land in the wrong
- * place. The caller sends the whole detail instead. Everything the delta carries is copied, so the
- * snapshot built from it never references the live thread.
+ * The delta from the detail a window holds to the history a thread now has, together with the verified applied snapshot
+ * so callers (such as `DetailSends`) do not run `applyAgentThreadDetailDelta` a second time. Null when no delta can say it.
  */
-export function diffAgentThreadDetail(base: AgentThreadDetail,
+export function diffAgentThreadDetailWithApplied(base: AgentThreadDetail,
   next: { readonly messages: readonly AgentMessage[]; readonly activities?: readonly AgentActivity[] | undefined },
-  revision: number, activitySignature: (record: AgentActivity) => string = agentActivitySignature): AgentThreadDetailDelta | null {
+  revision: number, activitySignature: (record: AgentActivity) => string = agentActivitySignature): DiffedAgentThreadDetail | null {
   if ((base.activities === undefined) !== (next.activities === undefined)) return null
   if (next.messages.length < base.messages.length) return null
   const messageDeltas: AgentMessageDelta[] = []
-  for (const [index, held] of base.messages.entries()) {
-    const message = next.messages[index]!
-    if (message.id !== held.id) return null
-    if (sameMessage(held, message)) continue
-    const appended = message.text.length > held.text.length && message.text.startsWith(held.text)
-      && sameMessage(held, { ...message, text: held.text })
-    messageDeltas.push(appended ? { id: held.id, appendText: message.text.slice(held.text.length) }
-      : { message: structuredClone(message) })
+  if (base.messages !== next.messages) {
+    for (let index = 0; index < base.messages.length; index++) {
+      const held = base.messages[index]!
+      const message = next.messages[index]!
+      if (held === message) continue
+      if (message.id !== held.id) return null
+      if (held.text === message.text && sameMessageExceptText(held, message)) continue
+      const appended = message.text.length > held.text.length && message.text.startsWith(held.text)
+        && sameMessageExceptText(held, message)
+      messageDeltas.push(appended ? { id: held.id, appendText: message.text.slice(held.text.length) }
+        : { message: structuredClone(message) })
+    }
+    for (let index = base.messages.length; index < next.messages.length; index++) {
+      messageDeltas.push({ message: structuredClone(next.messages[index]!) })
+    }
   }
-  for (const message of next.messages.slice(base.messages.length)) messageDeltas.push({ message: structuredClone(message) })
   const activityDeltas: AgentActivityDelta[] = []
   // The very list the detail holds has nothing to say: a streamed word leaves a thread's activity as it was, and reading
   // every record of a long thread on every word was the delta's whole cost (#1248).
@@ -110,20 +156,47 @@ export function diffAgentThreadDetail(base: AgentThreadDetail,
   // tool's output growing at the end of a long thread reads the records after the last one that is the same.
   let shared = 0
   if (!sameActivities && base.activities && next.activities) {
-    const end = Math.min(base.activities.length, next.activities.length)
-    while (shared < end && base.activities[shared] === next.activities[shared]) shared++
-  }
-  const heldActivities = shared ? base.activities!.slice(shared) : base.activities ?? []
-  const nextActivities = shared ? next.activities!.slice(shared) : next.activities ?? []
-  const heldRecords = sameActivities ? undefined : new Map(heldActivities.map(record => [record.id, record]))
-  const present = new Set(sameActivities ? [] : nextActivities.map(record => record.id))
-  if (!sameActivities) for (const record of heldActivities) if (!present.has(record.id)) activityDeltas.push({ id: record.id, removed: true })
-  if (!sameActivities) for (const record of nextActivities) {
-    const held = heldRecords!.get(record.id)
-    if (held === record || held !== undefined && activitySignature(held) === activitySignature(record)) continue
-    // Only grown at its end, as a command's output does while it runs: the new text alone (window only, `AgentActivityAppend`).
-    const append = held === undefined ? undefined : appendOf(held, record)
-    activityDeltas.push(append ?? { record: structuredClone(record) })
+    const baseActs = base.activities, nextActs = next.activities
+    const baseLen = baseActs.length, nextLen = nextActs.length
+    const end = Math.min(baseLen, nextLen)
+    while (shared < end && baseActs[shared] === nextActs[shared]) shared++
+    const baseTail = baseLen - shared
+    const nextTail = nextLen - shared
+    if (baseTail <= 1 && nextTail <= 1) {
+      if (baseTail === 0 && nextTail === 1) {
+        activityDeltas.push({ record: structuredClone(nextActs[shared]!) })
+      } else if (baseTail === 1 && nextTail === 0) {
+        activityDeltas.push({ id: baseActs[shared]!.id, removed: true })
+      } else if (baseTail === 1 && nextTail === 1) {
+        const held = baseActs[shared]!, record = nextActs[shared]!
+        if (held.id !== record.id) {
+          activityDeltas.push({ id: held.id, removed: true }, { record: structuredClone(record) })
+        } else if (activitySignature(held) !== activitySignature(record)) {
+          const append = appendOf(held, record)
+          activityDeltas.push(append ?? { record: structuredClone(record) })
+        }
+      }
+    } else {
+      const heldRecords = new Map<string, AgentActivity>()
+      for (let i = shared; i < baseLen; i++) {
+        const record = baseActs[i]!
+        heldRecords.set(record.id, record)
+      }
+      const present = new Set<string>()
+      for (let i = shared; i < nextLen; i++) present.add(nextActs[i]!.id)
+      for (let i = shared; i < baseLen; i++) {
+        const record = baseActs[i]!
+        if (!present.has(record.id)) activityDeltas.push({ id: record.id, removed: true })
+      }
+      for (let i = shared; i < nextLen; i++) {
+        const record = nextActs[i]!
+        const held = heldRecords.get(record.id)
+        if (held === record || (held !== undefined && activitySignature(held) === activitySignature(record))) continue
+        // Only grown at its end, as a command's output does while it runs: the new text alone (window only, `AgentActivityAppend`).
+        const append = held === undefined ? undefined : appendOf(held, record)
+        activityDeltas.push(append ?? { record: structuredClone(record) })
+      }
+    }
   }
   const delta: AgentThreadDetailDelta = { threadId: base.threadId, baseRevision: base.revision, revision, messageDeltas, activityDeltas }
   // A delta must reproduce exactly the history it describes. Applying it here costs references, not
@@ -131,9 +204,20 @@ export function diffAgentThreadDetail(base: AgentThreadDetail,
   const applied = applyAgentThreadDetailDelta(base, delta)
   if (applied === null) return null
   // The shared opening run is left where it was by the delta, so only what follows it is compared.
-  if (!sameOrder(applied.messages, next.messages) || !sameActivities && ((applied.activities?.length ?? 0) !== shared + nextActivities.length
-    || !sameOrder((applied.activities ?? []).slice(shared), nextActivities))) return null
-  return delta
+  if (!sameOrderFrom(applied.messages, next.messages, 0) || (!sameActivities && !sameOrderFrom(applied.activities, next.activities, shared))) return null
+  return { delta, applied }
+}
+
+/**
+ * The delta from the detail a window holds to the history a thread now has, or null when no delta can
+ * say it — a message removed, renumbered or reordered, an activity record that would land in the wrong
+ * place. The caller sends the whole detail instead. Everything the delta carries is copied, so the
+ * snapshot built from it never references the live thread.
+ */
+export function diffAgentThreadDetail(base: AgentThreadDetail,
+  next: { readonly messages: readonly AgentMessage[]; readonly activities?: readonly AgentActivity[] | undefined },
+  revision: number, activitySignature: (record: AgentActivity) => string = agentActivitySignature): AgentThreadDetailDelta | null {
+  return diffAgentThreadDetailWithApplied(base, next, revision, activitySignature)?.delta ?? null
 }
 
 /**
@@ -147,19 +231,45 @@ export function applyAgentThreadDetailDelta(base: AgentThreadDetail, delta: Agen
   if (delta.threadId !== base.threadId || delta.baseRevision !== base.revision) return null
   // Whether older messages wait in the store is not something a delta says, so it stands as the detail held it (#1990).
   const kept = base.earlierAvailable === undefined ? {} : { earlierAvailable: base.earlierAvailable }
-  const messages = [...base.messages]
-  const positions = new Map(messages.map((message, position) => [message.id, position]))
-  for (const item of delta.messageDeltas) {
-    if ('appendText' in item) {
-      const position = positions.get(item.id)
-      if (position === undefined) return null
-      const message = messages[position]!
-      messages[position] = { ...message, text: message.text + item.appendText }
-      continue
+  let messages: AgentMessage[]
+  // A delta with no message changes keeps the messages the detail holds, the same list, when that list is frozen:
+  // one a caller could still write into is copied as before, so no detail ever shares a list it does not own.
+  if (delta.messageDeltas.length === 0 && Object.isFrozen(base.messages)) {
+    messages = base.messages as AgentMessage[]
+  } else if (delta.messageDeltas.length <= FEW_RECORDS) {
+    messages = [...base.messages]
+    for (let i = 0; i < delta.messageDeltas.length; i++) {
+      const item = delta.messageDeltas[i]!
+      const id = messageDeltaId(item)
+      let position = messages.length - 1
+      while (position >= 0 && messages[position]!.id !== id) position--
+      if ('appendText' in item) {
+        if (position < 0) return null
+        const message = messages[position]!
+        messages[position] = { ...message, text: message.text + item.appendText }
+      } else if (position < 0) {
+        messages.push(item.message)
+      } else {
+        messages[position] = item.message
+      }
     }
-    const position = positions.get(item.message.id)
-    if (position === undefined) { positions.set(item.message.id, messages.length); messages.push(item.message) }
-    else messages[position] = item.message
+  } else {
+    messages = [...base.messages]
+    const positions = new Map<string, number>()
+    for (let i = 0; i < messages.length; i++) positions.set(messages[i]!.id, i)
+    for (let i = 0; i < delta.messageDeltas.length; i++) {
+      const item = delta.messageDeltas[i]!
+      if ('appendText' in item) {
+        const position = positions.get(item.id)
+        if (position === undefined) return null
+        const message = messages[position]!
+        messages[position] = { ...message, text: message.text + item.appendText }
+        continue
+      }
+      const position = positions.get(item.message.id)
+      if (position === undefined) { positions.set(item.message.id, messages.length); messages.push(item.message) }
+      else messages[position] = item.message
+    }
   }
   if (base.activities === undefined) {
     return delta.activityDeltas.length > 0 ? null : { threadId: base.threadId, revision: delta.revision, ...kept, messages }
@@ -171,7 +281,8 @@ export function applyAgentThreadDetailDelta(base: AgentThreadDetail, delta: Agen
   // the same places the map below gives them, without reading every record of a long thread into it (#1248).
   if (delta.activityDeltas.length <= FEW_RECORDS) {
     const activities = [...base.activities]
-    for (const item of delta.activityDeltas) {
+    for (let i = 0; i < delta.activityDeltas.length; i++) {
+      const item = delta.activityDeltas[i]!
       const id = activityDeltaId(item)
       let position = activities.length - 1
       while (position >= 0 && activities[position]!.id !== id) position--
@@ -185,8 +296,13 @@ export function applyAgentThreadDetailDelta(base: AgentThreadDetail, delta: Agen
   }
   // Insertion order is the record order, and re-setting a key keeps its place: an updated record stays
   // where it was and a new one lands at the end, which is how the coordinator keeps activity itself.
-  const records = new Map(base.activities.map(record => [record.id, record]))
-  for (const item of delta.activityDeltas) {
+  const records = new Map<string, AgentActivity>()
+  for (let i = 0; i < base.activities.length; i++) {
+    const record = base.activities[i]!
+    records.set(record.id, record)
+  }
+  for (let i = 0; i < delta.activityDeltas.length; i++) {
+    const item = delta.activityDeltas[i]!
     if ('removed' in item) records.delete(item.id)
     else if (isAppend(item)) {
       const held = records.get(item.id)
@@ -292,11 +408,16 @@ export function withAppendsWhole(delta: AgentThreadDetailDelta, records: readonl
   }
   return { ...delta, activityDeltas }
 }
-function sameOrder(applied: readonly { id: string }[], next: readonly { id: string }[]): boolean {
-  return applied.length === next.length && applied.every((item, index) => item.id === next[index]!.id)
+function sameOrderFrom(applied: readonly { id: string }[] | undefined, next: readonly { id: string }[] | undefined, start: number): boolean {
+  if (applied === next) return true
+  if (applied === undefined || next === undefined || applied.length !== next.length) return false
+  for (let i = start; i < next.length; i++) {
+    if (applied[i] !== next[i] && applied[i]!.id !== next[i]!.id) return false
+  }
+  return true
 }
-function sameMessage(base: AgentMessage, next: AgentMessage): boolean {
-  return base.id === next.id && base.role === next.role && base.text === next.text
+function sameMessageExceptText(base: AgentMessage, next: AgentMessage): boolean {
+  return base.role === next.role
     && base.createdAt === next.createdAt && base.commandId === next.commandId
     && sameAttachments(base.attachments, next.attachments)
     // A handover is told apart from the user's words by its provenance, which can arrive after them (ADR-0073).
