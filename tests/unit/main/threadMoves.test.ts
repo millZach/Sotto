@@ -315,8 +315,11 @@ describe('confirm, then the move record’s states', () => {
     const w = world(), moves = w.service(); moves.useTargets(w.targets)
     w.remote.answer = { type: 'refused', reason: 'model-unavailable', message: 'That model isn’t ready on this machine. Nothing was made.' }
     const moveId = (await confirmed(w, moves, ['a'])).moves[0]!.moveId!
-    await vi.waitFor(() => expect(stateOf(moves, moveId)).toBe('given-back'))
-    expect(w.forgotten).toEqual([moveId]); expect(w.fences.has('a')).toBe(false)
+    // Given back, and only once that write is saved are the fence lifted and the branch forgotten: wait for all three (#1842).
+    await vi.waitFor(() => {
+      expect(stateOf(moves, moveId)).toBe('given-back')
+      expect(w.forgotten).toEqual([moveId]); expect(w.fences.has('a')).toBe(false)
+    })
     moves.close()
   })
 })
@@ -744,12 +747,15 @@ describe('a host’s thread moves too (#1178 part 3)', () => {
     expect(request.prompt).toContain('- Watcher watched it on lab, and watches this thread now.')
     expect(request.handover.counts.total).toBe(2)
     w.endTurn(moveId)
-    await vi.waitFor(() => expect(stateOf(moves, moveId)).toBe('source-settled'))
     const threadId = w.remote.made.get(moveId)!
+    // Watcher hears it moved once that record is saved: wait for both (#1891, #2902).
+    await vi.waitFor(() => {
+      expect(stateOf(moves, moveId)).toBe('source-settled')
+      expect(w.news).toEqual([{ moveId, source: { hostId: LAB, threadId: 'lab-1' }, movedTo: { hostId: FORGE, threadId }, machine: 'forge', outcome: 'moved' }])
+    })
     expect(w.lab.asked.at(-1)).toEqual({ action: 'settle', moveId, link: { threadId, provider: 'codex', hostId: FORGE, at: expect.any(String) } })
     expect(w.lab.fences.size).toBe(0); expect(w.settled).toEqual([]); expect(w.links).toEqual([])
     expect(w.watch.moved).toEqual([`lab-1->${FORGE}:${threadId}`])
-    expect(w.news).toEqual([{ moveId, source: { hostId: LAB, threadId: 'lab-1' }, movedTo: { hostId: FORGE, threadId }, machine: 'forge', outcome: 'moved' }])
     expect(moves.view().cards).toEqual([expect.objectContaining({ id: moveId, source: { hostId: LAB, threadId: 'lab-1' }, from: 'lab', machine: 'forge', state: 'source-settled' })])
     // This computer keeps no worktree for a thread that ran on lab.
     expect(moves.keepsWorktree('lab-1')).toBe(false)
