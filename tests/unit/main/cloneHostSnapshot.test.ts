@@ -2,7 +2,7 @@
 import { performance } from 'node:perf_hooks'
 import { describe, expect, it } from 'vitest'
 import { agentHostSnapshotSchema, EMPTY_AGENT_HOST, type AgentHostSnapshot } from '../../../src/shared/agents'
-import { cloneHostSnapshot, copyOver } from '../../../src/main/agents/cloneHostSnapshot'
+import { cloneHostSnapshot, clonePlainData, copyOver, copyUnshared, freezePlainData, isFrozenPlainData } from '../../../src/main/agents/cloneHostSnapshot'
 
 function fixture(): AgentHostSnapshot {
   return agentHostSnapshotSchema.parse({
@@ -167,5 +167,75 @@ describe('a copy over the last one (#1326)', () => {
     expect(second[2]).not.toBe(first[1])
     expect(Object.isFrozen(second)).toBe(false)
     expect(Object.isFrozen(second[2])).toBe(true)
+  })
+
+  it('preserves own __proto__ data properties and integer-like keys across copyOver, copyUnshared, and freezePlainData', () => {
+    const withProto: Record<string, unknown> = {}
+    Object.defineProperty(withProto, '__proto__', { value: { tag: ['v1'] }, enumerable: true, writable: true, configurable: true })
+    withProto.label = 'a'
+    withProto['1'] = { n: 1 }
+    withProto['0'] = { n: 0 }
+
+    const overFirst = over(withProto)
+    expect(Object.getPrototypeOf(overFirst)).toBe(Object.prototype)
+    expect(Object.keys(overFirst)).toEqual(['0', '1', '__proto__', 'label'])
+    expect(Object.getOwnPropertyDescriptor(overFirst, '__proto__')!.value).toEqual({ tag: ['v1'] })
+    expect(over(withProto, overFirst)).toBe(overFirst)
+
+    // Mismatch after an earlier __proto__ key reuses the prior __proto__ value and integer-like keys in order.
+    const withProtoNext: Record<string, unknown> = {}
+    Object.defineProperty(withProtoNext, '__proto__', { value: { tag: ['v1'] }, enumerable: true, writable: true, configurable: true })
+    withProtoNext.label = 'b'
+    withProtoNext['1'] = { n: 1 }
+    withProtoNext['0'] = { n: 0 }
+    const overSecond = over(withProtoNext, overFirst)
+    expect(Object.getPrototypeOf(overSecond)).toBe(Object.prototype)
+    expect(Object.keys(overSecond)).toEqual(['0', '1', '__proto__', 'label'])
+    expect(overSecond['0']).toBe(overFirst['0'])
+    expect(overSecond['1']).toBe(overFirst['1'])
+    expect(Object.getOwnPropertyDescriptor(overSecond, '__proto__')!.value).toBe(Object.getOwnPropertyDescriptor(overFirst, '__proto__')!.value)
+
+    const unshared = copyUnshared(withProto, item => kept.has(item), seal)
+    expect(Object.getPrototypeOf(unshared)).toBe(Object.prototype)
+    expect(Object.getOwnPropertyDescriptor(unshared, '__proto__')!.value).toEqual({ tag: ['v1'] })
+
+    const frozen = clonePlainData(withProto)
+    freezePlainData(frozen)
+    expect(isFrozenPlainData(frozen)).toBe(true)
+    expect(Object.isFrozen(Object.getOwnPropertyDescriptor(frozen, '__proto__')!.value)).toBe(true)
+  })
+
+  it('preserves sparse array holes across copyOver, clonePlainData, copyUnshared, and freezePlainData', () => {
+    const sparse: unknown[] = new Array(3)
+    sparse[2] = { nested: 'ok' }
+
+    const sparseOver = copyOver(sparse, new Array(3), item => kept.has(item), seal)
+    expect(sparseOver).toHaveLength(3)
+    expect(0 in sparseOver).toBe(false)
+    expect(1 in sparseOver).toBe(false)
+    expect(sparseOver[2]).toEqual({ nested: 'ok' })
+    expect(Object.isFrozen(sparseOver[2])).toBe(true)
+
+    const sparseClone = clonePlainData(sparse)
+    expect(sparseClone).toHaveLength(3)
+    expect(0 in sparseClone).toBe(false)
+    expect(1 in sparseClone).toBe(false)
+    expect(sparseClone[2]).toEqual({ nested: 'ok' })
+    expect(sparseClone[2]).not.toBe(sparse[2])
+    freezePlainData(sparseClone)
+    expect(Object.isFrozen(sparseClone[2])).toBe(true)
+
+    const sparseUnshared = copyUnshared(sparse, item => kept.has(item), seal)
+    expect(0 in sparseUnshared).toBe(false)
+    expect(sparseUnshared[2]).toEqual({ nested: 'ok' })
+  })
+
+  it('keeps exact key matching and updates for >64-key objects in copyOver', () => {
+    const wide = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, i]))
+    const wideFirst = over(wide)
+    expect(over({ ...wide }, wideFirst)).toBe(wideFirst)
+    const wideChanged = over({ ...wide, k79: 999 }, wideFirst)
+    expect(wideChanged).not.toBe(wideFirst)
+    expect(wideChanged.k79).toBe(999)
   })
 })
