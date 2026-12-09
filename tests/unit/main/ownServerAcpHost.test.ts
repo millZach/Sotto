@@ -7,8 +7,9 @@ import type { AgentHostSnapshot, AgentModel, AgentThread } from '../../../src/sh
 import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { OwnServer } from '../../../src/shared/ownModelServers'
 import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
-import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, AcpThreadIndex, type AcpOrigin } from '../../../src/main/agents/acpAdapterState'
+import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, AcpThreadIndex, activeAcpTurn, type AcpOrigin } from '../../../src/main/agents/acpAdapterState'
 import {
+  ownServerActivities,
   ownServerAnswer,
   ownServerDecline,
   ownServerPending,
@@ -76,7 +77,9 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
   persistGate: (() => Promise<void>) | undefined
   sendReady = true
 
-  constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean; rollbackOriginOnSendConnectionChange?: boolean } = {}) {
+  private readonly useDefaultActivities: boolean
+
+  constructor(dir: string, options: { acceptHttpToolsWithoutCapability?: boolean; mergePermissionToolCall?: boolean; rollbackOriginOnSendConnectionChange?: boolean; useDefaultActivities?: boolean } = {}) {
     const serversBox: { current: readonly OwnServer[] } = { current: [] }
     super({
       state: {
@@ -90,7 +93,6 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
       providerId: 'deepseek',
       acpVersion: 1,
       cliVersion: '1.0.0',
-      thinkingPrefix: 'test-thinking-',
       defaultRuntimeMode: 'auto-accept-edits',
       supportedRuntimeModes: ['approval-required', 'auto-accept-edits', 'full-access'],
       acceptHttpToolsWithoutCapability: options.acceptHttpToolsWithoutCapability,
@@ -104,6 +106,7 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
       createUncertain: message => new FakeUncertain(message),
     })
     this.serversBox = serversBox
+    this.useDefaultActivities = options.useDefaultActivities ?? false
     const countVisit = (): void => { this.threadValuesVisits++ }
     const originalValues = this.threads.values.bind(this.threads)
     this.threads.values = (): MapIterator<AgentThread> => {
@@ -181,9 +184,8 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
     if (rec?.effort !== undefined) connection.effort = rec.effort
   }
   protected async applySettings(): Promise<void> { /* no-op in fake */ }
-  protected buildActivities(_update: Record<string, unknown>, _ctx: OwnServerAcpActivityContext, _existing: readonly AgentActivity[] | undefined): AgentActivity[] {
-    void _update; void _ctx; void _existing
-    return []
+  protected override buildActivities(update: Record<string, unknown>, ctx: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {
+    return this.useDefaultActivities ? super.buildActivities(update, ctx, existing) : []
   }
   protected modelRoute(modelId: string): { readonly serverId: string; readonly model: string } | undefined {
     const parts = modelId.split(':')
@@ -206,6 +208,10 @@ class TestOwnServerHost extends OwnServerAcpHost<FakeAlias, FakeIndex, FakeOwnRp
   hasConnection(id: string): boolean { return this.connections.has(id) }
   emitBaseline(): void { this.emit(false) }
   originCount(id: string): number { return this.aliases[id]?.origins.length ?? 0 }
+  startLiveTurn(id: string, messageId: string): void {
+    this.turns.set(id, activeAcpTurn('deepseek', { messageId, commandId: `cmd-${messageId}`, digest: 'd', createdAt: '2026-12-06T00:00:00Z', turn: 0, attachments: [] }))
+  }
+  finishTurn(id: string, status: 'completed' | 'interrupted' | 'failed'): void { this.endTurn(id, status) }
 }
 
 function nextSnapshot(host: TestOwnServerHost): Promise<AgentHostSnapshot> {
@@ -565,5 +571,97 @@ describe('OwnServerAcpHost', () => {
     expect(small.burst.activitySnapshotCalls).toBe(0)
     expect(small.burst.activityThreadCalls).toBe(small.burst.deliveredBatches)
     expect(large.burst).toEqual(small.burst)
+  })
+
+  it('projects DeepSeek and Hermes tool and thinking updates according to each harness profile', () => {
+    const context = { turnId: 'turn-1', cwd: '/repo' }
+
+    // DeepSeek derives kind, command, and path from tool name and rawInput only.
+    const deepseekCommand = ownServerActivities('deepseek', {
+      sessionUpdate: 'tool_call', toolCallId: 'c1', title: 'bash', kind: 'other', status: 'in_progress',
+      rawInput: { command: 'ls -la', workdir: '/repo/sub' },
+    }, context, [], true)
+    expect(deepseekCommand[0]).toMatchObject({ id: 'deepseek-tool-c1', kind: 'command', status: 'running', command: 'ls -la', cwd: '/repo/sub', timingSource: 'observed' })
+
+    const deepseekNonRawInput = ownServerActivities('deepseek', {
+      sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'write_file: a.ts', kind: 'execute',
+      locations: [{ path: '/repo/a.ts' }], content: [{ type: 'content', content: { type: 'text', text: '$ echo hi' } }],
+    }, context)
+    expect(deepseekNonRawInput[0]).toMatchObject({ id: 'deepseek-tool-c2', kind: 'tool', status: 'unknown' })
+    expect(deepseekNonRawInput[0]?.command).toBeUndefined()
+    expect(deepseekNonRawInput[0]?.changes).toBeUndefined()
+
+    // DeepSeek ignores locations[0].path even on a file-change tool, and ignores ACP kind 'edit' on a non-file title.
+    const deepseekLocationIgnored = ownServerActivities('deepseek', {
+      sessionUpdate: 'tool_call', toolCallId: 'e0', title: 'edit', status: 'completed',
+      locations: [{ path: '/repo/ignored.ts' }],
+    }, context)
+    expect(deepseekLocationIgnored[0]).toMatchObject({ id: 'deepseek-tool-e0', kind: 'file-change', status: 'completed' })
+    expect(deepseekLocationIgnored[0]?.changes).toBeUndefined()
+
+    const deepseekKindIgnored = ownServerActivities('deepseek', {
+      sessionUpdate: 'tool_call', toolCallId: 'k0', title: 'custom', kind: 'edit', status: 'completed',
+    }, context)
+    expect(deepseekKindIgnored[0]).toMatchObject({ id: 'deepseek-tool-k0', kind: 'tool', status: 'completed' })
+
+    const deepseekEdit = ownServerActivities('deepseek', {
+      sessionUpdate: 'tool_call', toolCallId: 'e1', title: 'edit', status: 'completed',
+      rawInput: { file_path: '/repo/src/a.ts' },
+    }, context)
+    expect(deepseekEdit[0]).toMatchObject({ id: 'deepseek-tool-e1', kind: 'file-change', status: 'completed', changes: [{ path: '/repo/src/a.ts', kind: 'edit' }] })
+
+    // Hermes accepts ACP kind independently of title, locations[0].path, '$ command', write_file/patch prefixes, and implicit running on tool_call.
+    const hermesPatchLocation = ownServerActivities('hermes', {
+      sessionUpdate: 'tool_call', toolCallId: 'h1', title: 'patch: b.ts',
+      locations: [{ path: '/repo/b.ts' }],
+    }, context, [], true)
+    expect(hermesPatchLocation[0]).toMatchObject({ id: 'hermes-tool-h1', kind: 'file-change', status: 'running', changes: [{ path: '/repo/b.ts', kind: 'patch: b.ts' }] })
+
+    const hermesDeleteKind = ownServerActivities('hermes', {
+      sessionUpdate: 'tool_call', toolCallId: 'h2', title: 'custom', kind: 'delete',
+      locations: [{ path: '/repo/gone.ts' }],
+    }, context)
+    expect(hermesDeleteKind[0]).toMatchObject({ id: 'hermes-tool-h2', kind: 'file-change', status: 'running', changes: [{ path: '/repo/gone.ts', kind: 'custom' }] })
+
+    // Both settle thinking rows under their provider-scoped thinking prefix when the model moves on.
+    const deepseekThought = ownServerActivities('deepseek', { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Plan' } }, context, [], true)
+    expect(deepseekThought[0]?.id).toMatch(/^deepseek-thinking-/u)
+    expect(ownServerActivities('deepseek', { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'tool', status: 'in_progress' }, context, deepseekThought, true)[0])
+      .toMatchObject({ id: deepseekThought[0]?.id, status: 'completed' })
+  })
+
+  it('settles running thoughts in liveUpdate on reply open and in endTurn using the provider thinking prefix', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-own-thoughts-'))
+    dirs.push(dir)
+    const host = new TestOwnServerHost(dir, { useDefaultActivities: true })
+    try {
+      await host.connect()
+      const conn: FakeConnection = { rpc: new FakeOwnRpc(), nonce: 'n1', clientRevision: 0, patchRevision: 0, mode: 'auto-accept-edits', closing: false, model: undefined, effort: undefined, tools: new Map() }
+      host.seedConnectedThread('t1', 'sess-1', conn)
+      host.startLiveTurn('t1', 'msg-1')
+      host.deliverFrame('t1', conn, { method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'First thought' } } } })
+      const runningThought = (await host.snapshot()).threads.find(t => t.id === 't1')?.activities?.find(a => a.kind === 'reasoning')
+      expect(runningThought?.id).toMatch(/^deepseek-thinking-/u)
+      expect(runningThought?.status).toBe('running')
+
+      // Opening an assistant reply settles the running thought via liveUpdate.
+      host.deliverFrame('t1', conn, { method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Answer' } } } })
+      const settledByReply = (await host.snapshot()).threads.find(t => t.id === 't1')?.activities?.find(a => a.id === runningThought?.id)
+      expect(settledByReply?.status).toBe('completed')
+      expect(settledByReply?.completedAt).toBeDefined()
+
+      // A second thought still running when the live turn ends is settled by settledThinking (sets completedAt) in endTurn.
+      host.deliverFrame('t1', conn, { method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Second thought' } } } })
+      const secondThought = (await host.snapshot()).threads.find(t => t.id === 't1')?.activities?.filter(a => a.kind === 'reasoning').at(-1)
+      expect(secondThought?.status).toBe('running')
+      expect(secondThought?.completedAt).toBeUndefined()
+      host.finishTurn('t1', 'interrupted')
+      const settledByEnd = (await host.snapshot()).threads.find(t => t.id === 't1')?.activities?.find(a => a.id === secondThought?.id)
+      expect(settledByEnd?.status).toBe('interrupted')
+      expect(settledByEnd?.completedAt).toBeDefined()
+    } finally {
+      host.disconnect()
+      await host.closed()
+    }
   })
 })

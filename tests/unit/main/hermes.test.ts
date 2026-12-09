@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { HermesKeys, HermesRuntime, forgetHermesKey, hermesConfig, hermesEnvFile, hermesKeyVariable, hermesProjectHome, hermesServers } from '../../../src/main/agents/hermesRuntime'
 import { hermesCatalog, hermesModelValue, hermesSettingsOf } from '../../../src/main/agents/hermesModels'
 import { hermesAnswer, hermesPending } from '../../../src/main/agents/hermesRequests'
-import { hermesActivities } from '../../../src/main/agents/hermesActivity'
+import { ownServerActivities } from '../../../src/main/agents/ownServerAcpHost'
 import { hermesEnvironment } from '../../../src/main/agents/hermesRpc'
 import { heldProvidersOf } from '../../../src/shared/heldProviders'
 import { providerProfile } from '../../../src/shared/providerProfile'
@@ -112,19 +112,19 @@ describe('Hermes', () => {
   })
 
   it('renders streamed native reasoning and settles it at the reply', () => {
-    const rows = hermesActivities({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Consider the inputs.' } }, { turnId: 'turn', cwd: '/project' }, [], true)
+    const rows = ownServerActivities('hermes', { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Consider the inputs.' } }, { turnId: 'turn', cwd: '/project' }, [], true)
     expect(rows[0]).toMatchObject({ kind: 'reasoning', status: 'running', text: 'Consider the inputs.' })
-    expect(hermesActivities({ sessionUpdate: 'agent_message_chunk' }, { turnId: 'turn', cwd: '/project' }, rows, true)[0]?.status).toBe('completed')
+    expect(ownServerActivities('hermes', { sessionUpdate: 'agent_message_chunk' }, { turnId: 'turn', cwd: '/project' }, rows, true)[0]?.status).toBe('completed')
   })
 
   it('renders native terminal and file tools that omit rawInput', () => {
     const context = { turnId: 'turn', cwd: '/project' }
-    const rows = hermesActivities({ sessionUpdate: 'tool_call', toolCallId: 'terminal-1', kind: 'execute', title: 'terminal: python3 check.py',
+    const rows = ownServerActivities('hermes', { sessionUpdate: 'tool_call', toolCallId: 'terminal-1', kind: 'execute', title: 'terminal: python3 check.py',
       content: [{ type: 'content', content: { type: 'text', text: '$ python3 check.py' } }] }, context, [], true)
     expect(rows[0]).toMatchObject({ kind: 'command', command: 'python3 check.py', status: 'running' })
-    expect(hermesActivities({ sessionUpdate: 'tool_call_update', toolCallId: 'terminal-1', kind: 'execute', status: 'completed' }, context, rows)[0])
+    expect(ownServerActivities('hermes', { sessionUpdate: 'tool_call_update', toolCallId: 'terminal-1', kind: 'execute', status: 'completed' }, context, rows)[0])
       .toMatchObject({ kind: 'command', command: 'python3 check.py', status: 'completed' })
-    expect(hermesActivities({ sessionUpdate: 'tool_call', toolCallId: 'file-1', kind: 'edit', title: 'write_file: answer.py', status: 'in_progress',
+    expect(ownServerActivities('hermes', { sessionUpdate: 'tool_call', toolCallId: 'file-1', kind: 'edit', title: 'write_file: answer.py', status: 'in_progress',
       locations: [{ path: '/project/answer.py' }] }, context)[0]).toMatchObject({ kind: 'file-change', changes: [{ path: '/project/answer.py' }] })
   })
 

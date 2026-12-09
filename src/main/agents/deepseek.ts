@@ -3,13 +3,11 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import type { AgentHostSnapshot, AgentModel, AgentRuntimeMode, AgentThread } from '../../shared/agents'
-import type { AgentActivity } from '../../shared/agentActivity'
 import type { HeldProviders } from '../../shared/heldProviders'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { deepseekPatch, deepseekRouteKeys } from '../ownModelServers/deepseekPatch'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
 import { acpAliasBaseShape, acpOriginSchema, acpProjectListSchema, AcpThreadIndex, type AcpOrigin } from './acpAdapterState'
-import { deepseekActivities, DEEPSEEK_THINKING_ID_PREFIX } from './deepseekActivity'
 import { deepseekCatalog, deepseekModelRoute, deepseekModelValue, deepseekSandboxMode, deepseekSettingsOf, DEEPSEEK_RUNTIME_MODES } from './deepseekModels'
 import {
   compareDeepSeekVersions,
@@ -24,7 +22,7 @@ import {
   type DeepSeekFrame,
 } from './deepseekRpc'
 import type { AgentHostCommand } from './host'
-import { OwnServerAcpHost, type OwnServerAcpActivityContext, type OwnServerAcpConnection } from './ownServerAcpHost'
+import { OwnServerAcpHost, type OwnServerAcpConnection } from './ownServerAcpHost'
 import { ProviderUnavailable } from './providerProblem'
 import type { MediaCapture } from './threadMedia'
 
@@ -96,7 +94,6 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
       providerId: 'deepseek',
       acpVersion: DEEPSEEK_ACP_VERSION,
       cliVersion: DEEPSEEK_CLI_VERSION,
-      thinkingPrefix: DEEPSEEK_THINKING_ID_PREFIX,
       defaultRuntimeMode: 'auto-accept-edits',
       supportedRuntimeModes: DEEPSEEK_RUNTIME_MODES,
       sandboxPermissionBoundary: true,
@@ -121,9 +118,6 @@ export class DeepSeekAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, DeepSe
   protected findExecutable(): string | Promise<string | undefined> { return this.options.executable ?? findDeepSeekExecutable(this.options.environment) }
   protected readVersion(executable: string): Promise<string> { return readDeepSeekVersion(executable, this.options.environment ?? process.env, this.options.executableArgs ?? []) }
   protected compareVersions(a: string, b: string): number { return compareDeepSeekVersions(a, b) }
-  protected buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {
-    return deepseekActivities(update, context, existing, true, this.own.captureMedia)
-  }
   protected modelRoute(modelId: string): { readonly serverId: string; readonly model: string } | undefined { return deepseekModelRoute(modelId) }
 
   // ---- Processes -----------------------------------------------------------------------------------------------------
