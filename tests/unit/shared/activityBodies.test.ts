@@ -169,6 +169,53 @@ describe('cut bodies', () => {
     whole.output = lines(260)
     expect(bodies.record(whole)).not.toBe(first)
     expect(bodies.record(whole).cut?.output).toBe(utf8Bytes(lines(260)))
+
+    // Shrinking in place below the fast-path bound and into the medium ASCII range drops stale cuts cleanly.
+    whole.output = 'ok'
+    expect(bodies.record(whole)).toBe(whole)
+    whole.output = 'a'.repeat(1_000)
+    expect(bodies.record(whole)).toBe(whole)
+    whole.output = lines(200)
+    expect(bodies.record(whole).cut?.output).toBe(utf8Bytes(lines(200)))
+
+    // Short records carrying agent steps still strip steps via stripAgentSteps.
+    const withSteps = record({
+      output: 'ok',
+      agents: [{ id: 'sub-1', status: 'running', steps: [{ id: 's1', kind: 'tool', title: 'Read', status: 'completed' }] }] as unknown as AgentActivity['agents'],
+    })
+    const stripped = bodies.record(withSteps)
+    expect(stripped).not.toBe(withSteps)
+    expect(stripped.agents![0]).not.toHaveProperty('steps')
+  })
+
+  it('matches UTF-8 byte counts across short JS and long Node Buffer paths including lone surrogates', () => {
+    const jsReference = (value: string): number => {
+      let bytes = 0
+      for (let i = 0; i < value.length; i++) {
+        const c = value.charCodeAt(i)
+        if (c < 0x80) bytes += 1
+        else if (c < 0x800) bytes += 2
+        else if (c >= 0xd800 && c <= 0xdbff && i + 1 < value.length && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { bytes += 4; i++ }
+        else bytes += 3
+      }
+      return bytes
+    }
+    const baseSamples = ['', 'abc', 'caf\u00e9', '\u4e2d\u6587', '\ud83d\ude80', '\ud800', '\udfff', '\ud800a', 'a\udfff', '\udfff\ud800', '\ud800\ud800\udc00']
+    const padded = 'x'.repeat(80)
+    for (const sample of [...baseSamples, ...baseSamples.map(s => `${padded}${s}${padded}`)]) {
+      expect(utf8Bytes(sample)).toBe(jsReference(sample))
+    }
+  })
+
+  it('preserves own "__proto__" keys when shortening oversized JSON tool inputs', () => {
+    const text = `{"__proto__":{"a":"${'x'.repeat(2_000)}"},"b":"${'y'.repeat(2_000)}"}`
+    const cut = cutActivityBodies(record({ kind: 'tool', title: 'write_file', text }))
+    expect(cut.cut?.text).toBe(utf8Bytes(text))
+    expect(utf8Bytes(cut.text!)).toBeLessThanOrEqual(ACTIVITY_BODY_LIMIT)
+    expect(cut.text).toContain('"__proto__":')
+    const parsed = JSON.parse(cut.text!) as Record<string, unknown>
+    expect(Object.hasOwn(parsed, '__proto__')).toBe(true)
+    expect(Object.hasOwn(parsed, 'b')).toBe(true)
   })
 
   it('cuts every record a delta carries and leaves removals alone', () => {

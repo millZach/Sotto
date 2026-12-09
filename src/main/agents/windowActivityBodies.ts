@@ -1,5 +1,5 @@
 import type { AgentActivity } from '../../shared/agentActivity'
-import { cutActivityBodies, stripAgentSteps } from '../../shared/activityBodies'
+import { cutActivityBodies, mayExceedActivityBodyLimit, stripAgentSteps } from '../../shared/activityBodies'
 import { agentActivitySignature, isAgentThreadDetailDelta } from '../../shared/agentThreadDetail'
 import type { AgentActivityDelta, AgentThreadDetail, AgentThreadDetailUpdate } from '../../shared/agents'
 import { sottoBrowserToolOfTitle } from '../../shared/sottoBrowserTools'
@@ -56,70 +56,92 @@ export class WindowActivityBodies {
   detail(detail: AgentThreadDetail | null): AgentThreadDetail | null {
     if (detail === null) return null
     this.held.delete(detail.threadId)
-    if (detail.activities === undefined) { this.kept.delete(detail.threadId); return detail }
+    const source = detail.activities
+    if (source === undefined) { this.kept.delete(detail.threadId); return detail }
     const before = this.kept.get(detail.threadId)
-    const kept = new Map<string, KeptCut>()
-    let changed = false
-    const activities = detail.activities.map(record => {
-      const sent = this.record(detail.threadId, record, before, kept)
-      if (sent !== record) changed = true
-      return sent
-    })
+    let kept: Map<string, KeptCut> | undefined
+    const putKept = (id: string, entry: KeptCut | undefined): void => {
+      if (entry !== undefined) (kept ??= new Map()).set(id, entry)
+    }
+    let activities: AgentActivity[] | undefined
+    for (let index = 0; index < source.length; index++) {
+      const record = source[index]!
+      const sent = this.record(detail.threadId, record, before, putKept)
+      if (sent !== record) {
+        activities ??= source.slice()
+        activities[index] = sent
+      }
+    }
     this.keep(detail.threadId, kept)
-    return changed ? { ...detail, activities } : detail
+    return activities ? { ...detail, activities } : detail
   }
 
   /** A history or a change to one as the window is sent it; null when a record an append names is no longer there. */
   update(update: AgentThreadDetailUpdate): AgentThreadDetailUpdate | null {
     if (!isAgentThreadDetailDelta(update)) return this.detail(update)
-    if (update.activityDeltas.length === 0) return update
+    const source = update.activityDeltas
+    if (source.length === 0) return update
     const threadId = update.threadId
     const kept = this.kept.get(threadId)
-    let changed = false
-    const activityDeltas: AgentActivityDelta[] = []
-    for (const item of update.activityDeltas) {
+    const putKept = kept === undefined ? undefined : (id: string, entry: KeptCut | undefined): void => {
+      if (entry !== undefined) kept.set(id, entry)
+      else kept.delete(id)
+    }
+    let activityDeltas: AgentActivityDelta[] | undefined
+    for (let index = 0; index < source.length; index++) {
+      const item = source[index]!
       if ('record' in item) {
-        const record = this.record(threadId, item.record, kept, kept)
-        if (record !== item.record) changed = true
-        activityDeltas.push(record === item.record ? item : { record })
+        const record = this.record(threadId, item.record, kept, putKept)
+        if (record !== item.record) {
+          activityDeltas ??= source.slice()
+          activityDeltas[index] = { record }
+        }
       } else if ('removed' in item) {
         kept?.delete(item.id)
         this.held.get(threadId)?.delete(item.id)
-        activityDeltas.push(item)
       } else if (this.held.get(threadId)?.has(item.id)) {
         // Appends are made only for a running record, which is never cut; this holds if one ever is.
         const whole = this.wholeRecord(threadId, item.id)
         if (whole === null) return null
-        changed = true
-        activityDeltas.push({ record: this.record(threadId, whole, kept, kept) })
-      } else activityDeltas.push(item)
+        activityDeltas ??= source.slice()
+        activityDeltas[index] = { record: this.record(threadId, whole, kept, putKept) }
+      }
     }
-    return changed ? { ...update, activityDeltas } : update
+    return activityDeltas ? { ...update, activityDeltas } : update
   }
 
-  /** A record as the window is sent it: cut, from `before` when its signature has not moved, and noted in `after`. */
-  private record(threadId: string, record: AgentActivity, before: Map<string, KeptCut> | undefined, after: Map<string, KeptCut> | undefined): AgentActivity {
-    const sent = this.sent(record, before, after)
+  /** A record as the window is sent it: cut, from `before` when its signature has not moved, and noted via `putKept`. */
+  private record(
+    threadId: string,
+    record: AgentActivity,
+    before: Map<string, KeptCut> | undefined,
+    putKept: ((id: string, entry: KeptCut | undefined) => void) | undefined,
+  ): AgentActivity {
+    const sent = this.sent(record, before, putKept)
     let held = this.held.get(threadId)
     if (sent.cut !== undefined) { if (!held) this.held.set(threadId, held = new Set()); held.add(record.id) }
     else if (held?.delete(record.id) && held.size === 0) this.held.delete(threadId)
     return sent
   }
 
-  private sent(record: AgentActivity, before: Map<string, KeptCut> | undefined, after: Map<string, KeptCut> | undefined): AgentActivity {
-    if (keptWhole(record)) { after?.delete(record.id); return stripAgentSteps(record) }
-    const signature = agentActivitySignature(record)
+  private sent(
+    record: AgentActivity,
+    before: Map<string, KeptCut> | undefined,
+    putKept: ((id: string, entry: KeptCut | undefined) => void) | undefined,
+  ): AgentActivity {
+    if (keptWhole(record) || !mayExceedActivityBodyLimit(record)) { putKept?.(record.id, undefined); return stripAgentSteps(record) }
     const kept = before?.get(record.id)
-    if (kept?.signature === signature) { after?.set(record.id, kept); return laid(record, kept) }
+    const signature = kept !== undefined ? agentActivitySignature(record) : undefined
+    if (kept !== undefined && kept.signature === signature) { putKept?.(record.id, kept); return laid(record, kept) }
     const sent = cutActivityBodies(record)
-    if (sent.cut === undefined) { after?.delete(record.id); return sent }
-    after?.set(record.id, keptCut(record, sent, signature))
+    if (sent.cut === undefined) { putKept?.(record.id, undefined); return sent }
+    putKept?.(record.id, keptCut(record, sent, signature ?? agentActivitySignature(record)))
     return sent
   }
 
-  private keep(threadId: string, kept: Map<string, KeptCut>): void {
+  private keep(threadId: string, kept: Map<string, KeptCut> | undefined): void {
     this.kept.delete(threadId)
-    if (kept.size === 0) return
+    if (kept === undefined || kept.size === 0) return
     this.kept.set(threadId, kept)
     for (const oldest of this.kept.keys()) {
       if (this.kept.size <= KEPT_THREADS) break
