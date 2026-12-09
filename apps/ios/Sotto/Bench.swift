@@ -1203,13 +1203,23 @@ enum RowFrames {
 /// naming its report. It keeps the seconds before the press and the seconds after it, then writes them all at once, so
 /// nothing it does lands during the send. The page draws as it would without it.
 @MainActor final class SendWatch {
-    static let shared: SendWatch? = {
+    private(set) static var shared: SendWatch? = {
         guard let path = ProcessInfo.processInfo.environment["SOTTO_SEND_WATCH_FILE"], !path.isEmpty else { return nil }
         return SendWatch(report: URL(fileURLWithPath: path))
     }()
-    nonisolated static var isOn: Bool { ProcessInfo.processInfo.environment["SOTTO_SEND_WATCH_FILE"]?.isEmpty == false }
+    static var isOn: Bool { shared != nil }
     static func press() { shared?.pressed() }
     static func mark(_ name: @autoclosure () -> String) { shared?.note(name()) }
+    /// Stops any active display link and switches to a new report path (or disables SendWatch) for an in-process UI
+    /// fixture reset.
+    static func resetForFixture(reportPath: String?) {
+        shared?.stop()
+        if let reportPath, !reportPath.isEmpty {
+            shared = SendWatch(report: URL(fileURLWithPath: reportPath))
+        } else {
+            shared = nil
+        }
+    }
     private static let before: CFTimeInterval = 4, after: CFTimeInterval = 7
 
     private let report: URL
@@ -1266,8 +1276,9 @@ enum RowFrames {
         }
         return y
     }
+    private func stop() { link?.invalidate(); link = nil }
     private func finish() {
-        link?.invalidate(); link = nil
+        stop()
         let whole: [String: Any] = ["press": press ?? 0, "marks": marks, "rows": rows]
         let data = (try? JSONSerialization.data(withJSONObject: whole)) ?? Data()
         let target = report.appendingPathExtension("part")
@@ -1303,7 +1314,7 @@ private struct SendWatchDock: UIViewRepresentable {
 }
 extension View {
     /// Marks the top of a reply box for `SendWatch`, when a journey reads it.
-    @ViewBuilder func sendWatchDock() -> some View {
+    @MainActor @ViewBuilder func sendWatchDock() -> some View {
         if SendWatch.isOn { background(SendWatchDock()) } else { self }
     }
 }

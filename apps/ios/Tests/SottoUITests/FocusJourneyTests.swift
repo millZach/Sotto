@@ -21,9 +21,11 @@ import UIKit
     private static var fixtureResetFallbacks = 0
     private static let fixtureResetSignal = "app.sotto.ui.fixture-reset"
 
+    /// Keep fields in sync with `SottoApp.FixtureResetRequest`.
     private struct FixtureResetRequest: Encodable {
         let epoch: Int
         let args: [String]
+        let sendWatchFile: String?
     }
 
     private static func clearReusableFixtureState() {
@@ -80,11 +82,8 @@ import UIKit
         still
             && arguments.contains("--ui-fixture")
             && !arguments.contains("-UIPreferredContentSizeCategoryName")
-            && !arguments.contains("--ui-files")
-            && !arguments.contains("--ui-shared")
             && !arguments.contains { $0.hasPrefix("--bench-") }
             && app.launchEnvironment["SOTTO_BENCH_FILE"] == nil
-            && app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] == nil
     }
 
     /// Whether this call can reset an already-running reusable fixture process in-process. Journeys that omit
@@ -100,9 +99,9 @@ import UIKit
             && app.state == .runningForeground
     }
 
-    private func sendFixtureReset(epoch: Int, arguments: [String]) -> Bool {
+    private func sendFixtureReset(epoch: Int, arguments: [String], sendWatchFile: String?) -> Bool {
         guard let file = Self.fixtureResetFile,
-              let data = try? JSONEncoder().encode(FixtureResetRequest(epoch: epoch, args: arguments)) else { return false }
+              let data = try? JSONEncoder().encode(FixtureResetRequest(epoch: epoch, args: arguments, sendWatchFile: sendWatchFile)) else { return false }
         do {
             try data.write(to: file, options: .atomic)
         } catch {
@@ -125,12 +124,12 @@ import UIKit
     /// Starts a fresh copy of Sotto with these arguments (or resets the running fixture in-process when safe), and
     /// waits for Threads. Functional journeys default to `--ui-still` so looping visual animations don't stall
     /// XCUITest's idle checks; opt-in CPU measurement journeys pass `still: false` so they measure the live animations.
-    private func launch(_ arguments: [String], opensOnThreads: Bool = true, still: Bool = true) {
+    private func launch(_ arguments: [String], opensOnThreads: Bool = true, still: Bool = true, sendWatchFile: String? = nil) {
         let stillArg = still && !arguments.contains("--ui-still") ? ["--ui-still"] : []
         let fixtureArgs = arguments + stillArg
         if canResetInProcess(arguments, still: still) {
             let nextEpoch = Self.fixtureEpoch + 1
-            if sendFixtureReset(epoch: nextEpoch, arguments: fixtureArgs) {
+            if sendFixtureReset(epoch: nextEpoch, arguments: fixtureArgs, sendWatchFile: sendWatchFile) {
                 if byID("ui-fixture-epoch-\(nextEpoch)").waitForPresence(timeout: 10) {
                     Self.fixtureEpoch = nextEpoch
                     Self.fixtureResetHits += 1
@@ -154,6 +153,11 @@ import UIKit
             app.launchEnvironment["SOTTO_FIXTURE_RESET_FILE"] = resetFile.path
         } else {
             app.launchEnvironment.removeValue(forKey: "SOTTO_FIXTURE_RESET_FILE")
+        }
+        if let sendWatchFile {
+            app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] = sendWatchFile
+        } else {
+            app.launchEnvironment.removeValue(forKey: "SOTTO_SEND_WATCH_FILE")
         }
         // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
         app.launchArguments = fixtureArgs + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
@@ -3226,8 +3230,7 @@ extension FocusJourneyTests {
     private func sendKeepsTheEnd(_ name: String, _ arguments: [String], open: () -> Void, box boxID: String, send sendID: String,
                                  words: String?, file: StaticString = #filePath, line: UInt = #line) {
         let report = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("send-watch-\(UUID().uuidString).json")
-        app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] = report.path
-        launch(arguments, opensOnThreads: !arguments.contains("--ui-watcher"))
+        launch(arguments, opensOnThreads: !arguments.contains("--ui-watcher"), sendWatchFile: report.path)
         open()
         let box = byID(boxID)
         XCTAssertTrue(box.waitForPresence(timeout: 30), "The box is there", file: file, line: line)
