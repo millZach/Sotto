@@ -12,9 +12,39 @@ import UIKit
     /// after rotating back to portrait.
     private static var rotatedDuringTest = false
     /// Whether the running app process is a clean `--ui-still` fixture that subsequent journeys can reset in-process
-    /// via `sotto-share://ui-fixture-reset` instead of terminating and cold-launching Sotto.
+    /// via a Darwin notification and atomic temp file (`SOTTO_FIXTURE_RESET_FILE`) instead of terminating and
+    /// cold-launching Sotto.
     private static var reusableFixtureRunning = false
     private static var fixtureEpoch = 0
+    private static var fixtureResetFile: URL?
+    private static var fixtureResetHits = 0
+    private static var fixtureResetFallbacks = 0
+    private static let fixtureResetSignal = "app.sotto.ui.fixture-reset"
+
+    private struct FixtureResetRequest: Encodable {
+        let epoch: Int
+        let args: [String]
+    }
+
+    private static func clearReusableFixtureState() {
+        if let file = fixtureResetFile { try? FileManager.default.removeItem(at: file) }
+        fixtureResetFile = nil
+        reusableFixtureRunning = false
+        fixtureEpoch = 0
+        rotatedDuringTest = false
+    }
+
+    override class func tearDown() {
+        if reusableFixtureRunning || fixtureResetFile != nil {
+            let app = XCUIApplication()
+            if app.state != .notRunning { app.terminate(); _ = app.wait(for: .notRunning, timeout: 20) }
+            clearReusableFixtureState()
+        }
+        if fixtureResetHits > 0 || fixtureResetFallbacks > 0 {
+            print("ui-fixture-reset summary: hits=\(fixtureResetHits) fallbacks=\(fixtureResetFallbacks)")
+        }
+        super.tearDown()
+    }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -26,15 +56,15 @@ import UIKit
 
     override func tearDownWithError() throws {
         // Keep a clean reusable fixture process alive so the next journey can reset in-process without a cold launch.
-        // Terminate after any failure, orientation change, or non-reusable launch so state never leaks between journeys.
-        if Self.reusableFixtureRunning && testRun?.hasSucceeded == true && !Self.needsPortraitSettle
+        // Note: `testRun?.hasSucceeded` is always false during `tearDownWithError` because `XCTestRun.stop()` has not
+        // run yet; check `totalFailureCount == 0` instead. Terminate after any failure, orientation change, or
+        // non-reusable launch so state never leaks between journeys.
+        if Self.reusableFixtureRunning && (testRun?.totalFailureCount ?? 1) == 0 && !Self.needsPortraitSettle
             && !Self.rotatedDuringTest && !XCUIDevice.shared.orientation.isLandscape {
             return
         }
         if appIsRunning { app.terminate(); _ = app.wait(for: .notRunning, timeout: 20) }
-        Self.reusableFixtureRunning = false
-        Self.fixtureEpoch = 0
-        Self.rotatedDuringTest = false
+        Self.clearReusableFixtureState()
     }
 
     private var appIsRunning: Bool {
@@ -44,9 +74,9 @@ import UIKit
         }
     }
 
-    /// Whether a launch configuration starts a clean `--ui-still` fixture process that subsequent journeys may reuse.
-    /// Keep the exclusion list in sync with `SottoApp.startedReusableFixture` and `SottoApp.handleFixtureReset`.
-    private func canKeepProcessForReuse(_ arguments: [String], still: Bool) -> Bool {
+    /// Whether a launch configuration uses a clean `--ui-still` fixture that can participate in in-process resets.
+    /// Keep the exclusion list in sync with `SottoApp.isReusableFixtureArgs` and `SottoApp.fixtureResetPath`.
+    private func isReusableLaunch(_ arguments: [String], still: Bool) -> Bool {
         still
             && arguments.contains("--ui-fixture")
             && !arguments.contains("-UIPreferredContentSizeCategoryName")
@@ -55,8 +85,6 @@ import UIKit
             && !arguments.contains { $0.hasPrefix("--bench-") }
             && app.launchEnvironment["SOTTO_BENCH_FILE"] == nil
             && app.launchEnvironment["SOTTO_SEND_WATCH_FILE"] == nil
-            && !Self.needsPortraitSettle
-            && !Self.rotatedDuringTest
     }
 
     /// Whether this call can reset an already-running reusable fixture process in-process. Journeys that omit
@@ -64,22 +92,25 @@ import UIKit
     /// to verify persistence across a real restart.
     private func canResetInProcess(_ arguments: [String], still: Bool) -> Bool {
         Self.reusableFixtureRunning
-            && canKeepProcessForReuse(arguments, still: still)
+            && Self.fixtureResetFile != nil
+            && isReusableLaunch(arguments, still: still)
+            && !Self.needsPortraitSettle
+            && !Self.rotatedDuringTest
             && arguments.contains("--reset-ui-preferences")
             && app.state == .runningForeground
     }
 
-    private func fixtureResetURL(epoch: Int, arguments: [String]) -> URL? {
-        guard let data = try? JSONEncoder().encode(arguments),
-              let encoded = String(data: data, encoding: .utf8) else { return nil }
-        var components = URLComponents()
-        components.scheme = "sotto-share"
-        components.host = "ui-fixture-reset"
-        components.queryItems = [
-            URLQueryItem(name: "epoch", value: "\(epoch)"),
-            URLQueryItem(name: "args", value: encoded),
-        ]
-        return components.url
+    private func sendFixtureReset(epoch: Int, arguments: [String]) -> Bool {
+        guard let file = Self.fixtureResetFile,
+              let data = try? JSONEncoder().encode(FixtureResetRequest(epoch: epoch, args: arguments)) else { return false }
+        do {
+            try data.write(to: file, options: .atomic)
+        } catch {
+            return false
+        }
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+                                             CFNotificationName(Self.fixtureResetSignal as CFString), nil, nil, true)
+        return true
     }
 
     private func finishLaunch(opensOnThreads: Bool) {
@@ -99,13 +130,14 @@ import UIKit
         let fixtureArgs = arguments + stillArg
         if canResetInProcess(arguments, still: still) {
             let nextEpoch = Self.fixtureEpoch + 1
-            if let resetURL = fixtureResetURL(epoch: nextEpoch, arguments: fixtureArgs) {
-                app.open(resetURL)
+            if sendFixtureReset(epoch: nextEpoch, arguments: fixtureArgs) {
                 if byID("ui-fixture-epoch-\(nextEpoch)").waitForPresence(timeout: 10) {
                     Self.fixtureEpoch = nextEpoch
+                    Self.fixtureResetHits += 1
                     finishLaunch(opensOnThreads: opensOnThreads)
                     return
                 }
+                Self.fixtureResetFallbacks += 1
                 print("ui-fixture-reset: epoch \(nextEpoch) timed out; falling back to cold launch")
             }
         }
@@ -113,8 +145,16 @@ import UIKit
             app.terminate()
             XCTAssertTrue(app.wait(for: .notRunning, timeout: 20), "The earlier copy of Sotto must stop before the next launch")
         }
-        Self.reusableFixtureRunning = false
-        Self.fixtureEpoch = 0
+        Self.clearReusableFixtureState()
+        let reusable = isReusableLaunch(arguments, still: still)
+        let resetFile = reusable
+            ? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("sotto-ui-fixture-reset-\(UUID().uuidString).json")
+            : nil
+        if let resetFile {
+            app.launchEnvironment["SOTTO_FIXTURE_RESET_FILE"] = resetFile.path
+        } else {
+            app.launchEnvironment.removeValue(forKey: "SOTTO_FIXTURE_RESET_FILE")
+        }
         // The journeys read English labels, so Sotto runs in English whatever the simulator's language (ADR-0123).
         app.launchArguments = fixtureArgs + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         // No copy of the app's log lines on its stderr. XCTest answers each look from inside the app and logs every
@@ -123,8 +163,9 @@ import UIKit
         app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
-        Self.reusableFixtureRunning = canKeepProcessForReuse(arguments, still: still)
         finishLaunch(opensOnThreads: opensOnThreads)
+        Self.fixtureResetFile = resetFile
+        Self.reusableFixtureRunning = reusable && !Self.rotatedDuringTest
     }
 
     private func row(_ id: String) -> XCUIElement { app.buttons["thread-\(laptop)/\(id)"] }
@@ -2843,8 +2884,8 @@ import UIKit
     /// Cold launch time into the fixture's Threads view, for before/after startup comparisons.
     func testLaunchPerformance() throws {
         try skipUnlessMeasuring()
-        Self.reusableFixtureRunning = false
-        Self.fixtureEpoch = 0
+        if appIsRunning { app.terminate(); _ = app.wait(for: .notRunning, timeout: 20) }
+        Self.clearReusableFixtureState()
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         app.launchArguments = Self.fixture + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]

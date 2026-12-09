@@ -3283,6 +3283,7 @@ struct WatcherPageWatch: Equatable {
     /// so the chip says what is still in force between the two. `--ui-watcher-permission-unconfirmed` holds the second back.
     private func setFixtureWatcherPermission(_ mode: String, on hostID: String) async {
         try? await Task.sleep(nanoseconds: 300_000_000)
+        guard !fixtureStopped else { return }
         changeFixtureWatcher(on: hostID) { $0["runtimeMode"] = mode }
         guard !Self.watcherPermissionUnconfirmed else { return }
         let task = Task { [weak self] in
@@ -3435,7 +3436,7 @@ struct WatcherPageWatch: Equatable {
         let stamp = ISO8601DateFormatter()
         // The send journeys: the words are on their way a moment, and Watcher works until it answers.
         let journey = DebugFlags.arguments.contains("--ui-send-order")
-        if journey { SendWatch.mark("sending"); try? await Task.sleep(nanoseconds: 300_000_000); SendWatch.mark("message-joined") }
+        if journey { SendWatch.mark("sending"); try? await Task.sleep(nanoseconds: 300_000_000); guard !fixtureStopped else { return }; SendWatch.mark("message-joined") }
         // The first message spends the handover offer, carried or not, and a Watcher that has said something can be replaced.
         changeFixtureWatcher(on: hostID) { $0["handoverOffered"] = false; $0["newWatcher"] = "available" }
         appendFixtureWatcherMessage(["id": "phone-" + UUID().uuidString, "role": "user", "text": text, "createdAt": stamp.string(from: Date())], on: hostID)

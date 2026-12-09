@@ -4,6 +4,31 @@ import UserNotifications
 import SottoCore
 #if DEBUG && os(iOS)
 import UIKit
+
+/// Process-lifetime Darwin notification bridge for in-process UI fixture resets (`FocusJourneyTests`).
+/// Absent from Release and activated only when `SottoApp.startedReusableFixture` is true.
+private enum FixtureResetChannel {
+    static let darwinName = "app.sotto.ui.fixture-reset"
+    static let localNotification = Notification.Name("SottoFixtureResetRequested")
+    @MainActor private static var registered = false
+
+    @MainActor static func startIfNeeded() {
+        guard !registered else { return }
+        registered = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            nil,
+            { _, _, _, _, _ in
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: FixtureResetChannel.localNotification, object: nil)
+                }
+            },
+            darwinName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+}
 #endif
 
 @main struct SottoApp: App {
@@ -16,7 +41,12 @@ import UIKit
     @StateObject private var files = SentFiles()
     @Environment(\.scenePhase) private var phase
     #if DEBUG && os(iOS)
-    /// Mirrors `FocusJourneyTests.canKeepProcessForReuse` so only a clean `--ui-fixture --ui-still` launch can reset in-process.
+    private struct FixtureResetRequest: Decodable {
+        let epoch: Int
+        let args: [String]
+    }
+    /// Mirrors `FocusJourneyTests.isReusableLaunch` so only a clean `--ui-fixture --ui-still` launch with a reset file
+    /// path can reset in-process.
     nonisolated private static func isReusableFixtureArgs(_ args: [String], requireReset: Bool) -> Bool {
         args.contains("--ui-fixture")
             && args.contains("--ui-still")
@@ -26,12 +56,15 @@ import UIKit
             && !args.contains("--ui-shared")
             && !args.contains(where: { $0.hasPrefix("--bench-") })
     }
-    private static let startedReusableFixture: Bool = {
+    private static let fixtureResetPath: String? = {
         let env = ProcessInfo.processInfo.environment
-        return isReusableFixtureArgs(ProcessInfo.processInfo.arguments, requireReset: false)
-            && env["SOTTO_BENCH_FILE"] == nil
-            && env["SOTTO_SEND_WATCH_FILE"] == nil
+        guard let path = env["SOTTO_FIXTURE_RESET_FILE"], !path.isEmpty,
+              isReusableFixtureArgs(ProcessInfo.processInfo.arguments, requireReset: false),
+              env["SOTTO_BENCH_FILE"] == nil,
+              env["SOTTO_SEND_WATCH_FILE"] == nil else { return nil }
+        return path
     }()
+    private static var startedReusableFixture: Bool { fixtureResetPath != nil }
     /// Incremented on each in-process UI fixture reset so SwiftUI rebuilds `RootView` and `PhoneDisplayPreferences` cleanly.
     @State private var fixtureEpoch = 0
     #endif
@@ -42,38 +75,31 @@ import UIKit
         UNUserNotificationCenter.current().delegate = AlertDelegate.shared
         // Made after both, as the `@StateObject` it was made it when the scene first drew.
         _model = State(initialValue: AppModel())
-    }
-    @MainActor private func handleOpenURL(_ url: URL) {
         #if DEBUG && os(iOS)
-        if handleFixtureReset(url) { return }
+        if Self.startedReusableFixture {
+            FixtureResetChannel.startIfNeeded()
+        }
         #endif
-        if url.scheme == ShareInbox.openURL.scheme { model.takeShares() }
     }
     #if DEBUG && os(iOS)
-    /// Resets the UI fixture in-process for `FocusJourneyTests` when launched as a clean `--ui-fixture --ui-still`
-    /// process, avoiding repeated cold simulator launches between journeys. Absent from Release. Keep the exclusion
-    /// list in sync with `FocusJourneyTests.canKeepProcessForReuse`.
-    @MainActor private func handleFixtureReset(_ url: URL) -> Bool {
-        guard Self.startedReusableFixture,
-              url.scheme == ShareInbox.openURL.scheme,
-              url.host == DebugFlags.fixtureResetHost,
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              let epochText = items.first(where: { $0.name == "epoch" })?.value,
-              let epoch = Int(epochText), epoch > fixtureEpoch,
-              let argsText = items.first(where: { $0.name == "args" })?.value,
-              let argsData = argsText.data(using: .utf8),
-              let newArgs = try? JSONDecoder().decode([String].self, from: argsData),
-              Self.isReusableFixtureArgs(newArgs, requireReset: true) else { return false }
+    /// Resets the UI fixture in-process for `FocusJourneyTests` when signalled via Darwin notification + atomic reset
+    /// file (`SOTTO_FIXTURE_RESET_FILE`), avoiding repeated cold simulator launches and XCUITest session setups between
+    /// journeys. Absent from Release. Keep the exclusion list in sync with `FocusJourneyTests.isReusableLaunch`.
+    @MainActor private func handleFixtureReset() {
+        guard let path = Self.fixtureResetPath,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let request = try? JSONDecoder().decode(FixtureResetRequest.self, from: data),
+              request.epoch > fixtureEpoch,
+              Self.isReusableFixtureArgs(request.args, requireReset: true) else { return }
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         files.background()
         previews.resetForFixture()
         AlertCenter.shared.resetForFixture()
         resetThreadViewFixtureCaches()
         model.stopForFixtureReset()
-        DebugFlags.setArguments(newArgs)
+        DebugFlags.setArguments(request.args)
         model = AppModel()
-        fixtureEpoch = epoch
-        return true
+        fixtureEpoch = request.epoch
     }
     #endif
     private var sceneContent: some View {
@@ -106,7 +132,7 @@ import UIKit
                 if value == .background { files.background() }
             }
             // Share to Sotto opens the app with this when it has left something in the inbox (ADR-0157).
-            .onOpenURL { url in handleOpenURL(url) }
+            .onOpenURL { url in if url.scheme == ShareInbox.openURL.scheme { model.takeShares() } }
             .modifier(PhoneDisplayPreferences())
             // In Arabic and Urdu the window keeps its English layout; only paragraph text runs right to left,
             // inside its own box (`paragraphDirection()`). Fonts follow the interface language, so Chinese and
@@ -126,6 +152,9 @@ import UIKit
                             Text(verbatim: "ui-fixture-epoch-\(fixtureEpoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
                                 .accessibilityIdentifier("ui-fixture-epoch-\(fixtureEpoch)")
                         }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: FixtureResetChannel.localNotification)) { _ in
+                        handleFixtureReset()
                     }
             } else {
                 sceneContent

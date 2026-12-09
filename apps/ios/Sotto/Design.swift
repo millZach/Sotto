@@ -1489,7 +1489,6 @@ struct CardSurface: ViewModifier {
 /// Debug builds only. Flags are cached as O(1) booleans so hot update paths and view bodies never scan launch arguments.
 enum DebugFlags {
     #if DEBUG
-    static let fixtureResetHost = "ui-fixture-reset"
     /// Active UI journey arguments; defaults to process launch arguments and updates only via `setArguments(_:)`.
     private(set) static var arguments: [String] = ProcessInfo.processInfo.arguments
     private(set) static var still = ProcessInfo.processInfo.arguments.contains("--ui-still")
