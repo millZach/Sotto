@@ -34,7 +34,6 @@ import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './a
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { existingWorkingDirectory } from './threadWorktrees'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
-import { markTurnActivity } from './turnActivity'
 import { WatcherHistoryRefusal, WatcherProfileRefusal } from './watcherProfile'
 import { createWatcherProfileRefusalHandler, finishWatcherProfileRevocation, resolveWatcherLaunchProfile, verifyWatcherLaunchProfile, type WatcherLaunchContext } from './watcherLaunchGuard'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
@@ -590,12 +589,7 @@ export class MuseMspHost extends ProviderHostBase {
   private readonly background = new Map<string, MuseBackgroundWork>()
   private inBackground(id: string): boolean { return !!this.background.get(id)?.holds }
   private publishBackground(id: string): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const work = this.background.get(id)?.working ?? []
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id)) return
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id)
+    if (this.threads.has(id)) this.setBackgroundWork(id, this.background.get(id)?.working ?? [])
   }
   /** The thread's host is going, and what its turns left running goes with it: no completion will reach those rows. */
   private backgroundGone(id: string): void {
@@ -706,15 +700,7 @@ export class MuseMspHost extends ProviderHostBase {
     return fold
   }
   private markTurn(id: string, status: AgentActivity['status'], turnId?: string, error?: string): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const last = this.log.lastUserMessageId(id)
-    const turn = turnId ?? last
-    if (turn === undefined) return
-    thread.activities = markTurnActivity(thread.activities, {
-      provider: 'muse', turnId: turn, status,
-      ...(last === turn ? { afterMessageId: turn } : {}), ...(error !== undefined ? { error } : {}),
-    })
-    this.changed(id)
+    this.markThreadTurn(id, 'muse', status, turnId, error)
   }
   private spawn(executable: string, lost: () => void, ephemeral = false): MuseRpc {
     const rpc: MuseRpc = new MuseRpc(executable, [...(this.options.args ?? []), ...museServeArguments(this.serveSandboxDisabled), ...(ephemeral ? ['--no-session-log'] : [])],

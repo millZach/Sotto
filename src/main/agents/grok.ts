@@ -35,7 +35,6 @@ import { deliverAttachments, readBackUserText, withAttachedFilesNote } from './a
 import { effortAfterChange, validatePromptAttachments, validateThreadOptions } from './threadOptions'
 import { cutThinking, grokActivities, keepStreamedThinking } from './grokActivity'
 import { GrokBackgroundWork } from './grokBackgroundWork'
-import { markTurnActivity } from './turnActivity'
 import { grokToolAdmission, grokPending, grokAnswer, type GrokPending } from './grokRequests'
 import { needsPerson, unreadableRequest } from './nativeRequests'
 import { markThreadRunningAfterAnswer } from './postAnswerRunning'
@@ -1577,11 +1576,7 @@ export class GrokAcpHost extends ProviderHostBase {
   /** The thread's background work as its tracker has it now; a running turn holds its own subagents. */
   private publishBackground(id: string): void {
     const thread = this.threads.get(id); if (!thread) return
-    const work = this.background.get(id)?.working(thread.status === 'running') ?? []
-    const before = thread.backgroundWork ?? []
-    if (before.length === work.length && before.every((item, index) => item.id === work[index]!.id && item.label === work[index]!.label)) return
-    if (work.length) thread.backgroundWork = work; else delete thread.backgroundWork
-    this.changed(id)
+    this.setBackgroundWork(id, this.background.get(id)?.working(thread.status === 'running') ?? [], 'id-and-label')
   }
   /**
    * The thread's process is gone, and what it ran in the background went with it. A subagent Grok never said had
@@ -1609,13 +1604,7 @@ export class GrokAcpHost extends ProviderHostBase {
    * its user message, the same identity the projected activity rows already carry.
    */
   private markTurn(id: string, status: AgentActivity['status'], turnId?: string, error?: string): void {
-    const thread = this.threads.get(id); if (!thread) return
-    const last = this.log.lastUserMessageId(id)
-    const turn = turnId ?? last
-    if (turn === undefined) return
-    thread.activities = markTurnActivity(thread.activities, { provider: 'grok', turnId: turn, status,
-      ...(last === turn ? { afterMessageId: turn } : {}), ...(error !== undefined ? { error } : {}) })
-    this.changed(id)
+    this.markThreadTurn(id, 'grok', status, turnId, error)
   }
   private removeRequest(pending: Pending, emit = true): void { this.pending.delete(pending.request.id); this.thread(pending.threadId).requests = this.thread(pending.threadId).requests.filter(request => request.id !== pending.request.id); this.changed(pending.threadId); if (emit) this.emit() }
   private refusal(pending: Pending): unknown { return pending.permission ? { outcome: { outcome: 'cancelled' } } : { outcome: 'cancelled' } }
