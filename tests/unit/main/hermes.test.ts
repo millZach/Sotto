@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { HermesKeys, HermesRuntime, forgetHermesKey, hermesConfig, hermesEnvFile, hermesKeyVariable, hermesProjectHome, hermesServers } from '../../../src/main/agents/hermesRuntime'
 import { hermesCatalog, hermesModelValue, hermesSettingsOf } from '../../../src/main/agents/hermesModels'
-import { hermesAnswer, hermesPending } from '../../../src/main/agents/hermesRequests'
-import { ownServerActivities } from '../../../src/main/agents/ownServerAcpHost'
+import { ownServerActivities, ownServerAnswer, ownServerPending } from '../../../src/main/agents/ownServerAcpHost'
 import { hermesEnvironment } from '../../../src/main/agents/hermesRpc'
 import { heldProvidersOf } from '../../../src/shared/heldProviders'
 import { providerProfile } from '../../../src/shared/providerProfile'
@@ -129,7 +128,7 @@ describe('Hermes', () => {
   })
 
   it('offers and sends only one-time answers, preserving the native input on the card', () => {
-    const pending = hermesPending(7, 'session/request_permission', {
+    const pending = ownServerPending({ id: 'hermes', name: 'Hermes', mergeToolCall: true }, 7, 'session/request_permission', {
       sessionId: 'session', toolCall: { toolCallId: 'call', title: 'terminal', rawInput: { command: 'cat dummy.txt' } },
       options: [
         { optionId: 'once', kind: 'allow_once', name: 'Once' },
@@ -140,8 +139,8 @@ describe('Hermes', () => {
     }, 'thread')!
     expect(pending.request.text).toBe('Run: cat dummy.txt')
     expect(pending.request.permissionChoices?.map(choice => choice.id)).toEqual(['once', 'no'])
-    expect(hermesAnswer(pending, true, 'once')).toEqual({ outcome: { outcome: 'selected', optionId: 'once' } })
-    expect(hermesAnswer(pending, false, 'no')).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
-    expect(() => hermesAnswer(pending, true, 'session')).toThrow()
+    expect(ownServerAnswer('Hermes', pending, true, 'once')).toEqual({ outcome: { outcome: 'selected', optionId: 'once' } })
+    expect(ownServerAnswer('Hermes', pending, false, 'no')).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } })
+    expect(() => ownServerAnswer('Hermes', pending, true, 'session')).toThrow()
   })
 })
