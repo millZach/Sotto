@@ -106,9 +106,13 @@ describe('request budgets', () => {
   it.each([undefined, 0])('advances hello and event pages before later shell pushes (start: %s)', async afterSeq => {
     const rows = Array.from({ length: 2 }, (_, index) => ({ seq: index + 1, threadId: 'synthetic',
       event: { kind: 'messages-reset' as const, at: new Date().toISOString() } }))
+    // Snapshot the fixture host's shell once: the background fixture host finishes connecting its providers
+    // asynchronously ("connecting" -> "connected"), so later live shell() reads would return a changed shell
+    // and cause the unchanged-shell publish below to emit an extra empty-event shell push (#1892).
+    const snapshot = structuredClone(fixture.host.service.shell())
     let publish = () => {}
     const service: HostService = {
-      shell: () => fixture.host.service.shell(), state: () => fixture.host.service.state(), threadDetail: id => fixture.host.service.threadDetail(id),
+      shell: () => snapshot, state: () => fixture.host.service.state(), threadDetail: id => fixture.host.service.threadDetail(id),
       command: (command, identity) => fixture.host.service.command(command, identity),
       events: (cursor, threadId, limit) => rows.filter(row => row.seq > cursor && (!threadId || row.threadId === threadId)).slice(0, limit),
       subscribe: listener => { publish = () => listener(service.shell()); return () => {} },
