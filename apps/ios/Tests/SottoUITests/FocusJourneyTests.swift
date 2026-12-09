@@ -17,9 +17,17 @@ import UIKit
     private static var reusableFixtureRunning = false
     private static var fixtureEpoch = 0
     private static var fixtureResetFile: URL?
+    private static var fixtureResetAckEnabled = true
     private static var fixtureResetHits = 0
+    private static var fixtureResetAckHits = 0
     private static var fixtureResetFallbacks = 0
+    private static var fixtureResetWaitSeconds: TimeInterval = 0
     private static let fixtureResetSignal = "app.sotto.ui.fixture-reset"
+
+    /// Keep the `.ack` suffix and bare-epoch format in sync with `FixtureResetChannel.acknowledgeReset(epoch:resetPath:)`.
+    private static func fixtureResetAckFile(for resetFile: URL) -> URL {
+        URL(fileURLWithPath: resetFile.path + ".ack")
+    }
 
     /// Keep fields in sync with `SottoApp.FixtureResetRequest`.
     private struct FixtureResetRequest: Encodable {
@@ -29,8 +37,12 @@ import UIKit
     }
 
     private static func clearReusableFixtureState() {
-        if let file = fixtureResetFile { try? FileManager.default.removeItem(at: file) }
+        if let file = fixtureResetFile {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: fixtureResetAckFile(for: file))
+        }
         fixtureResetFile = nil
+        fixtureResetAckEnabled = true
         reusableFixtureRunning = false
         fixtureEpoch = 0
         rotatedDuringTest = false
@@ -43,7 +55,8 @@ import UIKit
             clearReusableFixtureState()
         }
         if fixtureResetHits > 0 || fixtureResetFallbacks > 0 {
-            print("ui-fixture-reset summary: hits=\(fixtureResetHits) fallbacks=\(fixtureResetFallbacks)")
+            print(String(format: "ui-fixture-reset summary: hits=%d ackHits=%d fallbacks=%d wait=%.1fs",
+                         fixtureResetHits, fixtureResetAckHits, fixtureResetFallbacks, fixtureResetWaitSeconds))
         }
         super.tearDown()
     }
@@ -112,6 +125,57 @@ import UIKit
         return true
     }
 
+    /// Waits on the local `.ack` file while Sotto dismisses any keyboard and rebuilds `RootView` (avoiding premature
+    /// accessibility IPC until the ack arrives), then confirms the rendered `ui-fixture-epoch-<epoch>` accessibility
+    /// marker within `timeout` via a short fast-poll before falling back to `waitForExistence`.
+    private func waitForFixtureReset(epoch: Int, timeout: TimeInterval) -> Bool {
+        // Covers normal resets (~30–50 ms) plus the 1.05 s keyboard-dismissal cap with headroom before falling through.
+        let ackTimeout: TimeInterval = 2
+        let ackPollInterval: TimeInterval = 0.015
+        let fastMarkerTimeout: TimeInterval = 0.5
+        let fastMarkerPollInterval: TimeInterval = 0.05
+
+        let started = Date()
+        defer { Self.fixtureResetWaitSeconds += Date().timeIntervalSince(started) }
+        let deadline = started.addingTimeInterval(timeout)
+        var acked = false
+        let ackFile = Self.fixtureResetAckEnabled ? Self.fixtureResetFile.map(Self.fixtureResetAckFile(for:)) : nil
+        if let ackFile {
+            let ackDeadline = min(deadline, started.addingTimeInterval(ackTimeout))
+            while Date() < ackDeadline {
+                if let text = try? String(contentsOf: ackFile, encoding: .utf8),
+                   Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) == epoch {
+                    acked = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: ackPollInterval)
+            }
+        }
+        let marker = byID("ui-fixture-epoch-\(epoch)")
+        let fastDeadline = min(deadline, Date().addingTimeInterval(fastMarkerTimeout))
+        var found = false
+        while true {
+            if marker.exists { found = true; break }
+            if Date() >= fastDeadline { break }
+            Thread.sleep(forTimeInterval: fastMarkerPollInterval)
+        }
+        if !found {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining > 0 {
+                found = marker.waitForExistence(timeout: remaining)
+            }
+        }
+        if found {
+            if acked {
+                Self.fixtureResetAckHits += 1
+            } else if ackFile != nil {
+                Self.fixtureResetAckEnabled = false
+                print("ui-fixture-reset: epoch \(epoch) ack missed; confirmed via accessibility marker (disabling ack wait for this reusable app process)")
+            }
+        }
+        return found
+    }
+
     private func finishLaunch(opensOnThreads: Bool) {
         if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 20)) }
         let windowFrame = app.windows.firstMatch.frame
@@ -130,7 +194,7 @@ import UIKit
         if canResetInProcess(arguments, still: still) {
             let nextEpoch = Self.fixtureEpoch + 1
             if sendFixtureReset(epoch: nextEpoch, arguments: fixtureArgs, sendWatchFile: sendWatchFile) {
-                if byID("ui-fixture-epoch-\(nextEpoch)").waitForPresence(timeout: 10) {
+                if waitForFixtureReset(epoch: nextEpoch, timeout: 10) {
                     Self.fixtureEpoch = nextEpoch
                     Self.fixtureResetHits += 1
                     finishLaunch(opensOnThreads: opensOnThreads)
