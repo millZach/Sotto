@@ -41,9 +41,11 @@ private enum FixtureResetChannel {
     @StateObject private var files = SentFiles()
     @Environment(\.scenePhase) private var phase
     #if DEBUG && os(iOS)
+    /// Keep fields in sync with `FocusJourneyTests.FixtureResetRequest`.
     private struct FixtureResetRequest: Decodable {
         let epoch: Int
         let args: [String]
+        let sendWatchFile: String?
     }
     /// Mirrors `FocusJourneyTests.isReusableLaunch` so only a clean `--ui-fixture --ui-still` launch with a reset file
     /// path can reset in-process.
@@ -52,16 +54,13 @@ private enum FixtureResetChannel {
             && args.contains("--ui-still")
             && (!requireReset || args.contains("--reset-ui-preferences"))
             && !args.contains("-UIPreferredContentSizeCategoryName")
-            && !args.contains("--ui-files")
-            && !args.contains("--ui-shared")
             && !args.contains(where: { $0.hasPrefix("--bench-") })
     }
     private static let fixtureResetPath: String? = {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["SOTTO_FIXTURE_RESET_FILE"], !path.isEmpty,
               isReusableFixtureArgs(ProcessInfo.processInfo.arguments, requireReset: false),
-              env["SOTTO_BENCH_FILE"] == nil,
-              env["SOTTO_SEND_WATCH_FILE"] == nil else { return nil }
+              env["SOTTO_BENCH_FILE"] == nil else { return nil }
         return path
     }()
     private static var startedReusableFixture: Bool { fixtureResetPath != nil }
@@ -97,6 +96,7 @@ private enum FixtureResetChannel {
         AlertCenter.shared.resetForFixture()
         resetThreadViewFixtureCaches()
         model.stopForFixtureReset()
+        SendWatch.resetForFixture(reportPath: request.sendWatchFile)
         DebugFlags.setArguments(request.args)
         model = AppModel()
         fixtureEpoch = request.epoch

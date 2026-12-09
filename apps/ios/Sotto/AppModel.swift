@@ -2354,13 +2354,18 @@ struct WatcherPageWatch: Equatable {
     /// Background fixture tasks (streaming, Watcher ticks, delayed confirmations) cancelled on an in-process fixture reset.
     private var fixtureTasks: [Task<Void, Never>] = []
     private var fixtureStopped = false
-    /// Stops background fixture tasks and clears static fixture hooks before an in-process UI fixture reset.
+    /// Stops background fixture tasks and clears static fixture hooks and temporary share folders before an in-process UI fixture reset.
     func stopForFixtureReset() {
         fixtureStopped = true
         detailReload?.cancel()
+        shareDelivery?.cancel()
+        shareDelivery = nil
+        heldShare = nil
         for task in fixtureTasks { task.cancel() }
         fixtureTasks.removeAll()
         Self.fixtureNotesAnswered = nil
+        try? FileManager.default.removeItem(at: Self.fixtureShareGroupFolder)
+        try? FileManager.default.removeItem(at: Self.takenSharesFolder)
     }
     /// The fixture hands a thread's messages over a moment after it opens, as a computer does over the network.
     private var fixtureSlowDetail = false
@@ -4663,16 +4668,27 @@ struct WatcherPageWatch: Equatable {
 
     // MARK: Shared to Sotto (ADR-0157)
 
+    private static var takenSharesFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("Shared", isDirectory: true)
+    }
+    #if DEBUG && os(iOS)
+    private static var fixtureShareGroupFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("ui-share-group", isDirectory: true)
+    }
+    #endif
     /// Takes what the share extension left in the App Group's inbox, when Sotto opens or comes forward, and puts it in
     /// Watcher's box: its words in the text field, its photos and files attached, the caret in the field. Several shares
     /// waiting go in together. Where no computer shows this iPhone Watcher, they go in the next new thread instead.
     func takeShares() {
+        #if DEBUG && os(iOS)
+        guard !fixtureStopped else { return }
+        #endif
         guard shareDelivery == nil, heldShare == nil, let container = shareContainer else { return }
         let shares = ShareInbox.pending(in: container)
         guard !shares.isEmpty else { return }
         // Moved into this app's own temporary folder, so the extension never writes over a share being read. Anything there
         // from before this launch is what a crash left mid-read, and goes.
-        let taken = FileManager.default.temporaryDirectory.appendingPathComponent("Shared", isDirectory: true)
+        let taken = Self.takenSharesFolder
         if !sharesSwept { sharesSwept = true; try? FileManager.default.removeItem(at: taken) }
         try? FileManager.default.createDirectory(at: taken, withIntermediateDirectories: true)
         var arrival = SharedArrival()
@@ -4686,6 +4702,7 @@ struct WatcherPageWatch: Equatable {
         guard !arrival.folders.isEmpty else { return }
         shareDelivery = Task { [weak self] in
             await self?.deliver(arrival)
+            guard !Task.isCancelled else { return }
             self?.shareDelivery = nil
             // One that came while this one was on its way.
             self?.takeShares()
@@ -4694,13 +4711,14 @@ struct WatcherPageWatch: Equatable {
     private var shareContainer: URL? {
         #if DEBUG && os(iOS)
         // The journeys build unsigned, with no App Group, so their shares wait in a folder of the app's own.
-        if isUIFixture { return FileManager.default.temporaryDirectory.appendingPathComponent("ui-share-group", isDirectory: true) }
+        if isUIFixture { return Self.fixtureShareGroupFolder }
         #endif
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: ShareInbox.appGroup)
     }
     /// Waits, a few seconds at most, for a computer still being reached to show Watcher before sending a share elsewhere.
     private func deliver(_ arrival: SharedArrival) async {
         for _ in 0..<60 {
+            guard !Task.isCancelled else { return }
             if let hostID = watcherHostID, online(hostID), let page = watcherPage(hostID) {
                 // A message on its way holds the box; the share waits for it.
                 if page.current != nil, !preparingSends.contains(PhotoBox.watcher(hostID: hostID).id) {
@@ -4712,7 +4730,9 @@ struct WatcherPageWatch: Equatable {
                 if page.current == nil { break }
             } else if !computers.contains(where: { (live[$0.hostID]?.status ?? .connecting) == .connecting }) { break }
             try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
         }
+        guard !Task.isCancelled else { return }
         heldShare = arrival
         shareOpened = .newThread
     }
