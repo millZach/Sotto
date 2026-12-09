@@ -1,6 +1,6 @@
 import type { AgentActivity } from '../../shared/agentActivity'
 import type { AgentHostSnapshot, AgentMessage, AgentState, AgentThread, AgentThreadDetail, AgentThreadDetailDelta, AgentThreadDetailUpdate } from '../../shared/agents'
-import { applyAgentThreadDetailDelta, diffAgentThreadDetail, isAgentThreadDetailDelta, withAppendsWhole } from '../../shared/agentThreadDetail'
+import { diffAgentThreadDetailWithApplied, isAgentThreadDetailDelta, withAppendsWhole } from '../../shared/agentThreadDetail'
 import { immutableActivities, isImmutableActivities } from './activitySnapshots'
 import { clonePlainData } from './cloneHostSnapshot'
 import { PhoneDetailCache, type PhoneDetailResult } from './phoneDetailCache'
@@ -187,6 +187,8 @@ export class DetailSends {
     const activities = pane === undefined ? undefined : clonePlainData(pane) as AgentActivity[]
     // The snapshot is the undecorated history: decoration is a fact about the preview store rather than
     // about the thread, and diffing decorated against live would report every image message as changed.
+    // Freezing `snapshotMessages` lets activity-only deltas reuse the message array without copying it.
+    Object.freeze(snapshotMessages)
     this.detailSnapshots.set(threadId, { threadId, revision, messages: snapshotMessages,
       ...(activities === undefined ? {} : { activities: this.context.dependencies.streamingPublishCost === true
         ? immutableActivities(pane!) : activities }) })
@@ -237,15 +239,17 @@ export class DetailSends {
   detailUpdate(thread: AgentThread, revision: number, pane = this.context.paneActivities(thread)): AgentThreadDetailUpdate | null {
     const held = this.detailSnapshots.get(thread.id)
     if (held !== undefined) {
-      const delta = diffAgentThreadDetail(held, { messages: this.context.presentedMessages(thread), activities: pane }, revision,
+      const diffed = diffAgentThreadDetailWithApplied(held, { messages: this.context.presentedMessages(thread), activities: pane }, revision,
         this.context.dependencies.streamingPublishCost === true ? this.context.certifiedActivitySignature() : undefined)
-      const advanced = delta === null ? null : applyAgentThreadDetailDelta(held, delta)
-      if (delta !== null && advanced !== null) {
-        // The pane's own records, when they are certified and in the order the delta reached: frozen, never edited, and the
-        // records the next publish hands over, so its diff meets them by identity rather than by signature (#1248).
+      if (diffed !== null) {
+        const { delta, applied: advanced } = diffed
+        // Keep the private snapshot message list frozen so subsequent activity-only deltas reuse it without copying.
+        Object.freeze(advanced.messages)
+        // The pane's own records, when they are certified (already verified to match `advanced.activities` in order by
+        // `diffAgentThreadDetailWithApplied`): frozen, never edited, and the records the next publish hands over, so
+        // its diff meets them by identity rather than by signature (#1248).
         if (this.context.dependencies.streamingPublishCost === true && advanced.activities && advanced.activities !== pane) advanced.activities = pane !== undefined
-          && isImmutableActivities(pane) && pane.length === advanced.activities.length
-          && pane.every((record, index) => record === advanced.activities![index] || record.id === advanced.activities![index]!.id)
+          && isImmutableActivities(pane)
           ? pane as AgentActivity[] : immutableActivities(advanced.activities)
         this.detailSnapshots.set(thread.id, advanced)
         this.publishedDetail.set(thread.id, revision)
@@ -275,6 +279,7 @@ export class DetailSends {
   }
   /** A delta's whole messages carry the same preview markers a full detail's would; its appends carry text alone. */
   private decorateDetailDelta(thread: AgentThread, delta: AgentThreadDetailDelta): AgentThreadDetailDelta {
+    if (!delta.messageDeltas.some(item => !('appendText' in item))) return delta
     const messageDeltas = delta.messageDeltas.map(item => 'appendText' in item ? item : { message: structuredClone(item.message) })
     const messages = messageDeltas.flatMap(item => 'appendText' in item ? [] : [item.message])
     if (messages.length > 0) this.decorateHost({ ...this.state.host, threads: [{ ...thread, messages }] })
