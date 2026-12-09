@@ -262,10 +262,9 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
 
   // ---- Connecting ----------------------------------------------------------------------------------------------------
 
-  async connect(): Promise<AgentHostSnapshot> {
-    this.disconnect(); await this.closed()
-    const generation = this.generation
-    try {
+  private formatVersion(version: string): { readonly version: string; readonly verifiedVersion?: string | undefined } { return { version: `${version} / ACP ${CURSOR_ACP_VERSION}`, verifiedVersion: compareCursorVersions(version, CURSOR_CLI_VERSION) > 0 ? CURSOR_CLI_VERSION : undefined } }
+  connect(): Promise<AgentHostSnapshot> {
+    return this.connectHost(async generation => {
       await mkdir(this.configDirectory, { recursive: true })
       const program = this.options.program ?? await findCursorProgram(this.options.environment)
       if (!program || !isAbsolute(program.executable)) throw new ProviderUnavailable('not-installed', 'Install Cursor’s CLI, then connect Cursor again. Your threads are kept.')
@@ -276,32 +275,8 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
       await writeCursorConfig(this.configDirectory, this.serverNames())
       await this.readCatalog(program, generation)
       if (!this.state.models.length) throw new ProviderUnavailable('signed-out', 'Cursor listed no models. Sign in to Cursor, then connect it again. Your threads are kept.', version)
-      const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
-      this.assertGeneration(generation)
-      for (const id of this.forgottenAliasIds) delete aliases[id]
-      this.aliases = aliases; this.aliasesLoaded = true; this.indexes.clear(); this.state.projects = projects; this.program = program
-      this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
-      for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
-      this.state.connected = true; this.state.version = `${version} / ACP ${CURSOR_ACP_VERSION}`
-      delete this.state.error; delete this.state.problem; delete this.state.requiredVersion
-      if (compareCursorVersions(version, CURSOR_CLI_VERSION) > 0) this.state.verifiedVersion = CURSOR_CLI_VERSION
-      else delete this.state.verifiedVersion
-      // A thread that cannot open is that thread's error, not the provider's: the rest stay usable.
-      await Promise.all([...this.observed].filter(id => this.aliases[id]?.cursorSessionId).map(id => this.open(id).catch((error: unknown) => {
-        if (generation !== this.generation) return
-        this.markOpenFailed(id, error)
-      })))
-      this.assertGeneration(generation)
-      this.reaper.start(); this.emit(); return this.current()
-    } catch (error) {
-      if (generation === this.generation) this.disconnect()
-      if (error instanceof WatcherProfileRefusal) throw error
-      const refused = error instanceof ProviderUnavailable
-      const detail = refused || error instanceof CursorUncertain ? error.message : error instanceof Error && /^Sotto could not read/u.test(error.message) ? error.message : ''
-      const message = ['Could not connect Cursor.', detail, refused ? '' : 'Connect again to retry.'].filter(Boolean).join(' ')
-      if (refused) throw new ProviderUnavailable(error.problem, message, error.version, error.requiredVersion)
-      throw new Error(message, { cause: error })
-    }
+      return { ...this.formatVersion(version), beforeConnected: () => { this.program = program } }
+    })
   }
   /** Read Cursor's models on a process of its own, which makes no session and ends once it has answered. */
   private async readCatalog(program: CursorProgram, generation: number): Promise<void> {
@@ -318,31 +293,15 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
     } finally { probe.close() }
   }
 
-  /**
-   * Cursor's client on disk was updated while Sotto stayed connected (ADR-0042, ADR-0038). Find it again and hold it to
-   * the floor; every new process starts from it, and each thread moves onto it as it goes idle. Nothing is cancelled or
-   * answered here, and a client Sotto cannot find or would refuse leaves everything as it was.
-   */
-  async clientUpdated(): Promise<void> {
-    if (!this.state.connected) return
-    const generation = this.generation
-    const program = this.options.program ?? await findCursorProgram(this.options.environment).catch(() => undefined)
-    if (generation !== this.generation || !this.state.connected) return
-    if (!program) throw new Error('Cursor was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check Cursor’s CLI, then connect Cursor again.')
-    let version: string
-    try { version = await readCursorVersion(program, this.environment()) }
-    catch (error) {
-      if (generation !== this.generation || !this.state.connected) return
-      throw new Error('Cursor was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect Cursor again to try the new version.', { cause: error })
-    }
-    if (generation !== this.generation || !this.state.connected) return
-    if (compareCursorVersions(version, CURSOR_CLI_VERSION) < 0) throw new Error(`Cursor was updated, but Sotto cannot run ${version}: ${CURSOR_CLI_VERSION} or newer is needed. Threads that are working carry on and nothing was lost.`)
-    this.program = program; this.clientRevision++
-    this.state.version = `${version} / ACP ${CURSOR_ACP_VERSION}`
-    if (compareCursorVersions(version, CURSOR_CLI_VERSION) > 0) this.state.verifiedVersion = CURSOR_CLI_VERSION
-    else delete this.state.verifiedVersion
-    for (const [id, connection] of this.connections) if (connection.clientRevision < this.clientRevision) this.outdated.add(id)
-    this.emit()
+  /** Re-validate Cursor's updated CLI on disk and outdate older processes via `AcpSessionHost.runClientUpdate`. */
+  clientUpdated(): Promise<void> {
+    return this.runClientUpdate({
+      find: () => this.options.program ?? findCursorProgram(this.options.environment).catch(() => undefined),
+      notFoundMessage: 'Cursor was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check Cursor’s CLI, then connect Cursor again.',
+      readVersion: program => readCursorVersion(program, this.environment()),
+      checkVersion: version => { if (compareCursorVersions(version, CURSOR_CLI_VERSION) < 0) throw new Error(`Cursor was updated, but Sotto cannot run ${version}: ${CURSOR_CLI_VERSION} or newer is needed. Threads that are working carry on and nothing was lost.`) },
+      apply: (program, version) => { this.program = program; return this.formatVersion(version) },
+    })
   }
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------

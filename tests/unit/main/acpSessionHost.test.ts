@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -19,6 +19,8 @@ import {
 } from '../../../src/main/agents/acpAdapterState'
 import {
   AcpSessionHost,
+  type AcpClientUpdateOptions,
+  type AcpConnectReady,
   type AcpNewAliasBase,
   type AcpPendingRequest,
   type AcpPreparedSend,
@@ -30,8 +32,9 @@ import { CursorAcpHost } from '../../../src/main/agents/cursor'
 import { DeepSeekAcpHost } from '../../../src/main/agents/deepseek'
 import { HermesAcpHost } from '../../../src/main/agents/hermes'
 import { OwnServerAcpHost } from '../../../src/main/agents/ownServerAcpHost'
+import { ProviderUnavailable } from '../../../src/main/agents/providerProblem'
 import type { AgentHostCommand, AgentHostResult } from '../../../src/main/agents/host'
-import { WatcherHistoryRefusal } from '../../../src/main/agents/watcherProfile'
+import { WatcherHistoryRefusal, WatcherProfileRefusal } from '../../../src/main/agents/watcherProfile'
 
 class FakeUncertain extends Error {}
 class FakeRejected extends Error {}
@@ -148,6 +151,14 @@ class TestAcpHost extends AcpSessionHost<FakeAlias, FakeIndex, FakeRpc, FakeConn
   protected override activityThread(id: string, historyFromEvents: boolean) {
     this.activityThreadCalls++
     return super.activityThread(id, historyFromEvents)
+  }
+
+  runConnectHost(prepare: (generation: number) => Promise<AcpConnectReady>): Promise<AgentHostSnapshot> {
+    return this.connectHost(prepare)
+  }
+
+  runClientUpdateHost<Client, Context = void>(options: AcpClientUpdateOptions<Client, Context>): Promise<void> {
+    return this.runClientUpdate(options)
   }
 
   async connect(): Promise<AgentHostSnapshot> {
@@ -815,6 +826,252 @@ describe('AcpSessionHost', () => {
       }
       visit(sourceFile)
       expect(abstractFields).toEqual([])
+    }
+  })
+
+  it('connectHost loads stores, strips forgotten aliases on disk, sets models, and isolates per-thread open failures', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-connect-host-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir)
+    try {
+      await host.connect()
+      host.addAlias('kept', 'sess-kept')
+      host.addAlias('gone', 'sess-gone')
+      await (host as unknown as { persist(): Promise<void> }).persist()
+      const savedBeforeForget = await readFile(join(dir, 'threads.json'), 'utf8')
+      await host.forgetThread('gone')
+      // Simulate a concurrent/stale disk state still carrying the forgotten alias so connectHost's purge is exercised.
+      await writeFile(join(dir, 'threads.json'), savedBeforeForget, 'utf8')
+      await host.observeThreads(['kept'])
+
+      const order: string[] = []
+      host.failLoadWith = new Error('session broken')
+      const models = [{ id: 'm2', provider: 'TestAcp', name: 'Model 2', ready: true, defaultReasoningEffort: 'medium', reasoningEfforts: ['medium'], runtimeModes: ['approval-required'] as AgentRuntimeMode[] }]
+      const snap = await host.runConnectHost(async () => ({
+        version: '2.0.0 / ACP 1',
+        verifiedVersion: '1.5.0',
+        models,
+        beforeConnected: () => { order.push('beforeConnected') },
+        afterOpened: () => { order.push('afterOpened') },
+      }))
+      expect(snap.connected).toBe(true)
+      expect(snap.version).toBe('2.0.0 / ACP 1')
+      expect(snap.verifiedVersion).toBe('1.5.0')
+      expect(snap.models.map(m => m.id)).toEqual(['m2'])
+      expect(snap.threads.map(t => t.id)).toEqual(['kept'])
+      expect(snap.threads[0]?.status).toBe('error')
+      expect(order).toEqual(['beforeConnected', 'afterOpened'])
+
+      // Clear verifiedVersion when omitted on a subsequent connect.
+      host.failLoadWith = undefined
+      const second = await host.runConnectHost(async () => ({ version: '1.5.0 / ACP 1' }))
+      expect(second.verifiedVersion).toBeUndefined()
+    } finally {
+      host.disconnect()
+      await host.closed()
+    }
+  })
+
+  it('connectHost formats provider errors and never disconnects a newer generation', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-connect-err-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir)
+    try {
+      await expect(host.runConnectHost(async () => { throw new WatcherProfileRefusal('watcher blocked') }))
+        .rejects.toThrow('watcher blocked')
+
+      const unavailable = await host.runConnectHost(async () => {
+        throw new ProviderUnavailable('too-old', 'Need 2.0.', '1.0', '2.0')
+      }).catch((e: unknown) => e)
+      expect(unavailable).toBeInstanceOf(ProviderUnavailable)
+      expect(unavailable).toMatchObject({ problem: 'too-old', version: '1.0', requiredVersion: '2.0', message: 'Could not connect TestAcp. Need 2.0.' })
+
+      await expect(host.runConnectHost(async () => { throw new FakeUncertain('Wire dropped.') }))
+        .rejects.toThrow('Could not connect TestAcp. Wire dropped. Connect again to retry.')
+      await expect(host.runConnectHost(async () => { throw new Error('Sotto could not read the installed version.') }))
+        .rejects.toThrow('Could not connect TestAcp. Sotto could not read the installed version. Connect again to retry.')
+      await expect(host.runConnectHost(async () => { throw new Error('secret internal stack detail') }))
+        .rejects.toThrow('Could not connect TestAcp. Connect again to retry.')
+      expect((await host.snapshot()).connected).toBe(false)
+
+      // A stale connectHost whose generation was superseded rejects without disconnecting the newer connect.
+      let releaseStale!: () => void
+      const stale = host.runConnectHost(() => new Promise<AcpConnectReady>(resolve => {
+        releaseStale = () => resolve({ version: '1.0.0 / ACP 1' })
+      }))
+      await expect.poll(() => typeof releaseStale).toBe('function')
+      const newer = await host.runConnectHost(async () => ({ version: '2.0.0 / ACP 1' }))
+      expect(newer.connected).toBe(true)
+      releaseStale()
+      await expect(stale).rejects.toThrow('Could not connect TestAcp. TestAcp’s connection changed before this could finish. Connect again to retry.')
+      expect((await host.snapshot()).connected).toBe(true)
+      expect((await host.snapshot()).version).toBe('2.0.0 / ACP 1')
+    } finally {
+      host.disconnect()
+      await host.closed()
+    }
+  })
+
+  it('runClientUpdate rejects invalid updates without outdating, updates valid clients, and clears verifiedVersion', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-client-update-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir)
+    try {
+      // Disconnected no-op.
+      let foundCalls = 0
+      await host.runClientUpdateHost({
+        find: () => { foundCalls++; return '/bin/test' },
+        notFoundMessage: 'missing',
+        readVersion: async () => '2.0.0',
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })
+      expect(foundCalls).toBe(0)
+
+      await host.connect()
+      host.addAlias('t1', 'sess-1')
+      const liveRpc = (await host.openForTest('t1')).rpc
+      let afterVersionCalls = 0
+
+      // Missing binary, unreadable version, empty version, and version below floor all reject without outdating or changing version.
+      await expect(host.runClientUpdateHost({
+        find: async () => undefined,
+        notFoundMessage: 'TestAcp missing.',
+        readVersion: async () => '2.0.0',
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })).rejects.toThrow('TestAcp missing.')
+
+      await expect(host.runClientUpdateHost({
+        find: () => '/bin/test',
+        notFoundMessage: 'missing',
+        readVersion: async () => { throw new Error('ENOENT') },
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })).rejects.toThrow('TestAcp was updated, but the new version did not answer.')
+
+      await expect(host.runClientUpdateHost({
+        find: () => '/bin/test',
+        notFoundMessage: 'missing',
+        readVersion: async () => undefined,
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })).rejects.toThrow('TestAcp was updated, but the new version did not answer.')
+
+      await expect(host.runClientUpdateHost({
+        find: () => '/bin/test',
+        notFoundMessage: 'missing',
+        readVersion: async () => '0.5.0',
+        checkVersion: () => { throw new Error('Too old.') },
+        afterVersion: async () => { afterVersionCalls++ },
+        apply: (_c, v) => ({ version: v }),
+      })).rejects.toThrow('Too old.')
+      expect(afterVersionCalls).toBe(0)
+      expect((await host.snapshot()).version).toBe('1.0')
+      expect(host.hasConnection('t1')).toBe(true)
+
+      // Valid update runs afterVersion, updates version/verifiedVersion, and closes the idle older-revision session.
+      await host.runClientUpdateHost({
+        find: () => '/bin/test-new',
+        notFoundMessage: 'missing',
+        readVersion: async () => '2.1.0',
+        checkVersion: () => undefined,
+        afterVersion: async () => { afterVersionCalls++ },
+        apply: (_c, v) => ({ version: `${v} / ACP 1`, verifiedVersion: '2.0.0' }),
+      })
+      expect(afterVersionCalls).toBe(1)
+      const after = await host.snapshot()
+      expect(after.version).toBe('2.1.0 / ACP 1')
+      expect(after.verifiedVersion).toBe('2.0.0')
+      await liveRpc.closed
+
+      // Subsequent update omitting verifiedVersion clears it.
+      await host.runClientUpdateHost({
+        find: () => '/bin/test-floor',
+        notFoundMessage: 'missing',
+        readVersion: async () => '2.0.0',
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: `${v} / ACP 1` }),
+      })
+      expect((await host.snapshot()).verifiedVersion).toBeUndefined()
+    } finally {
+      host.disconnect()
+      await host.closed()
+    }
+  })
+
+  it('runClientUpdate aborts quietly when disconnected during find, readVersion, or afterVersion', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-client-race-'))
+    dirs.push(dir)
+    const host = new TestAcpHost(dir)
+    try {
+      // 1. Disconnect during find.
+      await host.connect()
+      let releaseFind!: () => void
+      const raceFind = host.runClientUpdateHost({
+        find: () => new Promise<string>(resolve => { releaseFind = () => resolve('/bin/test') }),
+        notFoundMessage: 'missing',
+        readVersion: async () => '9.0.0',
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })
+      await expect.poll(() => typeof releaseFind).toBe('function')
+      host.disconnect()
+      releaseFind()
+      await expect(raceFind).resolves.toBeUndefined()
+      expect((await host.snapshot()).version).toBe('1.0')
+
+      // 2. Disconnect during readVersion.
+      await host.connect()
+      let releaseRead!: () => void
+      const raceRead = host.runClientUpdateHost({
+        find: () => '/bin/test',
+        notFoundMessage: 'missing',
+        readVersion: () => new Promise<string>((_resolve, reject) => { releaseRead = () => reject(new Error('killed')) }),
+        checkVersion: () => undefined,
+        apply: (_c, v) => ({ version: v }),
+      })
+      await expect.poll(() => typeof releaseRead).toBe('function')
+      host.disconnect()
+      releaseRead()
+      await expect(raceRead).resolves.toBeUndefined()
+      expect((await host.snapshot()).version).toBe('1.0')
+
+      // 3. Disconnect during afterVersion.
+      await host.connect()
+      let releaseAfter!: () => void
+      const raceAfter = host.runClientUpdateHost({
+        find: () => '/bin/test',
+        notFoundMessage: 'missing',
+        readVersion: async () => '9.0.0',
+        checkVersion: () => undefined,
+        afterVersion: () => new Promise<void>(resolve => { releaseAfter = resolve }),
+        apply: (_c, v) => ({ version: v }),
+      })
+      await expect.poll(() => typeof releaseAfter).toBe('function')
+      host.disconnect()
+      releaseAfter()
+      await expect(raceAfter).resolves.toBeUndefined()
+      expect((await host.snapshot()).version).toBe('1.0')
+    } finally {
+      host.disconnect()
+      await host.closed()
+    }
+  })
+
+  it('AntigravityAcpHost.clientUpdated propagates signInNow credential-store errors unchanged', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-agy-update-signin-'))
+    dirs.push(dir)
+    const agy = new AntigravityAcpHost(dir, {
+      executable: '/bin/fake-agy',
+      signIn: async () => { throw new Error('Unlock your operating system credential store to continue.') },
+    })
+    try {
+      ;(agy as unknown as { state: AgentHostSnapshot }).state.connected = true
+      await expect(agy.clientUpdated()).rejects.toThrow('Unlock your operating system credential store to continue.')
+    } finally {
+      agy.disconnect()
+      await agy.closed()
     }
   })
 })

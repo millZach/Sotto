@@ -333,6 +333,7 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
   protected sessionIdOf(alias: Alias): string | undefined { return alias.antigravitySessionId }
   protected createIndex(alias: Alias): ThreadIndex { return new AcpThreadIndex(alias, KEPT) }
   protected isUncertainError(error: unknown): boolean { return error instanceof AntigravityUncertain }
+  protected override isConnectDetailError(error: unknown): boolean { return this.isUncertainError(error) }
   protected isRejectedError(error: unknown): boolean { return error instanceof AntigravityRejected }
   protected createUncertainError(message: string): Error { return new AntigravityUncertain(message) }
   protected declinePending(pending: Pending): unknown { return antigravityDecline(pending) }
@@ -465,10 +466,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
 
   // ---- Connecting ----------------------------------------------------------------------------------------------------
 
-  async connect(): Promise<AgentHostSnapshot> {
-    this.disconnect(); await this.closed()
-    const generation = this.generation
-    try {
+  connect(): Promise<AgentHostSnapshot> {
+    return this.connectHost(async generation => {
       await mkdir(this.folders.gemini, { recursive: true })
       const executable = this.options.executable ?? await findAntigravityExecutable(this.options.environment, await this.options.lookup?.())
       if (!executable || !isAbsolute(executable)) throw new ProviderUnavailable('not-installed', 'Install Antigravity from its row in Settings › Providers, then connect again. Your threads are kept.')
@@ -478,30 +477,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
       await writeAntigravitySettings(this.folders, signIn)
       const version = await this.readCatalog(executable, signIn, generation)
       if (!this.state.models.length) throw new ProviderUnavailable('signed-out', 'Antigravity listed no models for this account. Sign in again, then connect. Your threads are kept.', version)
-      const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
-      this.assertGeneration(generation)
-      for (const id of this.forgottenAliasIds) delete aliases[id]
-      this.aliases = aliases; this.aliasesLoaded = true; this.indexes.clear(); this.state.projects = projects; this.executable = executable
-      this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
-      for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
-      this.state.connected = true; this.state.version = `${version ?? 'unknown'} / ACP ${ANTIGRAVITY_ACP_VERSION}`
-      delete this.state.error; delete this.state.problem; delete this.state.requiredVersion
-      await Promise.all([...this.observed].filter(id => this.aliases[id]?.antigravitySessionId).map(id => this.open(id).catch((error: unknown) => {
-        if (generation !== this.generation) return
-        this.markOpenFailed(id, error)
-      })))
-      this.assertGeneration(generation)
-      this.restoreChildWatches()
-      this.reaper.start(); this.emit(); return this.current()
-    } catch (error) {
-      if (generation === this.generation) this.disconnect()
-      if (error instanceof WatcherProfileRefusal) throw error
-      const refused = error instanceof ProviderUnavailable
-      const detail = refused || error instanceof AntigravityUncertain ? error.message : ''
-      const message = ['Could not connect Antigravity.', detail, refused ? '' : 'Connect again to retry.'].filter(Boolean).join(' ')
-      if (refused) throw new ProviderUnavailable(error.problem, message, error.version, error.requiredVersion)
-      throw new Error(message, { cause: error })
-    }
+      return { version: `${version ?? 'unknown'} / ACP ${ANTIGRAVITY_ACP_VERSION}`, beforeConnected: () => { this.executable = executable }, afterOpened: () => this.restoreChildWatches() }
+    })
   }
   /**
    * The account's models, read the way T3 reads them: a session of its own in a scratch folder, its `model` option, and
@@ -615,22 +592,16 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
    * it offers. A read that fails keeps the list from before, as it was: the update itself still holds, and the next
    * connect reads the list again.
    */
-  async clientUpdated(): Promise<void> {
-    if (!this.state.connected) return
-    const generation = this.generation
-    const executable = this.options.executable ?? await findAntigravityExecutable(this.options.environment, await this.options.lookup?.()).catch(() => undefined)
-    if (generation !== this.generation || !this.state.connected) return
-    if (!executable) throw new Error('Antigravity was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Connect Antigravity again.')
-    const version = await readAntigravityVersion(executable, this.prefix(executable), antigravityEnvironment(this.folders, await this.signInNow(), this.options.environment))
-    if (generation !== this.generation || !this.state.connected) return
-    if (!version) throw new Error('Antigravity was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect Antigravity again to try the new version.')
-    if (!meetsAntigravityFloor(version)) throw new Error(`Antigravity was updated, but Sotto cannot run ${version}: ${ANTIGRAVITY_CLI_FLOOR} or newer is needed. Threads that are working carry on and nothing was lost.`)
-    await this.readCatalog(executable, await this.signInNow(), generation).catch(() => undefined)
-    if (generation !== this.generation || !this.state.connected) return
-    this.executable = executable; this.clientRevision++
-    this.state.version = `${version} / ACP ${ANTIGRAVITY_ACP_VERSION}`
-    for (const [id, connection] of this.connections) if (connection.clientRevision < this.clientRevision) this.outdated.add(id)
-    this.emit()
+  clientUpdated(): Promise<void> {
+    return this.runClientUpdate({
+      find: () => this.options.executable ?? Promise.resolve(this.options.lookup?.()).then(lookup => findAntigravityExecutable(this.options.environment, lookup).catch(() => undefined)),
+      notFoundMessage: 'Antigravity was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Connect Antigravity again.',
+      prepareVersion: () => this.signInNow(),
+      readVersion: (executable, signIn) => readAntigravityVersion(executable, this.prefix(executable), antigravityEnvironment(this.folders, signIn, this.options.environment)),
+      checkVersion: version => { if (!meetsAntigravityFloor(version)) throw new Error(`Antigravity was updated, but Sotto cannot run ${version}: ${ANTIGRAVITY_CLI_FLOOR} or newer is needed. Threads that are working carry on and nothing was lost.`) },
+      afterVersion: async (executable, generation) => { await this.readCatalog(executable, await this.signInNow(), generation).catch(() => undefined) },
+      apply: (executable, version) => { this.executable = executable; return { version: `${version} / ACP ${ANTIGRAVITY_ACP_VERSION}` } },
+    })
   }
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------
