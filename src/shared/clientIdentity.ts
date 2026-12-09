@@ -6,9 +6,33 @@ export function hostEntityKey(hostId: string | undefined, id: string): string {
   return hostId === undefined ? id : `host:${hostId}:${id}`
 }
 
+function isAsciiHex(code: number): boolean {
+  return (code >= 48 && code <= 57) || ((code | 32) >= 97 && (code | 32) <= 102)
+}
+
 export function parseHostEntityKey(key: string): { hostId: string; id: string } | null {
-  const match = /^host:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):([\s\S]+)$/iu.exec(key)
-  return match ? { hostId: match[1]!, id: match[2]! } : null
+  // Matches /^host:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):([\s\S]+)$/iu without regex allocation.
+  if (key.length < 43) return null
+  const c2 = key.charCodeAt(2)
+  if (
+    key.charCodeAt(4) !== 58
+    || key.charCodeAt(41) !== 58
+    || (key.charCodeAt(0) | 32) !== 104
+    || (key.charCodeAt(1) | 32) !== 111
+    || ((c2 | 32) !== 115 && c2 !== 0x17f)
+    || (key.charCodeAt(3) | 32) !== 116
+    || key.charCodeAt(13) !== 45
+    || key.charCodeAt(18) !== 45
+    || key.charCodeAt(23) !== 45
+    || key.charCodeAt(28) !== 45
+  ) {
+    return null
+  }
+  for (let i = 5; i < 41; i++) {
+    if (i === 13 || i === 18 || i === 23 || i === 28) continue
+    if (!isAsciiHex(key.charCodeAt(i))) return null
+  }
+  return { hostId: key.slice(5, 41), id: key.slice(42) }
 }
 
 /**
@@ -31,20 +55,65 @@ const referenceLists = new Set(['threadIds', 'busyThreadIds'])
 // These are provider observations or user content, never client routing references.
 const opaque = new Set(['messages', 'activities', 'messageDeltas', 'activityDeltas', 'attachments', 'draftAttachments', 'questionAnswers', 'payload'])
 
-/** Only named Sotto references cross the identity boundary; arbitrary strings are never rewritten. */
+/** Only named Sotto references cross the identity boundary; arbitrary strings are never rewritten. Copy-on-write when nothing changes. */
 export function mapHostReferences<T>(value: T, map: (id: string) => string): T {
   return mapValue(value, map) as T
 }
+function isMappableObject(value: object, proto: unknown): boolean {
+  if ((proto === Object.prototype || proto === null) && !(Symbol.toStringTag in value)) return true
+  return Object.prototype.toString.call(value) === '[object Object]'
+}
+
 function mapValue(input: unknown, map: (id: string) => string): unknown {
-  if (Array.isArray(input)) return input.map(item => mapValue(item, map))
-  if (input === null || typeof input !== 'object' || Object.prototype.toString.call(input) !== '[object Object]') return input
-  return Object.fromEntries(Object.entries(input).map(([name, child]) => [name, mapEntry(input, name, child, map)]))
+  if (typeof input !== 'object' || input === null) return input
+  if (Array.isArray(input)) {
+    let copy: unknown[] | undefined
+    for (let i = 0; i < input.length; i++) {
+      const item = input[i]
+      if (typeof item !== 'object' || item === null) continue
+      const mapped = mapValue(item, map)
+      if (!Object.is(mapped, item)) {
+        copy ??= input.slice()
+        copy[i] = mapped
+      }
+    }
+    return copy ?? input
+  }
+  const proto = Object.getPrototypeOf(input) as unknown
+  if (!isMappableObject(input, proto)) return input
+  const record = input as Record<string, unknown>
+  let copy: Record<string, unknown> | undefined
+  for (const name in record) {
+    if (!Object.hasOwn(record, name)) continue
+    const child = record[name]
+    const mapped = mapEntry(record, name, child, map)
+    if (!Object.is(mapped, child)) {
+      copy ??= proto === null ? Object.assign(Object.create(null) as Record<string, unknown>, record) : { ...record }
+      copy[name] = mapped
+    }
+  }
+  return copy ?? record
 }
 /** One field of `parent` as `mapHostReferences` writes it: a reference keyed, a list of references keyed, anything else walked. */
-function mapEntry(parent: object, name: string, child: unknown, map: (id: string) => string): unknown {
-  return (references.has(name) || name === 'ownerId' && 'kind' in parent && parent.kind === 'thread') && typeof child === 'string' ? map(child)
-    : referenceLists.has(name) && Array.isArray(child) ? child.map(id => typeof id === 'string' ? map(id) : id)
-      : opaque.has(name) ? child : mapValue(child, map)
+function mapEntry(parent: Record<string, unknown>, name: string, child: unknown, map: (id: string) => string): unknown {
+  if (typeof child === 'string') {
+    return references.has(name) || (name === 'ownerId' && parent.kind === 'thread') ? map(child) : child
+  }
+  if (typeof child !== 'object' || child === null) return child
+  if (referenceLists.has(name) && Array.isArray(child)) {
+    let copy: unknown[] | undefined
+    for (let i = 0; i < child.length; i++) {
+      const item = child[i]
+      if (typeof item !== 'string') continue
+      const mapped = map(item)
+      if (mapped !== item) {
+        copy ??= child.slice()
+        copy[i] = mapped
+      }
+    }
+    return copy ?? child
+  }
+  return opaque.has(name) ? child : mapValue(child, map)
 }
 
 /**
@@ -127,9 +196,18 @@ export function projectClientAgentState(state: AgentState, previous?: ClientAgen
     before && made && Object.hasOwn(before, name) && samePlainData(before[name], parent[name]) ? made[name] : mapEntry(parent, name, parent[name], key)
   const host = state.host as unknown as Fields
   const hostFields: Record<string, unknown> = {}
-  for (const name of Object.keys(host)) if (name !== 'threads' && name !== 'models') hostFields[name] = field(last?.input.host as unknown as Fields | undefined, last?.hostFields, host, name)
+  const lastHostInput = last?.input.host as unknown as Fields | undefined
+  for (const name in host) {
+    if (!Object.hasOwn(host, name) || name === 'threads' || name === 'models') continue
+    hostFields[name] = field(lastHostInput, last?.hostFields, host, name)
+  }
+  const stateRecord = state as unknown as Fields
   const fields: Record<string, unknown> = {}
-  for (const name of Object.keys(state)) fields[name] = name === 'host' ? hostFields : field(last?.input as unknown as Fields | undefined, last?.fields, state as unknown as Fields, name)
+  const lastStateInput = last?.input as unknown as Fields | undefined
+  for (const name in stateRecord) {
+    if (!Object.hasOwn(stateRecord, name)) continue
+    fields[name] = name === 'host' ? hostFields : field(lastStateInput, last?.fields, stateRecord, name)
+  }
   const mapped = fields as unknown as AgentState, mappedHost = hostFields as unknown as AgentState['host']
   const projects = last && mappedHost.projects === last.hostFields.projects ? last.output.host.projects
     : mappedHost.projects.map(project => ({ ...project, id: hostEntityKey(project.hostId ?? hostId, project.id) }))
@@ -176,7 +254,13 @@ function projectThreads(threads: readonly AgentThread[], hostId: string, last: C
   const projected = threads.map((thread, position) => {
     if (before && made) {
       let at = position
-      if (before[at]?.id !== thread.id) at = (positions ??= new Map(before.map((item, index) => [item.id, index]))).get(thread.id) ?? -1
+      if (before[at]?.id !== thread.id) {
+        if (positions === undefined) {
+          positions = new Map<string, number>()
+          for (let i = 0; i < before.length; i++) positions.set(before[i]!.id, i)
+        }
+        at = positions.get(thread.id) ?? -1
+      }
       const prior = at < 0 ? undefined : before[at]
       if (prior && sameThreadRecord(prior, thread)) {
         if (at !== position) unchanged = false
@@ -276,7 +360,7 @@ function sameThreadRecord(left: AgentThread, right: AgentThread): boolean {
 
 /**
  * Whether two values are the same plain data: equal primitives, the same object, or lists and plain objects whose
- * entries are, under the same names in the same order. Anything else, such as a date or a map, must be the same object.
+ * entries are equal. Anything else, such as a date or a map, must be the same object.
  */
 function samePlainData(left: unknown, right: unknown): boolean {
   if (left === right) return true
@@ -286,14 +370,20 @@ function samePlainData(left: unknown, right: unknown): boolean {
     for (let index = 0; index < left.length; index++) if ((index in left) !== (index in right) || !samePlainData(left[index], right[index])) return false
     return true
   }
-  if (Array.isArray(right) || Object.prototype.toString.call(left) !== '[object Object]' || Object.prototype.toString.call(right) !== '[object Object]') return false
-  const names = Object.keys(left), others = Object.keys(right)
-  if (names.length !== others.length) return false
-  for (let index = 0; index < names.length; index++) {
-    const name = names[index]!
-    if (name !== others[index] || !samePlainData((left as Fields)[name], (right as Fields)[name])) return false
+  if (Array.isArray(right)) return false
+  if (!isMappableObject(left, Object.getPrototypeOf(left)) || !isMappableObject(right, Object.getPrototypeOf(right))) return false
+  const a = left as Fields, b = right as Fields
+  let keys = 0
+  for (const name in a) {
+    if (!Object.hasOwn(a, name)) continue
+    keys++
+    const av = a[name], bv = b[name]
+    if (av === bv ? av === undefined && !Object.hasOwn(b, name) : !samePlainData(av, bv)) return false
   }
-  return true
+  for (const name in b) {
+    if (Object.hasOwn(b, name) && --keys < 0) return false
+  }
+  return keys === 0
 }
 
 /**
