@@ -17,18 +17,15 @@ import { cursorAnswer, cursorDecline, cursorPending, type CursorPending } from '
 import { CursorSubagents } from './cursorSubagents'
 import { compareCursorVersions, cursorEnvironment, CursorRejected, CursorRpc, CursorUncertain, CURSOR_ACP_VERSION, CURSOR_CLI_VERSION, findCursorProgram,
   readCursorSignIn, readCursorVersion, writeCursorConfig, writeCursorSideConfig, type CursorFrame, type CursorProgram } from './cursorRpc'
-import type { AgentHostCommand, AgentSkillScope, ShortTextPrompt, WatcherLaunchProfile } from './host'
-import { watcherMayWrite } from './host'
+import type { AgentHostCommand, ShortTextPrompt, WatcherLaunchProfile } from './host'
 import { needsPerson, unreadableRequest } from './nativeRequests'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
-import { SIDE_WRITING_TIMEOUT_MS } from './sideWriting'
 import { settledThinking, thinkingSettledAs } from './thinkingActivity'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { MediaCapture, MediaFileCapture } from './threadMedia'
 import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
-import { existingWorkingDirectory } from './threadWorktrees'
 import { markTurnActivity } from './turnActivity'
 import { WatcherProfileRefusal } from './watcherProfile'
 import { WATCHER_SYSTEM_PROMPT } from './watcherPrompt'
@@ -163,8 +160,6 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
   /** Generated images whose file is being read, by activity ID (ADR-0170). */
   private readonly readingImages = new Set<string>()
   private facts = new Map<string, CursorModelFacts>()
-  /** The skills the newest session listed, for a thread whose own session has not said yet. */
-  private commands: AgentSkillCatalog['skills'] | undefined
   private program: CursorProgram | undefined
   private readonly configDirectory: string
 
@@ -693,26 +688,8 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
     return cursorAnswer(pending, command.answer, command.approved, command.questionAnswers, command.permissionChoice, command.skipped)
   }
 
-  // ---- Skills and short text -----------------------------------------------------------------------------------------
+  // ---- Short text ----------------------------------------------------------------------------------------------------
 
-  /** Cursor's skills, as `/name`, from what the thread's session listed (`available_commands_update`). */
-  async listThreadSkills(threadId: string, forceReload = false, scope?: AgentSkillScope): Promise<AgentSkillCatalog> {
-    void forceReload // Cursor lists its skills afresh whenever a session opens.
-    if (this.aliases[threadId]) await this.checkLaunchProfile(threadId)
-    const alias = this.aliases[threadId]
-    const cwd = alias?.cwd ?? (scope?.providerId === 'cursor' ? scope.workingDirectory : undefined) ?? ''
-    if (!this.state.connected) return { threadId, providerId: 'cursor', cwd, status: 'error', skills: [], errors: [], error: 'Connect Cursor to read its skills.' }
-    let skills = this.connections.get(threadId)?.commands
-    if (!skills && alias?.cursorSessionId) {
-      const connection = await this.open(threadId).catch(() => undefined)
-      // Cursor lists them just after the session opens.
-      for (let waited = 0; connection && !connection.commands && waited < 3_000; waited += 100) await new Promise(resolve => setTimeout(resolve, 100))
-      skills = connection?.commands
-    }
-    skills ??= this.commands
-    if (!skills) return { threadId, providerId: 'cursor', cwd, status: 'error', skills: [], errors: [], error: 'Cursor has not listed its skills yet. Open a Cursor thread, then try again.' }
-    return { threadId, providerId: 'cursor', cwd, status: 'ready', errors: [], skills: skills.map(skill => ({ ...skill })) }
-  }
   /**
    * Sotto's short text on Cursor (ADR-0026): one prompt in a session of its own, on a process of its own, in Cursor's
    * `ask` mode, on the thread's model at its least effort. The thread's session never hears of it. A side call uses no
@@ -720,50 +697,21 @@ export class CursorAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex, Cur
    * whose rules deny every tool, and the side session stays there; every request it makes is answered `cancelled`; and
    * a tool call that shows anyway stops the call, which then writes nothing.
    */
-  async writeShortText(id: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
-    const generation = this.generation
-    if (await this.checkLaunchProfile(id) && !watcherMayWrite(prompt.purpose)) return null
-    const alias = this.aliases[id], program = this.program
-    if (!this.state.connected || !program || !alias?.cursorSessionId) return null
-    const cwd = await existingWorkingDirectory(alias.cwd)
-    this.assertGeneration(generation)
-    await writeCursorSideConfig(this.sideConfigDirectory)
-    this.assertGeneration(generation)
-    let text = ''
-    let sessionId: string | undefined
-    /** The model reached for a tool: the call is stopped once, and writes nothing. */
-    let tooled = false
-    const stop = (rpc: CursorRpc): void => {
-      if (tooled) return
-      tooled = true
-      if (sessionId) { try { rpc.write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }) } catch { /* A closed pipe runs nothing more. */ } }
-    }
-    const writer = this.spawn(program, ['acp'], cwd, (frame, rpc) => {
-      if (frame.method && frame.id !== undefined) { void rpc.reply(frame.id, { outcome: { outcome: 'cancelled' } }).catch(() => undefined); if (sessionId) stop(rpc); return }
-      const params = record(frame.params), update = record(params?.update), content = record(update?.content)
-      if (frame.method !== 'session/update' || !sessionId || params?.sessionId !== sessionId) return
-      if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') { stop(rpc); return }
-      if (!tooled && update?.sessionUpdate === 'agent_message_chunk' && content?.type === 'text' && typeof content.text === 'string') text += content.text
-    }, () => undefined, this.sideConfigDirectory)
-    const abort = (): void => writer.close()
-    signal?.addEventListener('abort', abort, { once: true })
-    const timer = setTimeout(abort, SIDE_WRITING_TIMEOUT_MS); timer.unref()
-    try {
-      if (signal?.aborted) return null
-      await this.handshake(writer)
-      await writer.request('session/new', { cwd, mcpServers: [] }, value => { sessionId = sessionNewSchema.parse(value).sessionId })
-      const side: Connection = { rpc: writer, nonce: '', clientRevision: this.clientRevision, mode: 'approval-required', watcher: false, closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined,
-        subagents: new CursorSubagents() }
-      await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)))
-      await writer.request('session/set_config_option', { sessionId, configId: 'mode', value: 'ask' })
-      let ended = ''
-      await writer.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: `${prompt.instruction}\n\n${prompt.material}` }] }, value => { ended = acpPromptAnswerSchema.parse(value).stopReason }, true)
-      if (tooled || ended !== 'end_turn') return null
-      return text.trim() || null
-    } catch (error) {
-      if (signal?.aborted) return null
-      throw new Error('Cursor could not write this text. Nothing else changed.', { cause: error })
-    } finally { clearTimeout(timer); signal?.removeEventListener('abort', abort); writer.close() }
+  writeShortText(id: string, prompt: ShortTextPrompt, signal?: AbortSignal): Promise<string | null> {
+    return this.runShortText(id, prompt, signal, {
+      target: () => this.program,
+      prepare: async generation => { await writeCursorSideConfig(this.sideConfigDirectory); this.assertGeneration(generation) },
+      spawn: (program, cwd, _prepared, receive) => this.spawn(program, ['acp'], cwd, receive, () => undefined, this.sideConfigDirectory),
+      startSession: async (writer, alias, cwd, _prepared, setSessionId) => {
+        await this.handshake(writer)
+        let sessionId: string | undefined
+        await writer.request('session/new', { cwd, mcpServers: [] }, value => { sessionId = setSessionId(sessionNewSchema.parse(value).sessionId) })
+        const side: Connection = { rpc: writer, nonce: '', clientRevision: this.clientRevision, mode: 'approval-required', watcher: false, closing: false, model: undefined, effort: undefined, replay: undefined, commands: undefined,
+          subagents: new CursorSubagents() }
+        await this.applySettings(alias, side, writer, sessionId, alias.modelId, leastEffort(this.model(alias.modelId)))
+        await writer.request('session/set_config_option', { sessionId, configId: 'mode', value: 'ask' })
+      },
+    })
   }
 }
 
