@@ -801,8 +801,8 @@ import UIKit
         reveal(thread)
         thread.tap()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForPresence(timeout: 5))
-        XCTAssertTrue(byID("steps-run-long-final").waitForPresence(timeout: 10), "The long thread's messages arrive")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("steps-run-long-final").waitForExistence(timeout: 10), "The long thread's messages arrive")
         holdsTheEnd("pictures-open", "Opened at its end, the thread stays there while the pictures and photos near it load")
 
         // Back up past the latest turns' pictures, so the tiles at the end let go of theirs, then down again by dragging,
@@ -1275,7 +1275,7 @@ import UIKit
     private func watcherInLight() {
         app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
-        XCTAssertTrue(light.waitForPresence(timeout: 5))
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
         reveal(light, swipingDown: true)
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
@@ -2243,7 +2243,7 @@ import UIKit
         launch(Self.fixture)
         app.tab("Settings").tap()
         let dark = app.buttons["setting-dark"]
-        XCTAssertTrue(dark.waitForPresence(timeout: 5))
+        XCTAssertTrue(dark.waitForExistence(timeout: 5))
         XCTAssertEqual(dark.value as? String, "Selected", "Dark is the default")
         capture("settings-glow-top")
         // Turning an alert on is when iOS asks, so the journey only reads them.
@@ -2804,7 +2804,7 @@ import UIKit
         capture("computers-glow")
         app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
-        XCTAssertTrue(light.waitForPresence(timeout: 5))
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
         app.tab("Threads").tap()
@@ -2829,7 +2829,7 @@ import UIKit
             XCTAssertFalse(app.staticTexts["Answer sent."].exists)
             capture("feedback-" + scenario + "-dark")
             app.tab("Settings").tap()
-            XCTAssertTrue(app.buttons["setting-light"].waitForPresence(timeout: 5))
+            XCTAssertTrue(app.buttons["setting-light"].waitForExistence(timeout: 5))
             app.buttons["setting-light"].tap()
             let larger = app.buttons["setting-larger-text"]
             reveal(larger)
@@ -2890,7 +2890,7 @@ import UIKit
         launch(Self.fixture)
         app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
-        XCTAssertTrue(light.waitForPresence(timeout: 5))
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
         // Larger is a step of the five-step text size, where the earlier Larger text switch was.
@@ -2903,7 +2903,7 @@ import UIKit
         launch(["--ui-fixture"])
         capture("focus-light-larger-text")
         app.tab("Settings").tap()
-        XCTAssertTrue(light.waitForPresence(timeout: 5))
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
         XCTAssertEqual(light.value as? String, "Selected", "Appearance persists across launch")
         reveal(larger)
         XCTAssertEqual(larger.value as? String, "Selected", "Larger text persists across launch")
