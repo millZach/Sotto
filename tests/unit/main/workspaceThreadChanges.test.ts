@@ -317,9 +317,33 @@ describe('the workspace taking in changes and taking in everything', () => {
     // Both paths run: the changes path takes most publications in as changes, the other takes every one in whole.
     const taken = vi.spyOn(changed as unknown as { acceptThreads(changes: AgentHostChanges): unknown }, 'acceptThreads')
     const takenWhole = vi.spyOn(whole as unknown as { acceptThreads(changes: AgentHostChanges): unknown }, 'acceptThreads')
-    // Each workspace saves, and lets idle activity go, on a timer of its own; both save at the same point before each
-    // comparison, so what was let go to the store is compared, not when each timer happened to fire.
-    const settle = async (): Promise<void> => { await drain(changed, whole); for (const host of [changed, whole]) await host.flush(); await drain(changed, whole) }
+    // Hold background 250 ms write timers on both workspaces so they never race between comparisons; explicit saves
+    // (the save operation family, renameThread/setWorkspaceSettled/setDelegatedBy, and the final save) flush both at
+    // identical points without paying 200+ redundant disk writes (#1879).
+    type WorkspaceTimers = { writeSoon(): void; writeTimer: ReturnType<typeof setTimeout> | undefined; publishTimer: ReturnType<typeof setTimeout> | undefined; publishPending: boolean; publishCut: boolean; publishHeldOpening: boolean }
+    const timersOf = (host: WorkspaceHost): WorkspaceTimers => {
+      const inside = host as unknown as Record<string, unknown>
+      if (typeof inside.writeSoon !== 'function' || !('writeTimer' in inside) || !('publishTimer' in inside)
+        || typeof inside.publishPending !== 'boolean' || typeof inside.publishCut !== 'boolean' || typeof inside.publishHeldOpening !== 'boolean') {
+        throw new Error('workspaceThreadChanges expected WorkspaceHost internal writeSoon, writeTimer, publishTimer, publishPending, publishCut, and publishHeldOpening fields.')
+      }
+      return inside as unknown as WorkspaceTimers
+    }
+    const timers = [changed, whole].map(timersOf)
+    for (const inside of timers) {
+      if (inside.writeTimer !== undefined) { clearTimeout(inside.writeTimer); inside.writeTimer = undefined }
+      const spy = vi.spyOn(inside, 'writeSoon').mockImplementation(() => undefined)
+      cleanup.push(() => { spy.mockRestore() })
+    }
+    const settle = async (): Promise<void> => {
+      await drain(changed, whole)
+      // Once drained (`publishPending === false`), clear the idle 16 ms publish cooldown so the next round does not sleep behind it (#1879).
+      for (const inside of timers) {
+        if (inside.publishTimer !== undefined && !inside.publishPending) {
+          clearTimeout(inside.publishTimer); inside.publishTimer = undefined; inside.publishCut = false; inside.publishHeldOpening = false
+        }
+      }
+    }
     const both = async (work: (host: WorkspaceHost) => unknown): Promise<void> => { for (const host of [changed, whole]) await work(host); await settle() }
     const text = (host: WorkspaceHost, value: unknown): string => {
       const hostId = host.workspaceSnapshot().hostId!
@@ -382,6 +406,8 @@ describe('the workspace taking in changes and taking in everything', () => {
       await families[family]!(session, round)
       ran.set(family, (ran.get(family) ?? 0) + 1)
     }
+    await both(host => host.flush())
+    same('final save')
     expect([...ran.keys()].sort((left, right) => left - right), 'every operation family ran').toEqual([...families.keys()])
     expect(compared).toBeGreaterThan(40)
     expect(taken.mock.calls.length).toBeGreaterThan(20)
