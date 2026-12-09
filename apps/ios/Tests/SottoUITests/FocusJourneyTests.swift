@@ -46,7 +46,7 @@ import UIKit
         app.launchEnvironment["OS_ACTIVITY_DT_MODE"] = "NO"
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
-        if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 20)) }
+        if opensOnThreads { XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 20)) }
         let windowFrame = app.windows.firstMatch.frame
         if Self.needsPortraitSettle || windowFrame.width > windowFrame.height {
             waitForRenderedOrientation(landscape: false)
@@ -153,15 +153,14 @@ import UIKit
     /// its height read from its value: "Sheet Grabber", "Half screen" and "Expanded" are iOS 26's English words for them.
     private func expandSheet() {
         let grabber = app.buttons["Sheet Grabber"].firstMatch
-        XCTAssertTrue(grabber.waitForExistence(timeout: 5), "The sheet shows its grabber")
+        XCTAssertTrue(grabber.waitForPresence(timeout: 5), "The sheet shows its grabber")
         let window = app.windows.firstMatch
         let origin = window.coordinate(withNormalizedOffset: .zero)
         for _ in 0..<2 where grabber.value as? String != "Expanded" {
             let top = origin.withOffset(CGVector(dx: grabber.frame.midX - window.frame.minX, dy: 40))
             grabber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
                 .press(forDuration: 0.1, thenDragTo: top, withVelocity: .slow, thenHoldForDuration: 0.3)
-            let expanded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Expanded"), object: grabber)
-            if XCTWaiter.wait(for: [expanded], timeout: 10) == .completed { break }
+            if waitFor(NSPredicate(format: "value == %@", "Expanded"), on: grabber, timeout: 10) == .completed { break }
         }
         let value = grabber.value as? String ?? "no value"
         if value != "Expanded" { explain("sheet-not-expanded", "grabber \(grabber.frame), value \(value)") }
@@ -200,11 +199,22 @@ import UIKit
         XCTAssertEqual(result, .completed,
                        "The rendered screenshot must finish rotating with the window")
     }
+    /// Evaluates a single-condition predicate once immediately before sleeping in `XCTNSPredicateExpectation`'s
+    /// 1-second poll interval. Multi-reading stability predicates (`matches >= 2`) keep `XCTWaiter` directly.
+    private func waitFor(_ predicate: NSPredicate, on object: Any? = nil, timeout: TimeInterval) -> XCTWaiter.Result {
+        if let element = object as? XCUIElement {
+            if element.exists && predicate.evaluate(with: element) { return .completed }
+        } else if predicate.evaluate(with: object) {
+            return .completed
+        }
+        guard timeout > 0 else { return .timedOut }
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: object)], timeout: timeout)
+    }
     private func back() {
         let button = app.navigationBars.buttons.element(boundBy: 0)
-        XCTAssertTrue(button.waitForExistence(timeout: 30))
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in button.isHittable }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed,
+        XCTAssertTrue(button.waitForPresence(timeout: 30))
+        let ready = NSPredicate { _, _ in button.isHittable }
+        XCTAssertEqual(waitFor(ready, timeout: 30), .completed,
                        "Back must be hittable after a request sheet closes")
         button.tap()
     }
@@ -219,12 +229,17 @@ import UIKit
     /// pressing again, `done` is looked at once more, and the control must still be there to press, not covered.
     @discardableResult
     private func press(_ control: XCUIElement, until done: NSPredicate, timeout: TimeInterval = 20,
-                       untouched: () -> Bool = { true }) -> XCTWaiter.Result {
+                       immediate: Bool = true, untouched: () -> Bool = { true }) -> XCTWaiter.Result {
         control.tap()
-        let first = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: min(8, timeout))
+        let firstWait = min(8, timeout)
+        let first = immediate
+            ? waitFor(done, timeout: firstWait)
+            : XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: firstWait)
         if first == .completed || done.evaluate(with: nil) { return .completed }
         if untouched() && control.exists && control.isHittable { control.tap() }
-        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: timeout)
+        return immediate
+            ? waitFor(done, timeout: timeout)
+            : XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: done, object: nil)], timeout: timeout)
     }
     /// Long-presses `control` and waits up to `timeout` for `item` in its context menu. A loaded CI simulator can drop a
     /// synthesized long press the same way it drops a tap (#1320), or lift before the context menu commits and push the
@@ -234,15 +249,15 @@ import UIKit
     private func longPress(_ control: XCUIElement, until item: XCUIElement, timeout: TimeInterval = 20) -> Bool {
         let first = min(8, timeout)
         control.press(forDuration: 1.5)
-        if item.waitForExistence(timeout: first) || item.exists { return true }
+        if item.waitForPresence(timeout: first) || item.exists { return true }
         let remaining = max(0, timeout - first)
         guard remaining > 0 else { return false }
         if !control.exists && (byID("thread-reply").exists || byID("thread-title").exists) {
             back()
-            if control.waitForExistence(timeout: 5) { reveal(control) }
+            if control.waitForPresence(timeout: 5) { reveal(control) }
         }
         if control.exists && control.isHittable { control.press(forDuration: 1.5) }
-        return item.waitForExistence(timeout: remaining)
+        return item.waitForPresence(timeout: remaining)
     }
     /// Presses one of a question's answers and waits for it to read as chosen. The app marks it on its next update, and with
     /// Watcher writing above the card that update can come after a look made straight after the tap: twice on CI the answer
@@ -253,6 +268,8 @@ import UIKit
     }
     /// Generous on purpose: it ends as soon as the element goes, and a loaded CI simulator can take seconds just to look.
     private func waitUntilGone(_ element: XCUIElement, timeout: TimeInterval = 20) -> Bool {
+        if !element.exists { return true }
+        guard timeout > 0 else { return false }
         let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
         return XCTWaiter.wait(for: [gone], timeout: timeout) == .completed
     }
@@ -264,13 +281,13 @@ import UIKit
     private func waitForReplyBox(small: Bool, words: XCUIElement, timeout: TimeInterval = 30) -> Bool {
         let mic = byID("dictate")
         var seen = "nothing read"
-        let shaped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+        let shaped = NSPredicate { _, _ in
             let wordsFrame = words.frame, micFrame = mic.frame
             seen = "words \(wordsFrame), mic \(micFrame)"
             guard !wordsFrame.isEmpty, !micFrame.isEmpty else { return false }
             return small ? wordsFrame.minY >= micFrame.minY : wordsFrame.maxY <= micFrame.minY + 1
-        }, object: nil)
-        let reached = XCTWaiter.wait(for: [shaped], timeout: timeout) == .completed
+        }
+        let reached = waitFor(shaped, timeout: timeout) == .completed
         if !reached { explain(small ? "reply-box-not-small" : "reply-box-not-full", seen) }
         return reached
     }
@@ -288,7 +305,7 @@ import UIKit
     private func waitForEnd(_ end: XCUIElement, last: XCUIElement, above dock: XCUIElement, _ message: String) {
         // At accessibility sizes, with timers ticking and the keyboard settling, a query can briefly find nothing; let
         // each element be found before reading where it is.
-        for element in [end, last, dock] { _ = element.waitForExistence(timeout: 10) }
+        for element in [end, last, dock] { _ = element.waitForPresence(timeout: 10) }
         var matches = 0
         var seen = ""
         let inView = NSPredicate { _, _ in
@@ -357,24 +374,24 @@ import UIKit
         app.buttons["new-thread"].tap()
         // With only the laptop online, New thread starts on its projects (#1856); the computer's chip still opens the list.
         let project = app.buttons["new-thread-project-sotto"]
-        XCTAssertTrue(project.waitForExistence(timeout: 5), "With one computer online, New thread opens on its projects")
+        XCTAssertTrue(project.waitForPresence(timeout: 5), "With one computer online, New thread opens on its projects")
         app.buttons["new-thread-change-computer"].tap()
         let offline = app.buttons["new-thread-computer-22222222-2222-4222-8222-222222222222"]
-        XCTAssertTrue(offline.waitForExistence(timeout: 5))
+        XCTAssertTrue(offline.waitForPresence(timeout: 5))
         XCTAssertFalse(offline.isEnabled)
         capture("new-thread-computers-dark")
         app.buttons["new-thread-computer-\(laptop)"].tap()
-        XCTAssertTrue(project.waitForExistence(timeout: 5))
+        XCTAssertTrue(project.waitForPresence(timeout: 5))
         project.tap()
         let open = app.buttons["open-new-thread"]
-        XCTAssertTrue(open.waitForExistence(timeout: 5))
+        XCTAssertTrue(open.waitForPresence(timeout: 5))
         XCTAssertTrue(open.isEnabled)
         let speed = app.buttons["new-thread-speed"]
         reveal(speed)
         XCTAssertEqual(speed.value as? String, "Standard")
         speed.tap()
         let ultra = menuItem("Ultra fast")
-        XCTAssertTrue(ultra.waitForExistence(timeout: 5))
+        XCTAssertTrue(ultra.waitForPresence(timeout: 5))
         XCTAssertTrue(menuItem("Fast").exists)
         capture("new-thread-speed-menu")
         ultra.tap()
@@ -382,7 +399,7 @@ import UIKit
         capture("new-thread-options-dark")
         open.tap()
         let title = byID("thread-title")
-        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(title.waitForPresence(timeout: 5))
         XCTAssertEqual(title.label, "New thread")
         XCTAssertEqual(waitForValue(byID("thread-settings"), containing: "Ultra fast"), .completed)
         capture("new-thread-conversation-dark")
@@ -396,13 +413,13 @@ import UIKit
     func testSearchClosesOnReturn() {
         launch(Self.fixture)
         let search = app.textFields["thread-search"]
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        XCTAssertTrue(search.waitForPresence(timeout: 5))
         search.tap()
         let keyboard = app.keyboards.firstMatch
         // On CI's large simulator a tap once left the field without the keyboard (PR #1657). This journey is about Return,
         // so the field is tapped once more; the scroll journey still holds a single tap to opening it.
-        if !keyboard.waitForExistence(timeout: 5) { search.tap() }
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard")
+        if !keyboard.waitForPresence(timeout: 5) { search.tap() }
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "Search opens the keyboard")
         search.typeText("Sim")
         search.typeText("\n")
         XCTAssertTrue(waitUntilGone(keyboard), "Return closes search's keyboard")
@@ -414,10 +431,10 @@ import UIKit
         app.tab("Threads").tap()
         app.buttons["new-thread"].tap()
         let browse = app.buttons["browse-project-folder"]
-        XCTAssertTrue(browse.waitForExistence(timeout: 5), "With one computer online, New thread opens on its projects")
+        XCTAssertTrue(browse.waitForPresence(timeout: 5), "With one computer online, New thread opens on its projects")
         reveal(browse); browse.tap()
         let filter = app.textFields["folder-filter"]
-        XCTAssertTrue(filter.waitForExistence(timeout: 5))
+        XCTAssertTrue(filter.waitForPresence(timeout: 5))
         capture("new-project-folders-light")
         filter.tap(); filter.typeText("New")
         capture("new-project-filter-keyboard")
@@ -431,10 +448,10 @@ import UIKit
         // Opening the folder reads it, and Use this folder is off while a read is on its way: the read is done once the path
         // names the folder, and only then is the button pressed.
         let path = app.textFields["project-folder-path"]
-        let read = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "D:\\New project"), object: path)
-        XCTAssertEqual(XCTWaiter.wait(for: [read], timeout: 10), .completed, "Opening the folder reads it")
+        XCTAssertEqual(waitFor(NSPredicate(format: "value == %@", "D:\\New project"), on: path, timeout: 10), .completed,
+                       "Opening the folder reads it")
         let use = app.buttons["use-project-folder"]
-        XCTAssertTrue(use.waitForExistence(timeout: 5)); XCTAssertTrue(use.isEnabled)
+        XCTAssertTrue(use.waitForPresence(timeout: 5)); XCTAssertTrue(use.isEnabled)
         capture("new-project-selected-folder-light")
         use.tap()
         let open = app.buttons["open-new-thread"]
@@ -442,17 +459,17 @@ import UIKit
         // button pressed, then the folder step, its button enabled and nothing on it moving, until the journey gave up. A
         // press that wasn't taken is pressed once more, only while the folder step still offers it, and the screen and
         // hierarchy go in the results, so a press that keeps being lost is seen there.
-        if !open.waitForExistence(timeout: 10), use.exists, use.isEnabled, use.isHittable {
+        if !open.waitForPresence(timeout: 10), use.exists, use.isEnabled, use.isHittable {
             explain("use-folder-press-not-taken", "Use this folder \(use.frame), still on the folder step")
             use.tap()
         }
-        XCTAssertTrue(open.waitForExistence(timeout: 10)); XCTAssertTrue(open.isEnabled)
+        XCTAssertTrue(open.waitForPresence(timeout: 10)); XCTAssertTrue(open.isEnabled)
         let project = app.buttons["new-thread-change-project"]
         XCTAssertTrue(project.exists)
         XCTAssertEqual(project.label, "Change project, now New project", "The chosen folder names the project")
         capture("new-project-thread-options")
         open.tap()
-        XCTAssertTrue(byID("thread-title").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-title").waitForPresence(timeout: 5))
         capture("new-project-conversation")
     }
 
@@ -486,12 +503,12 @@ import UIKit
         reveal(search)
         let keyboard = app.keyboards.firstMatch
         search.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "Search opens the keyboard")
         XCTAssertTrue(heading.isHittable)
         heading.tap()
         XCTAssertTrue(waitUntilGone(keyboard), "A tap outside search closes its keyboard")
         search.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "Search opens the keyboard again")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "Search opens the keyboard again")
         capture("search-before-scroll-keyboard")
         let window = app.windows.firstMatch
         let origin = window.coordinate(withNormalizedOffset: .zero)
@@ -509,7 +526,7 @@ import UIKit
 
         search.tap()
         search.typeText("Simplify")
-        XCTAssertTrue(row("settings").waitForExistence(timeout: 5), "Search includes collapsed settled threads")
+        XCTAssertTrue(row("settings").waitForPresence(timeout: 5), "Search includes collapsed settled threads")
         XCTAssertFalse(row("iphone").exists)
         capture("search-settled-keyboard")
         search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 8))
@@ -525,16 +542,16 @@ import UIKit
         reveal(row("settings"))
         capture("settled-expanded")
         row("settings").tap()
-        XCTAssertTrue(byID("thread-title").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-title").waitForPresence(timeout: 5))
         let run = byID("steps-run-read")
-        XCTAssertTrue(run.waitForExistence(timeout: 5), "Steps sit in the conversation, folded into one line; there is no Activity tab")
+        XCTAssertTrue(run.waitForPresence(timeout: 5), "Steps sit in the conversation, folded into one line; there is no Activity tab")
         XCTAssertEqual(run.label, "Show 1 step")
         XCTAssertFalse(byID("step-read").exists, "A finished run's steps stay folded until its line is pressed")
         XCTAssertFalse(app.buttons["thread-pane-activity"].exists)
         capture("thread-messages")
         run.tap()
         let step = byID("step-read")
-        XCTAssertTrue(step.waitForExistence(timeout: 5), "Pressing the line opens its steps")
+        XCTAssertTrue(step.waitForPresence(timeout: 5), "Pressing the line opens its steps")
         XCTAssertTrue(step.label.contains("Read project notes"))
         back()
         reveal(settled, swipingDown: true)
@@ -545,34 +562,34 @@ import UIKit
         let release = row("release")
         reveal(release)
         release.tap()
-        XCTAssertTrue(app.buttons["Not now"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Not now"].waitForPresence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Which release should I prepare?"].exists)
         capture("thread-question")
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
         let permission = "Allow reading the release checklist?"
-        XCTAssertTrue(app.staticTexts[permission].waitForExistence(timeout: 5), "Deferring the first request exposes the second")
+        XCTAssertTrue(app.staticTexts[permission].waitForPresence(timeout: 5), "Deferring the first request exposes the second")
         capture("thread-second-request")
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
         let requests = app.buttons["thread-requests"]
-        XCTAssertTrue(requests.waitForExistence(timeout: 5))
+        XCTAssertTrue(requests.waitForPresence(timeout: 5))
         requests.tap()
         app.buttons["Which release should I prepare?"].tap()
-        XCTAssertTrue(app.staticTexts["Which release should I prepare?"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Which release should I prepare?"].waitForPresence(timeout: 5))
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
-        XCTAssertTrue(requests.waitForExistence(timeout: 5))
+        XCTAssertTrue(requests.waitForPresence(timeout: 5))
         requests.tap()
         app.buttons[permission].tap()
-        XCTAssertTrue(app.staticTexts[permission].waitForExistence(timeout: 5), "Both unanswered requests remain reachable from the composer")
+        XCTAssertTrue(app.staticTexts[permission].waitForPresence(timeout: 5), "Both unanswered requests remain reachable from the composer")
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
         back()
         let computers = app.tab("Computers")
-        XCTAssertTrue(computers.waitForExistence(timeout: 5), "Back restores the main tabs")
+        XCTAssertTrue(computers.waitForPresence(timeout: 5), "Back restores the main tabs")
         computers.tap()
-        XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForPresence(timeout: 5))
         capture("computers")
     }
 
@@ -587,7 +604,7 @@ import UIKit
         reveal(thread)
         thread.tap()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         // The thread ends on its last run of steps, folded into one line.
         let end = byID("steps-run-long-final")
         // The last reply is taller than the screen, so its heading sits above the view at the end; its closing command
@@ -608,9 +625,9 @@ import UIKit
         let thread = row("drives")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-reply").waitForPresence(timeout: 5))
         let show = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Show earlier messages")).firstMatch
-        XCTAssertTrue(show.waitForExistence(timeout: 10), "A thread opened on a step window offers Show earlier messages")
+        XCTAssertTrue(show.waitForPresence(timeout: 10), "A thread opened on a step window offers Show earlier messages")
         // The window's ten turns stand about 15,000 points tall on the large iPhone, more than the slow drags below cover,
         // so quick flicks bring the button near first (run 43370485698).
         let conversation = app.scrollViews.containing(.staticText, identifier: "thread-title").firstMatch
@@ -624,7 +641,7 @@ import UIKit
         XCTAssertFalse(brought.exists, "The window opens without the turns above it")
         let pressed = Date()
         show.tap()
-        let shown = brought.waitForExistence(timeout: 20)
+        let shown = brought.waitForPresence(timeout: 20)
         print("show-earlier-journey: \(shown ? "shown" : "not shown") \(String(format: "%.1f", Date().timeIntervalSince(pressed))) s after the press")
         if !shown { explain("show-earlier-not-shown", "No question from above the window came into the page") }
         XCTAssertTrue(shown, "Show earlier messages shows the turns it brought above the window")
@@ -876,18 +893,18 @@ import UIKit
     func testAttachmentListAboveTheDraftOpensFiles() {
         launch(Self.fixture + ["--ui-open-thread", "iphone", "--ui-files"], opensOnThreads: false)
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        XCTAssertTrue(reply.waitForPresence(timeout: 15))
         reply.tap()
         reply.typeText("Keep this draft")
         let draftTop = reply.frame.minY
         byID("thread-attach-photos").tap()
         let library = app.buttons["Photos and videos"], files = app.buttons["Files"]
-        XCTAssertTrue(files.waitForExistence(timeout: 10))
+        XCTAssertTrue(files.waitForPresence(timeout: 10))
         XCTAssertLessThan(library.frame.maxY, files.frame.minY)
         XCTAssertLessThanOrEqual(files.frame.maxY, draftTop)
         files.tap()
         let cancel = app.buttons["Cancel"].firstMatch
-        XCTAssertTrue(cancel.waitForExistence(timeout: 15), "Files opens after the list closes")
+        XCTAssertTrue(cancel.waitForPresence(timeout: 15), "Files opens after the list closes")
         cancel.tap()
         XCTAssertTrue(reply.waitForValue("Keep this draft"))
     }
@@ -899,11 +916,11 @@ import UIKit
         reveal(thread)
         thread.tap()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let pdf = Data("%PDF-1.4\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n".utf8)
         UIPasteboard.general.setItems([["com.adobe.pdf": pdf]])
         paste(into: reply)
-        XCTAssertTrue(text("Pasted file.pdf").waitForExistence(timeout: 5), "A copied PDF goes into the box as a file")
+        XCTAssertTrue(text("Pasted file.pdf").waitForPresence(timeout: 5), "A copied PDF goes into the box as a file")
         XCTAssertTrue(["", "Reply while it works", "Reply to this thread"].contains(reply.value as? String ?? ""), "None of it is pasted as words")
         capture("thread-pasted-file")
         UIPasteboard.general.string = "Synthetic copied words"
@@ -914,7 +931,7 @@ import UIKit
         field.tap()
         field.press(forDuration: 1.2)
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
-        XCTAssertTrue(paste.waitForExistence(timeout: 5), "Paste is offered for what was copied")
+        XCTAssertTrue(paste.waitForPresence(timeout: 5), "Paste is offered for what was copied")
         paste.tap()
     }
 
@@ -927,13 +944,13 @@ import UIKit
         reveal(thread)
         thread.tap()
         let title = byID("thread-title")
-        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(title.waitForPresence(timeout: 5))
         XCTAssertEqual(title.label, "Refine the iPhone thread view")
         XCTAssertTrue(threadText("Codex · Sotto · Laptop").exists, "The line under the title reads provider · project · computer (#1861)")
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let running = byID("steps-run-drawer-test")
-        XCTAssertTrue(running.waitForExistence(timeout: 5), "The working run's line sits at the end of the conversation")
+        XCTAssertTrue(running.waitForPresence(timeout: 5), "The working run's line sits at the end of the conversation")
         let update = threadText("Still working through the review fixes")
         waitForEnd(running, last: update, above: reply, "The thread opens at the end of its conversation")
         XCTAssertLessThanOrEqual(title.frame.maxY, threadTop + 1, "A long thread opens at its end, not its title")
@@ -941,7 +958,7 @@ import UIKit
 
         reply.tap()
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "The reply box opens the keyboard")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "The reply box opens the keyboard")
         waitForEnd(running, last: update, above: reply, "With the keyboard open, the conversation's end stays above the reply box")
         capture("thread-glow-keyboard")
         let opening = text("Review the frosted window branch")
@@ -995,7 +1012,7 @@ import UIKit
 
         scrollThread(to: title, towardStart: true)
         let chips = text("Branch feat/frosted-window-and-pane-terminal")
-        XCTAssertTrue(chips.waitForExistence(timeout: 5), "The branch chip reads from the worktree's Git status")
+        XCTAssertTrue(chips.waitForPresence(timeout: 5), "The branch chip reads from the worktree's Git status")
         XCTAssertTrue(chips.label.contains("7 files changed, 212 lines added, 48 removed"))
         XCTAssertTrue(chips.label.contains("Pull request 721, draft"))
         capture("thread-glow-top")
@@ -1011,7 +1028,7 @@ import UIKit
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-reply").waitForPresence(timeout: 5))
         let chips = text("Branch feat/frosted-window-and-pane-terminal")
         scrollThread(to: chips, towardStart: true)
         let screen = app.windows.firstMatch.frame
@@ -1029,7 +1046,7 @@ import UIKit
         let tab = byID("tab-settings")
         tab.tap()
         let heading = app.staticTexts["Settings"].firstMatch
-        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        XCTAssertTrue(heading.waitForPresence(timeout: 5))
         for _ in 0..<3 { app.swipeUp() }
         XCTAssertFalse(heading.isHittable, "Scrolled down, the page's heading has left the screen")
         capture("settings-scrolled-status-bar")
@@ -1046,7 +1063,7 @@ import UIKit
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-reply").waitForPresence(timeout: 5))
         let chip = app.buttons["pull-request-chip"]
         scrollThread(to: chip, towardStart: true)
         XCTAssertEqual(chip.label, "Show pull request 721, draft", "Before the sheet has read it, the chip says nothing of its checks")
@@ -1054,7 +1071,7 @@ import UIKit
         chip.tap()
 
         let title = byID("pull-request-title")
-        XCTAssertTrue(title.waitForExistence(timeout: 5), "The sheet reads the pull request when it opens")
+        XCTAssertTrue(title.waitForPresence(timeout: 5), "The sheet reads the pull request when it opens")
         XCTAssertEqual(title.label, "Let the window frost and put a terminal in the bottom third")
         XCTAssertTrue(byID("pull-request-standing-0").label.hasPrefix("A check failed"), "Where it stands starts with the checks")
         XCTAssertTrue(byID("pull-request-standing-1").label.hasPrefix("Changes requested"))
@@ -1063,33 +1080,33 @@ import UIKit
 
         app.buttons["pull-request-jump-checks"].tap()
         let failing = labelled("Gates (Windows), Failed, 14 minutes 2 seconds")
-        XCTAssertTrue(failing.waitForExistence(timeout: 5), "The failing check comes first, with how long it took")
+        XCTAssertTrue(failing.waitForPresence(timeout: 5), "The failing check comes first, with how long it took")
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Lint, Passed")).firstMatch.exists, "Passed checks fold away while one fails")
         let showPassed = app.buttons["pull-request-passed-checks"]
         let lint = text("Lint, Passed")
         press(showPassed, until: NSPredicate { _, _ in lint.exists }, untouched: { showPassed.label.hasPrefix("Show") })
-        XCTAssertTrue(lint.waitForExistence(timeout: 5), "Show passed opens them in place")
+        XCTAssertTrue(lint.waitForPresence(timeout: 5), "Show passed opens them in place")
         capture("pull-request-sheet-checks")
 
         let babysit = app.buttons["babysit-pull-request"]
-        XCTAssertTrue(babysit.waitForExistence(timeout: 5), "Babysit pull request is docked at the bottom")
+        XCTAssertTrue(babysit.waitForPresence(timeout: 5), "Babysit pull request is docked at the bottom")
         XCTAssertEqual(babysit.label, "Babysit pull request #721")
         babysit.tap()
         let stop = app.buttons["stop-babysitting"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 5), "Once the computer babysits it, the dock offers Stop babysitting")
+        XCTAssertTrue(stop.waitForPresence(timeout: 5), "Once the computer babysits it, the dock offers Stop babysitting")
         XCTAssertTrue(text("Babysitting since").exists)
         capture("pull-request-sheet-babysitting")
         stop.tap()
-        XCTAssertTrue(babysit.waitForExistence(timeout: 5), "Stopping offers Babysit pull request again")
+        XCTAssertTrue(babysit.waitForPresence(timeout: 5), "Stopping offers Babysit pull request again")
 
         // Done closes it, trailing, as every sheet that only shows things closes (#1860).
         let done = app.buttons["pull-request-done"]
         XCTAssertEqual(done.label, "Done")
         XCTAssertTrue(app.buttons["pull-request-github"].exists, "Open on GitHub stays beside Done")
         done.tap()
-        XCTAssertTrue(chip.waitForExistence(timeout: 5))
+        XCTAssertTrue(chip.waitForPresence(timeout: 5))
         let read = NSPredicate(format: "label == %@", "Show pull request 721, draft. Checks: 1 failing, 1 running, 2 passed")
-        XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: read, evaluatedWith: chip)], timeout: 5), .completed, "Once read, the chip says its checks")
+        XCTAssertEqual(waitFor(read, on: chip, timeout: 5), .completed, "Once read, the chip says its checks")
     }
 
     /// Each run of steps between two messages is one line. The working run names the step running now; a finished run
@@ -1099,9 +1116,9 @@ import UIKit
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-reply").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-reply").waitForPresence(timeout: 5))
         let working = byID("steps-run-drawer-test")
-        XCTAssertTrue(working.waitForExistence(timeout: 5), "The working run is one line at the end of the conversation")
+        XCTAssertTrue(working.waitForPresence(timeout: 5), "The working run is one line at the end of the conversation")
         XCTAssertEqual(working.label, "Show 1 step", "The line's name says what a press does")
         XCTAssertEqual(working.value as? String,
                        "Working: Running npm test -- tests/unit/renderer/terminalDrawer.test.ts, 1 step so far",
@@ -1109,7 +1126,7 @@ import UIKit
         XCTAssertFalse(byID("step-drawer-test").exists, "The working run's steps stay folded until its line is pressed")
 
         let finished = byID("steps-run-edit-tooltips")
-        XCTAssertTrue(finished.waitForExistence(timeout: 5))
+        XCTAssertTrue(finished.waitForPresence(timeout: 5))
         scrollThread(to: finished, towardStart: true)
         XCTAssertEqual(finished.label, "Show 3 steps")
         // From the first edit's start to the end of the typecheck: three and a half minutes, give or take a second.
@@ -1121,7 +1138,7 @@ import UIKit
         capture("thread-steps-folded")
 
         finished.tap()
-        XCTAssertTrue(typecheck.waitForExistence(timeout: 5), "Pressing the line opens the run's steps in place")
+        XCTAssertTrue(typecheck.waitForPresence(timeout: 5), "Pressing the line opens the run's steps in place")
         XCTAssertTrue(byID("step-edit-tooltips").exists)
         XCTAssertTrue(byID("step-edit-drawer").exists)
         XCTAssertEqual(finished.label, "Hide steps")
@@ -1143,14 +1160,14 @@ import UIKit
         let release = row("release")
         reveal(release)
         release.tap()
-        XCTAssertTrue(app.staticTexts["Which release should I prepare?"].waitForExistence(timeout: 5), "A waiting question opens with its thread")
+        XCTAssertTrue(app.staticTexts["Which release should I prepare?"].waitForPresence(timeout: 5), "A waiting question opens with its thread")
         let line = labelled("Claude Code · Choose the release target")
         XCTAssertTrue(line.exists, "Who asks and where is one short line over the question")
         reveal(app.buttons["Not now"])
         app.buttons["Not now"].tap()
         let permission = "Allow reading the release checklist?"
         let headline = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label == %@", "request-headline", permission)).firstMatch
-        XCTAssertTrue(headline.waitForExistence(timeout: 5), "The permission's headline is what it asks")
+        XCTAssertTrue(headline.waitForPresence(timeout: 5), "The permission's headline is what it asks")
         XCTAssertTrue(line.exists, "Under the same short line as the question")
         XCTAssertFalse(labelled("Claude Code is asking permission").exists, "The headline never only says who asks")
         capture("request-permission-headline")
@@ -1163,32 +1180,32 @@ import UIKit
         reveal(thread)
         thread.tap()
         let send = app.buttons["request-send-answer"]
-        XCTAssertTrue(send.waitForExistence(timeout: 5), "A waiting question opens with its thread")
+        XCTAssertTrue(send.waitForPresence(timeout: 5), "A waiting question opens with its thread")
         let notNow = app.buttons["Not now"]
         XCTAssertTrue(notNow.exists)
         notNow.tap()
         XCTAssertTrue(waitUntilGone(send), "Not now closes the question")
         let ask = app.buttons["Answer the question"]
-        XCTAssertTrue(ask.waitForExistence(timeout: 5), "The reply box offers the question again")
+        XCTAssertTrue(ask.waitForPresence(timeout: 5), "The reply box offers the question again")
         let running = byID("steps-run-drawer-test")
         let update = threadText("Still working through the review fixes")
-        XCTAssertTrue(running.waitForExistence(timeout: 5))
+        XCTAssertTrue(running.waitForPresence(timeout: 5))
         waitForEnd(running, last: update, above: ask, "The conversation stays at its end under a waiting question")
 
         ask.tap()
-        XCTAssertTrue(send.waitForExistence(timeout: 5), "The question opens again from the reply box")
+        XCTAssertTrue(send.waitForPresence(timeout: 5), "The question opens again from the reply box")
         let option = app.buttons["request-option-j"]
-        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        XCTAssertTrue(option.waitForPresence(timeout: 5))
         reveal(option)
         choose(option)
         XCTAssertTrue(send.isEnabled)
         capture("question-glow-sheet")
         send.tap()
         // Asked first: "Answer sent." passes five seconds after it shows.
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10))
+        XCTAssertTrue(labelled("Answer sent.").waitForPresence(timeout: 10))
         XCTAssertTrue(waitUntilGone(send), "The question closes once it is answered")
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5), "With nothing waiting, the reply box returns")
+        XCTAssertTrue(reply.waitForPresence(timeout: 5), "With nothing waiting, the reply box returns")
         waitForEnd(running, last: update, above: reply, "Answering keeps the conversation at its end, not its top")
         XCTAssertLessThanOrEqual(byID("thread-title").frame.maxY, threadTop + 1, "The page never jumps to the title after an answer")
         capture("question-glow-after")
@@ -1205,7 +1222,7 @@ import UIKit
         XCTAssertFalse(app.buttons["Ctrl+J"].exists, "A Needs you row shows no choices")
         capture("threads-list-needs-you")
         thread.tap()
-        XCTAssertTrue(app.buttons["request-send-answer"].waitForExistence(timeout: 5), "The row opens its thread on the question")
+        XCTAssertTrue(app.buttons["request-send-answer"].waitForPresence(timeout: 5), "The row opens its thread on the question")
         XCTAssertTrue(app.buttons["request-option-j"].exists)
     }
 
@@ -1216,19 +1233,19 @@ import UIKit
     /// Opens the Watcher tab, which only a computer that runs Watcher gives this iPhone.
     @discardableResult private func openWatcher() -> XCUIElement {
         let tab = app.tab("Watcher")
-        XCTAssertTrue(tab.waitForExistence(timeout: 10), "A computer that runs Watcher gives it a tab")
+        XCTAssertTrue(tab.waitForPresence(timeout: 10), "A computer that runs Watcher gives it a tab")
         let state = byID("watcher-state")
         press(tab, until: NSPredicate { _, _ in state.exists }, timeout: 30, untouched: { !state.exists })
-        XCTAssertTrue(state.waitForExistence(timeout: 10), "Watcher's page opens with its state")
+        XCTAssertTrue(state.waitForPresence(timeout: 10), "Watcher's page opens with its state")
         return tab
     }
     /// Something shared to Sotto opens the Watcher tab with its file in the box and its link in the field (ADR-0157).
     func testASharedFileAndLinkLandInWatchersBox() {
         launch(Self.watcher + ["--ui-files", "--ui-shared"], opensOnThreads: false)
-        XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 15), "A share opens the Watcher tab")
-        XCTAssertTrue(text("Quarterly report.pdf").waitForExistence(timeout: 10), "The shared PDF waits in Watcher's box")
+        XCTAssertTrue(byID("watcher-state").waitForPresence(timeout: 15), "A share opens the Watcher tab")
+        XCTAssertTrue(text("Quarterly report.pdf").waitForPresence(timeout: 10), "The shared PDF waits in Watcher's box")
         XCTAssertTrue(byID("watcher-reply").waitForValue("https://example.com/release-notes"), "The shared link is in the field")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The caret is in the field, ready for words")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "The caret is in the field, ready for words")
         capture("watcher-shared")
     }
     /// Where every drag on Watcher's page runs: down its leading margin, clear of bubbles, cards and rows. Not the trailing
@@ -1326,7 +1343,7 @@ import UIKit
     /// the band from one snapshot. On CI's large iPhone, separate queries took up to eleven seconds a look.
     @discardableResult private func toWatcherHero(_ message: String = "A press on the Watcher tab brings Watcher's state into view") -> XCUIElement {
         let tab = app.tab("Watcher")
-        XCTAssertTrue(tab.waitForExistence(timeout: 5), "The Watcher tab is there to press")
+        XCTAssertTrue(tab.waitForPresence(timeout: 5), "The Watcher tab is there to press")
         var seen = "no look found Watcher's state"
         var matches = 0
         let shown = NSPredicate { _, _ in
@@ -1343,7 +1360,7 @@ import UIKit
             return matches >= 2
         }
         // Going to the top again does nothing more, so a dropped press is simply pressed again.
-        let result = press(tab, until: shown, timeout: 30)
+        let result = press(tab, until: shown, timeout: 30, immediate: false)
         if result != .completed { explain("watcher-hero-state-not-shown", seen) }
         XCTAssertEqual(result, .completed, "\(message) (\(seen))")
         return byID("watcher-state")
@@ -1351,23 +1368,22 @@ import UIKit
     /// Watcher's settings pill in its box's row, whose menu holds Watcher's permissions (ADR-0166, amended November 1, 2026).
     private func watcherPill() -> XCUIElement {
         let pill = byID("watcher-settings")
-        XCTAssertTrue(pill.waitForExistence(timeout: 10), "Watcher's box carries its settings pill")
+        XCTAssertTrue(pill.waitForPresence(timeout: 10), "Watcher's box carries its settings pill")
         return pill
     }
     /// Opens what Watcher may do without asking from its pill's menu, and waits for the list.
     private func openWatcherPermissions(_ pill: XCUIElement) {
         let entry = menuItem("Permissions")
         press(pill, until: NSPredicate { _, _ in entry.exists })
-        XCTAssertTrue(entry.waitForExistence(timeout: 5), "The pill's menu offers Permissions")
+        XCTAssertTrue(entry.waitForPresence(timeout: 5), "The pill's menu offers Permissions")
         XCTAssertTrue(entry.isEnabled, "Watcher waits between turns, so its permissions can change")
         entry.tap()
-        XCTAssertTrue(text("What Watcher may do without asking").waitForExistence(timeout: 10), "Permissions opens the four modes")
+        XCTAssertTrue(text("What Watcher may do without asking").waitForPresence(timeout: 10), "Permissions opens the four modes")
     }
     /// Whether the pill's value ends on this permission mode, within `timeout`. One look at the large iPhone's page can
     /// outlast five seconds on a loaded runner, so the deadline is generous; it is never reached when the pill is right.
     private func watcherPill(_ pill: XCUIElement, says mode: String, timeout: TimeInterval = 20) -> Bool {
-        let says = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", mode), object: pill)
-        return XCTWaiter.wait(for: [says], timeout: timeout) == .completed
+        waitFor(NSPredicate(format: "value ENDSWITH %@", mode), on: pill, timeout: timeout) == .completed
     }
     /// Scrolls Watcher's conversation until `target` sits whole in `watcherBand`, or for one taller than the band, until
     /// its top does. Each drag runs down the page's leading margin (`watcherDragX`), clear of cards, rows and the scroll
@@ -1430,19 +1446,19 @@ import UIKit
         launch(Self.watcher)
         openWatcher()
         let box = byID("watcher-reply")
-        XCTAssertTrue(box.waitForExistence(timeout: 5))
+        XCTAssertTrue(box.waitForPresence(timeout: 5))
         box.tap()
         box.typeText("Why?")
         dismissKeyboard()
         let words = text("Started it.")
-        XCTAssertTrue(words.waitForExistence(timeout: 5))
+        XCTAssertTrue(words.waitForPresence(timeout: 5))
         revealInWatcher(words)
         words.doubleTap()
         let add = labelled("Add to prompt")
-        XCTAssertTrue(add.waitForExistence(timeout: 5), "A selection in Watcher's reply offers Add to prompt")
+        XCTAssertTrue(add.waitForPresence(timeout: 5), "A selection in Watcher's reply offers Add to prompt")
         capture("reply-quote-menu-watcher")
         add.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The box takes focus")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "The box takes focus")
         let watcherDraft = box.value as? String ?? ""
         XCTAssertTrue(watcherDraft.hasPrefix("Why?\n\nFrom your earlier reply:\n> "), "The quote follows the draft: \(watcherDraft)")
         capture("reply-quote-added-watcher")
@@ -1452,14 +1468,14 @@ import UIKit
         reveal(thread)
         thread.tap()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let update = threadText("Still working through the review fixes")
-        XCTAssertTrue(update.waitForExistence(timeout: 5))
+        XCTAssertTrue(update.waitForPresence(timeout: 5))
         update.doubleTap()
         let addHere = labelled("Add to prompt")
-        XCTAssertTrue(addHere.waitForExistence(timeout: 5), "A selection in a thread's reply offers Add to prompt")
+        XCTAssertTrue(addHere.waitForPresence(timeout: 5), "A selection in a thread's reply offers Add to prompt")
         addHere.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The reply box takes focus")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "The reply box takes focus")
         let threadDraft = reply.value as? String ?? ""
         XCTAssertTrue(threadDraft.hasPrefix("From your earlier reply:\n> "), "The quote is the draft: \(threadDraft)")
     }
@@ -1471,26 +1487,26 @@ import UIKit
         let tab = openWatcher()
         XCTAssertEqual(byID("watcher-state").label, "Watcher, Working")
         XCTAssertTrue(text("Codex · GPT-6.1 Sol on Laptop").exists, "Watcher's model and computer head its page")
-        XCTAssertTrue(text("Started it.").waitForExistence(timeout: 5), "Watcher's conversation is on its page")
+        XCTAssertTrue(text("Started it.").waitForPresence(timeout: 5), "Watcher's conversation is on its page")
         let receipt = app.buttons["watcher-receipt-\(laptop)/login"]
         XCTAssertTrue(receipt.exists, "What Watcher did sits under its reply, a row per thread")
         XCTAssertTrue(receipt.label.contains("Started"), "The row says what Watcher did")
         capture("watcher-conversation-dark")
 
         let reply = byID("watcher-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         XCTAssertEqual(reply.label, "Ask Watcher")
         reply.tap()
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "The box opens the keyboard, with its own dictation key")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "The box opens the keyboard, with its own dictation key")
         reply.typeText("How is the release notes thread doing?")
         let send = app.buttons["watcher-send"]
         XCTAssertTrue(send.isEnabled)
         send.tap()
         XCTAssertTrue(waitUntilGone(keyboard), "Sending puts the keyboard away, as the design does, so the answer has room")
-        XCTAssertTrue(text("How is the release notes thread doing?").waitForExistence(timeout: 5), "The message joins the conversation")
+        XCTAssertTrue(text("How is the release notes thread doing?").waitForPresence(timeout: 5), "The message joins the conversation")
         let answer = text("On it.")
-        XCTAssertTrue(answer.waitForExistence(timeout: 10), "Watcher's answer arrives under it")
+        XCTAssertTrue(answer.waitForPresence(timeout: 10), "Watcher's answer arrives under it")
         // The page already had a row for the release notes thread; Watcher's answer carries one more. Counting rows reads
         // the whole of Watcher's long page, not just a first match. On CI's SE the first count took over four seconds and
         // XCTest asked twice more, so a five-second wait ran out within one look and failed with the answer's row on screen
@@ -1501,8 +1517,7 @@ import UIKit
             counted = rows.count
             return counted == 2
         }
-        let added = XCTNSPredicateExpectation(predicate: twoRows, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [added], timeout: 30), .completed,
+        XCTAssertEqual(waitFor(twoRows, timeout: 30), .completed,
                        "With what it did (\(counted) rows for the release notes thread)")
         // The answer's end is on screen between the header and the box, not left under the card still waiting below.
         // The band is read before the wait and again after it, and the wait reads only the answer. On CI's SE each query
@@ -1533,15 +1548,15 @@ import UIKit
         capture("watcher-sent-dark")
         // The keyboard can also be put away without sending, by dragging the conversation down into it.
         reply.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5), "The box opens the keyboard again")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 5), "The box opens the keyboard again")
         dismissKeyboard()
         watcherInLight()
-        XCTAssertTrue(answer.waitForExistence(timeout: 5))
+        XCTAssertTrue(answer.waitForPresence(timeout: 5))
         revealInWatcher(answer)
         capture("watcher-sent-light")
         // Last, so the rest of the journey reports first if the tab bar doesn't carry it.
-        let working = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "Working"), object: tab)
-        XCTAssertEqual(XCTWaiter.wait(for: [working], timeout: 10), .completed, "VoiceOver hears the working dot as Working")
+        XCTAssertEqual(waitFor(NSPredicate(format: "value CONTAINS %@", "Working"), on: tab, timeout: 10), .completed,
+                       "VoiceOver hears the working dot as Working")
     }
 
     /// Watcher opens straight on its conversation, full screen, as any thread does, with no bar over it (Zach, November 1,
@@ -1575,13 +1590,13 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-nothing-waits"])
         openWatcher()
         let working = byID("watcher-working")
-        XCTAssertTrue(working.waitForExistence(timeout: 10), "Watcher works, and its page says so at its end")
+        XCTAssertTrue(working.waitForPresence(timeout: 10), "Watcher works, and its page says so at its end")
         XCTAssertEqual(working.label, "Watcher is working")
         let reply = byID("watcher-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let oneLine = reply.frame.height
         reply.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5))
         reply.typeText("Look at the release notes thread and tell me what it is waiting on, then check the login test, "
                        + "the wiring schedule and the iPhone thread view, and say which of them need me before lunch today.")
         // Each look reads the working line and the box from one snapshot, as the band does.
@@ -1623,14 +1638,14 @@ import UIKit
             XCTAssertTrue(row.label.contains("Codex · Sotto · Laptop"), "and where it runs, as every thread's line does (#1861)")
             row.tap()
             let title = byID("thread-title")
-            XCTAssertTrue(title.waitForExistence(timeout: 10), "The row opens its thread")
+            XCTAssertTrue(title.waitForPresence(timeout: 10), "The row opens its thread")
             XCTAssertEqual(title.label, "Babysit #845 release notes")
             XCTAssertTrue(text("Codex · Sotto · Laptop, watched by Watcher").exists, "The owl follows the provider's logo")
             XCTAssertEqual(app.buttons["thread-watch"].value as? String, "On", "Its Watch is on")
             XCTAssertFalse(watchedLineShows(), "Nothing over the reply box says what the lit owl says")
             capture("watcher-receipt-thread-" + appearance)
             back()
-            XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 10), "Back returns to Watcher's page")
+            XCTAssertTrue(byID("watcher-state").waitForPresence(timeout: 10), "Back returns to Watcher's page")
         }
     }
 
@@ -1656,7 +1671,7 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-refresh-news"])
         openWatcher()
         let first = text("The login test fails about one run in five")
-        XCTAssertTrue(first.waitForExistence(timeout: 5), "Watcher's conversation starts with the user's first message")
+        XCTAssertTrue(first.waitForPresence(timeout: 5), "Watcher's conversation starts with the user's first message")
         // The header and the box don't move here; where the band begins and ends is read once.
         let band = watcherBand
         // The scroll view that holds Watcher's conversation, whatever else is on screen.
@@ -1667,7 +1682,7 @@ import UIKit
         let news = text("Nothing new needs you.")
         for _ in 0..<3 where !news.exists {
             pullWatcherToRefresh(band)
-            _ = news.waitForExistence(timeout: 10)
+            _ = news.waitForPresence(timeout: 10)
         }
         if !news.exists { explain("watcher-refresh-not-read", "first message \(first.frame), band \(band.top) to \(band.bottom)") }
         XCTAssertTrue(news.exists, "Pulling down read the page again, and Watcher said something new at its end")
@@ -1692,7 +1707,7 @@ import UIKit
     func testAWorkersCardIsAnsweredInWatchersPage() {
         launch(Self.watcher + ["--ui-watcher-can-answer"])
         openWatcher()
-        XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForExistence(timeout: 5))
+        XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForPresence(timeout: 5))
         let choice = app.buttons["A fresh account for each run"]
         revealInWatcher(choice)
         capture("watcher-card-dark")
@@ -1701,7 +1716,7 @@ import UIKit
         revealInWatcher(send)
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The answer reached its thread")
+        XCTAssertTrue(labelled("Answer sent.").waitForPresence(timeout: 10), "The answer reached its thread")
         XCTAssertTrue(waitUntilGone(send), "The card leaves Watcher's page once answered")
         capture("watcher-card-answered-dark")
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-light"])
@@ -1719,8 +1734,8 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing"])
         openWatcher()
         let writing = text(Self.writingStart)
-        XCTAssertTrue(writing.waitForExistence(timeout: 10), "Watcher is writing")
-        XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForExistence(timeout: 15),
+        XCTAssertTrue(writing.waitForPresence(timeout: 10), "Watcher is writing")
+        XCTAssertTrue(text("The thread’s own card. Your answer goes to Fix login test, not to Watcher.").waitForPresence(timeout: 15),
                       "Fix login test's question arrives while Watcher writes")
         let choice = app.buttons["A fresh account for each run"]
         revealInWatcher(choice)
@@ -1741,7 +1756,7 @@ import UIKit
         stays(send, "Send answer")
         XCTAssertTrue(send.isEnabled)
         send.tap()
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The answer reached its thread")
+        XCTAssertTrue(labelled("Answer sent.").waitForPresence(timeout: 10), "The answer reached its thread")
         XCTAssertTrue(waitUntilGone(send), "The card leaves Watcher's page once answered")
         // With the card answered, the page follows Watcher's words again: the end of its reply comes into view above the box.
         // Each look reads the band again: Answer sent. stays a few seconds over the page, and the band ends above it. The
@@ -1762,7 +1777,7 @@ import UIKit
             seen = "reply \(frame), between \(band.top) and \(band.bottom)"
             return frame.maxY > band.top && frame.maxY <= band.bottom + 1
         }
-        let followed = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: following, object: nil)], timeout: 20)
+        let followed = waitFor(following, timeout: 20)
         if followed != .completed { explain("watcher-not-following-after-answer", seen) }
         XCTAssertEqual(followed, .completed, "Once the card is answered, Watcher's new words are followed again (\(seen))")
         capture("watcher-card-answered-following-dark")
@@ -1776,9 +1791,9 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-watcher-two-cards"])
         openWatcher()
         let writing = text("Checking the threads I watch.")
-        XCTAssertTrue(writing.waitForExistence(timeout: 10), "Watcher is writing")
+        XCTAssertTrue(writing.waitForPresence(timeout: 10), "Watcher is writing")
         let permission = byID("watcher-card-notes845")
-        XCTAssertTrue(permission.waitForExistence(timeout: 15), "Babysit #845 release notes's permission arrives while Watcher writes")
+        XCTAssertTrue(permission.waitForPresence(timeout: 15), "Babysit #845 release notes's permission arrives while Watcher writes")
         // The question from its title to its answers, with the permission under it.
         revealInWatcher(byID("watcher-card-login"))
         let choice = app.buttons["A fresh account for each run"]
@@ -1798,7 +1813,7 @@ import UIKit
         let send = app.buttons["watcher-card-send"]
         stays(send, "Send answer")
         send.tap()
-        XCTAssertTrue(labelled("Answer sent.").waitForExistence(timeout: 10), "The answer reached its thread")
+        XCTAssertTrue(labelled("Answer sent.").waitForPresence(timeout: 10), "The answer reached its thread")
     }
 
     /// Waits for `element` to sit whole above Watcher's box and be pressable, two looks in a row, so a page passing through
@@ -1832,7 +1847,7 @@ import UIKit
         let pill = watcherPill()
         XCTAssertTrue(watcherPill(pill, says: "Ask before actions"), "The pill says Watcher asks first (\(String(describing: pill.value)))")
         openWatcherPermissions(pill)
-        XCTAssertTrue(byID("watcher-permissions-asks-only").waitForExistence(timeout: 5), "The list says why")
+        XCTAssertTrue(byID("watcher-permissions-asks-only").waitForPresence(timeout: 5), "The list says why")
         XCTAssertEqual(byID("watcher-permissions-asks-only").label, "This iPhone can’t answer on Laptop, so it can only keep Watcher asking first.")
         // The list runs past half the SE's screen, so the sheet is grown to read every mode in it.
         expandSheet()
@@ -1864,7 +1879,7 @@ import UIKit
         let settings = watcherPill()
         let stopAll = app.buttons["watcher-stop-all"], new = menuItem("New Watcher")
         press(settings, until: NSPredicate { _, _ in stopAll.exists })
-        XCTAssertTrue(stopAll.waitForExistence(timeout: 5), "The settings sheet offers Stop Watcher’s threads while Watcher watches any")
+        XCTAssertTrue(stopAll.waitForPresence(timeout: 5), "The settings sheet offers Stop Watcher’s threads while Watcher watches any")
         XCTAssertEqual(stopAll.label, "Stop Watcher’s threads")
         XCTAssertTrue(stopAll.isEnabled)
         XCTAssertTrue(new.exists)
@@ -1874,7 +1889,7 @@ import UIKit
         // An alert, named by its question, so its Cancel is always there to press (iOS 26 leaves a confirmation
         // dialog's out). It comes once the sheet has gone.
         let question = app.alerts["Stop the 3 threads Watcher started?"]
-        XCTAssertTrue(question.waitForExistence(timeout: 10), "Stop Watcher’s threads asks first")
+        XCTAssertTrue(question.waitForPresence(timeout: 10), "Stop Watcher’s threads asks first")
         XCTAssertFalse(stopAll.exists, "The sheet has gone")
         let confirm = question.buttons["Stop 3 threads"]
         XCTAssertTrue(confirm.exists)
@@ -1884,14 +1899,14 @@ import UIKit
         question.buttons["Cancel"].tap()
         XCTAssertTrue(waitUntilGone(question))
         press(settings, until: NSPredicate { _, _ in stopAll.exists })
-        XCTAssertTrue(stopAll.waitForExistence(timeout: 5), "Cancelling stops nothing: Watcher still has threads to stop")
+        XCTAssertTrue(stopAll.waitForPresence(timeout: 5), "Cancelling stops nothing: Watcher still has threads to stop")
         stopAll.tap()
-        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        XCTAssertTrue(confirm.waitForPresence(timeout: 10))
         confirm.tap()
-        XCTAssertTrue(labelled("Stopped 3 threads Watcher started.").waitForExistence(timeout: 10))
+        XCTAssertTrue(labelled("Stopped 3 threads Watcher started.").waitForPresence(timeout: 10))
         // With nothing watched, the sheet offers nothing to stop.
         press(settings, until: NSPredicate { _, _ in new.exists })
-        XCTAssertTrue(new.waitForExistence(timeout: 5))
+        XCTAssertTrue(new.waitForPresence(timeout: 5))
         XCTAssertFalse(stopAll.exists, "With nothing watched, there is nothing to stop")
         capture("watcher-stopped-dark")
         dismissMenu()
@@ -1912,14 +1927,14 @@ import UIKit
         launch(arguments + ["--ui-watcher-permission-unconfirmed"])
         openWatcher()
         let reply = byID("watcher-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let pill = watcherPill()
         XCTAssertGreaterThanOrEqual(pill.frame.minY, reply.frame.maxY - 1, "The pill sits under the words, in the box")
         XCTAssertEqual(pill.label, "Watcher’s settings")
         XCTAssertTrue(watcherPill(pill, says: "Ask before actions"), "The pill says Watcher asks first (\(String(describing: pill.value)))")
         capture("watcher-permissions-dark")
         openWatcherPermissions(pill)
-        XCTAssertTrue(text("What Watcher may do without asking").waitForExistence(timeout: 5))
+        XCTAssertTrue(text("What Watcher may do without asking").waitForPresence(timeout: 5))
         let asking = app.buttons["watcher-permission-approval-required"]
         XCTAssertTrue(asking.isSelected, "The mode in force is ticked")
         XCTAssertTrue(asking.label.contains("Codex asks before every edit, and before every command your Codex rules don’t already allow, even one that only reads."),
@@ -1933,7 +1948,7 @@ import UIKit
         XCTAssertTrue(waitUntilGone(edits), "Choosing closes the list")
         XCTAssertTrue(watcherPill(pill, says: "Allow edits"), "The pill says the choice at once")
         let inForce = byID("watcher-permissions-in-force")
-        XCTAssertTrue(inForce.waitForExistence(timeout: 30), "Until Codex confirms it, the line over the box says what is still in force")
+        XCTAssertTrue(inForce.waitForPresence(timeout: 30), "Until Codex confirms it, the line over the box says what is still in force")
         XCTAssertEqual(inForce.label, "Codex stays on Ask before actions until it confirms.")
         XCTAssertLessThanOrEqual(inForce.frame.maxY, reply.frame.minY, "Over the box")
         capture("watcher-permissions-pending-dark")
@@ -1943,9 +1958,9 @@ import UIKit
         // never reached costs nothing.
         launch(arguments)
         openWatcher()
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         openWatcherPermissions(pill)
-        XCTAssertTrue(edits.waitForExistence(timeout: 5))
+        XCTAssertTrue(edits.waitForPresence(timeout: 5))
         reveal(edits)
         edits.tap()
         XCTAssertTrue(waitUntilGone(edits), "Choosing closes the list")
@@ -1954,14 +1969,14 @@ import UIKit
         XCTAssertTrue(watcherPill(pill, says: "Allow edits"))
         // Writing in the box leaves the pill where it is.
         reply.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5))
         XCTAssertTrue(pill.exists, "The pill stays in the box while the box is written in")
         dismissKeyboard()
         watcherInLight()
         capture("watcher-permissions-light")
         openWatcherPermissions(watcherPill())
         let picked = app.buttons["watcher-permission-auto-accept-edits"]
-        XCTAssertTrue(picked.waitForExistence(timeout: 5))
+        XCTAssertTrue(picked.waitForPresence(timeout: 5))
         reveal(picked)
         XCTAssertTrue(picked.isSelected)
         capture("watcher-permissions-sheet-light")
@@ -1972,7 +1987,7 @@ import UIKit
         // Done closes it too: a sheet that can be dragged away has a button that closes it (#1860).
         openWatcherPermissions(watcherPill())
         let done = app.buttons["watcher-permissions-done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 5), "The list closes with Done")
+        XCTAssertTrue(done.waitForPresence(timeout: 5), "The list closes with Done")
         XCTAssertEqual(done.label, "Done")
         done.tap()
         XCTAssertTrue(waitUntilGone(done), "Done closes the list")
@@ -1987,9 +2002,9 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-box", "--ui-reply-box-stays-full", "--ui-watcher-can-answer", "--ui-watcher-nothing-waits"])
         openWatcher()
         let reply = byID("watcher-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let settings = byID("watcher-settings")
-        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        XCTAssertTrue(settings.waitForPresence(timeout: 5))
         XCTAssertEqual(settings.label, "Watcher’s settings")
         XCTAssertTrue((settings.value as? String)?.hasPrefix("GPT-6.1 Sol, High") == true, "The pill says Watcher's model and effort (\(String(describing: settings.value)))")
         XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "Under the words, in the box")
@@ -2003,9 +2018,9 @@ import UIKit
         // The sheet lists Claude Code too, closed until pressed, and says what its model does.
         let claude = byID("model-provider-claude"), opus = menuItem("Opus 5.5")
         press(settings, until: NSPredicate { _, _ in claude.exists })
-        XCTAssertTrue(claude.waitForExistence(timeout: 5), "Another provider Watcher runs on is listed")
+        XCTAssertTrue(claude.waitForPresence(timeout: 5), "Another provider Watcher runs on is listed")
         claude.tap()
-        XCTAssertTrue(opus.waitForExistence(timeout: 5), "Opened, it lists its models")
+        XCTAssertTrue(opus.waitForPresence(timeout: 5), "Opened, it lists its models")
         XCTAssertTrue(text("Another provider’s model starts a new Watcher.").exists, "And the sheet says what its model does")
         capture("watcher-box-models-dark")
         // The model Watcher is on closes the sheet and changes nothing.
@@ -2017,11 +2032,11 @@ import UIKit
         XCTAssertTrue(new.isEnabled)
         new.tap()
         let note = byID("watcher-new-note")
-        XCTAssertTrue(note.waitForExistence(timeout: 10), "The new Watcher's conversation says what happened")
+        XCTAssertTrue(note.waitForPresence(timeout: 10), "The new Watcher's conversation says what happened")
         XCTAssertTrue(note.label.contains("New Watcher on GPT-6.1 Sol."))
         XCTAssertTrue(note.label.contains("The last conversation is in Watcher history on Laptop."))
         let strip = byID("watcher-handover")
-        XCTAssertTrue(strip.waitForExistence(timeout: 5))
+        XCTAssertTrue(strip.waitForPresence(timeout: 5))
         XCTAssertTrue(labelled("Sending starts the new Watcher with a handover of the last one.").exists)
         press(settings, until: NSPredicate { _, _ in new.exists })
         XCTAssertFalse(new.isEnabled, "A Watcher that has said nothing has nothing to hand over")
@@ -2040,7 +2055,7 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-box", "--ui-reply-box-stays-full", "--ui-watcher-turn", "--ui-watcher-nothing-waits"])
         openWatcher()
         let stop = app.buttons["watcher-stop"], settings = byID("watcher-settings"), new = menuItem("New Watcher")
-        XCTAssertTrue(stop.waitForExistence(timeout: 10), "Watcher's turn runs, so its box offers Stop")
+        XCTAssertTrue(stop.waitForPresence(timeout: 10), "Watcher's turn runs, so its box offers Stop")
         XCTAssertEqual(stop.label, "Stop Watcher’s turn")
         XCTAssertGreaterThanOrEqual(stop.frame.width, 30, "At least as large as Send")
         XCTAssertFalse(app.buttons["watcher-send"].exists, "With nothing written, Stop stands where Send was")
@@ -2051,7 +2066,7 @@ import UIKit
         capture("watcher-turn-stop-dark")
         stop.tap()
         XCTAssertTrue(waitUntilGone(stop), "Stopped, Stop leaves the box")
-        XCTAssertTrue(app.buttons["watcher-send"].waitForExistence(timeout: 5), "And Send is back in its place")
+        XCTAssertTrue(app.buttons["watcher-send"].waitForPresence(timeout: 5), "And Send is back in its place")
         XCTAssertTrue(becomesEnabled(new, in: settings), "New Watcher can start one once the turn has stopped")
     }
 
@@ -2068,7 +2083,7 @@ import UIKit
         let legacy = byID("model-legacy-claude"), opus5 = byID("model-claude/fixture-opus-5")
         let favorite = byID("model-favorite-claude/fixture-opus")
         press(settings, until: NSPredicate { _, _ in current.exists })
-        XCTAssertTrue(current.waitForExistence(timeout: 5), "The pill opens the settings sheet")
+        XCTAssertTrue(current.waitForPresence(timeout: 5), "The pill opens the settings sheet")
         XCTAssertTrue(current.isHittable, "It opens at its top, on the model in use")
         XCTAssertTrue(current.label.hasPrefix("GPT-6.1 Sol"), "The model in use leads (\(current.label))")
         XCTAssertFalse(favorite.exists, "Nothing is starred yet")
@@ -2082,29 +2097,29 @@ import UIKit
         // closed (#1320).
         let closed: (XCUIElement) -> () -> Bool = { row in { (row.value as? String) == "Closed" } }
         press(codex, until: NSPredicate { _, _ in sol.exists }, untouched: closed(codex))
-        XCTAssertTrue(sol.waitForExistence(timeout: 5), "A press opens a provider")
+        XCTAssertTrue(sol.waitForPresence(timeout: 5), "A press opens a provider")
         XCTAssertEqual(codex.value as? String, "Open")
         press(claude, until: NSPredicate { _, _ in opus.exists }, untouched: closed(claude))
-        XCTAssertTrue(opus.waitForExistence(timeout: 5), "A press on another opens it")
+        XCTAssertTrue(opus.waitForPresence(timeout: 5), "A press on another opens it")
         XCTAssertTrue(waitUntilGone(sol), "and closes the first: one open at a time")
         XCTAssertEqual(codex.value as? String, "Closed")
         XCTAssertEqual(claude.value as? String, "Open")
         XCTAssertTrue(legacy.exists, "Its older models wait under Legacy")
         XCTAssertFalse(opus5.exists, "closed")
         press(legacy, until: NSPredicate { _, _ in opus5.exists }, untouched: closed(legacy))
-        XCTAssertTrue(opus5.waitForExistence(timeout: 5), "Legacy opens inside its provider")
+        XCTAssertTrue(opus5.waitForPresence(timeout: 5), "Legacy opens inside its provider")
         XCTAssertEqual(legacy.value as? String, "Open")
         capture("settings-sheet-legacy-dark")
         press(codex, until: NSPredicate { _, _ in !opus5.exists && !opus.exists }, untouched: closed(codex))
         XCTAssertTrue(waitUntilGone(opus5), "Opening another provider closes Legacy with its own")
         XCTAssertTrue(waitUntilGone(opus))
         press(claude, until: NSPredicate { _, _ in opus.exists }, untouched: closed(claude))
-        XCTAssertTrue(opus.waitForExistence(timeout: 5))
+        XCTAssertTrue(opus.waitForPresence(timeout: 5))
         XCTAssertFalse(opus5.exists, "and Legacy opens closed again")
 
         // A star keeps a model under Favorites, over the providers.
         byID("model-claude/fixture-opus-star").tap()
-        XCTAssertTrue(favorite.waitForExistence(timeout: 5), "A starred model is listed under Favorites")
+        XCTAssertTrue(favorite.waitForPresence(timeout: 5), "A starred model is listed under Favorites")
         XCTAssertLessThan(favorite.frame.minY, codex.frame.minY, "over the providers")
         capture("settings-sheet-favorite-dark")
 
@@ -2112,7 +2127,7 @@ import UIKit
         dismissMenu()
         XCTAssertTrue(waitUntilGone(current), "The sheet goes")
         press(settings, until: NSPredicate { _, _ in current.exists })
-        XCTAssertTrue(current.waitForExistence(timeout: 5))
+        XCTAssertTrue(current.waitForPresence(timeout: 5))
         XCTAssertTrue(current.isHittable, "Opened again at its top")
         XCTAssertEqual(claude.value as? String, "Closed", "with every provider closed again")
         XCTAssertFalse(opus.exists)
@@ -2127,7 +2142,7 @@ import UIKit
         launch(Self.watcher)
         openWatcher()
         let line = byID("watcher-own-change")
-        XCTAssertTrue(line.waitForExistence(timeout: 5), "The line sits under the reply")
+        XCTAssertTrue(line.waitForPresence(timeout: 5), "The line sits under the reply")
         revealInWatcher(line)
         XCTAssertTrue(line.label.contains("Watcher changed 2 files itself."), "Sotto's own count of what Watcher changed")
         XCTAssertTrue(line.label.contains("Its reason: “A one-word typo in two files is smaller than briefing a thread.”"),
@@ -2138,7 +2153,7 @@ import UIKit
         XCTAssertFalse(labelled("docs/guide.md").exists, "The file names wait until asked for")
         capture("watcher-own-change-dark")
         files.tap()
-        XCTAssertTrue(labelled("docs/guide.md").waitForExistence(timeout: 5), "The files show on request")
+        XCTAssertTrue(labelled("docs/guide.md").waitForPresence(timeout: 5), "The files show on request")
         XCTAssertTrue(labelled("README.md").exists)
         XCTAssertEqual(files.label, "Hide the 2 files")
         revealInWatcher(labelled("docs/guide.md"))
@@ -2149,7 +2164,7 @@ import UIKit
         // A reply that gave no reason says so, in the needs-you ink.
         launch(Self.watcher + ["--ui-watcher-no-reason"])
         openWatcher()
-        XCTAssertTrue(line.waitForExistence(timeout: 5))
+        XCTAssertTrue(line.waitForPresence(timeout: 5))
         revealInWatcher(line)
         XCTAssertTrue(line.label.contains("Watcher changed 2 files itself. It gave no reason."), "Watcher's reply said nothing of it")
         capture("watcher-own-change-no-reason-dark")
@@ -2169,13 +2184,12 @@ import UIKit
         func openThread() {
             reveal(thread)
             thread.tap()
-            XCTAssertTrue(title.waitForExistence(timeout: 30))
-            XCTAssertTrue(watch.waitForExistence(timeout: 30), "A thread's page offers Watch where a computer runs Watcher")
+            XCTAssertTrue(title.waitForPresence(timeout: 30))
+            XCTAssertTrue(watch.waitForPresence(timeout: 30), "A thread's page offers Watch where a computer runs Watcher")
         }
         // XCTest lets an expectation be waited on only once, so each wait for Watch's value makes its own.
         func watchReads(_ value: String) -> XCTWaiter.Result {
-            let reads = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: watch)
-            return XCTWaiter.wait(for: [reads], timeout: 30)
+            waitFor(NSPredicate(format: "value == %@", value), on: watch, timeout: 30)
         }
         let watchOn = NSPredicate { _, _ in watch.value as? String == "On" }
         let watchOff = NSPredicate { _, _ in watch.value as? String == "Off" }
@@ -2185,7 +2199,7 @@ import UIKit
         XCTAssertEqual(watch.value as? String, "Off")
         watch.tap()
         let toast = byID("watch-toast")
-        XCTAssertTrue(toast.waitForExistence(timeout: 30), "What the press did is said at once")
+        XCTAssertTrue(toast.waitForPresence(timeout: 30), "What the press did is said at once")
         XCTAssertTrue(text("Watcher is watching Add keyboard shortcuts.").exists)
         XCTAssertEqual(watchReads("On"), .completed, "Watch is on")
         XCTAssertTrue(text("Codex · Sotto · Laptop, watched by Watcher").exists, "The owl follows the provider's logo")
@@ -2195,30 +2209,29 @@ import UIKit
         XCTAssertEqual(undo.label, "Undo: stop watching Add keyboard shortcuts")
         undo.tap()
         XCTAssertEqual(watchReads("Off"), .completed, "Undo stops watching it")
-        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 30))
+        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForPresence(timeout: 30))
         XCTAssertEqual(press(watch, until: watchOn, untouched: { watch.value as? String == "Off" }), .completed, "Watch watches it again")
         // Its own Watch stops watching it, with Undo.
         XCTAssertEqual(press(watch, until: watchOff, untouched: { watch.value as? String == "On" }), .completed, "Watch stops watching it")
-        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForExistence(timeout: 30))
-        XCTAssertTrue(undo.waitForExistence(timeout: 30), "With Undo")
+        XCTAssertTrue(text("Watcher stopped watching Add keyboard shortcuts.").waitForPresence(timeout: 30))
+        XCTAssertTrue(undo.waitForPresence(timeout: 30), "With Undo")
         capture("watch-thread-page-stopped-dark")
         back()
-        let unwatchedRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "NOT (label CONTAINS %@)", "watched by Watcher"), object: thread)
-        XCTAssertEqual(XCTWaiter.wait(for: [unwatchedRow], timeout: 30), .completed, "Threads no longer says Watcher watches it (\(thread.label))")
+        XCTAssertEqual(waitFor(NSPredicate(format: "NOT (label CONTAINS %@)", "watched by Watcher"), on: thread, timeout: 30),
+                       .completed, "Threads no longer says Watcher watches it (\(thread.label))")
 
         // With nothing holding it, the toast goes, and nothing over the reply box takes its place: the lit owl says the
         // thread is watched.
         launch(Self.watcher)
         openThread()
         XCTAssertEqual(press(watch, until: watchOn, untouched: { watch.value as? String == "Off" }), .completed, "Watch watches it")
-        let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: toast)
-        XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 30), .completed, "The toast goes")
+        XCTAssertTrue(waitUntilGone(toast, timeout: 30), "The toast goes")
         XCTAssertFalse(watchedLineShows(), "No line says what watching means")
         capture("watch-thread-page-watched-dark")
         back()
         // Threads shows it watched, with the owl after its logo, where Watched used to list it (November 1, 2026).
-        let watchedRow = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "watched by Watcher"), object: thread)
-        XCTAssertEqual(XCTWaiter.wait(for: [watchedRow], timeout: 30), .completed, "Threads says Watcher watches it (\(thread.label))")
+        XCTAssertEqual(waitFor(NSPredicate(format: "label CONTAINS %@", "watched by Watcher"), on: thread, timeout: 30),
+                       .completed, "Threads says Watcher watches it (\(thread.label))")
         capture("threads-watched-row-dark")
         // Opened again, Watch still reads on.
         openThread()
@@ -2250,7 +2263,7 @@ import UIKit
         XCTAssertTrue(sotto.exists, "The other themes stay listed after a new one paints")
         XCTAssertEqual(sotto.value as? String, "Not selected")
         app.tab("Threads").tap()
-        XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 5))
         capture("threads-glow-fern")
 
         app.tab("Settings").tap()
@@ -2259,7 +2272,7 @@ import UIKit
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
         app.tab("Threads").tap()
-        XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 5))
         capture("threads-glow-fern-light")
 
         app.tab("Settings").tap()
@@ -2275,8 +2288,8 @@ import UIKit
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-title").waitForExistence(timeout: 5))
-        XCTAssertTrue(byID("steps-run-drawer-test").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-title").waitForPresence(timeout: 5))
+        XCTAssertTrue(byID("steps-run-drawer-test").waitForPresence(timeout: 5))
         capture("thread-glow-compact-large")
     }
 
@@ -2297,7 +2310,7 @@ import UIKit
         thread.tap()
         let reply = byID("thread-reply"), settings = byID("thread-settings"), plus = byID("thread-attach-photos")
         let mic = byID("dictate"), send = byID("thread-send"), keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         if UIApplication.shared.preferredContentSizeCategory.isAccessibilityCategory {
             XCTAssertTrue(waitForReplyBox(small: false, words: reply), "At the accessibility sizes the box stays full")
             capture("reply-box-accessibility-size")
@@ -2316,7 +2329,7 @@ import UIKit
 
         // A press brings it back full, with the settings, and the row's buttons where they were over the keyboard.
         reply.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 20), "A press on the small box types in it")
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 20), "A press on the small box types in it")
         XCTAssertTrue(waitForReplyBox(small: false, words: reply), "Full again")
         XCTAssertTrue(settings.isHittable, "With the settings")
         XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "The words are back over the row")
@@ -2324,20 +2337,20 @@ import UIKit
 
         // A tap on the conversation puts an empty box away.
         let words = threadText("I have the context")
-        XCTAssertTrue(words.waitForExistence(timeout: 20))
+        XCTAssertTrue(words.waitForPresence(timeout: 20))
         words.tap()
         XCTAssertTrue(waitUntilGone(keyboard), "A tap on the conversation puts the keyboard away")
         XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Empty, the box goes small again")
 
         // Words keep it full: a tap on the conversation leaves them alone, and so does opening the thread again.
         reply.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 20))
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 20))
         reply.typeText("Fix")
         words.tap()
         XCTAssertTrue(keyboard.exists, "With words in the box a tap on the conversation leaves the keyboard up")
         back()
         thread.tap()
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A draft keeps the box full")
         XCTAssertFalse(keyboard.exists, "Even with the keyboard away")
         // Read once the page has settled on the probe's next tick. The full box took no more room than the small one.
@@ -2354,7 +2367,7 @@ import UIKit
         openWorkingThread()
         let reply = byID("thread-reply")
         let stop = app.buttons["Stop this turn"]
-        XCTAssertTrue(stop.waitForExistence(timeout: 20), "A running thread's small box offers Stop")
+        XCTAssertTrue(stop.waitForPresence(timeout: 20), "A running thread's small box offers Stop")
         XCTAssertTrue(waitForReplyBox(small: true, words: reply), "With its words in the row, and no settings")
         XCTAssertFalse(byID("thread-send").exists, "With nothing written, Stop stands where Send was")
         capture("reply-box-small-running-dark")
@@ -2363,7 +2376,7 @@ import UIKit
         var thread = row("shortcuts")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A new empty thread keeps the box full")
         capture("reply-box-empty-thread-dark")
 
@@ -2371,7 +2384,7 @@ import UIKit
         thread = row("shortcuts")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Small at the top effort too")
         capture("reply-box-small-top-effort-dark")
         reply.tap()
@@ -2382,7 +2395,7 @@ import UIKit
         thread = row("shortcuts")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: true, words: reply), "In the light theme too")
         capture("reply-box-small-top-effort-light")
     }
@@ -2393,11 +2406,11 @@ import UIKit
         launch(Self.watcher + ["--ui-watcher-box"])
         openWatcher()
         let reply = byID("watcher-reply"), settings = byID("watcher-settings"), keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 20))
+        XCTAssertTrue(reply.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: true, words: reply), "Watcher has a conversation, so its box is small")
         capture("watcher-box-small-dark")
         reply.tap()
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 20))
+        XCTAssertTrue(keyboard.waitForPresence(timeout: 20))
         XCTAssertTrue(waitForReplyBox(small: false, words: reply), "A press on the small box brings it back full")
         XCTAssertTrue(settings.isHittable, "With its pill")
         capture("watcher-box-full-dark")
@@ -2409,9 +2422,9 @@ import UIKit
         reveal(thread)
         thread.tap()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         let settings = byID("thread-settings"), plus = byID("thread-attach-photos"), mic = byID("dictate"), send = byID("thread-send")
-        XCTAssertTrue(settings.waitForExistence(timeout: 5), "The thread's settings are a pill in the reply box's row")
+        XCTAssertTrue(settings.waitForPresence(timeout: 5), "The thread's settings are a pill in the reply box's row")
         XCTAssertEqual(settings.label, "Thread settings")
         XCTAssertEqual(settings.value as? String, "GPT-6.1 Sol, High, Standard, Ask before actions")
         XCTAssertGreaterThanOrEqual(settings.frame.minY, reply.frame.maxY - 1, "Under the words, inside the box")
@@ -2435,7 +2448,7 @@ import UIKit
         // The pill opens the settings sheet, the thread's own provider closed until pressed.
         let codex = byID("model-provider-codex"), astra = menuItem("GPT-6 Astra")
         press(settings, until: NSPredicate { _, _ in codex.exists })
-        XCTAssertTrue(codex.waitForExistence(timeout: 5), "The pill opens the settings sheet with the thread's provider")
+        XCTAssertTrue(codex.waitForPresence(timeout: 5), "The pill opens the settings sheet with the thread's provider")
         XCTAssertEqual(codex.value as? String, "Closed", "Its provider starts closed")
         XCTAssertFalse(byID("model-provider-claude").exists, "A thread's sheet offers only its own provider")
         XCTAssertFalse(astra.exists, "Closed, it shows none of its models")
@@ -2450,7 +2463,7 @@ import UIKit
             reveal(codex)
         }
         codex.tap()
-        XCTAssertTrue(astra.waitForExistence(timeout: 5), "Opened, it lists the thread's own provider's models")
+        XCTAssertTrue(astra.waitForPresence(timeout: 5), "Opened, it lists the thread's own provider's models")
         XCTAssertFalse(menuItem("GPT-6.1 Luna").exists, "A model that isn't ready is left out")
         XCTAssertTrue(menuItem("Effort").exists && menuItem("Speed").exists && menuItem("Permissions").exists, "Then the thread's other settings")
         capture("thread-settings-model-menu-dark")
@@ -2475,7 +2488,7 @@ import UIKit
         full.tap()
         XCTAssertEqual(waitForValue(settings, containing: "Full access"), .completed, "The pill says the choice at once")
         let inForce = byID("thread-settings-in-force")
-        XCTAssertTrue(inForce.waitForExistence(timeout: 5), "Until Codex confirms it, a line says what is still in force")
+        XCTAssertTrue(inForce.waitForPresence(timeout: 5), "Until Codex confirms it, a line says what is still in force")
         XCTAssertEqual(inForce.label, "Codex still asks before acting until it confirms.")
         capture("thread-settings-pending-dark")
         // The fixture's Codex confirms eight seconds after the choice. A deadline that is never reached costs nothing.
@@ -2487,7 +2500,7 @@ import UIKit
         let idle = row("shortcuts")
         reveal(idle)
         idle.tap()
-        XCTAssertTrue(byID("thread-settings").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-settings").waitForPresence(timeout: 5))
         capture("thread-settings-light")
         let medium = menuItem("Medium")
         open(byID("thread-settings"), then: "Effort", until: medium)
@@ -2498,7 +2511,7 @@ import UIKit
         reveal(working)
         working.tap()
         let held = byID("thread-settings")
-        XCTAssertTrue(held.waitForExistence(timeout: 5))
+        XCTAssertTrue(held.waitForPresence(timeout: 5))
         XCTAssertFalse(held.isEnabled, "While the turn runs the agent would refuse a change, so the pill waits")
         capture("thread-settings-working-light")
     }
@@ -2506,9 +2519,9 @@ import UIKit
     private func open(_ pill: XCUIElement, then submenu: String, until item: XCUIElement) {
         let entry = menuItem(submenu)
         press(pill, until: NSPredicate { _, _ in entry.exists })
-        XCTAssertTrue(entry.waitForExistence(timeout: 5), "The pill's menu offers \(submenu)")
+        XCTAssertTrue(entry.waitForPresence(timeout: 5), "The pill's menu offers \(submenu)")
         press(entry, until: NSPredicate { _, _ in item.exists })
-        XCTAssertTrue(item.waitForExistence(timeout: 5), "\(submenu) opens its choices")
+        XCTAssertTrue(item.waitForPresence(timeout: 5), "\(submenu) opens its choices")
     }
     /// Puts an open menu away with a press above it, clear of the box; an open settings sheet with its Done.
     private func dismissMenu() {
@@ -2535,29 +2548,29 @@ import UIKit
     }
     /// Waits for an element to read this value: a chip settling on a choice.
     private func waitForValue(_ element: XCUIElement, _ value: String, timeout: TimeInterval = 10) -> XCTWaiter.Result {
-        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)], timeout: timeout)
+        waitFor(NSPredicate(format: "value == %@", value), on: element, timeout: timeout)
     }
     /// Waits for an element's value to hold these words: a settings pill settling on a choice.
     private func waitForValue(_ element: XCUIElement, containing part: String, timeout: TimeInterval = 10) -> XCTWaiter.Result {
-        XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", part), object: element)], timeout: timeout)
+        waitFor(NSPredicate(format: "value CONTAINS %@", part), on: element, timeout: timeout)
     }
 
     func testNewThreadFieldsOpenFromTheirWholeBox() {
         launch(Self.fixture)
         app.buttons["new-thread"].tap()
         let project = app.buttons["new-thread-project-sotto"]
-        XCTAssertTrue(project.waitForExistence(timeout: 5))
+        XCTAssertTrue(project.waitForPresence(timeout: 5))
         project.tap()
-        XCTAssertTrue(app.buttons["open-new-thread"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["open-new-thread"].waitForPresence(timeout: 5))
         let model = app.buttons["new-thread-model"]
-        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        XCTAssertTrue(model.waitForPresence(timeout: 5))
         reveal(model)
         let choice = app.buttons["Codex · GPT-6.1 Sol"]
         XCTAssertFalse(choice.exists, "The model's choices stay closed until the field is pressed")
         // Press the box's trailing inner edge, clear of its words and its chevron.
         let box = model.frame
         model.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0.5)).withOffset(CGVector(dx: box.width - 6, dy: 0)).tap()
-        XCTAssertTrue(choice.waitForExistence(timeout: 5), "Pressing the edge of the Model box opens its choices")
+        XCTAssertTrue(choice.waitForPresence(timeout: 5), "Pressing the edge of the Model box opens its choices")
         capture("new-thread-glow-menu")
         choice.tap()
         XCTAssertTrue(waitUntilGone(choice), "Choosing a model closes its choices")
@@ -2567,10 +2580,10 @@ import UIKit
         XCTAssertEqual(copy.value as? String, "Project folder")
         copy.tap()
         let worktree = app.buttons["New worktree"]
-        XCTAssertTrue(worktree.waitForExistence(timeout: 5))
+        XCTAssertTrue(worktree.waitForPresence(timeout: 5))
         worktree.tap()
-        let chosen = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "New worktree"), object: copy)
-        XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 5), .completed, "New worktree becomes the working copy")
+        XCTAssertEqual(waitFor(NSPredicate(format: "value == %@", "New worktree"), on: copy, timeout: 5), .completed,
+                       "New worktree becomes the working copy")
         XCTAssertTrue(text("Its own folder on a new branch").exists, "The note under the field says what New worktree does")
         XCTAssertTrue(app.buttons["open-new-thread"].isEnabled)
         capture("new-thread-glow-options")
@@ -2583,35 +2596,35 @@ import UIKit
         launch(Self.fixture + ["--ui-owlets"])
         XCTAssertFalse(row("owlet-tawny").exists, "Threads never lists an owlet")
         let tab = app.buttons["tab-owlets"]
-        XCTAssertTrue(tab.waitForExistence(timeout: 10), "The Owlets tab shows while the laptop makes owlets")
+        XCTAssertTrue(tab.waitForPresence(timeout: 10), "The Owlets tab shows while the laptop makes owlets")
         XCTAssertLessThan(tab.frame.minX, app.buttons["tab-computers"].frame.minX, "The Owlets tab stands before Computers")
         XCTAssertGreaterThan(tab.frame.minX, app.buttons["tab-threads"].frame.minX, "The Owlets tab stands after Threads")
         tab.tap()
         let tawny = app.buttons["owlet-\(laptop)/owlet-tawny"]
-        XCTAssertTrue(tawny.waitForExistence(timeout: 10), "The owlets list on their own tab")
+        XCTAssertTrue(tawny.waitForPresence(timeout: 10), "The owlets list on their own tab")
         XCTAssertTrue(byID("threads-heading-owlets-needs").exists, "Tawny, asking to send an email, leads under Needs you")
         XCTAssertTrue(app.buttons["owlet-\(laptop)/owlet-barn"].exists, "An owlet that never ran lists too")
         capture("owlets-list")
 
         tawny.tap()
-        XCTAssertTrue(byID("thread-owlet-role").waitForExistence(timeout: 10), "An owlet's thread shows its role under its name")
-        if app.buttons["Not now"].waitForExistence(timeout: 5) {
+        XCTAssertTrue(byID("thread-owlet-role").waitForPresence(timeout: 10), "An owlet's thread shows its role under its name")
+        if app.buttons["Not now"].waitForPresence(timeout: 5) {
             capture("owlets-card")
             reveal(app.buttons["Not now"])
             app.buttons["Not now"].tap()
         }
         let place = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Owlets/Tawny")).firstMatch
-        XCTAssertTrue(place.waitForExistence(timeout: 5), "Its place line names its folder")
+        XCTAssertTrue(place.waitForPresence(timeout: 5), "Its place line names its folder")
         capture("owlets-thread")
         let actions = app.buttons["thread-actions"]
-        XCTAssertTrue(actions.waitForExistence(timeout: 5), "An owlet's thread always has •••")
+        XCTAssertTrue(actions.waitForPresence(timeout: 5), "An owlet's thread always has •••")
         actions.tap()
         let edit = app.buttons["thread-edit-owlet"]
-        XCTAssertTrue(edit.waitForExistence(timeout: 5), "An owlet's ••• has Edit owlet")
+        XCTAssertTrue(edit.waitForPresence(timeout: 5), "An owlet's ••• has Edit owlet")
         capture("owlets-menu")
         edit.tap()
         let name = app.textFields["owlet-name"]
-        XCTAssertTrue(name.waitForExistence(timeout: 5), "Edit owlet opens on its name")
+        XCTAssertTrue(name.waitForPresence(timeout: 5), "Edit owlet opens on its name")
         XCTAssertEqual(name.value as? String, "Tawny")
         XCTAssertFalse(app.buttons["owlet-model"].exists, "Edit owlet leaves the model to the thread")
         capture("owlets-edit")
@@ -2620,10 +2633,10 @@ import UIKit
         back()
 
         let new = app.buttons["new-owlet"]
-        XCTAssertTrue(new.waitForExistence(timeout: 5))
+        XCTAssertTrue(new.waitForPresence(timeout: 5))
         new.tap()
         let newName = app.textFields["owlet-name"]
-        XCTAssertTrue(newName.waitForExistence(timeout: 5), "New owlet opens on its name")
+        XCTAssertTrue(newName.waitForPresence(timeout: 5), "New owlet opens on its name")
         newName.tap()
         newName.typeText("Kestrel")
         let role = byID("owlet-role")
@@ -2636,7 +2649,7 @@ import UIKit
         XCTAssertTrue(save.isEnabled, "A name and a ready model are enough to make an owlet")
         save.tap()
         let title = app.staticTexts["thread-title"]
-        XCTAssertTrue(title.waitForExistence(timeout: 10), "Making an owlet opens its thread")
+        XCTAssertTrue(title.waitForPresence(timeout: 10), "Making an owlet opens its thread")
         XCTAssertEqual(title.label, "Kestrel")
         capture("owlets-made")
     }
@@ -2658,9 +2671,9 @@ import UIKit
         launch(Self.fixture, still: false)
         openWorkingThread()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         reply.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The reply box opens the keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "The reply box opens the keyboard")
         measureCPUForThreeSeconds()
     }
 
@@ -2688,7 +2701,7 @@ import UIKit
         if openThread {
             openWorkingThread()
         } else {
-            XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 5))
+            XCTAssertTrue(byID("threads-heading-working").waitForPresence(timeout: 5))
         }
         measureCPUForThreeSeconds()
     }
@@ -2704,7 +2717,7 @@ import UIKit
         let thread = row("iphone")
         reveal(thread)
         thread.tap()
-        XCTAssertTrue(byID("thread-title").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("thread-title").waitForPresence(timeout: 5))
     }
 
     /// The app's CPU while a sentence is typed into a thread's reply box, three times. The comparison passes
@@ -2714,9 +2727,9 @@ import UIKit
         launch(["--ui-fixture", "--reset-ui-preferences"] + arguments, still: false)
         openWorkingThread()
         let reply = byID("thread-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         reply.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "The reply box opens the keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "The reply box opens the keyboard")
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTCPUMetric(application: app)], options: options) {
@@ -2734,7 +2747,7 @@ import UIKit
         app.launchArguments = Self.fixture + ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         measure(metrics: [XCTApplicationLaunchMetric()], options: options) {
             app.launch()
-            XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 20))
+            XCTAssertTrue(byID("threads-heading-working").waitForPresence(timeout: 20))
         }
     }
 
@@ -2742,7 +2755,7 @@ import UIKit
     func testScrollingCPUOnThreads() throws {
         try skipUnlessMeasuring()
         launch(Self.fixture, still: false)
-        XCTAssertTrue(byID("threads-heading-working").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("threads-heading-working").waitForPresence(timeout: 5))
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTCPUMetric(application: app), XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
@@ -2756,9 +2769,9 @@ import UIKit
         try skipUnlessMeasuring()
         launch(Self.watcher + ["--ui-open-watcher"], still: false)
         let reply = byID("watcher-reply")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.waitForPresence(timeout: 5))
         reply.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), "Watcher's reply box opens the keyboard")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 5), "Watcher's reply box opens the keyboard")
         let options = XCTMeasureOptions()
         options.iterationCount = 3
         measure(metrics: [XCTCPUMetric(application: app)], options: options) {
@@ -2770,7 +2783,7 @@ import UIKit
     func testStreamingCPUOnWatcher() throws {
         try skipUnlessMeasuring()
         launch(Self.watcher + ["--ui-watcher-can-answer", "--ui-watcher-keeps-writing", "--ui-open-watcher"], still: false)
-        XCTAssertTrue(byID("watcher-state").waitForExistence(timeout: 5))
+        XCTAssertTrue(byID("watcher-state").waitForPresence(timeout: 5))
         measureCPUForThreeSeconds()
     }
 
@@ -2786,8 +2799,8 @@ import UIKit
         XCTAssertFalse(app.tab("Watcher").exists, "A computer that doesn't run Watcher gives it no tab")
         capture("threads-glow-dark")
         app.tab("Computers").tap()
-        XCTAssertTrue(app.buttons["Add computer"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Add computer"].waitForPresence(timeout: 5))
+        XCTAssertTrue(app.buttons["Try reaching Studio Mac again"].waitForPresence(timeout: 5))
         capture("computers-glow")
         app.tab("Settings").tap()
         let light = app.buttons["setting-light"]
@@ -2795,10 +2808,10 @@ import UIKit
         light.tap()
         XCTAssertEqual(light.value as? String, "Selected")
         app.tab("Threads").tap()
-        XCTAssertTrue(app.textFields["thread-search"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["thread-search"].waitForPresence(timeout: 5))
         capture("threads-glow-light")
         app.tab("Computers").tap()
-        XCTAssertTrue(app.buttons["Add computer"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Add computer"].waitForPresence(timeout: 5))
         capture("computers-glow-light")
     }
 
@@ -2811,7 +2824,7 @@ import UIKit
         for (scenario, words) in scenarios {
             launch(Self.fixture + ["--ui-feedback-" + scenario])
             let message = app.staticTexts.matching(NSPredicate(format: "label == %@", words)).firstMatch
-            XCTAssertTrue(message.waitForExistence(timeout: 15))
+            XCTAssertTrue(message.waitForPresence(timeout: 15))
             reveal(message)
             XCTAssertFalse(app.staticTexts["Answer sent."].exists)
             capture("feedback-" + scenario + "-dark")
@@ -2840,7 +2853,7 @@ import UIKit
         thread.tap()
         let reconnecting = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label CONTAINS %@", "Reconnecting to Laptop")).firstMatch
-        XCTAssertTrue(reconnecting.waitForExistence(timeout: 10), "The reply box says the thread's computer is reconnecting")
+        XCTAssertTrue(reconnecting.waitForPresence(timeout: 10), "The reply box says the thread's computer is reconnecting")
         XCTAssertTrue(threadText("Fix the tooltips first").exists, "The thread as last read stays on screen")
         XCTAssertFalse(text("Reading this thread").exists)
         capture("thread-reconnecting")
@@ -2858,16 +2871,16 @@ import UIKit
             }
             app.buttons["new-thread"].tap()
             let browse = app.buttons["browse-project-folder"]
-            XCTAssertTrue(browse.waitForExistence(timeout: 5))
+            XCTAssertTrue(browse.waitForPresence(timeout: 5))
             reveal(browse); browse.tap()
             let problem = app.staticTexts["Sotto did not answer in time. Try again."]
-            XCTAssertTrue(problem.waitForExistence(timeout: 5))
+            XCTAssertTrue(problem.waitForPresence(timeout: 5))
             reveal(problem)
             XCTAssertFalse(app.staticTexts["Delivery is unconfirmed. Check the thread before sending again."].exists)
             XCTAssertTrue(app.buttons["folders-try-again"].exists, "A read that timed out has a Try again button")
             capture("folder-read-timeout-" + appearance)
             app.buttons["Home"].tap()
-            XCTAssertTrue(problem.waitForExistence(timeout: 5))
+            XCTAssertTrue(problem.waitForPresence(timeout: 5))
             app.buttons["Back"].tap()
             app.buttons["Cancel"].tap()
         }
@@ -2912,7 +2925,7 @@ import UIKit
         // with Back returning to the thread that delegated it (ADR-0151's second October 30 amendment).
         XCTAssertTrue(thread.label.contains("Review the drawer fix"), "The row says which delegated thread asks")
         thread.tap()
-        XCTAssertTrue(app.staticTexts["Run npm test -- terminalDrawer?"].waitForExistence(timeout: 5),
+        XCTAssertTrue(app.staticTexts["Run npm test -- terminalDrawer?"].waitForPresence(timeout: 5),
                       "A Needs you row for a delegated thread opens that thread on its question")
         let notNow = app.buttons["Not now"]
         reveal(notNow)
@@ -2921,18 +2934,18 @@ import UIKit
                        "Not now closes the delegated thread's question")
         back()
         let agents = app.buttons["thread-agents"]
-        XCTAssertTrue(agents.waitForExistence(timeout: 5), "A thread with delegated threads and agents has Agents in its top bar")
+        XCTAssertTrue(agents.waitForPresence(timeout: 5), "A thread with delegated threads and agents has Agents in its top bar")
         XCTAssertEqual(agents.value as? String, "4 agents, 1 needs you")
         agents.tap()
         let docs = app.buttons["agents-row-thread:drawer-docs"]
-        XCTAssertTrue(docs.waitForExistence(timeout: 5), "Agents opens the sheet of the thread's delegated threads and agents")
+        XCTAssertTrue(docs.waitForPresence(timeout: 5), "Agents opens the sheet of the thread's delegated threads and agents")
         XCTAssertTrue(text("2 delegated threads · 2 agents").exists, "The sheet counts both")
         XCTAssertTrue(app.buttons["agents-answer-thread:review-fix"].exists, "A delegated thread that waits on you opens to answer")
         // The outcome and the order come with the computer's reads, a moment after the sheet opens.
-        let answered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label BEGINSWITH %@", "Check the drawer docs, delegated thread on Codex, Answered"), object: docs)
         // A deadline that is never reached costs nothing; on a cold simulator those reads can take longer than 5 s (#1984).
-        XCTAssertEqual(XCTWaiter.wait(for: [answered], timeout: 30), .completed, "A delegated thread's row says its outcome")
-        XCTAssertTrue(app.buttons["agents-row-agent:waits"].waitForExistence(timeout: 30))
+        XCTAssertEqual(waitFor(NSPredicate(format: "label BEGINSWITH %@", "Check the drawer docs, delegated thread on Codex, Answered"),
+                               on: docs, timeout: 30), .completed, "A delegated thread's row says its outcome")
+        XCTAssertTrue(app.buttons["agents-row-agent:waits"].waitForPresence(timeout: 30))
         // Newest start first: the running agent, the review, the docs, then the finished agent.
         let order = ["agents-row-agent:suite", "agents-row-thread:review-fix", "agents-row-thread:drawer-docs", "agents-row-agent:waits"]
             .map { app.buttons[$0].frame.minY }
@@ -2941,7 +2954,7 @@ import UIKit
 
         let suite = app.buttons["agents-row-agent:suite"]
         suite.tap()
-        XCTAssertTrue(text("Run 11 of 20").waitForExistence(timeout: 5), "An agent opens in place to its latest update")
+        XCTAssertTrue(text("Run 11 of 20").waitForPresence(timeout: 5), "An agent opens in place to its latest update")
         XCTAssertTrue(text("Run the drawer tests twenty times and count the failures.").exists, "and to its task")
         XCTAssertEqual(suite.value as? String, "Open")
         capture("agents-sheet-agent-open")
@@ -2949,10 +2962,10 @@ import UIKit
         docs.tap()
         // The thread behind the sheet has a title too, so wait for the delegated thread's own.
         let title = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND label == %@", "thread-title", "Check the drawer docs")).firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 10), "A delegated thread's row opens it")
+        XCTAssertTrue(title.waitForPresence(timeout: 10), "A delegated thread's row opens it")
         capture("agents-delegated-thread")
         back()
-        XCTAssertTrue(docs.waitForExistence(timeout: 10), "Back from the delegated thread comes back to the sheet")
+        XCTAssertTrue(docs.waitForPresence(timeout: 10), "Back from the delegated thread comes back to the sheet")
         app.buttons["agents-done"].tap()
         XCTAssertTrue(waitUntilGone(docs), "Done closes the sheet")
     }
@@ -3009,7 +3022,7 @@ import UIKit
         launch(Self.fixture + ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
         app.buttons["new-thread"].tap()
         let cancel = app.buttons["Cancel"]
-        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        XCTAssertTrue(cancel.waitForPresence(timeout: 5))
         let title = app.staticTexts["New thread"].firstMatch
         XCTAssertTrue(title.exists)
         XCTAssertFalse(title.frame.intersects(cancel.frame), "New thread's title doesn't run into Cancel")
@@ -3034,6 +3047,13 @@ extension XCUIApplication {
 }
 
 private extension XCUIElement {
+    /// Checks immediately whether the element is already on screen before falling back to `waitForExistence(timeout:)`,
+    /// which unconditionally sleeps one full second before its first accessibility poll even after a tap or launch idled.
+    func waitForPresence(timeout: TimeInterval) -> Bool {
+        if exists { return true }
+        guard timeout > 0 else { return false }
+        return waitForExistence(timeout: timeout)
+    }
     func waitForValue(_ value: String, timeout: TimeInterval = 5) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -3065,10 +3085,10 @@ extension FocusJourneyTests {
         launch(arguments, opensOnThreads: !arguments.contains("--ui-watcher"))
         open()
         let box = byID(boxID)
-        XCTAssertTrue(box.waitForExistence(timeout: 30), "The box is there", file: file, line: line)
+        XCTAssertTrue(box.waitForPresence(timeout: 30), "The box is there", file: file, line: line)
         if let words {
             box.tap()
-            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "The box opens the keyboard", file: file, line: line)
+            XCTAssertTrue(app.keyboards.firstMatch.waitForPresence(timeout: 30), "The box opens the keyboard", file: file, line: line)
             box.typeText(words)
         }
         // Everything the opening and the typing moved has settled.
@@ -3085,7 +3105,7 @@ extension FocusJourneyTests {
             Thread.sleep(forTimeInterval: 1)
         }
         let send = app.buttons[sendID]
-        XCTAssertTrue(send.waitForExistence(timeout: 10) && send.isEnabled, "Send is ready", file: file, line: line)
+        XCTAssertTrue(send.waitForPresence(timeout: 10) && send.isEnabled, "Send is ready", file: file, line: line)
         send.tap()
         let written = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: report.path) }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [written], timeout: 60), .completed, "The page's report must be written", file: file, line: line)
