@@ -343,7 +343,15 @@ const routes = [
 ]
 // Runtime MCP servers, per folder and per process, as OpenCode keeps them until it ends (2.0.31): name to status.
 const mcpServers = new Map()
+const pendingMcp = new Map()
 const mcpOf = directory => { if (!mcpServers.has(directory)) mcpServers.set(directory, new Map()); return mcpServers.get(directory) }
+/** One-shot file gate under `script.mcp[key]`: clears the key once read, then waits until that file exists in `root`. */
+function consumeMcpGate(key) {
+  const file = script().mcp?.[key]
+  if (!file) return undefined
+  writeFileSync(path('script.json'), JSON.stringify({ ...script(), mcp: { ...script().mcp, [key]: undefined } }))
+  return new Promise(resolve => { const check = () => { if (existsSync(path(file))) resolve(); else setTimeout(check, 20) }; check() })
+}
 /**
  * Connect a runtime MCP server as OpenCode does: an `initialize` to its URL with the headers it was given, so a server
  * whose token Sotto's tool server does not admit reads as failed. `script.mcp` steers it: `refuse` answers the add with a
@@ -430,20 +438,23 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
     const server = decodeURIComponent(sessionId)
     if (script().mcp?.refuse) { fail(400, 'InvalidRequestError'); return }
     // `script.mcp.hold` names a file in the root: the next add, and only that one, waits for it before it connects.
-    const hold = script().mcp?.hold
-    if (hold) writeFileSync(path('script.json'), JSON.stringify({ ...script(), mcp: { ...script().mcp, hold: undefined } }))
-    // `script.mcp.pendingMs`: the add is answered at once and the server listed as pending until it connects that much
-    // later, as OpenCode 2.0.31 answers an add for a server that connects without trouble.
-    const pendingMs = script().mcp?.pendingMs
-    if (pendingMs) {
-      const servers = mcpOf(query['location[directory]'])
+    const gate = consumeMcpGate('hold')
+    // `script.mcp.pendingPolls`: the add is answered at once and each added server stays pending for that many
+    // `mcp.list` reads before connecting, deterministically exercising the pending-poll loop without a fixed sleep.
+    const pendingPolls = script().mcp?.pendingPolls
+    if (pendingPolls) {
+      const directory = query['location[directory]']
+      const servers = mcpOf(directory)
       servers.set(server, 'pending'); send(204)
-      setTimeout(() => void connectMcp(body.config).then(status => { servers.set(server, status); record({ method: 'fixture/mcp-connected', params: { server, status } }) }), pendingMs)
+      pendingMcp.set(`${directory}\0${server}`, {
+        directory,
+        remaining: pendingPolls,
+        finish: () => void connectMcp(body.config).then(status => { servers.set(server, status); record({ method: 'fixture/mcp-connected', params: { server, status } }) }),
+      })
       return
     }
-    const released = () => new Promise(resolve => { const check = () => { if (!hold || existsSync(path(hold))) resolve(); else setTimeout(check, 20) }; check() })
     // OpenCode holds the request while it connects, and answers 204 whether or not the server connected.
-    void released().then(() => connectMcp(body.config)).then(status => {
+    void Promise.resolve(gate).then(() => connectMcp(body.config)).then(status => {
       mcpOf(query['location[directory]']).set(server, status)
       record({ method: 'fixture/mcp-connected', params: { server, status } })
       send(204)
@@ -453,12 +464,27 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
   if (name === 'experimental.mcp.remove') {
     // `script.mcp.removeUnavailable` answers every removal with a 503 that is only a wait, as a folder still starting does.
     if (script().mcp?.removeUnavailable) { fail(503, 'ServiceUnavailableError'); return }
-    const servers = mcpOf(query['location[directory]']), server = decodeURIComponent(sessionId)
-    if (!servers.has(server)) { send(404, { _tag: 'McpServerNotFoundError', server, message: `MCP server not found: ${server}` }); return }
-    servers.delete(server); send(204); return
+    const directory = query['location[directory]'], server = decodeURIComponent(sessionId)
+    const finishRemove = () => {
+      const servers = mcpOf(directory)
+      if (!servers.has(server)) { send(404, { _tag: 'McpServerNotFoundError', server, message: `MCP server not found: ${server}` }); return }
+      pendingMcp.delete(`${directory}\0${server}`)
+      servers.delete(server); send(204)
+    }
+    // `script.mcp.holdRemove` names a file in the root: the next remove, and only that one, waits for it before answering.
+    const gate = consumeMcpGate('holdRemove')
+    if (gate) { void gate.then(finishRemove); return }
+    finishRemove(); return
   }
   if (name === 'mcp.list') {
-    send(200, { location: { directory: query['location[directory]'] }, data: [...mcpOf(query['location[directory]'])].map(([server, status]) => ({ name: server, status: { status } })) }); return
+    const directory = query['location[directory]']
+    send(200, { location: { directory }, data: [...mcpOf(directory)].map(([server, status]) => ({ name: server, status: { status } })) })
+    for (const [key, entry] of [...pendingMcp]) {
+      if (entry.directory !== directory) continue
+      entry.remaining -= 1
+      if (entry.remaining <= 0) { pendingMcp.delete(key); entry.finish() }
+    }
+    return
   }
   if (name === 'experimental.generate.text') {
     // `script.generate` steers it: `text` to answer, `refuse: 'zen'` for Zen's refusal, `session` to make a provider
