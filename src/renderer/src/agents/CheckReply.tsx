@@ -82,7 +82,9 @@ export function CheckReplyLine({ reply, delegation, names, read, onOpenCheck }: 
   const asking = useRef(false), mounted = useRef(true), unkept = useRef<HTMLParagraphElement>(null), toUnkept = useRef(false)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const notKept = reply !== undefined && (gone === reply || 'unavailable' in reply)
-  useEffect(() => {
+  // Move focus onto the not-kept sentence in the commit that removes Read its reply: a passive effect runs a task later,
+  // leaving focus on the page in the gap (#2310).
+  useLayoutEffect(() => {
     if (notKept && toUnkept.current) { toUnkept.current = false; unkept.current?.focus({ preventScroll: true }) }
   }, [notKept])
   useInterfaceLanguageState()

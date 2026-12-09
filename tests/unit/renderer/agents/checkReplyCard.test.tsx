@@ -241,12 +241,25 @@ describe('the tray a check\'s reply opens in', () => {
     const check = row('Check: Unit suite after the Stop fix, Answered')
     const read = within(check).getByRole('button', { name: /^Read the reply from/u })
     read.focus()
-    fireEvent.click(read)
-    await waitFor(() => expect(check.querySelector('.check-unkept')).toHaveTextContent("Its reply wasn't kept here. Open the check to read it in its thread."))
+    // Focus moves in the commit that removes Read its reply, before passive effects run a task later (#2310).
+    let focusedOnceDrawn: Element | null = null
+    const watch = new MutationObserver(() => {
+      if (check.querySelector('.check-unkept') === null || focusedOnceDrawn !== null) return
+      focusedOnceDrawn = document.activeElement
+      watch.disconnect()
+    })
+    watch.observe(check, { childList: true, subtree: true })
+    try {
+      fireEvent.click(read)
+      await waitFor(() => expect(check.querySelector('.check-unkept')).toHaveTextContent("Its reply wasn't kept here. Open the check to read it in its thread."))
+    } finally {
+      watch.disconnect()
+    }
     expect(f.asked).toEqual([failed.id])
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(check.querySelector('.check-excerpt')).toBeNull()
     expect(check).not.toHaveAttribute('data-tray-open')
+    expect(focusedOnceDrawn).toBe(check.querySelector('.check-unkept'))
     expect(check.querySelector('.check-unkept')).toHaveFocus()
   })
 
