@@ -6,7 +6,7 @@ import { heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
 import { acpInitializeSchema, acpPromptAnswerSchema, acpSessionIdSchema, AcpThreadIndex, activeAcpTurn, asRecord as record, settledAcpTurn, sha256Digest as digest, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
-import { AcpSessionHost, type AcpAliasRecord, type AcpConfigureChange, type AcpNewAliasBase, type AcpPendingRequest, type AcpPreparedSend, type AcpRpcHandle, type AcpSessionConnection, type AcpSessionHostConfig } from './acpSessionHost'
+import { AcpSessionHost, type AcpAliasRecord, type AcpConfigureChange, type AcpConnectReady, type AcpNewAliasBase, type AcpPendingRequest, type AcpPreparedSend, type AcpRpcHandle, type AcpSessionConnection, type AcpSessionHostConfig } from './acpSessionHost'
 import { acpImageBlocks, deliverAttachments, withAttachedFilesNote } from './attachedFiles'
 import type { AgentHostCommand } from './host'
 import { permissionValue, unreadableRequest } from './nativeRequests'
@@ -269,40 +269,9 @@ export abstract class OwnServerAcpHost<
 
   // ---- Connecting & client updates -----------------------------------------------------------------------------------
 
-  protected async runConnect(
-    prepare: (generation: number) => Promise<{ readonly version: string; readonly models: AgentModel[]; readonly beforeConnected?: () => void }>,
-  ): Promise<AgentHostSnapshot> {
-    this.disconnect(); await this.closed()
-    const generation = this.generation
-    try {
-      const { version, models, beforeConnected } = await prepare(generation)
-      const [aliases, projects] = await Promise.all([this.aliasStore.read(), this.projectStore.read()])
-      this.assertGeneration(generation)
-      for (const id of this.forgottenAliasIds) delete aliases[id]
-      this.aliases = aliases; this.aliasesLoaded = true; this.indexes.clear(); this.state.projects = projects; this.state.models = models
-      this.threads.clear(); this.threadChanges.markAll(); this.log.forgetAll()
-      for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
-      beforeConnected?.()
-      this.state.connected = true; this.state.version = `${version} / ACP ${this.own.acpVersion}`
-      delete this.state.error; delete this.state.problem; delete this.state.requiredVersion
-      if (this.compareVersions(version, this.own.cliVersion) > 0) this.state.verifiedVersion = this.own.cliVersion
-      else delete this.state.verifiedVersion
-      // A thread that cannot open is that thread's error, not the provider's: the rest stay usable.
-      await Promise.all([...this.observed].filter(id => { const alias = this.aliases[id]; return Boolean(alias && this.sessionIdOf(alias)) }).map(id => this.open(id).catch((error: unknown) => {
-        if (generation !== this.generation) return
-        this.markOpenFailed(id, error)
-      })))
-      this.assertGeneration(generation)
-      this.reaper.start(); this.emit(); return this.current()
-    } catch (error) {
-      if (generation === this.generation) this.disconnect()
-      if (error instanceof WatcherProfileRefusal) throw error
-      const refused = error instanceof ProviderUnavailable
-      const detail = refused || this.own.isUncertain(error) ? (error as Error).message : error instanceof Error && /^Sotto could not read/u.test(error.message) ? error.message : ''
-      const message = [`Could not connect ${this.state.name}.`, detail, refused ? '' : 'Connect again to retry.'].filter(Boolean).join(' ')
-      if (refused) throw new ProviderUnavailable(error.problem, message, error.version, error.requiredVersion)
-      throw new Error(message, { cause: error })
-    }
+  private formatVersion(version: string): { readonly version: string; readonly verifiedVersion?: string | undefined } { return { version: `${version} / ACP ${this.own.acpVersion}`, verifiedVersion: this.compareVersions(version, this.own.cliVersion) > 0 ? this.own.cliVersion : undefined } }
+  protected runConnect(prepare: (generation: number) => Promise<{ readonly version: string; readonly models: AgentModel[] } & Pick<AcpConnectReady, 'beforeConnected'>>): Promise<AgentHostSnapshot> {
+    return this.connectHost(async generation => { const { version, models, beforeConnected } = await prepare(generation); return { ...this.formatVersion(version), models, beforeConnected } })
   }
 
   /**
@@ -329,31 +298,15 @@ export abstract class OwnServerAcpHost<
     })().catch(() => undefined)
   }
 
-  /**
-   * The client on disk was updated while Sotto stayed connected (ADR-0042, ADR-0038): find it again and hold it to the
-   * floor; every new process starts from it, and each thread moves onto it as it goes idle.
-   */
-  async clientUpdated(): Promise<void> {
-    if (!this.state.connected) return
-    const generation = this.generation
-    const found = this.findExecutable()
-    const executable = typeof found === 'string' ? found : await found.catch(() => undefined)
-    if (generation !== this.generation || !this.state.connected) return
-    if (!executable) throw new Error(`${this.state.name} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check ${this.state.name}, then connect it again.`)
-    let version: string
-    try { version = await this.readVersion(executable) }
-    catch (error) {
-      if (generation !== this.generation || !this.state.connected) return
-      throw new Error(`${this.state.name} was updated, but the new version did not answer. Threads that are working carry on and nothing was lost. Connect ${this.state.name} again to try the new version.`, { cause: error })
-    }
-    if (generation !== this.generation || !this.state.connected) return
-    if (this.compareVersions(version, this.own.cliVersion) < 0) throw new Error(this.own.tooOldUpdateMessage(version))
-    this.executable = executable; this.clientRevision++
-    this.state.version = `${version} / ACP ${this.own.acpVersion}`
-    if (this.compareVersions(version, this.own.cliVersion) > 0) this.state.verifiedVersion = this.own.cliVersion
-    else delete this.state.verifiedVersion
-    for (const [id, connection] of this.connections) if (connection.clientRevision < this.clientRevision) this.outdated.add(id)
-    this.emit()
+  /** Re-validate the updated harness on disk and outdate older processes via `AcpSessionHost.runClientUpdate`. */
+  clientUpdated(): Promise<void> {
+    return this.runClientUpdate({
+      find: () => { const found = this.findExecutable(); return typeof found === 'string' ? found : found.catch(() => undefined) },
+      notFoundMessage: `${this.state.name} was updated, but Sotto cannot find it now. Threads that are working carry on and nothing was lost. Check ${this.state.name}, then connect it again.`,
+      readVersion: executable => this.readVersion(executable),
+      checkVersion: version => { if (this.compareVersions(version, this.own.cliVersion) < 0) throw new Error(this.own.tooOldUpdateMessage(version)) },
+      apply: (executable, version) => { this.executable = executable; return this.formatVersion(version) },
+    })
   }
 
   // ---- Sessions ------------------------------------------------------------------------------------------------------
