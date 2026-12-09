@@ -1,35 +1,100 @@
 // @vitest-environment node
 
-import { allSettledOrThrow, captureSeedSnapshot, copyVerifiedSeedRepository, gitRepositorySeed, initializeGitRepository, ownedGitRepository, type SeedRepositorySnapshot } from '../fixtures/gitRepository'
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-
+import { allSettledOrThrow, assertSafeSeedMetadata, initializeGitRepository } from '../fixtures/gitRepository'
+import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fetchHeadSource, runWorktreeGit as git, ThreadWorktrees } from '../../src/main/agents/threadWorktrees'
 
-import { fixture, submoduleHistoryFixture } from '../fixtures/threadWorktreeFixture'
+import {
+  captureSubmoduleProjectSnapshot,
+  commitPrivateFileOnRef,
+  fixture,
+  fixtureFromSeed,
+  fixtureIdentity,
+  fixtureIdentityConfig,
+  makeWorktreeSeedRoot,
+  submoduleHistoryFixture,
+  submoduleProjectSeed,
+  type SubmoduleProjectSeed,
+} from '../fixtures/threadWorktreeFixture'
 
-const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid']
-let fetchedByHashOriginSeed: SeedRepositorySnapshot & { published: string; dispose: () => Promise<void> }
-let moduleSeed: Awaited<ReturnType<typeof gitRepositorySeed>>
+interface FetchedByHashSeed extends SubmoduleProjectSeed {
+  readonly origin: string
+  readonly published: string
+}
+
+// Seeds below are built once per test file and point `.gitmodules` at shared read-only origins that no test mutates;
+// every superproject copy is still verified by `fixtureFromSeed` via `assertWholeRepositoryCopy`.
+let fetchedByHashSeed: FetchedByHashSeed | undefined
+let recursiveProjectSeed: SubmoduleProjectSeed | undefined
 
 beforeAll(async () => {
-  const origin = await ownedGitRepository({ files: { 'module.txt': 'published baseline' }, message: 'Module baseline', identity: { name: 'Fixture', email: 'fixture@example.invalid' } })
-  try {
-    const tree = origin.git('rev-parse', 'HEAD^{tree}').trim()
-    const published = (await git(origin.repo, [...identity, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Published on no branch'])).trim()
-    await git(origin.repo, ['update-ref', 'refs/pull/1/head', published])
-    fetchedByHashOriginSeed = { ...(await captureSeedSnapshot(origin.repo)), published, dispose: origin.dispose }
-  } catch (error) {
-    await origin.dispose()
-    throw error
+  const buildFetchedByHash = async (): Promise<FetchedByHashSeed> => {
+    const fetched = await makeWorktreeSeedRoot('sotto-submodule-seed-')
+    try {
+      const origin = join(fetched.root, 'module-origin')
+      const project = join(fetched.root, 'project')
+      await initializeGitRepository(origin, { files: { 'module.txt': 'published baseline' }, message: 'Module baseline', identity: fixtureIdentityConfig })
+      const tree = (await git(origin, ['rev-parse', 'HEAD^{tree}'])).trim()
+      const published = (await git(origin, [...fixtureIdentity, 'commit-tree', tree, '-p', 'HEAD', '-m', 'Published on no branch'])).trim()
+      await git(origin, ['update-ref', 'refs/pull/1/head', published])
+      expect((await git(origin, ['rev-parse', 'refs/pull/1/head'])).trim()).toBe(published)
+      await assertSafeSeedMetadata(join(origin, '.git'))
+      await initializeGitRepository(project, { files: { 'tracked.txt': 'committed baseline' } })
+      await git(project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', origin, 'module'])
+      await git(join(project, 'module'), ['-c', 'protocol.file.allow=always', 'fetch', 'origin', published])
+      await git(join(project, 'module'), ['checkout', '--detach', published])
+      await git(project, ['add', 'module'])
+      await git(project, [...fixtureIdentity, 'commit', '-m', 'Add module at a commit on no branch'])
+      const snapshot = await captureSubmoduleProjectSnapshot(project)
+      return { ...snapshot, origin, published, dispose: fetched.dispose }
+    } catch (error) {
+      await fetched.dispose()
+      throw error
+    }
   }
-  moduleSeed = await gitRepositorySeed({ files: { 'module.txt': 'committed' }, message: 'Module', identity: { name: 'Fixture', email: 'fixture@example.invalid' } })
-})
+
+  const buildRecursive = async (): Promise<SubmoduleProjectSeed> => {
+    const recursive = await makeWorktreeSeedRoot('sotto-submodule-seed-')
+    try {
+      const childOrigin = join(recursive.root, 'child-origin')
+      const moduleOrigin = join(recursive.root, 'module-origin')
+      const project = join(recursive.root, 'project')
+      await initializeGitRepository(childOrigin, { files: { 'child.txt': 'committed child' }, message: 'Child', identity: fixtureIdentityConfig })
+      await initializeGitRepository(moduleOrigin, { files: { 'module.txt': 'committed' }, message: 'Module', identity: fixtureIdentityConfig })
+      await git(moduleOrigin, ['-c', 'protocol.file.allow=always', 'submodule', 'add', childOrigin, 'child'])
+      await git(moduleOrigin, [...fixtureIdentity, 'commit', '-am', 'Add child module'])
+      await initializeGitRepository(project, { files: { 'tracked.txt': 'committed baseline' } })
+      await git(project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', moduleOrigin, 'module'])
+      await git(project, [...fixtureIdentity, 'commit', '-am', 'Add module'])
+      const snapshot = await captureSubmoduleProjectSnapshot(project)
+      return { ...snapshot, dispose: recursive.dispose }
+    } catch (error) {
+      await recursive.dispose()
+      throw error
+    }
+  }
+
+  const [fetchedResult, recursiveResult, moduleResult] = await Promise.allSettled([buildFetchedByHash(), buildRecursive(), submoduleProjectSeed()])
+  if (fetchedResult.status === 'rejected' || recursiveResult.status === 'rejected' || moduleResult.status === 'rejected') {
+    const disposals: Array<Promise<void>> = []
+    if (fetchedResult.status === 'fulfilled') disposals.push(fetchedResult.value.dispose())
+    if (recursiveResult.status === 'fulfilled') disposals.push(recursiveResult.value.dispose())
+    await allSettledOrThrow(disposals)
+    const failure = [fetchedResult, recursiveResult, moduleResult].find((result): result is PromiseRejectedResult => result.status === 'rejected')!
+    throw failure.reason
+  }
+  fetchedByHashSeed = fetchedResult.value
+  recursiveProjectSeed = recursiveResult.value
+}, 60_000)
 
 afterAll(async () => {
-  await allSettledOrThrow([fetchedByHashOriginSeed?.dispose(), moduleSeed?.dispose()].filter((pending): pending is Promise<void> => pending !== undefined))
+  const disposals = [fetchedByHashSeed?.dispose(), recursiveProjectSeed?.dispose()].filter((pending): pending is Promise<void> => pending !== undefined)
+  fetchedByHashSeed = undefined
+  recursiveProjectSeed = undefined
+  await allSettledOrThrow(disposals)
 })
 
 describe("independent working-copy allocation", () => {
@@ -58,7 +123,7 @@ describe("independent working-copy allocation", () => {
       if (cwd === f.module && args[0] === 'rev-list' && ++historyReads === 2) {
         // Only refs change: the clean checkout and its file count stay the same.
         const tree = (await git(f.module, ['rev-parse', `${f.privateCommit}^{tree}`])).trim()
-        const unseen = (await git(f.module, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit-tree', tree, '-p', f.privateCommit, '-m', 'Unseen module history'])).trim()
+        const unseen = (await git(f.module, [...fixtureIdentity, 'commit-tree', tree, '-p', f.privateCommit, '-m', 'Unseen module history'])).trim()
         await git(f.module, ['update-ref', 'refs/heads/private', unseen])
       }
       return git(cwd, args)
@@ -82,24 +147,14 @@ describe("independent working-copy allocation", () => {
     await expect(lstat(f.gitDirectory)).rejects.toMatchObject({ code: 'ENOENT' })
   }, 60_000)
   it.each(['published', 'private'] as const)('inspects retained recursive submodule history without its checkout (%s)', async history => {
-    const f = await fixture(), moduleOrigin = await fixture(), childOrigin = await fixture()
-    await git(moduleOrigin.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', childOrigin.project, 'child'])
-    await git(moduleOrigin.project, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Add child module'])
-    await git(f.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', moduleOrigin.project, 'module'])
-    await git(f.project, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Add module'])
+    const f = await fixtureFromSeed(recursiveProjectSeed!)
     const a = await f.service.ensure(await f.service.allocate(f.project, 'independent'))
     await git(a.path!, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive'])
     const child = join(a.path!, 'module', 'child')
-    const recorded = (await git(child, ['rev-parse', 'HEAD'])).trim()
-    const childDirectory = (await git(child, ['rev-parse', '--absolute-git-dir'])).trim()
+    const [recorded, childDirectory] = (await git(child, ['rev-parse', 'HEAD', '--absolute-git-dir'])).trim().split(/\r?\n/u) as [string, string]
     let privateCommit = ''
     if (history === 'private') {
-      await git(child, ['checkout', '-b', 'private'])
-      await writeFile(join(child, 'private.txt'), 'unpublished recursive history')
-      await git(child, ['add', '.'])
-      await git(child, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Private child work'])
-      privateCommit = (await git(child, ['rev-parse', 'HEAD'])).trim()
-      await git(child, ['checkout', '--detach', recorded])
+      privateCommit = await commitPrivateFileOnRef(child, recorded, 'private.txt', 'unpublished child commit', 'Private child work', 'refs/heads/private')
     }
     await git(a.path!, ['submodule', 'deinit', '--', 'module'])
     await expect(lstat(child)).rejects.toMatchObject({ code: 'ENOENT' })
@@ -123,25 +178,17 @@ describe("independent working-copy allocation", () => {
     await expect(lstat(childDirectory)).rejects.toMatchObject({ code: 'ENOENT' })
   }, 60_000)
   it.each(['deinitialized', 'checked-out'] as const)("counts a nested repository's own submodule history (%s)", async state => {
-    const f = await fixture(), nestedOrigin = await fixture(), moduleOrigin = await fixture()
-    await git(nestedOrigin.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', moduleOrigin.project, 'module'])
-    await git(nestedOrigin.project, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Add module'])
+    const f = await fixture(), nestedOrigin = await submoduleProjectSeed()
     const a = await f.service.ensure(await f.service.allocate(f.project, 'independent'))
-    // A plain clone inside the worktree: its own commits are all on its remote.
+    // A plain read-only clone from the immutable superproject seed inside the worktree: its own commits are all on its remote.
     const nested = join(a.path!, 'nested')
     await git(a.path!, ['-c', 'protocol.file.allow=always', 'clone', '--recurse-submodules', nestedOrigin.project, 'nested'])
     const module = join(nested, 'module')
-    const recorded = (await git(module, ['rev-parse', 'HEAD'])).trim()
-    const moduleDirectory = (await git(module, ['rev-parse', '--absolute-git-dir'])).trim()
+    const [recorded, moduleDirectory] = (await git(module, ['rev-parse', 'HEAD', '--absolute-git-dir'])).trim().split(/\r?\n/u) as [string, string]
     // Git prints forward slashes, and on a Windows runner a long folder name where the temp path holds the short one.
     const modulesHome = await realpath(join(nested, '.git', 'modules'))
     expect((await realpath(moduleDirectory)).startsWith(modulesHome)).toBe(true)
-    await git(module, ['checkout', '-b', 'private'])
-    await writeFile(join(module, 'private.txt'), 'local-only nested module history')
-    await git(module, ['add', '.'])
-    await git(module, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Private nested module work'])
-    const privateCommit = (await git(module, ['rev-parse', 'HEAD'])).trim()
-    await git(module, ['checkout', '--detach', recorded])
+    const privateCommit = await commitPrivateFileOnRef(module, recorded, 'private.txt', 'unpublished nested module commit', 'Private nested module work', 'refs/heads/private')
     if (state === 'deinitialized') await git(nested, ['submodule', 'deinit', '--', 'module'])
     const preview = await f.service.reclaimFacts(a)
     // The checked-out module has a row of its own; its history is not counted twice.
@@ -159,23 +206,18 @@ describe("independent working-copy allocation", () => {
    * which leaves it in FETCH_HEAD and on no remote-tracking ref (#687).
    */
   async function fetchedByHashFixture() {
-    const f = await fixture()
-    const origin = join(f.root, 'module-origin')
-    const published = fetchedByHashOriginSeed.published
-    await copyVerifiedSeedRepository(fetchedByHashOriginSeed, origin, [['refs/pull/1/head', published]])
-    await git(f.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', origin, 'module'])
-    await git(join(f.project, 'module'), ['-c', 'protocol.file.allow=always', 'fetch', 'origin', published])
-    await git(join(f.project, 'module'), ['checkout', '--detach', published])
-    await git(f.project, ['add', 'module'])
-    await git(f.project, [...identity, 'commit', '-m', 'Add module at a commit on no branch'])
+    const seed = fetchedByHashSeed!
+    const f = await fixtureFromSeed(seed)
+    const { origin, published } = seed
     const a = await f.service.ensure(await f.service.allocate(f.project, 'independent'))
     await git(a.path!, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init'])
     const module = join(a.path!, 'module')
-    expect((await git(module, ['rev-parse', 'HEAD'])).trim()).toBe(published)
+    const [head, fetchHeadPath] = (await git(module, ['rev-parse', 'HEAD', '--path-format=absolute', '--git-path', 'FETCH_HEAD'])).trim().split(/\r?\n/u) as [string, string]
+    expect(head).toBe(published)
     // What the count read before: the commit on no remote-tracking ref.
     expect(await git(module, ['rev-list', '--count', '--all', '--not', '--remotes'])).toBe('1\n')
-    expect(await readFile((await git(module, ['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD'])).trim(), 'utf8')).toContain(`'${published}' of `)
-    return { ...f, a, origin, module, published }
+    expect(await readFile(fetchHeadPath, 'utf8')).toContain(`'${published}' of `)
+    return { ...f, a, origin, module, published, fetchHeadPath }
   }
   it.each(['checked-out', 'deinitialized'] as const)('still counts a submodule commit fetched by its hash, and says it may be on its remote (%s)', async state => {
     const f = await fetchedByHashFixture()
@@ -186,11 +228,10 @@ describe("independent working-copy allocation", () => {
     await expect(f.service.reclaim(f.a)).rejects.toThrow('Choose Remove worktree to review them')
     if (state === 'checked-out') {
       // A tick given to the note is refused once the note is gone: the row would now say "not on any remote".
-      const fetchHead = (await git(f.module, ['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD'])).trim()
-      const recorded = await readFile(fetchHead, 'utf8')
-      await rm(fetchHead)
+      const recorded = await readFile(f.fetchHeadPath, 'utf8')
+      await rm(f.fetchHeadPath)
       await expect(f.service.reclaim(f.a, { confirmedItems: preview.items, confirmedIgnored: preview.ignored, confirmedRepositories: preview.repositories })).rejects.toThrow('The nested work changed')
-      await writeFile(fetchHead, recorded)
+      await writeFile(f.fetchHeadPath, recorded)
       expect((await f.service.reclaim(f.a, { confirmedItems: preview.items, confirmedIgnored: preview.ignored, confirmedRepositories: preview.repositories })).reclaimedAt).toBeTruthy()
     } else {
       // A client from before the note confirms the row without it, having read "1 commit not on any remote".
@@ -198,51 +239,59 @@ describe("independent working-copy allocation", () => {
       expect((await f.service.reclaim(f.a, { confirmedItems: preview.items, confirmedIgnored: preview.ignored, confirmedRepositories: unnoted })).reclaimedAt).toBeTruthy()
     }
   }, 60_000)
-  it.each(['built on it', 'fetched from itself', 'fetched from a folder that is not its remote', 'fetched from a remote at its own path', 'fetched from a remote at its own Git directory'] as const)('notes only the commits fetched from another copy (%s)', async source => {
+  it('notes only the commits fetched from another copy', async () => {
+    // None of these five FETCH_HEAD attribution cases reclaim the worktree; resetting detached HEAD, FETCH_HEAD and
+    // any temporary self remote between cases keeps each sub-case isolated without repeating submodule init five times.
     const f = await fetchedByHashFixture()
-    let local: string
-    if (source === 'fetched from a folder that is not its remote') {
-      const elsewhere = join(f.root, 'elsewhere')
-      await git(f.root, ['-c', 'protocol.file.allow=always', 'clone', f.origin, elsewhere])
-      await git(elsewhere, ['-c', 'protocol.file.allow=always', 'fetch', 'origin', f.published])
-      local = (await git(elsewhere, [...identity, 'commit-tree', `${f.published}^{tree}`, '-p', f.published, '-m', 'Work kept in another folder'])).trim()
-      await git(elsewhere, ['update-ref', 'refs/heads/elsewhere', local])
-      await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', '--append', elsewhere, local])
-    } else {
-      local = (await git(f.module, [...identity, 'commit-tree', `${f.published}^{tree}`, '-p', f.published, '-m', 'Local module work'])).trim()
-      // `git pull . <branch>` writes the same kind of record, from the repository itself.
-      if (source === 'fetched from itself') await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', '--append', '.', local])
-      if (source.startsWith('fetched from a remote at its own')) {
-        // A remote that is the submodule itself, by its path or a file URL: this fetch replaces the record from origin.
-        const gitDirectory = (await git(f.module, ['rev-parse', '--absolute-git-dir'])).trim()
-        await git(f.module, ['remote', 'add', 'self', source.endsWith('path') ? f.module : pathToFileURL(gitDirectory).href])
-        await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', 'self', f.published, local])
+    const originalFetchHead = await readFile(f.fetchHeadPath, 'utf8')
+    const gitDirectory = (await git(f.module, ['rev-parse', '--absolute-git-dir'])).trim()
+    const sources = ['built on it', 'fetched from itself', 'fetched from a folder that is not its remote', 'fetched from a remote at its own path', 'fetched from a remote at its own Git directory'] as const
+    for (const [index, source] of sources.entries()) {
+      if (index > 0) {
+        await git(f.module, ['checkout', '--detach', f.published])
+        await writeFile(f.fetchHeadPath, originalFetchHead)
+        expect(await git(f.module, ['rev-list', '--count', '--all', '--not', '--remotes']), `${source} (reset)`).toBe('1\n')
+      }
+      let local: string
+      let addedSelfRemote = false
+      let elsewhere: string | undefined
+      try {
+        if (source === 'fetched from a folder that is not its remote') {
+          elsewhere = join(f.root, 'elsewhere')
+          await git(f.root, ['-c', 'protocol.file.allow=always', 'clone', f.origin, elsewhere])
+          await git(elsewhere, ['-c', 'protocol.file.allow=always', 'fetch', 'origin', f.published])
+          local = (await git(elsewhere, [...fixtureIdentity, 'commit-tree', `${f.published}^{tree}`, '-p', f.published, '-m', 'Work kept in another folder'])).trim()
+          await git(elsewhere, ['update-ref', 'refs/heads/elsewhere', local])
+          await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', '--append', elsewhere, local])
+        } else {
+          local = (await git(f.module, [...fixtureIdentity, 'commit-tree', `${f.published}^{tree}`, '-p', f.published, '-m', `Local module work (${source})`])).trim()
+          // `git pull . <branch>` writes the same kind of record, from the repository itself.
+          if (source === 'fetched from itself') await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', '--append', '.', local])
+          if (source.startsWith('fetched from a remote at its own')) {
+            // A remote that is the submodule itself, by its path or a file URL: this fetch replaces the record from origin.
+            await git(f.module, ['remote', 'add', 'self', source.endsWith('path') ? f.module : pathToFileURL(gitDirectory).href])
+            addedSelfRemote = true
+            await git(f.module, ['-c', 'protocol.file.allow=always', 'fetch', 'self', f.published, local])
+          }
+        }
+        await git(f.module, ['checkout', '--detach', local])
+        const fetchHead = await readFile(f.fetchHeadPath, 'utf8')
+        if (source !== 'built on it') expect(fetchHead, source).toContain(`'${local}' of `)
+        const preview = await f.service.reclaimFacts(f.a)
+        // Both commits stay counted; only the one fetched from origin is noted.
+        expect(preview.repositories, source).toEqual([{ path: 'module/', changeCount: 0, kind: 'repository', unpushedCommitCount: 2,
+          ...source.startsWith('fetched from a remote at its own') ? {} : { fetchedByHash: { remote: 'origin', commitCount: 1 } } }])
+        await expect(f.service.reclaim(f.a, { automatic: true }), source).rejects.toThrow('a rule leaves it alone')
+        expect(await git(f.module, ['cat-file', '-t', local]), source).toBe('commit\n')
+      } finally {
+        if (addedSelfRemote) await git(f.module, ['remote', 'remove', 'self'])
+        if (elsewhere) await rm(elsewhere, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
       }
     }
-    await git(f.module, ['checkout', '--detach', local])
-    const fetchHead = await readFile((await git(f.module, ['rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD'])).trim(), 'utf8')
-    if (source !== 'built on it') expect(fetchHead).toContain(`'${local}' of `)
-    const preview = await f.service.reclaimFacts(f.a)
-    // Both commits stay counted; only the one fetched from origin is noted.
-    expect(preview.repositories).toEqual([{ path: 'module/', changeCount: 0, kind: 'repository', unpushedCommitCount: 2,
-      ...source.startsWith('fetched from a remote at its own') ? {} : { fetchedByHash: { remote: 'origin', commitCount: 1 } } }])
-    await expect(f.service.reclaim(f.a, { automatic: true })).rejects.toThrow('a rule leaves it alone')
-    expect(await git(f.module, ['cat-file', '-t', local])).toBe('commit\n')
-  }, 60_000)
+  }, 180_000)
   it.each(['clean', 'recursive', 'dirty-hidden'])('reclaims initialized submodules safely (%s)', async mode => {
     const recursive = mode === 'recursive'
-    const f = await fixture()
-    const module = join(f.root, 'module')
-    await moduleSeed.copyInto(module)
-    if (recursive) {
-      const childModule = join(f.root, 'child-module'); await mkdir(childModule)
-      await writeFile(join(childModule, 'child.txt'), 'committed child')
-      await initializeGitRepository(childModule, { files: {}, message: "Child", identity: { name: "Fixture", email: "fixture@example.invalid" } })
-      await git(module, ['-c', 'protocol.file.allow=always', 'submodule', 'add', childModule, 'child'])
-      await git(module, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Add child module'])
-    }
-    await git(f.project, ['-c', 'protocol.file.allow=always', 'submodule', 'add', module, 'module'])
-    await git(f.project, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-am', 'Add submodule'])
+    const f = await fixtureFromSeed(recursive ? recursiveProjectSeed! : await submoduleProjectSeed())
     const a = await f.service.ensure(await f.service.allocate(f.project, 'independent'))
     await git(a.path!, ['-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive'])
     if (mode === 'dirty-hidden') {
