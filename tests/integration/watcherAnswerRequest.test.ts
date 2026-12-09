@@ -47,12 +47,19 @@ async function fixture() {
     thread.status = 'idle'
     workspace.adapters.codex.emit(); await f.control.commandShell({ type: 'refresh', provider: 'codex' })
   }
-  /** The user's Send to Watcher, and the request it opened. */
+  /** The user's Send to Watcher, once dispatched to the provider and recorded as the active turn's request (#3073). */
   const send = async (text: string) => {
     const before = new Set(service.state().requests.map(request => request.id))
     expect((await f.control.commandShell({ type: 'manual-send', threadId: watcherId, draftId: randomUUID(), text })).error).toBeNull()
-    await vi.waitFor(() => expect(service.state().requests.some(request => !before.has(request.id))).toBe(true), { timeout: 15_000 })
-    return service.state().requests.find(request => !before.has(request.id))!.id
+    await f.control.followupsSettled()
+    return vi.waitFor(() => {
+      const opened = service.state().requests.find(request => !before.has(request.id))
+      expect(opened).toBeDefined()
+      expect(service.lastSendWasWakeUp(watcherId)).toBe(false)
+      const head = f.control.watcherSnapshot().threads.find(thread => thread.id === watcherId)?.messages.findLast(message => message.role === 'user')?.id
+      expect(head).toBe(opened!.rootUserMessageId)
+      return opened!.id
+    }, { timeout: 15_000 })
   }
   /** Watcher's turn for a request ends with nothing done under it, so the request closes. */
   const closes = async (requestId: string) => {
@@ -63,9 +70,10 @@ async function fixture() {
   const answer = (questionId: string) => f.control.commandShell({ type: 'answer', threadId: watcherId,
     requestId: watcherQuestionRequestId(questionId), answer: 'Start it now', questionAnswers: { [WATCHER_QUESTION_FIELD]: { optionIds: ['choice-1'] } } })
   const notes = () => workspace.adapters.codex.commands.flatMap(command => command.type === 'send' && command.threadId === native().id && command.watcherNews ? [command.watcherNews] : [])
-  /** The news of the answer, once it has gone to Watcher. */
+  /** The news of the answer, once it has gone to Watcher and its follow-up dispatch has settled (#3073). */
   const answerNews = async (questionId: string) => {
     await vi.waitFor(() => expect(notes().some(note => note.includes(questionId))).toBe(true), { timeout: 15_000 })
+    await f.control.followupsSettled()
     return notes().find(note => note.includes(questionId))!
   }
   const start = async (requestId: string, modelId?: string): Promise<WatcherToolOutput<'start_thread'>> => watcherToolSchemas.start_thread.output.parse((await tools.call(watcherId, 'start_thread', {
