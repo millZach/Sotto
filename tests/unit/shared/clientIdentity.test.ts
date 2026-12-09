@@ -1,6 +1,7 @@
 // @vitest-environment node
+import vm from 'node:vm'
 import { expect, it } from 'vitest'
-import { clientAgentState, delegatingKey, delegatingThreadOfLink, hostEntityKey, mapHostReferences, projectClientAgentState, type DelegatingKeys } from '../../../src/shared/clientIdentity'
+import { clientAgentState, delegatingKey, delegatingThreadOfLink, hostEntityKey, mapHostReferences, parseHostEntityKey, projectClientAgentState, type DelegatingKeys } from '../../../src/shared/clientIdentity'
 import type { AgentState } from '../../../src/shared/agents'
 import { noteThreadsReplaced } from '../../../src/shared/threadListPatches'
 import { threadsStateFixture } from '../../fixtures/agentState'
@@ -205,4 +206,107 @@ it('visits zero unchanged thread records when projecting a one-thread in-place r
   expect(unchangedReads).toBe(0)
   expect(second.output.host.threads[0]?.title).toBe('Thread 0 v2')
   expect(second.output.host.threads[1]).toBe(first.output.host.threads[1])
+})
+
+it('parses host entity keys identically to the UUID regex across mixed case, newlines, colons, and invalid inputs', () => {
+  const referenceRegex = /^host:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):([\s\S]+)$/iu
+  const cases = [
+    `host:${HOST}:thread-1`,
+    `HOST:${HOST.toUpperCase()}:nested:${HOST}:id`,
+    `Host:aBcDeF01-2345-6789-AbCd-Ef0123456789:line1\nline2 🚀`,
+    `ho\u017ft:${HOST}:long-s`,
+    `host:${HOST}:`,
+    `host:${HOST}`,
+    `host:gggggggg-3333-4333-8333-333333333333:id`,
+    `host:33333333_3333-4333-8333-333333333333:id`,
+    `host:33333333-3333-4333-8333-33333333333/:id`,
+    `host:33333333-3333-4333-8333-33333333333\u0161:id`,
+    `\u0168ost:${HOST}:id`,
+    'thread-plain',
+    '',
+    HOST,
+  ]
+  for (const input of cases) {
+    const match = referenceRegex.exec(input)
+    const expected = match ? { hostId: match[1]!, id: match[2]! } : null
+    expect(parseHostEntityKey(input), input).toEqual(expected)
+  }
+})
+
+it('preserves copy-on-write identity, null prototypes, NaN, opaque subtrees, and non-plain values in mapHostReferences', () => {
+  const created = new Date(1234)
+  const bytes = new Uint8Array([1, 2, 3])
+  const opaqueMessages = [{ threadId: 'untouched-inside-opaque' }]
+  const original = {
+    count: Number.NaN,
+    created,
+    bytes,
+    ownerPersonal: { kind: 'personal', ownerId: 'p1' },
+    ownerThread: { kind: 'thread', ownerId: 't1' },
+    messages: opaqueMessages,
+    threadIds: ['t1', 42],
+  }
+
+  // Identity mapper makes zero copies across the entire object graph.
+  expect(mapHostReferences(original, id => id)).toBe(original)
+
+  // Rewriting IDs copies only changed paths while keeping opaque/unchanged subtrees and non-plain objects by reference.
+  const mapped = mapHostReferences(original, id => hostEntityKey(HOST, id))
+  expect(mapped).not.toBe(original)
+  expect(mapped.created).toBe(created)
+  expect(mapped.bytes).toBe(bytes)
+  expect(mapped.messages).toBe(opaqueMessages)
+  expect(mapped.ownerPersonal).toBe(original.ownerPersonal)
+  expect(mapped.ownerThread.ownerId).toBe(hostEntityKey(HOST, 't1'))
+  expect(mapped.threadIds).toEqual([hostEntityKey(HOST, 't1'), 42])
+
+  // Null-prototype objects stay null-prototype when copied and keep === identity when unchanged.
+  const nullProto = Object.assign(Object.create(null) as { threadId: string; other: number }, { threadId: 't1', other: 1 })
+  expect(mapHostReferences(nullProto, id => id)).toBe(nullProto)
+  const copiedNullProto = mapHostReferences(nullProto, id => hostEntityKey(HOST, id))
+  expect(Object.getPrototypeOf(copiedNullProto)).toBeNull()
+  expect(copiedNullProto.threadId).toBe(hostEntityKey(HOST, 't1'))
+
+  // Class instances and cross-realm objects with [object Object] tag are still walked; custom Symbol.toStringTag is skipped.
+  class Box {
+    threadId = 't1'
+  }
+  const box = new Box()
+  expect(mapHostReferences(box, id => id)).toBe(box)
+  expect(mapHostReferences(box, id => hostEntityKey(HOST, id))).toEqual({ threadId: hostEntityKey(HOST, 't1') })
+
+  const crossRealm = vm.runInNewContext('({ threadId: "t1", nested: { count: 1 } })') as { threadId: string; nested: { count: number } }
+  const mappedCrossRealm = mapHostReferences(crossRealm, id => hostEntityKey(HOST, id))
+  expect(mappedCrossRealm.threadId).toBe(hostEntityKey(HOST, 't1'))
+  expect(mappedCrossRealm.nested).toBe(crossRealm.nested)
+
+  const tagged = { [Symbol.toStringTag]: 'Custom', threadId: 't1' }
+  expect(mapHostReferences(tagged, id => hostEntityKey(HOST, id))).toBe(tagged)
+
+  // Sparse arrays preserve holes when copied and stay === when unchanged.
+  const sparse: unknown[] = new Array(3)
+  sparse[2] = { threadId: 't1' }
+  expect(mapHostReferences(sparse, id => id)).toBe(sparse)
+  const mappedSparse = mapHostReferences(sparse, id => hostEntityKey(HOST, id))
+  expect(0 in mappedSparse).toBe(false)
+  expect(1 in mappedSparse).toBe(false)
+  expect(mappedSparse[2]).toEqual({ threadId: hostEntityKey(HOST, 't1') })
+})
+
+it('reuses projected fields when plain object keys match in a different order or contain signed zero', () => {
+  const firstState = threadsStateFixture()
+  firstState.hostId = HOST
+  firstState.threadDrafts = [
+    { threadId: 'thread-1', text: 'Draft', attachments: [], revision: 0 },
+  ] as unknown as AgentState['threadDrafts']
+  const first = projectClientAgentState(firstState)
+
+  const reorderedState: AgentState = {
+    ...firstState,
+    threadDrafts: [
+      { revision: -0, attachments: [], text: 'Draft', threadId: 'thread-1' },
+    ] as unknown as AgentState['threadDrafts'],
+  }
+  const second = projectClientAgentState(reorderedState, first)
+  expect(second.output.threadDrafts).toBe(first.output.threadDrafts)
 })

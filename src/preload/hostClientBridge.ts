@@ -67,13 +67,28 @@ export function hostClientBridge<T extends object>(bridge: T): T {
     if (!domain) return [name, domains.has(name) && member && typeof member === 'object' ? wrap(member as object, name) : member]
     if (typeof member !== 'function') return [name, member]
     const call = (...args: unknown[]): unknown => {
-      const outgoing = args.map(arg => {
-        if (typeof arg === 'function') return (value: unknown) => (arg as (value: unknown) => void)(routed && domain === 'agents' && name !== 'onState' ? value : receive(value, domain === 'agents'))
-        if (routed && domain === 'agents') return arg
-        if (typeof arg === 'string' && domain === 'agents' && (name === 'threadDetail' || name === 'workingCopyOptions' || name === 'startHandover')) return decode(arg)
-        const request = mapHostReferences(arg, id => routed && (domain === 'requestDrafts' && parseHostEntityKey(id)?.hostId !== hostId || hostReads[domain]?.has(name) && elsewhere(id)) ? id : decode(id))
-        return request
-      })
+      let outgoing: unknown[] = args
+      if (args.length > 0) {
+        let copy: unknown[] | undefined
+        for (let i = 0; i < args.length; i++) {
+          const arg = args[i]
+          let mapped: unknown
+          if (typeof arg === 'function') {
+            mapped = (value: unknown) => (arg as (value: unknown) => void)(routed && domain === 'agents' && name !== 'onState' ? value : receive(value, domain === 'agents'))
+          } else if (routed && domain === 'agents') {
+            mapped = arg
+          } else if (typeof arg === 'string' && domain === 'agents' && (name === 'threadDetail' || name === 'workingCopyOptions' || name === 'startHandover')) {
+            mapped = decode(arg)
+          } else {
+            mapped = mapHostReferences(arg, id => routed && (domain === 'requestDrafts' && parseHostEntityKey(id)?.hostId !== hostId || hostReads[domain]?.has(name) && elsewhere(id)) ? id : decode(id))
+          }
+          if (!Object.is(mapped, arg)) {
+            copy ??= args.slice()
+            copy[i] = mapped
+          }
+        }
+        if (copy !== undefined) outgoing = copy
+      }
       const result: unknown = Reflect.apply(member, object, outgoing)
       return result instanceof Promise ? result.then(value => routed && domain === 'agents' && name !== 'get' && name !== 'command' ? value : receive(value, domain === 'agents')) : result
     }
