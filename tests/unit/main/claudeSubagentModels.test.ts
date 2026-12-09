@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ClaudeSubagentModels, MAX_SUBAGENT_TRANSCRIPTS, type ClaudeModelTarget } from '../../../src/main/agents/providers/claude/claudeSubagentModels'
+import { ClaudeSubagentTranscripts, MAX_SUBAGENT_TRANSCRIPTS, type ClaudeTranscriptTarget } from '../../../src/main/agents/providers/claude/claudeSubagentModels'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -27,7 +27,7 @@ async function agentFile(folder: string, agentId: string, content: string, run?:
   await writeFile(path, content)
   return path
 }
-const agent = (id: string, agentId = id, settled = false): ClaudeModelTarget => ({ id, transcript: { agentId }, settled })
+const agent = (id: string, agentId = id, settled = false): ClaudeTranscriptTarget => ({ id, transcript: { agentId }, settled, needsModel: true })
 
 describe('Claude subagent models from their own transcripts', () => {
   it('reads the first assistant model of a spawned agent and of each of a workflow\'s agents, and nothing else', async () => {
@@ -35,37 +35,41 @@ describe('Claude subagent models from their own transcripts', () => {
     await agentFile(folder, 'a1b2', task + line({ type: 'attachment', attachment: { type: 'skill_listing' } }) + reply('claude-opus-5-5') + reply('claude-later'))
     await agentFile(folder, 'a3', task + reply('claude-opus-5-5'), 'wf_79f40664-5f1')
     await agentFile(folder, 'a4', task + reply('claude-haiku-4-5'), 'wf_79f40664-5f1')
-    const reader = new ClaudeSubagentModels()
-    const member = (id: string, agentId: string): ClaudeModelTarget => ({ id, transcript: { runId: 'wf_79f40664-5f1', agentId }, settled: false })
-    const models = await reader.read(folder, [agent('claude-agent-one', 'a1b2'), member('workflow:agent-1', 'a3'), member('workflow:agent-2', 'a4')])
-    expect([...models]).toEqual([['claude-agent-one', 'claude-opus-5-5'], ['workflow:agent-1', 'claude-opus-5-5'], ['workflow:agent-2', 'claude-haiku-4-5']])
-    expect(JSON.stringify([...models])).not.toMatch(/PRIVATE/u)
+    const reader = new ClaudeSubagentTranscripts()
+    const member = (id: string, agentId: string): ClaudeTranscriptTarget => ({ id, transcript: { runId: 'wf_79f40664-5f1', agentId }, settled: false, needsModel: true })
+    const updates = await reader.read(folder, [agent('claude-agent-one', 'a1b2'), member('workflow:agent-1', 'a3'), member('workflow:agent-2', 'a4')])
+    expect([...updates]).toEqual([
+      ['claude-agent-one', { model: 'claude-opus-5-5' }],
+      ['workflow:agent-1', { model: 'claude-opus-5-5' }],
+      ['workflow:agent-2', { model: 'claude-haiku-4-5' }],
+    ])
+    expect(JSON.stringify([...updates])).not.toMatch(/PRIVATE/u)
   })
 
   it('waits for a running agent\'s first reply, reading on from where it stopped', async () => {
     const folder = await session()
-    const reader = new ClaudeSubagentModels()
+    const reader = new ClaudeSubagentTranscripts()
     expect((await reader.read(folder, [agent('child', 'a1')])).size).toBe(0)
     const path = await agentFile(folder, 'a1', task)
     const partial = reply('claude-opus-5-5')
     await appendFile(path, partial.slice(0, 40))
     expect((await reader.read(folder, [agent('child', 'a1')])).size).toBe(0)
     await appendFile(path, partial.slice(40))
-    expect((await reader.read(folder, [agent('child', 'a1')])).get('child')).toBe('claude-opus-5-5')
+    expect((await reader.read(folder, [agent('child', 'a1')])).get('child')?.model).toBe('claude-opus-5-5')
   })
 
   it('gives up a stopped agent whose transcript never names a model, and skips notices and oversized lines', async () => {
     const folder = await session()
     const path = await agentFile(folder, 'a1', task + line({ type: 'assistant', message: { model: '<synthetic>', content: [] } }) + line({ type: 'user', message: { content: 'x'.repeat(1024 * 1024 + 10) } }))
-    const reader = new ClaudeSubagentModels()
+    const reader = new ClaudeSubagentTranscripts()
     for (let attempt = 0; attempt < 3; attempt++) expect((await reader.read(folder, [agent('child', 'a1', true), agent('missing', 'a9', true)])).size).toBe(0)
     // Written after the reader gave up: a finished agent's transcript is not watched forever.
     await appendFile(path, reply('claude-opus-5-5'))
     expect((await reader.read(folder, [agent('child', 'a1', true)])).size).toBe(0)
     // A running agent past the same lines is still read.
-    const fresh = new ClaudeSubagentModels()
+    const fresh = new ClaudeSubagentTranscripts()
     let model: string | undefined
-    for (let poll = 0; poll < 10 && !model; poll++) model = (await fresh.read(folder, [agent('child', 'a1')])).get('child')
+    for (let poll = 0; poll < 10 && !model; poll++) model = (await fresh.read(folder, [agent('child', 'a1')])).get('child')?.model
     expect(model).toBe('claude-opus-5-5')
   })
 
@@ -73,7 +77,7 @@ describe('Claude subagent models from their own transcripts', () => {
     const folder = await session()
     const targets = Array.from({ length: MAX_SUBAGENT_TRANSCRIPTS + 4 }, (_, index) => agent(`child-${index}`, `a${index}`))
     for (const target of targets) await agentFile(folder, target.transcript.agentId, task + reply('claude-opus-5-5'))
-    const reader = new ClaudeSubagentModels()
+    const reader = new ClaudeSubagentTranscripts()
     const first = await reader.read(folder, targets)
     expect(first.size).toBe(MAX_SUBAGENT_TRANSCRIPTS)
     expect(first.has('child-0')).toBe(true)
@@ -85,8 +89,11 @@ describe('Claude subagent models from their own transcripts', () => {
   it('builds no path from an identifier that is not a native token', async () => {
     const folder = await session()
     await agentFile(folder, 'a1', task + reply('claude-opus-5-5'))
-    const reader = new ClaudeSubagentModels()
-    const models = await reader.read(folder, [agent('escape', '../subagents/agent-a1'), { id: 'run', transcript: { runId: '..', agentId: 'a1' }, settled: false }])
-    expect(models.size).toBe(0)
+    const reader = new ClaudeSubagentTranscripts()
+    const updates = await reader.read(folder, [
+      agent('escape', '../subagents/agent-a1'),
+      { id: 'run', transcript: { runId: '..', agentId: 'a1' }, settled: false, needsModel: true },
+    ])
+    expect(updates.size).toBe(0)
   })
 })
