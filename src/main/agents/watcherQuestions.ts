@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { WatcherThreadTarget } from '../../shared/watcher'
@@ -25,7 +24,7 @@ export class WatcherQuestions {
   private readonly store: AtomicJsonStore<File>
   private questions: readonly WatcherQuestion[] = NONE
   private tail: Promise<unknown> = Promise.resolve()
-  constructor(private readonly directory: string, private readonly historyEnabled: () => boolean, private readonly now: () => string = () => new Date().toISOString()) {
+  constructor(directory: string, private readonly historyEnabled: () => boolean, private readonly now: () => string = () => new Date().toISOString()) {
     this.store = new AtomicJsonStore(join(directory, FILE), parseWatcherQuestionsFile, empty)
   }
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
@@ -117,13 +116,7 @@ export class WatcherQuestions {
   privacyChanged(): Promise<void> {
     return this.inTurn(async () => {
       if (this.historyEnabled()) { await this.save(); return }
-      const names = await readdir(this.directory).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[]
-        throw error
-      })
-      await Promise.all(names.filter(name => name === FILE || name.startsWith(`${FILE}.`)).map(name => unlink(join(this.directory, name)).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      })))
+      await this.store.removeFiles()
     })
   }
 }

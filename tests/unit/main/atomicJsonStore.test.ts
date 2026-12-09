@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
+import { AtomicJsonStore, parseEntries, removeMatchingFiles } from '../../../src/main/storage/atomicJsonStore'
 
 const roots: string[] = []
 
@@ -555,6 +555,51 @@ describe('AtomicJsonStore', () => {
     await Promise.all([first, plain, last])
     await expect(after).resolves.toEqual({ value: 'plain' })
     await expect(store.read()).resolves.toEqual({ value: 'newest' })
+  })
+
+  it('orders removeFiles between queued writeLatest batches so a later writeLatest survives', async () => {
+    const filePath = join(await createRoot(), 'store.json')
+    const store = createStore(filePath)
+    const before = store.writeLatest(() => ({ value: 'before-removal' }))
+    const removal = store.removeFiles()
+    const after = store.writeLatest(() => ({ value: 'after-removal' }))
+
+    expect(after).not.toBe(before)
+    await Promise.all([before, removal, after])
+    await expect(store.read()).resolves.toEqual({ value: 'after-removal' })
+  })
+
+  it('removes the store file and dot-prefixed siblings, rethrows non-ENOENT errors, and resets setAside', async () => {
+    const root = await createRoot()
+    await expect(removeMatchingFiles(join(root, 'never-created'), () => true)).resolves.toBeUndefined()
+
+    const notADir = join(root, 'regular-file')
+    await writeFile(notADir, 'x')
+    await expect(removeMatchingFiles(notADir, () => true)).rejects.toThrow()
+
+    const filePath = join(root, 'threads.json')
+    await writeFile(filePath, JSON.stringify({ a: { value: 'kept' }, b: { value: 7 } }))
+    await writeFile(join(root, 'threads.json.tmp-1'), 'partial')
+    await writeFile(join(root, 'threads.json.corrupt-1'), 'broken')
+    await writeFile(join(root, 'threads.json2'), 'keep-prefix-sibling')
+    await writeFile(join(root, 'other.json'), 'keep-other')
+    let id = 0
+    const store = new AtomicJsonStore(filePath, parseEntries(exampleSchema), () => ({}), () => 1000, () => `aside-${++id}`)
+
+    await store.read()
+    expect((await readdir(root)).sort()).toEqual([
+      'other.json', 'regular-file', 'threads.json', 'threads.json.corrupt-1', 'threads.json.tmp-1', 'threads.json.unreadable-1000-aside-1', 'threads.json2',
+    ])
+
+    const pendingWrite = store.write({ a: { value: 'written' } })
+    const removal = store.removeFiles()
+    await Promise.all([pendingWrite, removal])
+    expect((await readdir(root)).sort()).toEqual(['other.json', 'regular-file', 'threads.json2'])
+
+    await writeFile(filePath, JSON.stringify({ a: { value: 'kept' }, b: { value: 7 } }))
+    await store.read()
+    const afterReload = (await readdir(root)).sort()
+    expect(afterReload.some(name => /^threads\.json\.unreadable-1000-aside-\d+$/u.test(name))).toBe(true)
   })
 })
 
