@@ -31,6 +31,7 @@ import SottoCore
     /// The last photo opened full size, so swiping back to it doesn't fetch it again.
     private var opened: (key: Key, image: CGImage)?
     private var openingFull: [Key: Task<CGImage?, Never>] = [:]
+    private var resetGeneration = 0
 
     private static func name(_ ref: ThreadRef, _ attachmentID: String, activityID: String? = nil) -> NSString {
         (activityID.map { "\(ref.id)/\($0)/\(attachmentID)" } ?? "\(ref.id)/\(attachmentID)") as NSString
@@ -52,6 +53,24 @@ import SottoCore
     /// A closed viewer's full-size photo is never fetched, even while its thumbnail is still in the thread.
     func viewerOpened(_ key: Key) { viewed[key, default: 0] += 1 }
     func viewerClosed(_ key: Key) { viewed[key] = (viewed[key] ?? 1) > 1 ? viewed[key]! - 1 : nil }
+    #if DEBUG && os(iOS)
+    /// Cancels in-flight preview loads and clears cached thumbnails between in-process UI fixture journeys.
+    func resetForFixture() {
+        resetGeneration &+= 1
+        for task in loading.values { task.cancel() }
+        for task in openingFull.values { task.cancel() }
+        loading.removeAll()
+        openingFull.removeAll()
+        let waiters = thumbnailWaiters
+        thumbnailWaiters.removeAll()
+        activeThumbnails = 0
+        for waiter in waiters { waiter.continuation.resume(returning: false) }
+        thumbnails.removeAllObjects()
+        shown.removeAll()
+        viewed.removeAll()
+        opened = nil
+    }
+    #endif
     private func dropThumbnailWaiters(for key: Key) {
         var kept: [(key: Key, continuation: CheckedContinuation<Bool, Never>)] = []
         for waiter in thumbnailWaiters {
@@ -85,25 +104,27 @@ import SottoCore
         if let hit = cached(key) { return hit }
         if let running = loading[key] { return await running.value }
         guard (shown[key] ?? 0) > 0 else { return nil }
+        let generation = resetGeneration
         let task = Task { [weak self] () -> CGImage? in
-            guard let self else { return nil }
+            guard let self, self.resetGeneration == generation else { return nil }
             guard await self.acquireThumbnailSlot(for: key) else { return nil }
-            defer { self.releaseThumbnailSlot() }
-            guard !Task.isCancelled, (self.shown[key] ?? 0) > 0 else { return nil }
+            defer { if self.resetGeneration == generation { self.releaseThumbnailSlot() } }
+            guard !Task.isCancelled, self.resetGeneration == generation, (self.shown[key] ?? 0) > 0 else { return nil }
             // At the thumbnail's own edge, from disk cache or a computer that makes the copy (ADR-0170, November 10 amendment).
             let data = await model.photoBytes(key.ref, messageID: key.messageID, attachmentID: key.attachmentID, activityID: key.activityID,
                                               edge: PhotoPipeline.thumbnailEdge, digest: key.digest) {
-                (self.shown[key] ?? 0) > 0
+                self.resetGeneration == generation && (self.shown[key] ?? 0) > 0
             }
-            guard !Task.isCancelled, (self.shown[key] ?? 0) > 0,
+            guard !Task.isCancelled, self.resetGeneration == generation, (self.shown[key] ?? 0) > 0,
                   let data, let image = await PhotoPipeline.image(data, edge: PhotoPipeline.thumbnailEdge) else { return nil }
+            guard self.resetGeneration == generation else { return nil }
             BenchProbe.count("pictures.decoded")
             self.thumbnails.setObject(Box(image), forKey: PhotoPreviews.name(key.ref, key.attachmentID, activityID: key.activityID), cost: image.bytesPerRow * image.height)
             return image
         }
         loading[key] = task
         let image = await task.value
-        loading[key] = nil
+        if resetGeneration == generation { loading[key] = nil }
         return image
     }
     /// A sent photo at about the size of the screen, for the viewer. Asked for once however often it is opened,
@@ -111,16 +132,18 @@ import SottoCore
     func full(_ key: Key, model: AppModel) async -> CGImage? {
         if let opened, opened.key == key { return opened.image }
         if let running = openingFull[key] { return await running.value }
+        let generation = resetGeneration
         let task = Task { [weak self] () -> CGImage? in
             guard let data = await model.photoBytes(key.ref, messageID: key.messageID, attachmentID: key.attachmentID, activityID: key.activityID, wanted: {
-                (self?.viewed[key] ?? 0) > 0
+                self?.resetGeneration == generation && (self?.viewed[key] ?? 0) > 0
             }), let image = await PhotoPipeline.image(data, edge: PhotoPipeline.screenEdge) else { return nil }
-            self?.opened = (key, image)
+            guard let self, self.resetGeneration == generation else { return nil }
+            self.opened = (key, image)
             return image
         }
         openingFull[key] = task
         let image = await task.value
-        openingFull[key] = nil
+        if resetGeneration == generation { openingFull[key] = nil }
         return image
     }
 }

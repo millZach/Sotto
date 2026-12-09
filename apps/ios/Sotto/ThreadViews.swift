@@ -988,7 +988,7 @@ private struct Conversation: View {
     private static let pageSpace = "thread-page"
     #if DEBUG
     /// The simulator journeys that pass `--ui-end-probe` read where the conversation's end sits from `EndProbe`.
-    private static let probesEnd = ProcessInfo.processInfo.arguments.contains("--ui-end-probe")
+    private static var probesEnd: Bool { DebugFlags.probesEnd }
     #endif
 
     var body: some View {
@@ -2900,6 +2900,9 @@ private struct ReplyText: UIViewRepresentable {
         sizes[key] = size
         bytes += cost
     }
+    #if DEBUG && os(iOS)
+    static func resetForFixture() { sizes = [:]; bytes = 0 }
+    #endif
 }
 
 /// The reply text views holding a selection, so the page keeps their rows where they are while words are selected.
@@ -4946,6 +4949,9 @@ struct SheetBackdrop: View {
 /// frames; one that starts in the frame its rows are laid out can still meet them.
 struct ThreadPageWarmUp: View {
     @MainActor private static var done = false
+    #if DEBUG && os(iOS)
+    @MainActor static func resetForFixture() { done = false }
+    #endif
     @State private var detail: ThreadDetail?
     var body: some View {
         Color.clear.overlay(alignment: .topLeading) { if let detail { WarmRows(detail: detail) } }
@@ -4993,3 +4999,12 @@ private struct WarmRows: View {
         .hidden()
     }
 }
+
+#if DEBUG && os(iOS)
+/// Clears static thread-view caches between in-process UI fixture journeys so a reused process starts clean.
+@MainActor func resetThreadViewFixtureCaches() {
+    MeasuredWords.resetForFixture()
+    ReplySelection.views.removeAll()
+    ThreadPageWarmUp.resetForFixture()
+}
+#endif

@@ -2,6 +2,34 @@ import SwiftUI
 import QuickLook
 import UserNotifications
 import SottoCore
+#if DEBUG && os(iOS)
+import UIKit
+
+/// Process-lifetime Darwin notification bridge for in-process UI fixture resets (`FocusJourneyTests`).
+/// Absent from Release and activated only when `SottoApp.startedReusableFixture` is true.
+private enum FixtureResetChannel {
+    static let darwinName = "app.sotto.ui.fixture-reset"
+    static let localNotification = Notification.Name("SottoFixtureResetRequested")
+    @MainActor private static var registered = false
+
+    @MainActor static func startIfNeeded() {
+        guard !registered else { return }
+        registered = true
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            nil,
+            { _, _, _, _, _ in
+                Task { @MainActor in
+                    NotificationCenter.default.post(name: FixtureResetChannel.localNotification, object: nil)
+                }
+            },
+            darwinName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+}
+#endif
 
 @main struct SottoApp: App {
     /// Held, not watched. As a `@StateObject` the scene ran again on every change the model publishes, an update to any
@@ -12,6 +40,34 @@ import SottoCore
     @StateObject private var previews = PhotoPreviews()
     @StateObject private var files = SentFiles()
     @Environment(\.scenePhase) private var phase
+    #if DEBUG && os(iOS)
+    private struct FixtureResetRequest: Decodable {
+        let epoch: Int
+        let args: [String]
+    }
+    /// Mirrors `FocusJourneyTests.isReusableLaunch` so only a clean `--ui-fixture --ui-still` launch with a reset file
+    /// path can reset in-process.
+    nonisolated private static func isReusableFixtureArgs(_ args: [String], requireReset: Bool) -> Bool {
+        args.contains("--ui-fixture")
+            && args.contains("--ui-still")
+            && (!requireReset || args.contains("--reset-ui-preferences"))
+            && !args.contains("-UIPreferredContentSizeCategoryName")
+            && !args.contains("--ui-files")
+            && !args.contains("--ui-shared")
+            && !args.contains(where: { $0.hasPrefix("--bench-") })
+    }
+    private static let fixtureResetPath: String? = {
+        let env = ProcessInfo.processInfo.environment
+        guard let path = env["SOTTO_FIXTURE_RESET_FILE"], !path.isEmpty,
+              isReusableFixtureArgs(ProcessInfo.processInfo.arguments, requireReset: false),
+              env["SOTTO_BENCH_FILE"] == nil,
+              env["SOTTO_SEND_WATCH_FILE"] == nil else { return nil }
+        return path
+    }()
+    private static var startedReusableFixture: Bool { fixtureResetPath != nil }
+    /// Incremented on each in-process UI fixture reset so SwiftUI rebuilds `RootView` and `PhoneDisplayPreferences` cleanly.
+    @State private var fixtureEpoch = 0
+    #endif
     init() {
         // The earlier Larger text switch becomes the Larger step of the five text sizes (ADR-0051).
         PhonePreferences().migrate()
@@ -19,45 +75,93 @@ import SottoCore
         UNUserNotificationCenter.current().delegate = AlertDelegate.shared
         // Made after both, as the `@StateObject` it was made it when the scene first drew.
         _model = State(initialValue: AppModel())
+        #if DEBUG && os(iOS)
+        if Self.startedReusableFixture {
+            FixtureResetChannel.startIfNeeded()
+        }
+        #endif
+    }
+    #if DEBUG && os(iOS)
+    /// Resets the UI fixture in-process for `FocusJourneyTests` when signalled via Darwin notification + atomic reset
+    /// file (`SOTTO_FIXTURE_RESET_FILE`), avoiding repeated cold simulator launches and XCUITest session setups between
+    /// journeys. Absent from Release. Keep the exclusion list in sync with `FocusJourneyTests.isReusableLaunch`.
+    @MainActor private func handleFixtureReset() {
+        guard let path = Self.fixtureResetPath,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let request = try? JSONDecoder().decode(FixtureResetRequest.self, from: data),
+              request.epoch > fixtureEpoch,
+              Self.isReusableFixtureArgs(request.args, requireReset: true) else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        files.background()
+        previews.resetForFixture()
+        AlertCenter.shared.resetForFixture()
+        resetThreadViewFixtureCaches()
+        model.stopForFixtureReset()
+        DebugFlags.setArguments(request.args)
+        model = AppModel()
+        fixtureEpoch = request.epoch
+    }
+    #endif
+    private var sceneContent: some View {
+        RootView().environment(\.unwatchedModel, model).environmentObject(model).environmentObject(model.draftStore).environmentObject(model.draftPresenceStore)
+            .environmentObject(model.detailStore).environmentObject(model.detailMetaStore)
+            .environmentObject(model.watcherStore).environmentObject(model.watcherMetaStore)
+            .environmentObject(previews)
+            .environmentObject(files)
+            // A sent file opens in Quick Look over whatever is showing; its copy goes when the preview closes.
+            .quickLookPreview($files.shown)
+            .font(.sotto(.body))
+            .foregroundStyle(Palette.ink)
+            .overlay {
+                if phase != .active {
+                    Rectangle().fill(Palette.canvas).ignoresSafeArea()
+                        .overlay(Text("Sotto").font(.sotto(.title, .bold)).foregroundStyle(Palette.ink))
+                }
+            }
+            .task {
+                // A sent reply's photos are drawn from this iPhone's own copies until the thread is read again.
+                model.photosSent = { [weak previews] photos, ref in previews?.keep(photos, ref: ref) }
+                // Local alerts while Sotto runs (ADR-0051); the model decides what is news.
+                AlertCenter.shared.attach(model)
+                model.phase(phase)
+                if phase == .active { model.takeShares() }
+            }
+            .onChange(of: phase) { _, value in
+                model.phase(value)
+                if value == .active { model.takeShares() }
+                if value == .background { files.background() }
+            }
+            // Share to Sotto opens the app with this when it has left something in the inbox (ADR-0157).
+            .onOpenURL { url in if url.scheme == ShareInbox.openURL.scheme { model.takeShares() } }
+            .modifier(PhoneDisplayPreferences())
+            // In Arabic and Urdu the window keeps its English layout; only paragraph text runs right to left,
+            // inside its own box (`paragraphDirection()`). Fonts follow the interface language, so Chinese and
+            // Japanese get their own glyph shapes (ADR-0123).
+            .environment(\.layoutDirection, .leftToRight)
+            .typesettingLanguage(Locale.Language(identifier: Interface.language))
     }
     var body: some Scene {
         WindowGroup {
-            RootView().environment(\.unwatchedModel, model).environmentObject(model).environmentObject(model.draftStore).environmentObject(model.draftPresenceStore)
-                .environmentObject(model.detailStore).environmentObject(model.detailMetaStore)
-                .environmentObject(model.watcherStore).environmentObject(model.watcherMetaStore)
-                .environmentObject(previews)
-                .environmentObject(files)
-                // A sent file opens in Quick Look over whatever is showing; its copy goes when the preview closes.
-                .quickLookPreview($files.shown)
-                .font(.sotto(.body))
-                .foregroundStyle(Palette.ink)
-                .overlay {
-                    if phase != .active {
-                        Rectangle().fill(Palette.canvas).ignoresSafeArea()
-                            .overlay(Text("Sotto").font(.sotto(.title, .bold)).foregroundStyle(Palette.ink))
+            #if DEBUG && os(iOS)
+            if Self.startedReusableFixture {
+                sceneContent
+                    .id(fixtureEpoch)
+                    .overlay(alignment: .topLeading) {
+                        if fixtureEpoch > 0 {
+                            // Drawn all but invisibly so XCUITest sees the new epoch once SwiftUI renders the reset tree.
+                            Text(verbatim: "ui-fixture-epoch-\(fixtureEpoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
+                                .accessibilityIdentifier("ui-fixture-epoch-\(fixtureEpoch)")
+                        }
                     }
-                }
-                .task {
-                    // A sent reply's photos are drawn from this iPhone's own copies until the thread is read again.
-                    model.photosSent = { [weak previews] photos, ref in previews?.keep(photos, ref: ref) }
-                    // Local alerts while Sotto runs (ADR-0051); the model decides what is news.
-                    AlertCenter.shared.attach(model)
-                    model.phase(phase)
-                    if phase == .active { model.takeShares() }
-                }
-                .onChange(of: phase) { _, value in
-                    model.phase(value)
-                    if value == .active { model.takeShares() }
-                    if value == .background { files.background() }
-                }
-                // Share to Sotto opens the app with this when it has left something in the inbox (ADR-0157).
-                .onOpenURL { url in if url.scheme == ShareInbox.openURL.scheme { model.takeShares() } }
-                .modifier(PhoneDisplayPreferences())
-                // In Arabic and Urdu the window keeps its English layout; only paragraph text runs right to left,
-                // inside its own box (`paragraphDirection()`). Fonts follow the interface language, so Chinese and
-                // Japanese get their own glyph shapes (ADR-0123).
-                .environment(\.layoutDirection, .leftToRight)
-                .typesettingLanguage(Locale.Language(identifier: Interface.language))
+                    .onReceive(NotificationCenter.default.publisher(for: FixtureResetChannel.localNotification)) { _ in
+                        handleFixtureReset()
+                    }
+            } else {
+                sceneContent
+            }
+            #else
+            sceneContent
+            #endif
         }
     }
 }
