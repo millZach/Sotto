@@ -362,7 +362,9 @@ describe('authenticated host socket', () => {
           method: 'POST', headers: { Authorization: 'Bearer ' + descriptor.adminToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ clientId: first.result.clientId }),
         })
         expect(response.status).toBe(200)
-        await expect.poll(() => peers[0]!.messages.find(message => message.event === 'shell')).toMatchObject({ state: { clientCapabilities: { mayAnswer: allowed } } })
+        // Read the newest shell push rather than the first, so a trailing pre-policy shell frame arriving after
+        // messages.length = 0 does not pin the poll to the stale mayAnswer value (#3071).
+        await expect.poll(() => peers[0]!.messages.findLast(message => message.event === 'shell')).toMatchObject({ state: { clientCapabilities: { mayAnswer: allowed } } })
         // The other client's authority is unchanged. A shell it already has is not pushed again (ADR-0025, October 18
         // amendment), so it is asked for its shell, and no push it was sent says it may answer.
         expect(await peers[1]!.call('shell-' + allowed, { op: 'shell' })).toMatchObject({ ok: true, result: { clientCapabilities: { mayAnswer: false } } })
