@@ -204,6 +204,12 @@ import UIKit
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+    /// Drags from `start` to `end` faster than `.slow`, then holds the finger still for 0.15 s before lifting so
+    /// UIKit's scroll view sees zero release velocity and does not fling. Keeping velocity and the hold duration
+    /// together here lets `reveal`, `scrollThread`, `dragThread`, and `revealInWatcher` share one non-flinging drag.
+    private func nonFlingingDrag(from start: XCUICoordinate, to end: XCUICoordinate) {
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: XCUIGestureVelocity(rawValue: 600), thenHoldForDuration: 0.15)
+    }
     private func reveal(_ element: XCUIElement, swipingDown: Bool = false, fullyVisible: Bool = false) {
         if !fullyVisible && element.exists && element.isHittable { return }
         var down = swipingDown
@@ -252,7 +258,7 @@ import UIKit
                     let direction: CGFloat = down ? 1 : -1
                     let start = origin.withOffset(CGVector(dx: x, dy: y - direction * distance / 2))
                     let end = origin.withOffset(CGVector(dx: x, dy: y + direction * distance / 2))
-                    start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+                    nonFlingingDrag(from: start, to: end)
                 }
             } else {
                 steps.append("No usable scroll viewport: \(visible)")
@@ -271,7 +277,7 @@ import UIKit
     }
     /// Grows the open sheet to its full height, as a person does to read the rest of its list: its grabber dragged to the
     /// top of the screen and held there, so the sheet settles at full height. At half height a drag on the list grows the
-    /// sheet instead of scrolling it, and `reveal`'s short, slow drags let it fall back each time: on CI's SE, Full access
+    /// sheet instead of scrolling it, and `reveal`'s short, non-flinging drags let it fall back each time: on CI's SE, Full access
     /// stayed below the screen through forty of them. iOS gives its grabber no identifier, so it is found by its name, and
     /// its height read from its value: "Sheet Grabber", "Half screen" and "Expanded" are iOS 26's English words for them.
     private func expandSheet() {
@@ -486,7 +492,7 @@ import UIKit
                 let direction: CGFloat = down ? 1 : -1
                 let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
                 let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
-                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+                nonFlingingDrag(from: start, to: end)
             }
         } else {
             steps.append("No room to drag: \(top) to \(bottom)")
@@ -757,7 +763,7 @@ import UIKit
         XCTAssertTrue(byID("thread-reply").waitForPresence(timeout: 5))
         let show = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Show earlier messages")).firstMatch
         XCTAssertTrue(show.waitForPresence(timeout: 10), "A thread opened on a step window offers Show earlier messages")
-        // The window's ten turns stand about 15,000 points tall on the large iPhone, more than the slow drags below cover,
+        // The window's ten turns stand about 15,000 points tall on the large iPhone, more than the non-flinging drags below cover,
         // so quick flicks bring the button near first (run 43370485698).
         let conversation = app.scrollViews.containing(.staticText, identifier: "thread-title").firstMatch
         let topThreshold = threadTop - 600
@@ -981,13 +987,13 @@ import UIKit
         return ThreadDragGeometry(origin: origin, x: x, middle: middle, distance: distance)
     }
 
-    /// Drags the thread once from the middle of the conversation, slowly enough not to fling: toward its end, or back
-    /// toward its start.
+    /// Drags the thread once from the middle of the conversation, holding briefly before lifting so it does not fling:
+    /// toward its end, or back toward its start.
     private func dragThread(towardEnd: Bool, using geometry: ThreadDragGeometry) {
         let direction: CGFloat = towardEnd ? -1 : 1
-        geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle - direction * geometry.distance / 2))
-            .press(forDuration: 0.05, thenDragTo: geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle + direction * geometry.distance / 2)),
-                   withVelocity: .slow, thenHoldForDuration: 0.15)
+        let start = geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle - direction * geometry.distance / 2))
+        let end = geometry.origin.withOffset(CGVector(dx: geometry.x, dy: geometry.middle + direction * geometry.distance / 2))
+        nonFlingingDrag(from: start, to: end)
     }
 
     /// Waits for the conversation's end to come into view above the reply box, then reads it for six seconds more: every
@@ -1572,7 +1578,7 @@ import UIKit
                 let direction: CGFloat = down ? 1 : -1
                 let start = origin.withOffset(CGVector(dx: x, dy: middle - direction * distance / 2))
                 let end = origin.withOffset(CGVector(dx: x, dy: middle + direction * distance / 2))
-                start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+                nonFlingingDrag(from: start, to: end)
             }
         } else {
             steps.append("No room to drag: \(band.top) to \(band.bottom)")
