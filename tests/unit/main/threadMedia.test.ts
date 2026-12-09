@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { ClaudeActivity } from '../../../src/main/agents/providers/claude/claudeActivity'
 import { CodexActivityProjection, codexItemSchema } from '../../../src/main/agents/providers/codex/codexActivity'
 import { cursorActivities } from '../../../src/main/agents/cursorActivity'
-import { deepseekActivities } from '../../../src/main/agents/deepseekActivity'
+import { ownServerActivities } from '../../../src/main/agents/ownServerAcpHost'
 import { devinActivities } from '../../../src/main/agents/devinActivity'
 import { grokActivities } from '../../../src/main/agents/grokActivity'
 import { picturesIn, rasterTypeOf, rawOutputText, ThreadMediaStore, type MediaCapture } from '../../../src/main/agents/threadMedia'
@@ -340,7 +340,8 @@ describe('capture in an ACP tool step', () => {
   const projections: [string, (update: Record<string, unknown>, previous: readonly AgentActivity[], capture?: MediaCapture) => AgentActivity[]][] = [
     ['Grok Build', (update, previous, capture) => grokActivities(update, context, previous, true, {}, capture)],
     ['Devin', (update, previous, capture) => devinActivities(update, context, previous, true, capture)],
-    ['DeepSeek Harness', (update, previous, capture) => deepseekActivities(update, context, previous, true, capture)],
+    ['DeepSeek Harness', (update, previous, capture) => ownServerActivities('deepseek', update, context, previous, true, capture)],
+    ['Hermes', (update, previous, capture) => ownServerActivities('hermes', update, context, previous, true, capture)],
     ['Cursor', (update, previous, capture) => cursorActivities(update, { ...context, key: 'shot' }, previous, true, capture)],
   ]
 

@@ -3,7 +3,6 @@ import { mkdir, readFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import type { AgentHostSnapshot, AgentModel } from '../../shared/agents'
-import type { AgentActivity } from '../../shared/agentActivity'
 import type { AgentSkillCatalog } from '../../shared/agentSkills'
 import type { HeldProviders } from '../../shared/heldProviders'
 import type { OwnServer } from '../../shared/ownModelServers'
@@ -22,7 +21,6 @@ import {
 import { withAttachedFilesNote } from './attachedFiles'
 import { BackgroundCommandWatch, hermesBackgroundCommand } from './backgroundCommandWatch'
 import { childProcesses } from './detachedRunScan'
-import { hermesActivities, HERMES_THINKING_ID_PREFIX } from './hermesActivity'
 import { hermesCatalog, hermesEffortValue, hermesHasEffort, hermesModelRoute, hermesModelValue, hermesSettingsOf, isHermesChatGptModel, HERMES_CHATGPT_SOURCE, HERMES_RUNTIME_MODES } from './hermesModels'
 import {
   compareHermesVersions,
@@ -39,7 +37,7 @@ import {
 import { HermesRuntime, hermesProjectHome, hermesServers, hermesSharedSkills } from './hermesRuntime'
 import { discoverHermesSkills, hermesSkillPrompt, invokedHermesSkill } from './hermesSkills'
 import type { AgentHostCommand, AgentHostResult, AgentSkillScope } from './host'
-import { OwnServerAcpHost, type OwnServerAcpActivityContext, type OwnServerAcpConnection } from './ownServerAcpHost'
+import { OwnServerAcpHost, type OwnServerAcpConnection } from './ownServerAcpHost'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { busyHolds, type SessionBusyHold } from './sessionReaper'
@@ -120,7 +118,6 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
       providerId: 'hermes',
       acpVersion: HERMES_ACP_VERSION,
       cliVersion: HERMES_CLI_VERSION,
-      thinkingPrefix: HERMES_THINKING_ID_PREFIX,
       defaultRuntimeMode: 'full-access',
       supportedRuntimeModes: HERMES_RUNTIME_MODES,
       // Hermes accepts HTTP MCP despite omitting the capability in v0.23.0.
@@ -153,9 +150,6 @@ export class HermesAcpHost extends OwnServerAcpHost<Alias, ThreadIndex, HermesRp
   protected findExecutable(): string | Promise<string | undefined> { return this.options.executable ?? findHermesExecutable(this.options.environment) }
   protected readVersion(executable: string): Promise<string> { return readHermesVersion(executable, this.runtime.env(), this.options.executableArgs ?? []) }
   protected compareVersions(a: string, b: string): number { return compareHermesVersions(a, b) }
-  protected buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {
-    return hermesActivities(update, context, existing, true, this.own.captureMedia)
-  }
   protected modelRoute(modelId: string): { readonly serverId: string; readonly model: string } | undefined { return hermesModelRoute(modelId) }
   // Background commands hold the session from the reaper, which would leave them unwatched, but nothing else (#2652).
   protected override isReaperBusy(id: string): boolean { return this.busy(id) || this.inBackground(id) }

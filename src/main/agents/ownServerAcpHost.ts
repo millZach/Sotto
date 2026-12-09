@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { version as appVersion } from '../../../package.json'
 import { attachmentReferences, type AgentHostSnapshot, type AgentModel, type AgentRequest, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
-import { mergeAgentActivities, type AgentActivity, type OwnServerTurn } from '../../shared/agentActivity'
+import { MAX_ACTIVITY_TEXT, mergeAgentActivities, type AgentActivity, type OwnServerTurn } from '../../shared/agentActivity'
 import { heldProvidersOf, type HeldProviders } from '../../shared/heldProviders'
 import type { OwnServer } from '../../shared/ownModelServers'
 import { watcherProvidersInWords } from '../../shared/workerRoles'
@@ -13,8 +13,8 @@ import { permissionValue, unreadableRequest } from './nativeRequests'
 import { verifyFileMentions } from './promptFiles'
 import { ProviderUnavailable } from './providerProblem'
 import { cardUnderHeadline, commandCard, modelSummary, otherRequestCard } from './requestInput'
-import { settledThinking, thinkingSettledAs } from './thinkingActivity'
-import type { MediaCapture } from './threadMedia'
+import { acpThinkingActivities, settledThinking, thinkingSettledAs, type AcpThinking } from './thinkingActivity'
+import { acpToolMedia, type MediaCapture } from './threadMedia'
 import { validatePromptAttachments } from './threadOptions'
 import { scopedThreadServers, type ThreadMcpServer } from './threadToolServer'
 import { markTurnActivity } from './turnActivity'
@@ -135,13 +135,78 @@ export interface OwnServerAcpConnection<Rpc extends OwnServerAcpRpc> extends Acp
   tools: Map<string, OwnServerToolDetail>
 }
 export interface OwnServerAcpActivityContext {
-  readonly turnId: string; readonly afterMessageId: string | undefined; readonly cwd: string; readonly key: string | undefined
+  readonly turnId: string; readonly afterMessageId?: string | undefined; readonly cwd: string; readonly key?: string | undefined
 }
+
+/** Updates that say the model has moved on from a thought: its reply, a new tool, or a new prompt. */
+const ACTIVITY_MOVES_ON = new Set(['agent_message_chunk', 'tool_call', 'user_message_chunk'])
+const activityThinking = (idPrefix: string): AcpThinking => ({ idPrefix, settles: update => ACTIVITY_MOVES_ON.has(String(update.sessionUpdate)) ? 'completed' : undefined })
+const ACP_FILE_TOOLS = new Set(['write', 'edit', 'apply_patch', 'delete', 'move', 'rename'])
+const HERMES_FILE_TOOLS = new Set([...ACP_FILE_TOOLS, 'write_file', 'patch'])
+const OWN_SERVER_ACTIVITY_PROFILES = {
+  deepseek: { thinking: activityThinking('deepseek-thinking-'), toolIdPrefix: 'deepseek-tool-', fileTools: ACP_FILE_TOOLS, nativeAcpTools: false },
+  hermes: { thinking: activityThinking('hermes-thinking-'), toolIdPrefix: 'hermes-tool-', fileTools: HERMES_FILE_TOOLS, nativeAcpTools: true },
+} as const
+
+/**
+ * Own-server ACP activity for one update (DeepSeek ADR-0138 and Hermes). DeepSeek tools arrive with ACP kind `other`
+ * and no locations, so kind and path come from tool name and `rawInput`; native Hermes tools omit `rawInput` and supply
+ * ACP `kind`, `locations`, and `$ command` content. File changes carry their path only (no diff travels on this
+ * surface; the thread's own turn snapshot shows what changed), and anything else, MCP tools included, is a tool row.
+ * Thoughts settle when the model moves on, and with `capture` (Owl `inline-media`, ADR-0170) a tool's pictures become handles.
+ */
+export function ownServerActivities(
+  provider: 'deepseek' | 'hermes',
+  update: Record<string, unknown>,
+  context: OwnServerAcpActivityContext,
+  previous: readonly AgentActivity[] = [],
+  live = false,
+  capture?: MediaCapture,
+): AgentActivity[] {
+  const profile = OWN_SERVER_ACTIVITY_PROFILES[provider]
+  return acpThinkingActivities(profile.thinking, update, { turnId: context.turnId, afterMessageId: context.afterMessageId, key: context.key }, previous, live, () => {
+    let truncated = false
+    const bounded = (value: string): string => { if (value.length > MAX_ACTIVITY_TEXT) truncated = true; return value.slice(0, MAX_ACTIVITY_TEXT) }
+    if (!['tool_call', 'tool_call_update'].includes(String(update.sessionUpdate)) || typeof update.toolCallId !== 'string') return []
+    const id = context.key ?? `${profile.toolIdPrefix}${update.toolCallId}`
+    const old = previous.find(row => row.id === id)
+    const input = record(update.rawInput)
+    const title = typeof update.title === 'string' && update.title !== '' ? update.title : old?.title ?? 'Tool'
+    const content = Array.isArray(update.content) ? update.content.map(record).filter(value => value !== undefined) : undefined
+    const texts = content?.flatMap(value => {
+      const part = record(value.content) ?? value
+      return part?.type === 'text' && typeof part.text === 'string' ? [part.text] : []
+    })
+    const command = typeof input?.command === 'string' ? input.command
+      : profile.nativeAcpTools && update.kind === 'execute' ? texts?.find(text => text.startsWith('$ '))?.slice(2) : undefined
+    const locationPath = profile.nativeAcpTools && Array.isArray(update.locations) ? record(update.locations[0])?.path : undefined
+    const path = [input?.file_path, input?.filePath, input?.path, locationPath].find((value): value is string => typeof value === 'string' && value !== '')
+    const fileToolName = profile.nativeAcpTools ? title.split(':')[0] ?? title : title
+    const kind: AgentActivity['kind'] = (profile.nativeAcpTools && update.kind === 'execute') || title === 'bash' || command !== undefined ? 'command'
+      : (profile.nativeAcpTools && ['edit', 'delete', 'move'].includes(String(update.kind))) || profile.fileTools.has(fileToolName) ? 'file-change' : old?.kind ?? 'tool'
+    const status = update.status === 'completed' ? 'completed' : update.status === 'failed' ? 'failed'
+      : ['pending', 'in_progress'].includes(String(update.status)) || (profile.nativeAcpTools && update.sessionUpdate === 'tool_call') ? 'running' : old?.status ?? 'unknown'
+    // A live update carries no time of its own, so the moment Sotto received it is the start a running row can have.
+    const startedAt = live && status === 'running' && !old?.startedAt ? new Date().toISOString() : undefined
+    return [{
+      ...old, id, turnId: context.turnId, ...(context.afterMessageId ? { afterMessageId: context.afterMessageId } : {}),
+      sequence: old?.sequence ?? 0, kind, status, title: bounded(title),
+      ...(startedAt ? { startedAt, timingSource: 'observed' as const } : {}),
+      ...(command !== undefined ? { command: bounded(command) } : {}),
+      ...(typeof input?.workdir === 'string' ? { cwd: bounded(input.workdir) } : {}),
+      ...(update.rawInput !== undefined && command === undefined ? { text: bounded(JSON.stringify(update.rawInput)) } : {}),
+      ...(texts?.length ? { output: bounded(texts.join('\n')) } : {}),
+      ...acpToolMedia(capture, update.content, old),
+      ...(path && kind === 'file-change' ? { changes: [{ path: bounded(path), kind: title }] } : {}),
+      ...(truncated ? { truncated: true } : {}),
+    }]
+  })
+}
+
 export interface OwnServerAcpHostConfig<Alias extends OwnServerAcpAlias> extends AcpSessionHostConfig<Alias> {
   readonly providerId: 'deepseek' | 'hermes'
   readonly acpVersion: number
   readonly cliVersion: string
-  readonly thinkingPrefix: string
   readonly defaultRuntimeMode: AgentRuntimeMode
   readonly supportedRuntimeModes: readonly AgentRuntimeMode[]
   readonly acceptHttpToolsWithoutCapability?: boolean | undefined
@@ -201,7 +266,10 @@ export abstract class OwnServerAcpHost<
   protected abstract startProcess(id: string, alias: Alias, cwd: string): Promise<Connection>
   protected abstract readSettings(connection: Connection, value: unknown): void
   protected abstract applySettings(alias: Alias, connection: Connection, id: string): Promise<void>
-  protected abstract buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[]
+  private get thinkingPrefix(): string { return OWN_SERVER_ACTIVITY_PROFILES[this.own.providerId].thinking.idPrefix }
+  protected buildActivities(update: Record<string, unknown>, context: OwnServerAcpActivityContext, existing: readonly AgentActivity[] | undefined): AgentActivity[] {
+    return ownServerActivities(this.own.providerId, update, context, existing, true, this.own.captureMedia)
+  }
   protected abstract modelRoute(modelId: string): { readonly serverId: string; readonly model: string } | undefined
 
   protected readOwnServerKeys(): Promise<Readonly<Record<string, string>>> | undefined { return undefined }
@@ -435,7 +503,7 @@ export abstract class OwnServerAcpHost<
       const reply = turn.places.reply()
       if (reply.opened || !this.log.has(id, reply.id)) {
         this.log.add(id, { id: reply.id, role: 'assistant', text: words, createdAt: new Date().toISOString(), turnMessageId: turn.places.key })
-        const settled = settledThinking(this.own.thinkingPrefix, thread.activities ?? [], 'completed', true)
+        const settled = settledThinking(this.thinkingPrefix, thread.activities ?? [], 'completed', true)
         if (settled.length) thread.activities = mergeAgentActivities(thread.activities, settled)
         this.emit()
       } else { this.log.appendText(id, reply.id, words); this.emit(true) }
@@ -457,7 +525,7 @@ export abstract class OwnServerAcpHost<
     const thread = this.threads.get(id); if (!thread) return
     thread.status = status === 'failed' ? 'error' : 'idle'
     thread.lastTurn = { id: turn.places.key, status }
-    const thoughts = settledThinking(this.own.thinkingPrefix, thread.activities ?? [], thinkingSettledAs(status), true)
+    const thoughts = settledThinking(this.thinkingPrefix, thread.activities ?? [], thinkingSettledAs(status), true)
     const settled = thoughts.length ? mergeAgentActivities(thread.activities, thoughts) : thread.activities
     const closed = settled?.map(row => row.status === 'running' && row.kind !== 'turn' && row.kind !== 'plan' && row.turnId === turn.places.key
       ? { ...row, status: status === 'completed' ? 'completed' as const : status === 'interrupted' ? 'interrupted' as const : 'unknown' as const } : row)
