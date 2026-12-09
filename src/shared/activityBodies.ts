@@ -14,8 +14,11 @@ export const ACTIVITY_BODY_LIMIT = 2_048
 type Keep = 'start' | 'end'
 type Cut = NonNullable<AgentActivity['cut']>
 
+const nodeByteLength = (globalThis as { Buffer?: { byteLength?: (value: string, encoding: string) => number } }).Buffer?.byteLength
+
 export const utf8Bytes = (value: string): number => {
-  // Most bodies are ASCII, and counting them needs no encoding.
+  if (nodeByteLength !== undefined && value.length >= 64) return nodeByteLength(value, 'utf8')
+  // Short strings and browser fallback: most bodies are ASCII, and counting them needs no encoding.
   let bytes = 0
   for (let index = 0; index < value.length; index++) {
     const code = value.charCodeAt(index)
@@ -27,13 +30,22 @@ export const utf8Bytes = (value: string): number => {
   return bytes
 }
 
-/** The UTF-8 size of one code point starting at `index`, and how many UTF-16 units it takes. */
-function codePointAt(value: string, index: number): { bytes: number; units: number } {
-  const code = value.charCodeAt(index)
-  if (code < 0x80) return { bytes: 1, units: 1 }
-  if (code < 0x800) return { bytes: 2, units: 1 }
-  if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length && (value.charCodeAt(index + 1) & 0xfc00) === 0xdc00) return { bytes: 4, units: 2 }
-  return { bytes: 3, units: 1 }
+/**
+ * Whether any cuttable body field (`output`, `text`, or `changes[].diff`) could possibly exceed `limit` UTF-8 bytes.
+ * Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (4 bytes across 2 units for surrogate pairs), so records that
+ * fail this check can never be cut and need neither `utf8Bytes` scans nor signature lookups.
+ */
+export function mayExceedActivityBodyLimit(record: AgentActivity, limit = ACTIVITY_BODY_LIMIT): boolean {
+  if (record.output !== undefined && record.output.length * 3 > limit) return true
+  if (record.text !== undefined && record.text.length * 3 > limit) return true
+  const changes = record.changes
+  if (changes !== undefined) {
+    for (let index = 0; index < changes.length; index++) {
+      const diff = changes[index]!.diff
+      if (diff !== undefined && diff.length * 3 > limit) return true
+    }
+  }
+  return false
 }
 
 /**
@@ -41,12 +53,22 @@ function codePointAt(value: string, index: number): { bytes: number; units: numb
  * line break, so no line shows half. A window with no line break in it keeps nothing. Never splits a surrogate pair.
  */
 export function cutText(value: string, keep: Keep, limit = ACTIVITY_BODY_LIMIT): string {
+  if (value.length * 3 <= limit) return value
   if (keep === 'start') {
     let bytes = 0, end = 0
     while (end < value.length) {
-      const point = codePointAt(value, end)
-      if (bytes + point.bytes > limit) break
-      bytes += point.bytes; end += point.units
+      const code = value.charCodeAt(end)
+      let stepBytes: number
+      let units = 1
+      if (code < 0x80) stepBytes = 1
+      else if (code < 0x800) stepBytes = 2
+      else if (code >= 0xd800 && code <= 0xdbff && end + 1 < value.length && (value.charCodeAt(end + 1) & 0xfc00) === 0xdc00) {
+        stepBytes = 4
+        units = 2
+      } else stepBytes = 3
+      if (bytes + stepBytes > limit) break
+      bytes += stepBytes
+      end += units
     }
     if (end >= value.length) return value
     // The window ends where a line does, or is shortened back to the last line break inside it.
@@ -57,11 +79,18 @@ export function cutText(value: string, keep: Keep, limit = ACTIVITY_BODY_LIMIT):
   let bytes = 0, start = value.length
   while (start > 0) {
     // A low surrogate preceded by a high one is one code point of four bytes.
-    const low = value.charCodeAt(start - 1)
-    const pair = (low & 0xfc00) === 0xdc00 && start >= 2 && (value.charCodeAt(start - 2) & 0xfc00) === 0xd800
-    const point = pair ? { bytes: 4, units: 2 } : codePointAt(value, start - 1)
-    if (bytes + point.bytes > limit) break
-    bytes += point.bytes; start -= point.units
+    const code = value.charCodeAt(start - 1)
+    let stepBytes: number
+    let units = 1
+    if (code < 0x80) stepBytes = 1
+    else if (code < 0x800) stepBytes = 2
+    else if ((code & 0xfc00) === 0xdc00 && start >= 2 && (value.charCodeAt(start - 2) & 0xfc00) === 0xd800) {
+      stepBytes = 4
+      units = 2
+    } else stepBytes = 3
+    if (bytes + stepBytes > limit) break
+    bytes += stepBytes
+    start -= units
   }
   if (start <= 0) return value
   if (value[start - 1] === '\n') return value.slice(start)
@@ -74,7 +103,8 @@ const literalBytes = (value: string): number => utf8Bytes(JSON.stringify(value))
 
 /** `value` shortened so its JSON literal takes at most `limit` bytes, at a line break when one is in reach. */
 function shortenString(value: string, limit: number): string {
-  if (literalBytes(value) <= limit) return value
+  // Each UTF-16 code unit produces at most 6 UTF-8 bytes in JSON (\uXXXX), plus 2 quotes.
+  if (value.length * 6 + 2 <= limit || literalBytes(value) <= limit) return value
   let low = 0, high = value.length
   // The longest prefix whose literal fits, found by halving: escapes make the literal's size uneven along the string.
   while (low < high) {
@@ -95,13 +125,27 @@ function shortenString(value: string, limit: number): string {
 function shortenStrings(value: unknown, cap: number): unknown {
   if (typeof value === 'string') return shortenString(value, cap)
   if (Array.isArray(value)) return value.map(item => shortenStrings(item, cap))
-  if (value !== null && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shortenStrings(item, cap)]))
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    // Null-prototype copy preserves own `"__proto__"` keys for `JSON.stringify` (matching `Object.fromEntries`).
+    const out = Object.create(null) as Record<string, unknown>
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) out[key] = shortenStrings(record[key], cap)
+    }
+    return out
+  }
   return value
 }
 function stringLiterals(value: unknown, into: number[]): number[] {
   if (typeof value === 'string') into.push(literalBytes(value))
-  else if (Array.isArray(value)) for (const item of value) stringLiterals(item, into)
-  else if (value !== null && typeof value === 'object') for (const item of Object.values(value)) stringLiterals(item, into)
+  else if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) stringLiterals(value[index], into)
+  } else if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    for (const key in record) {
+      if (Object.hasOwn(record, key)) stringLiterals(record[key], into)
+    }
+  }
   return into
 }
 
@@ -117,17 +161,30 @@ function cutJson(text: string, limit: number): { text: string; shortened: boolea
   try { value = JSON.parse(trimmed) } catch { return null }
   if (value === null || typeof value !== 'object') return null
   const compact = JSON.stringify(value)
+  const compactBytes = utf8Bytes(compact)
   // Only whitespace came out: nothing is missing, so nothing is cut.
-  if (utf8Bytes(compact) <= limit) return { text: compact, shortened: false }
+  if (compactBytes <= limit) return { text: compact, shortened: false }
   const literals = stringLiterals(value, [])
   if (!literals.length) return null
-  const overhead = utf8Bytes(compact) - literals.reduce((sum, bytes) => sum + bytes, 0)
+  let literalSum = 0
+  let high = 0
+  for (let index = 0; index < literals.length; index++) {
+    const bytes = literals[index]!
+    literalSum += bytes
+    if (bytes > high) high = bytes
+  }
+  const overhead = compactBytes - literalSum
   // The largest per-string cap whose strings, all cut to it, fit: a shortened string can come out a little under its cap.
-  let low = 2, high = Math.max(...literals)
-  if (overhead + literals.reduce((sum, bytes) => sum + Math.min(bytes, low), 0) > limit) return null
+  let low = 2
+  const cappedSum = (cap: number): number => {
+    let sum = overhead
+    for (let index = 0; index < literals.length; index++) sum += Math.min(literals[index]!, cap)
+    return sum
+  }
+  if (cappedSum(low) > limit) return null
   while (low < high) {
     const middle = Math.ceil((low + high) / 2)
-    if (overhead + literals.reduce((sum, bytes) => sum + Math.min(bytes, middle), 0) <= limit) low = middle
+    if (cappedSum(middle) <= limit) low = middle
     else high = middle - 1
   }
   for (let cap = low; cap >= 2; cap = Math.min(cap - 1, Math.floor(cap * 0.9))) {
@@ -147,16 +204,22 @@ const readsAsInput = (record: AgentActivity): boolean => !['reasoning', 'plan', 
  * megabytes of IPC/WebSocket traffic.
  */
 export function stripAgentSteps(record: AgentActivity): AgentActivity {
-  if (!record.agents?.some(agent => agent.steps !== undefined)) return record
-  return {
-    ...record,
-    agents: record.agents.map(agent => {
-      if (agent.steps === undefined) return agent
-      const { steps: _steps, ...rest } = agent
-      void _steps
-      return rest
-    }),
+  const agents = record.agents
+  if (agents === undefined || agents.length === 0) return record
+  let hasSteps = false
+  for (let index = 0; index < agents.length; index++) {
+    if (agents[index]!.steps !== undefined) { hasSteps = true; break }
   }
+  if (!hasSteps) return record
+  const nextAgents = new Array<NonNullable<AgentActivity['agents']>[number]>(agents.length)
+  for (let index = 0; index < agents.length; index++) {
+    const agent = agents[index]!
+    if (agent.steps === undefined) { nextAgents[index] = agent; continue }
+    const { steps: _steps, ...rest } = agent
+    void _steps
+    nextAgents[index] = rest
+  }
+  return { ...record, agents: nextAgents }
 }
 
 export function detailWithoutAgentSteps(detail: AgentThreadDetail): AgentThreadDetail {
@@ -175,14 +238,15 @@ export function deltaWithoutAgentSteps(delta: AgentThreadDetailDelta): AgentThre
  */
 export function cutActivityBodies(record: AgentActivity, limit = ACTIVITY_BODY_LIMIT): AgentActivity {
   const base = stripAgentSteps(record)
+  if (!mayExceedActivityBodyLimit(base, limit)) return base
   const cut: Cut = {}
   let next: AgentActivity | undefined = base === record ? undefined : base
   const edit = (): AgentActivity => next ??= { ...base }
-  if (base.output !== undefined) {
+  if (base.output !== undefined && base.output.length * 3 > limit) {
     const bytes = utf8Bytes(base.output)
     if (bytes > limit) { edit().output = cutText(base.output, 'end', limit); cut.output = bytes }
   }
-  if (base.text !== undefined) {
+  if (base.text !== undefined && base.text.length * 3 > limit) {
     const bytes = utf8Bytes(base.text)
     if (bytes > limit) {
       const json = readsAsInput(base) ? cutJson(base.text, limit) : null
@@ -190,16 +254,21 @@ export function cutActivityBodies(record: AgentActivity, limit = ACTIVITY_BODY_L
       if (!json || json.shortened) cut.text = bytes
     }
   }
-  if (base.changes?.some(change => change.diff !== undefined && change.diff.length * 3 > limit)) {
-    const diffs: NonNullable<Cut['diffs']> = []
-    const changes = base.changes.map((change, index) => {
-      if (change.diff === undefined) return change
+  const sourceChanges = base.changes
+  if (sourceChanges !== undefined) {
+    let diffs: NonNullable<Cut['diffs']> | undefined
+    let changes: NonNullable<AgentActivity['changes']> | undefined
+    for (let index = 0; index < sourceChanges.length; index++) {
+      const change = sourceChanges[index]!
+      if (change.diff === undefined || change.diff.length * 3 <= limit) continue
       const bytes = utf8Bytes(change.diff)
-      if (bytes <= limit) return change
+      if (bytes <= limit) continue
+      diffs ??= []
+      changes ??= sourceChanges.slice()
       diffs.push({ index, bytes })
-      return { ...change, diff: cutText(change.diff, 'start', limit) }
-    })
-    if (diffs.length) { edit().changes = changes; cut.diffs = diffs }
+      changes[index] = { ...change, diff: cutText(change.diff, 'start', limit) }
+    }
+    if (diffs !== undefined && changes !== undefined) { edit().changes = changes; cut.diffs = diffs }
   }
   if (next === undefined) return record
   if (cut.output !== undefined || cut.text !== undefined || cut.diffs !== undefined) next.cut = cut
@@ -223,19 +292,51 @@ export function activityBodySize(record: Pick<AgentActivity, 'output' | 'text' |
  */
 export class CutBodies {
   private readonly made = new WeakMap<AgentActivity, { signature: string; record: AgentActivity }>()
+  private hasCachedEntries = false
   record(record: AgentActivity): AgentActivity {
-    const signature = agentActivitySignature(record)
-    const kept = this.made.get(record)
-    if (kept?.signature === signature) return kept.record
+    if (!mayExceedActivityBodyLimit(record)) {
+      if (this.hasCachedEntries) this.made.delete(record)
+      return stripAgentSteps(record)
+    }
+    const kept = this.hasCachedEntries ? this.made.get(record) : undefined
+    const signature = kept !== undefined ? agentActivitySignature(record) : undefined
+    if (kept !== undefined && kept.signature === signature) return kept.record
     const made = cutActivityBodies(record)
-    this.made.set(record, { signature, record: made })
+    if (made === record) {
+      if (kept !== undefined) this.made.delete(record)
+      return record
+    }
+    this.made.set(record, { signature: signature ?? agentActivitySignature(record), record: made })
+    this.hasCachedEntries = true
     return made
   }
   detail(detail: AgentThreadDetail): AgentThreadDetail {
-    return detail.activities === undefined ? detail : { ...detail, activities: detail.activities.map(record => this.record(record)) }
+    const source = detail.activities
+    if (source === undefined) return detail
+    let activities: AgentActivity[] | undefined
+    for (let index = 0; index < source.length; index++) {
+      const record = source[index]!
+      const sent = this.record(record)
+      if (sent !== record) {
+        activities ??= source.slice()
+        activities[index] = sent
+      }
+    }
+    return activities ? { ...detail, activities } : detail
   }
   delta(delta: AgentThreadDetailDelta): AgentThreadDetailDelta {
-    return delta.activityDeltas.length === 0 ? delta
-      : { ...delta, activityDeltas: delta.activityDeltas.map(item => 'record' in item ? { record: this.record(item.record) } : item) }
+    const source = delta.activityDeltas
+    if (source.length === 0) return delta
+    let activityDeltas: AgentThreadDetailDelta['activityDeltas'] | undefined
+    for (let index = 0; index < source.length; index++) {
+      const item = source[index]!
+      if (!('record' in item)) continue
+      const sent = this.record(item.record)
+      if (sent !== item.record) {
+        activityDeltas ??= source.slice()
+        activityDeltas[index] = { record: sent }
+      }
+    }
+    return activityDeltas ? { ...delta, activityDeltas } : delta
   }
 }
