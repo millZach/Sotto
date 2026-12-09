@@ -119,7 +119,7 @@ const DECODER_COMPACT_THRESHOLD = 64
 
 /**
  * Returns a plain `Uint8Array` backed by an exact-sized `ArrayBuffer`.
- * Unpooled Node `Buffer`s (> 4 KiB) are wrapped zero-copy; small slab-pooled `Buffer`s copy into their own backing buffer.
+ * Unpooled Node `Buffer`s (above Node's slab threshold) are wrapped zero-copy; slab-pooled `Buffer`s copy into their own backing buffer.
  */
 export function bufferToOwnedUint8Array(buffer: Buffer): Uint8Array {
   if (buffer.byteOffset === 0 && buffer.byteLength === buffer.buffer.byteLength) {
@@ -207,34 +207,6 @@ export function decodeRpcValue(value: unknown): unknown {
     return copy ?? value
   }
   return value
-}
-
-function encodeRpcArgs(args: readonly unknown[]): readonly unknown[] {
-  let copy: unknown[] | undefined
-  for (let i = 0; i < args.length; i++) {
-    const item = args[i]
-    if (typeof item !== 'object' || item === null) continue
-    const encoded = encodeRpcValue(item)
-    if (encoded !== item) {
-      copy ??= args.slice()
-      copy[i] = encoded
-    }
-  }
-  return copy ?? args
-}
-
-function decodeRpcArgs(args: readonly unknown[]): readonly unknown[] {
-  let copy: unknown[] | undefined
-  for (let i = 0; i < args.length; i++) {
-    const item = args[i]
-    if (typeof item !== 'object' || item === null) continue
-    const decoded = decodeRpcValue(item)
-    if (decoded !== item) {
-      copy ??= args.slice()
-      copy[i] = decoded
-    }
-  }
-  return copy ?? args
 }
 
 export function serializeEngineError(error: unknown): SerializedEngineError {
@@ -368,6 +340,7 @@ export class EngineFrameDecoder {
         break
       }
       remaining -= avail
+      this.chunks[this.headIndex] = EMPTY_BUFFER
       this.headIndex += 1
       this.headOffset = 0
     }
@@ -384,6 +357,7 @@ export class EngineFrameDecoder {
         ? first
         : first.subarray(this.headOffset, this.headOffset + count)
       if (firstAvail === count) {
+        this.chunks[this.headIndex] = EMPTY_BUFFER
         this.headIndex += 1
         this.headOffset = 0
       } else {
@@ -402,6 +376,7 @@ export class EngineFrameDecoder {
       head.copy(out, offset, this.headOffset, this.headOffset + take)
       offset += take
       if (take === avail) {
+        this.chunks[this.headIndex] = EMPTY_BUFFER
         this.headIndex += 1
         this.headOffset = 0
       } else {
@@ -504,7 +479,7 @@ export class EngineRpcConnection {
     }
     const id = this.nextId++
     const jsonOnly = isJsonOnlyRpc(method, args)
-    const encodedArgs = args.length === 0 || jsonOnly ? args : encodeRpcArgs(args)
+    const encodedArgs = args.length === 0 || jsonOnly ? args : encodeRpcValue(args) as readonly unknown[]
     return new Promise<T>((resolve, reject) => {
       const timer = timeoutMs !== undefined ? setTimeout(() => {
         if (!this.pending.delete(id)) return
@@ -582,13 +557,14 @@ export class EngineRpcConnection {
       this.pending.delete(message.id)
       this.incomingChunks.delete(message.id)
       if (entry.timer) clearTimeout(entry.timer)
+      // Also guard against jsonOnly here for trailing frames arriving in the handshake chunk (default hasBinaryBox = true).
       if (message.ok) entry.resolve(!entry.jsonOnly && hasBinaryBox ? decodeRpcValue(message.value) : message.value)
       else entry.reject(deserializeEngineError(message.error))
       return
     }
     if (message.kind === 'req') {
       const jsonOnly = isJsonOnlyRpc(message.method, message.args)
-      const decodedArgs = jsonOnly || !hasBinaryBox || message.args.length === 0 ? message.args : decodeRpcArgs(message.args)
+      const decodedArgs = jsonOnly || !hasBinaryBox || message.args.length === 0 ? message.args : decodeRpcValue(message.args) as readonly unknown[]
       Promise.resolve()
         .then(() => this.requestHandler(message.method, decodedArgs))
         .then(value => {

@@ -144,6 +144,7 @@ describe('Owl engine transport work-count guards (ADR-0210)', () => {
         },
       })
 
+      const literalBox = { __sottoBin: 1, b64: Buffer.from([1, 2, 3]).toString('base64') }
       clientConn.onRequest((method, args) => {
         if (method === 'engine:gitChangesCall') return { ...diff, sentinel: countReads({ text: 'diff "__sottoBin"' }) }
         if (method === 'engine:hostedGitChangesCall') return { ok: true, data: countReads({ text: '"__sottoBin"' }) }
@@ -151,7 +152,7 @@ describe('Owl engine transport work-count guards (ADR-0210)', () => {
         if (method === 'engine:invokeIpc') {
           const [channel] = args as [string, string, unknown[]]
           if (channel === AGENT_GET || channel === AGENT_COMMAND || channel === AGENT_THREAD_DETAIL_GET) {
-            return { channel, sentinel: countReads({ text: 'chat mentions "__sottoBin"' }) }
+            return { channel, sentinel: countReads({ text: 'chat mentions "__sottoBin"' }), literalBox }
           }
         }
         throw new Error(`unexpected ${method}`)
@@ -161,12 +162,12 @@ describe('Owl engine transport work-count guards (ADR-0210)', () => {
       try {
         // Each proxied leaf is read exactly once (by JSON.stringify) — never twice (encodeRpcValue + JSON.stringify).
         responseReads = 0
-        const gitRes = await serverConn.request<{ sentinel: { text: string } }>('engine:gitChangesCall', ['diff', { path: 'a.ts' }])
+        const gitRes = await serverConn.request<{ sentinel: { text: string } }>('engine:gitChangesCall', ['review', { path: 'a.ts' }])
         expect(gitRes.sentinel.text).toBe('diff "__sottoBin"')
         expect(responseReads).toBe(1)
 
         responseReads = 0
-        const hostedGit = await serverConn.request<{ ok: boolean; data: { text: string } }>('engine:hostedGitChangesCall', ['status', {}])
+        const hostedGit = await serverConn.request<{ ok: boolean; data: { text: string } }>('engine:hostedGitChangesCall', ['list', {}])
         expect(hostedGit.data.text).toBe('"__sottoBin"')
         expect(responseReads).toBe(1)
 
@@ -176,8 +177,11 @@ describe('Owl engine transport work-count guards (ADR-0210)', () => {
         expect(responseReads).toBe(1)
 
         responseReads = 0
-        const agentGet = await serverConn.request<{ sentinel: { text: string } }>('engine:invokeIpc', [AGENT_GET, 'main', []])
+        const agentGet = await serverConn.request<{ sentinel: { text: string }; literalBox: unknown }>('engine:invokeIpc', [AGENT_GET, 'main', []])
         expect(agentGet.sentinel.text).toBe('chat mentions "__sottoBin"')
+        // A literal boxed object shape inside a JSON-only response stays undecoded (proving decodeRpcValue was skipped).
+        expect(agentGet.literalBox).toEqual(literalBox)
+        expect(agentGet.literalBox).not.toBeInstanceOf(Uint8Array)
         expect(responseReads).toBe(1)
 
         // None of the JSON-only requests or responses triggered Buffer.includes binary-box scanning.
@@ -249,7 +253,7 @@ describe('Owl engine transport work-count guards (ADR-0210)', () => {
         // 3. 20 real named-pipe / UDS RPC round-trips for engine:gitChangesCall (~450 KB diff with "__sottoBin")
         const tRpc0 = performance.now()
         for (let i = 0; i < 20; i++) {
-          const res = await serverConn.request<{ files: unknown[] }>('engine:gitChangesCall', ['diff', { i }])
+          const res = await serverConn.request<{ files: unknown[] }>('engine:gitChangesCall', ['review', { i }])
           expect(res.files).toHaveLength(40)
         }
         const rpcElapsed = performance.now() - tRpc0

@@ -31,7 +31,7 @@ threads, ~501 KB per push), that path repeated avoidable copies, buffer scans, a
 - **Expanded JSON-only RPC list and faster binary codec (`src/main/engine/transport.ts`, `remoteEngine.ts`).** Added
   the verified strictly-JSON `engine:*` and `shell:*` RPC methods (leaving binary-carrying `shell:redrawPhoto` and
   binary IPC channels on the codec path). `encodeRpcValue` and `decodeRpcValue` short-circuit primitives before type
-  checks, use copy-on-write for argument arrays, and wrap unpooled `Buffer`s (> 4 KiB) zero-copy into plain
+  checks, use copy-on-write for argument arrays, and wrap unpooled `Buffer`s zero-copy into plain
   `Uint8Array`s via `bufferToOwnedUint8Array` (also reused by `threadMediaPart` in `remoteEngine.ts`).
 - **Work-count guards and paired benchmark (`tests/perf/engineTransport.perf.test.ts`, `engineTransport.test.ts`).** CI
   always asserts zero `Buffer.copy` in `encodeEngineFrame`, zero binary-box scans on pushes/chunks/JSON-only RPCs, and
@@ -52,10 +52,10 @@ Measured on Windows (`win32`, Node 24.22.1, `--maxWorkers=1`), medians (min–ma
 
 | Scenario | Before (`addf096e1`) | After | After / before |
 |---|---:|---:|---:|
-| `encodeEngineFrame` (40 × 501 KB owner-scale pushes) | 72.98 ms (66.11–81.38) | 65.45 ms (58.45–72.85) | 0.90 |
-| `EngineFrameDecoder` (40 × 501 KB pushes in 64 KiB pipe chunks) | 67.52 ms (59.74–80.11) | 57.38 ms (48.51–64.76) | 0.85 |
-| `EngineRpcConnection` round-trips (20 × `engine:gitChangesCall` diffs over OS pipe) | 54.72 ms (45.13–64.05) | 41.18 ms (37.09–51.52) | 0.75 |
-| `encodeRpcValue` + `decodeRpcValue` (10 × 12,000-row mixed payload + 256 KiB binary) | 14.87 ms (13.65–15.62) | 9.20 ms (8.75–10.41) | 0.62 |
+| `encodeEngineFrame` (40 × 501 KB owner-scale pushes) | 72.98 ms (66.11–81.38) | 61.39 ms (53.81–67.15) | 0.84 |
+| `EngineFrameDecoder` (40 × 501 KB pushes in 64 KiB pipe chunks) | 67.52 ms (59.74–80.11) | 53.00 ms (45.49–57.22) | 0.78 |
+| `EngineRpcConnection` round-trips (20 × `engine:gitChangesCall` diffs over OS pipe) | 54.72 ms (45.13–64.05) | 37.73 ms (35.45–46.52) | 0.69 |
+| `encodeRpcValue` + `decodeRpcValue` (10 × 12,000-row mixed payload + 256 KiB binary) | 14.87 ms (13.65–15.62) | 9.18 ms (8.77–10.43) | 0.62 |
 
 ## Re-run
 

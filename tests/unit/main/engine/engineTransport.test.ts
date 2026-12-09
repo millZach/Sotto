@@ -51,15 +51,21 @@ describe('EngineFrameDecoder and auth tokens (ADR-0210)', () => {
     expect(frame.readUInt32BE(0)).toBe(expectedBody.byteLength)
     expect(frame.subarray(4).equals(expectedBody)).toBe(true)
 
-    // Decode many tiny frames split across > 128 chunks to exercise decoder cursor compaction.
+    // Feed 80 overlapping chunks where each chunk ends 1 byte into the next frame so `headIndex` crosses
+    // DECODER_COMPACT_THRESHOLD (64) while unread bytes remain, exercising the partial-list compaction branch.
     const decoder = new EngineFrameDecoder()
+    const frames = Array.from({ length: 80 }, (_, i) => encodeEngineFrame({ kind: 'push', event: 'e', payload: i }))
+    const stream = Buffer.concat(frames)
     const many: EngineWireMessage[] = []
-    for (let i = 0; i < 80; i++) {
-      const f = encodeEngineFrame({ kind: 'push', event: 'e', payload: i })
-      decoder.push(f.subarray(0, 2), msg => many.push(msg))
-      decoder.push(f.subarray(2), msg => many.push(msg))
+    let cursor = 0
+    for (let i = 0; i < frames.length; i++) {
+      const nextBoundary = cursor + frames[i]!.byteLength + (i < frames.length - 1 ? 1 : 0)
+      const end = Math.min(stream.byteLength, nextBoundary)
+      decoder.push(stream.subarray(cursor, end), msg => many.push(msg))
+      cursor = end
     }
     expect(many).toHaveLength(80)
+    expect((many[0] as Extract<EngineWireMessage, { kind: 'push' }>).payload).toBe(0)
     expect((many[79] as Extract<EngineWireMessage, { kind: 'push' }>).payload).toBe(79)
 
     // Split 4-byte header with high bit set (0x80000001) must read unsigned and reject as oversized.
@@ -115,13 +121,13 @@ describe('encodeRpcValue and decodeRpcValue (ADR-0210)', () => {
     expect(largeDecoded[0]).toBe(0)
     expect(largeDecoded[large.length - 1]).toBe((large.length - 1) % 251)
 
-    // Unpooled Buffer wraps zero-copy with exact backing ArrayBuffer; pooled slice copies to exact size.
-    const unpooled = Buffer.allocUnsafe(16 * 1024)
+    // Unpooled Buffer wraps zero-copy with exact backing ArrayBuffer; a subarray slice copies to exact size.
+    const unpooled = Buffer.allocUnsafeSlow(16 * 1024)
     const wrapped = bufferToOwnedUint8Array(unpooled)
     expect(wrapped.buffer).toBe(unpooled.buffer)
     expect(wrapped.byteLength).toBe(16 * 1024)
-    const pooledSlice = unpooled.subarray(10, 20)
-    const copied = bufferToOwnedUint8Array(pooledSlice)
+    const subarraySlice = unpooled.subarray(10, 20)
+    const copied = bufferToOwnedUint8Array(subarraySlice)
     expect(copied.buffer).not.toBe(unpooled.buffer)
     expect(copied.buffer.byteLength).toBe(10)
   })
@@ -217,11 +223,22 @@ describe('EngineTransport server/client over OS named pipe or UDS (ADR-0210)', (
       })
       serverConn.onRequest((method, args) => {
         if (method === 'shell:greet') return `hello ${String(args[0])}`
+        if (method === 'shell:redrawPhoto') {
+          const raw = args[0]
+          if (!(raw instanceof Uint8Array)) throw new Error('REDRAW_INPUT_NOT_UINT8ARRAY')
+          return { bytes: Buffer.from([...raw, 0xaa]), kind: args[1] }
+        }
         throw new Error(`unexpected ${method}`)
       })
 
       // Bidirectional reverse-RPC (shell -> engine -> shell -> engine -> shell).
       await expect(serverConn.request('reverse', ['sotto'])).resolves.toBe('hello sotto')
+
+      // Binary-carrying shell:redrawPhoto stays off JSON_ONLY_RPC_METHODS and round-trips Uint8Array bytes cleanly.
+      const redrawn = await clientConn.request<{ bytes: Uint8Array; kind: string }>('shell:redrawPhoto', [Buffer.from([137, 80, 78, 71]), 'image/png'])
+      expect(redrawn.kind).toBe('image/png')
+      expect(redrawn.bytes).toBeInstanceOf(Uint8Array)
+      expect([...redrawn.bytes]).toEqual([137, 80, 78, 71, 0xaa])
 
       // Top-level Uint8Array binary preservation.
       const bin = await serverConn.request<Uint8Array>('echoBin')
