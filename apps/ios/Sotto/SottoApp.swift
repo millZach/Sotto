@@ -90,7 +90,15 @@ private enum FixtureResetChannel {
               let request = try? JSONDecoder().decode(FixtureResetRequest.self, from: data),
               request.epoch > fixtureEpoch,
               Self.isReusableFixtureArgs(request.args, requireReset: true) else { return }
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        UIView.performWithoutAnimation {
+            for scene in UIApplication.shared.connectedScenes {
+                guard let windowScene = scene as? UIWindowScene else { continue }
+                for window in windowScene.windows {
+                    window.endEditing(true)
+                }
+            }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
         files.background()
         previews.resetForFixture()
         AlertCenter.shared.resetForFixture()
@@ -98,8 +106,12 @@ private enum FixtureResetChannel {
         model.stopForFixtureReset()
         SendWatch.resetForFixture(reportPath: request.sendWatchFile)
         DebugFlags.setArguments(request.args)
-        model = AppModel()
-        fixtureEpoch = request.epoch
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            model = AppModel()
+            fixtureEpoch = request.epoch
+        }
     }
     #endif
     private var sceneContent: some View {

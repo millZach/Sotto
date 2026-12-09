@@ -1058,6 +1058,10 @@ import UIKit
         UIPasteboard.general.string = "Synthetic copied words"
         paste(into: reply)
         XCTAssertTrue(reply.waitForValue("Synthetic copied words"), "Copied words paste as words")
+        // Tapping UIKit's Paste edit menu right before tearing down the focused text view in-process can leave UIKit's
+        // window animation counter non-zero on non-Reduce-Motion simulators (30 consecutive 60 s idle timeouts in
+        // run 48273548003). Terminate at teardown so the next journey starts with clean UIKit animation state.
+        Self.reusableFixtureRunning = false
     }
     private func paste(into field: XCUIElement) {
         field.tap()
