@@ -17,7 +17,7 @@ import UIKit
     @Environment(\.scenePhase) private var phase
     #if DEBUG && os(iOS)
     /// Mirrors `FocusJourneyTests.canKeepProcessForReuse` so only a clean `--ui-fixture --ui-still` launch can reset in-process.
-    private static func isReusableFixtureArgs(_ args: [String], requireReset: Bool) -> Bool {
+    nonisolated private static func isReusableFixtureArgs(_ args: [String], requireReset: Bool) -> Bool {
         args.contains("--ui-fixture")
             && args.contains("--ui-still")
             && (!requireReset || args.contains("--reset-ui-preferences"))
@@ -123,8 +123,7 @@ import UIKit
                     .overlay(alignment: .topLeading) {
                         if fixtureEpoch > 0 {
                             // Drawn all but invisibly so XCUITest sees the new epoch once SwiftUI renders the reset tree.
-                            Text(verbatim: "\(fixtureEpoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
-                                .accessibilityLabel("ui-fixture-epoch-\(fixtureEpoch)")
+                            Text(verbatim: "ui-fixture-epoch-\(fixtureEpoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
                                 .accessibilityIdentifier("ui-fixture-epoch-\(fixtureEpoch)")
                         }
                     }
