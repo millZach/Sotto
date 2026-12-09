@@ -59,10 +59,13 @@ import UIKit
     override func tearDownWithError() throws {
         // Keep a clean reusable fixture process alive so the next journey can reset in-process without a cold launch.
         // Note: `testRun?.hasSucceeded` is always false during `tearDownWithError` because `XCTestRun.stop()` has not
-        // run yet; check `totalFailureCount == 0` instead. Terminate after any failure, orientation change, or
-        // non-reusable launch so state never leaks between journeys.
+        // run yet; check `totalFailureCount == 0` instead. Terminate after any failure, orientation change, open
+        // keyboard (tearing down a focused text view under `.id(fixtureEpoch)` while the keyboard is up can orphan
+        // iOS's animation-completion counter on non-Reduce-Motion simulators and cause 60 s idle timeouts — runs
+        // 48273548003 and 48285176382), or non-reusable launch so state never leaks between journeys.
         if Self.reusableFixtureRunning && (testRun?.totalFailureCount ?? 1) == 0 && !Self.needsPortraitSettle
-            && !Self.rotatedDuringTest && !XCUIDevice.shared.orientation.isLandscape {
+            && !Self.rotatedDuringTest && !XCUIDevice.shared.orientation.isLandscape
+            && !app.keyboards.firstMatch.exists {
             return
         }
         if appIsRunning { app.terminate(); _ = app.wait(for: .notRunning, timeout: 20) }
@@ -97,6 +100,7 @@ import UIKit
             && !Self.rotatedDuringTest
             && arguments.contains("--reset-ui-preferences")
             && app.state == .runningForeground
+            && !app.keyboards.firstMatch.exists
     }
 
     private func sendFixtureReset(epoch: Int, arguments: [String], sendWatchFile: String?) -> Bool {
@@ -1058,10 +1062,6 @@ import UIKit
         UIPasteboard.general.string = "Synthetic copied words"
         paste(into: reply)
         XCTAssertTrue(reply.waitForValue("Synthetic copied words"), "Copied words paste as words")
-        // Tapping UIKit's Paste edit menu right before tearing down the focused text view in-process can leave UIKit's
-        // window animation counter non-zero on non-Reduce-Motion simulators (30 consecutive 60 s idle timeouts in
-        // run 48273548003). Terminate at teardown so the next journey starts with clean UIKit animation state.
-        Self.reusableFixtureRunning = false
     }
     private func paste(into field: XCUIElement) {
         field.tap()
