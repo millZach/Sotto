@@ -25,8 +25,10 @@ const messageOf = (item: Transcript['exchange'][number]) => Buffer.from(item.par
 
 /** The transcript's handshake, run again from its fixed keys. */
 function fixedHandshake() {
-  const phone = new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: hex(transcript.phone_static), remoteStaticKey: x25519PublicKey(hex(transcript.computer_static)), testOnlyEphemeralPrivateKey: hex(transcript.phone_ephemeral) })
-  const computer = new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: hex(transcript.computer_static), testOnlyEphemeralPrivateKey: hex(transcript.computer_ephemeral) })
+  const phone = new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: hex(transcript.phone_static), remoteStaticKey: x25519PublicKey(hex(transcript.computer_static)) })
+  const computer = new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: hex(transcript.computer_static), authorize: remote => remote.equals(x25519PublicKey(hex(transcript.phone_static))) })
+  phone['e'] = { privateKey: hex(transcript.phone_ephemeral), publicKey: x25519PublicKey(hex(transcript.phone_ephemeral)) }
+  computer['e'] = { privateKey: hex(transcript.computer_ephemeral), publicKey: x25519PublicKey(hex(transcript.computer_ephemeral)) }
   const one = phone.writeMessage()
   computer.readMessage(one)
   const two = computer.writeMessage()

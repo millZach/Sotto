@@ -2,9 +2,10 @@
 import { createCipheriv, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { inspect } from 'node:util'
 import { describe, expect, it } from 'vitest'
 
-import { CipherState, Handshake, NOISE_MAX_MESSAGE, NoiseError, x25519KeyPair, x25519PublicKey, type NoisePattern } from '../../../../src/main/connect/noise'
+import { CipherState, Handshake, NOISE_MAX_MESSAGE, NoiseError, x25519KeyPair, x25519PublicKey, type HandshakeOptions, type NoisePattern } from '../../../../src/main/connect/noise'
 
 interface Vector {
   protocol_name: string
@@ -25,6 +26,13 @@ const fixture = JSON.parse(readFileSync(join(__dirname, '../../../fixtures/conne
 const hex = (value: string) => Buffer.from(value, 'hex')
 const patternOf = (name: string): NoisePattern => name.split('_')[1] as NoisePattern
 
+/** Only the vector tests supply the ephemeral pair that a live handshake generates for itself. */
+function fixedHandshake(options: HandshakeOptions, privateKey: Buffer): Handshake {
+  const handshake = new Handshake(options)
+  handshake['e'] = { privateKey, publicKey: x25519PublicKey(privateKey) }
+  return handshake
+}
+
 describe('Noise against published vectors', () => {
   it('has a vector for each handshake Sotto Connect uses', () => {
     expect(fixture.vectors.map(vector => vector.protocol_name).sort()).toEqual(['Noise_IK_25519_ChaChaPoly_SHA256', 'Noise_IKpsk2_25519_ChaChaPoly_SHA256'])
@@ -33,15 +41,15 @@ describe('Noise against published vectors', () => {
   for (const vector of fixture.vectors) {
     it(`${vector.protocol_name} gives the published bytes on both ends`, () => {
       const pattern = patternOf(vector.protocol_name)
-      const initiator = new Handshake({
+      const initiator = fixedHandshake({
         pattern, initiator: true, prologue: hex(vector.init_prologue), staticPrivateKey: hex(vector.init_static),
-        testOnlyEphemeralPrivateKey: hex(vector.init_ephemeral), remoteStaticKey: hex(vector.init_remote_static),
+        remoteStaticKey: hex(vector.init_remote_static),
         ...(vector.init_psks ? { psk: hex(vector.init_psks[0]!) } : {}),
-      })
-      const responder = new Handshake({
+      }, hex(vector.init_ephemeral))
+      const responder = fixedHandshake({
         pattern, initiator: false, prologue: hex(vector.resp_prologue), staticPrivateKey: hex(vector.resp_static),
-        testOnlyEphemeralPrivateKey: hex(vector.resp_ephemeral),
-      })
+        authorize: remote => remote.equals(x25519PublicKey(hex(vector.init_static))),
+      }, hex(vector.resp_ephemeral))
       const [first, second, ...transport] = vector.messages
 
       const one = initiator.writeMessage(hex(first!.payload))
@@ -71,11 +79,37 @@ describe('Noise against published vectors', () => {
 function pair(pattern: NoisePattern, options: { psk?: Buffer; responderPsk?: Buffer; pinned?: Buffer } = {}) {
   const phone = x25519KeyPair(), computer = x25519KeyPair()
   const initiator = new Handshake({ pattern, initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: options.pinned ?? computer.publicKey, ...(options.psk ? { psk: options.psk } : {}) })
-  const responder = new Handshake({ pattern, initiator: false, staticPrivateKey: computer.privateKey, ...(options.responderPsk ? { psk: options.responderPsk } : {}) })
+  const responder = new Handshake({ pattern, initiator: false, staticPrivateKey: computer.privateKey, authorize: remote => remote.equals(phone.publicKey), ...(options.responderPsk ? { psk: options.responderPsk } : {}) })
   return { phone, computer, initiator, responder }
 }
 
 describe('Noise between a phone and a computer', () => {
+  it('keeps private key bytes out of inspected handshake and cipher state', () => {
+    const secret = randomBytes(32)
+    const { phone, initiator } = pair('IKpsk2', { psk: secret })
+    initiator.writeMessage()
+    const output = inspect([initiator, new CipherState(secret)], { depth: null }).replaceAll(' ', '')
+    for (const key of [phone.privateKey, secret]) {
+      expect(output.includes(key.toString('hex'))).toBe(false)
+      expect(output.includes(key.toString('base64'))).toBe(false)
+    }
+  })
+
+  it('refuses a low-order public key during key agreement', () => {
+    const { initiator } = pair('IK', { pinned: Buffer.alloc(32) })
+    expect(() => initiator.writeMessage()).toThrow(NoiseError)
+  })
+
+  it('refuses to write the second message when the responder denies the phone', () => {
+    const { initiator, phone, computer } = pair('IK')
+    const responder = new Handshake({
+      pattern: 'IK', initiator: false, staticPrivateKey: computer.privateKey,
+      authorize: remote => !remote.equals(phone.publicKey),
+    })
+    responder.readMessage(initiator.writeMessage())
+    expect(() => responder.writeMessage()).toThrow(NoiseError)
+  })
+
   it('finishes IK with fresh keys and carries records both ways', () => {
     const { phone, initiator, responder } = pair('IK')
     expect(responder.readMessage(initiator.writeMessage(Buffer.from('hello'))).toString()).toBe('hello')
@@ -108,7 +142,7 @@ describe('Noise between a phone and a computer', () => {
     const phone = x25519KeyPair(), computer = x25519KeyPair(), answer = x25519KeyPair()
     const secretA = randomBytes(32), secretB = randomBytes(32)
     const initiator = new Handshake({ pattern: 'IKpsk2', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey, psk: secretB })
-    const responder = (psk: Buffer) => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, testOnlyEphemeralPrivateKey: answer.privateKey, psk })
+    const responder = (psk: Buffer) => fixedHandshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, authorize: remote => remote.equals(phone.publicKey), psk }, answer.privateKey)
     const real = responder(secretA), other = responder(secretB)
     const first = initiator.writeMessage()
     real.readMessage(first)
@@ -131,8 +165,8 @@ describe('Noise between a phone and a computer', () => {
 
   it('keeps its role and keys when the caller changes what it passed in', () => {
     const phone = x25519KeyPair(), computer = x25519KeyPair()
-    expect(() => new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: computer.privateKey, remoteStaticKey: phone.publicKey })).toThrow(/learns the initiator/)
-    const options = { pattern: 'IK' as NoisePattern, initiator: false, staticPrivateKey: computer.privateKey }
+    const options = { pattern: 'IK' as NoisePattern, initiator: false, staticPrivateKey: computer.privateKey, authorize: (remote: Buffer) => remote.equals(phone.publicKey) }
+    expect(() => new Handshake({ ...options, remoteStaticKey: phone.publicKey })).toThrow(/learns the initiator/)
     const initiator = new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey })
     const responder = new Handshake(options)
     responder.readMessage(initiator.writeMessage())
@@ -192,6 +226,17 @@ describe('Noise between a phone and a computer', () => {
     expect(() => again.receive.decrypt(changed)).toThrow(NoiseError)
   })
 
+  it('refuses the genuine record and any further encryption after a tampered record', () => {
+    const key = randomBytes(32)
+    const genuine = new CipherState(key).encrypt(Buffer.from('one'))
+    const tampered = Buffer.from(genuine)
+    tampered[0]! ^= 1
+    const cipher = new CipherState(key)
+    expect(() => cipher.decrypt(tampered)).toThrow(NoiseError)
+    expect(() => cipher.decrypt(genuine)).toThrow(NoiseError)
+    expect(() => cipher.encrypt(Buffer.from('two'))).toThrow(NoiseError)
+  })
+
   it('takes the transport from a handshake once', () => {
     const { initiator, responder } = pair('IK')
     responder.readMessage(initiator.writeMessage())
@@ -232,8 +277,8 @@ describe('Noise between a phone and a computer', () => {
     const keys = x25519KeyPair()
     expect(() => new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: keys.privateKey, remoteStaticKey: Buffer.alloc(31) })).toThrow(NoiseError)
     expect(() => new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: keys.privateKey })).toThrow(/static key/)
-    expect(() => new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: keys.privateKey, psk: randomBytes(32) })).toThrow(/no pre-shared key/)
-    expect(() => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: keys.privateKey, psk: randomBytes(16) })).toThrow(/32 bytes/)
+    expect(() => new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: keys.privateKey, authorize: () => false, psk: randomBytes(32) })).toThrow(/no pre-shared key/)
+    expect(() => new Handshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: keys.privateKey, authorize: () => false, psk: randomBytes(16) })).toThrow(/32 bytes/)
   })
 })
 
