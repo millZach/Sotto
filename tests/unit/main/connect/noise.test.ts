@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { inspect } from 'node:util'
 import { describe, expect, it } from 'vitest'
 
-import { CipherState, Handshake, NOISE_MAX_MESSAGE, NoiseError, x25519KeyPair, x25519PublicKey, type HandshakeOptions, type NoisePattern } from '../../../../src/main/connect/noise'
+import { CipherState, Handshake, NOISE_MAX_MESSAGE, NoiseError, x25519KeyPair, x25519PublicKey, type NoisePattern } from '../../../../src/main/connect/noise'
+import { fixedEphemeral } from '../../../fixtures/connect/fixedEphemeral'
 
 interface Vector {
   protocol_name: string
@@ -26,13 +27,6 @@ const fixture = JSON.parse(readFileSync(join(__dirname, '../../../fixtures/conne
 const hex = (value: string) => Buffer.from(value, 'hex')
 const patternOf = (name: string): NoisePattern => name.split('_')[1] as NoisePattern
 
-/** Only the vector tests supply the ephemeral pair that a live handshake generates for itself. */
-function fixedHandshake(options: HandshakeOptions, privateKey: Buffer): Handshake {
-  const handshake = new Handshake(options)
-  handshake['e'] = { privateKey, publicKey: x25519PublicKey(privateKey) }
-  return handshake
-}
-
 describe('Noise against published vectors', () => {
   it('has a vector for each handshake Sotto Connect uses', () => {
     expect(fixture.vectors.map(vector => vector.protocol_name).sort()).toEqual(['Noise_IK_25519_ChaChaPoly_SHA256', 'Noise_IKpsk2_25519_ChaChaPoly_SHA256'])
@@ -41,12 +35,12 @@ describe('Noise against published vectors', () => {
   for (const vector of fixture.vectors) {
     it(`${vector.protocol_name} gives the published bytes on both ends`, () => {
       const pattern = patternOf(vector.protocol_name)
-      const initiator = fixedHandshake({
+      const initiator = fixedEphemeral({
         pattern, initiator: true, prologue: hex(vector.init_prologue), staticPrivateKey: hex(vector.init_static),
         remoteStaticKey: hex(vector.init_remote_static),
         ...(vector.init_psks ? { psk: hex(vector.init_psks[0]!) } : {}),
       }, hex(vector.init_ephemeral))
-      const responder = fixedHandshake({
+      const responder = fixedEphemeral({
         pattern, initiator: false, prologue: hex(vector.resp_prologue), staticPrivateKey: hex(vector.resp_static),
         authorize: remote => remote.equals(x25519PublicKey(hex(vector.init_static))),
       }, hex(vector.resp_ephemeral))
@@ -96,6 +90,7 @@ describe('Noise between a phone and a computer', () => {
   })
 
   it('refuses a low-order public key during key agreement', () => {
+    // This proves the refusal whether OpenSSL throws first or dh catches an all-zero result.
     const { initiator } = pair('IK', { pinned: Buffer.alloc(32) })
     expect(() => initiator.writeMessage()).toThrow(NoiseError)
   })
@@ -142,7 +137,7 @@ describe('Noise between a phone and a computer', () => {
     const phone = x25519KeyPair(), computer = x25519KeyPair(), answer = x25519KeyPair()
     const secretA = randomBytes(32), secretB = randomBytes(32)
     const initiator = new Handshake({ pattern: 'IKpsk2', initiator: true, staticPrivateKey: phone.privateKey, remoteStaticKey: computer.publicKey, psk: secretB })
-    const responder = (psk: Buffer) => fixedHandshake({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, authorize: remote => remote.equals(phone.publicKey), psk }, answer.privateKey)
+    const responder = (psk: Buffer) => fixedEphemeral({ pattern: 'IKpsk2', initiator: false, staticPrivateKey: computer.privateKey, authorize: remote => remote.equals(phone.publicKey), psk }, answer.privateKey)
     const real = responder(secretA), other = responder(secretB)
     const first = initiator.writeMessage()
     real.readMessage(first)
@@ -227,14 +222,16 @@ describe('Noise between a phone and a computer', () => {
   })
 
   it('refuses the genuine record and any further encryption after a tampered record', () => {
-    const key = randomBytes(32)
-    const genuine = new CipherState(key).encrypt(Buffer.from('one'))
+    const { initiator, responder } = pair('IK')
+    responder.readMessage(initiator.writeMessage())
+    initiator.readMessage(responder.writeMessage())
+    const { receive, send } = responder.split()
+    const genuine = initiator.split().send.encrypt(Buffer.from('one'))
     const tampered = Buffer.from(genuine)
     tampered[0]! ^= 1
-    const cipher = new CipherState(key)
-    expect(() => cipher.decrypt(tampered)).toThrow(NoiseError)
-    expect(() => cipher.decrypt(genuine)).toThrow(NoiseError)
-    expect(() => cipher.encrypt(Buffer.from('two'))).toThrow(NoiseError)
+    expect(() => receive.decrypt(tampered)).toThrow(NoiseError)
+    expect(() => receive.decrypt(genuine)).toThrow(NoiseError)
+    expect(() => send.encrypt(Buffer.from('two'))).toThrow(NoiseError)
   })
 
   it('takes the transport from a handshake once', () => {
