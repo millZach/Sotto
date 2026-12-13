@@ -1,4 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from 'node:crypto'
+import { z } from 'zod'
 
 import { KEY_LENGTH, x25519KeyPair, x25519PublicKey } from './noise'
 import { relayOrigin } from './relayAddress'
@@ -6,7 +7,7 @@ import { relayOrigin } from './relayAddress'
 /**
  * A computer's Connect key (ADR-0224, decision 4). X25519 can agree keys but cannot sign, so it has two halves: an
  * Ed25519 signing half, which proves the computer's relay ID to the relay, and an X25519 handshake half, its static key
- * in every Noise handshake. Both are kept as their 32 raw private bytes; where they are stored is a later slice's.
+ * in every Noise handshake. Both are kept as their 32 raw private bytes.
  */
 export interface ConnectKey {
   signingPrivateKey: Buffer
@@ -49,6 +50,34 @@ export function makeConnectKey(): ConnectKey {
   return {
     signingPrivateKey: signing.privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(ED25519_PRIVATE_DER.length),
     handshakePrivateKey: x25519KeyPair().privateKey,
+  }
+}
+
+const privateHalfSchema = z.string().transform((value, context) => {
+  const bytes = Buffer.from(value, 'base64')
+  if (bytes.length !== KEY_LENGTH || bytes.toString('base64') !== value) context.addIssue({ code: 'custom', message: 'Invalid Connect key half.' })
+  return bytes
+})
+const storedKeySchema = z.object({
+  version: z.literal(1),
+  signingPrivateKey: privateHalfSchema,
+  handshakePrivateKey: privateHalfSchema,
+}).strict()
+
+export function serializeConnectKey(key: ConnectKey): string {
+  return JSON.stringify({
+    version: 1,
+    signingPrivateKey: key.signingPrivateKey.toString('base64'),
+    handshakePrivateKey: key.handshakePrivateKey.toString('base64'),
+  })
+}
+
+export function parseConnectKey(text: string): ConnectKey {
+  try {
+    const { signingPrivateKey, handshakePrivateKey } = storedKeySchema.parse(JSON.parse(text))
+    return { signingPrivateKey, handshakePrivateKey }
+  } catch {
+    throw new ConnectKeyError('The saved Connect key could not be read. Restore the original key.')
   }
 }
 
