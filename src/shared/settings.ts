@@ -126,6 +126,9 @@ export function mergeMethodChosenPatch(settings: Pick<AppSettings, 'defaultMerge
 export const TYPING_SPEED_MIN_WPM = 10
 export const TYPING_SPEED_MAX_WPM = 150
 
+/** Longer than any real origin (a 253-character host and a port), and well inside what an attach message can name. */
+export const CONNECT_RELAY_ADDRESS_MAX_LENGTH = 300
+
 export const SETTINGS_VERSION = 1 as const
 
 /**
@@ -637,7 +640,7 @@ const fieldSchemas = {
   phoneAccess: z.boolean(),
   phoneAccessName: z.string().trim().max(63),
   connectEnabled: z.boolean(),
-  connectRelayAddress: z.string().trim().max(300),
+  connectRelayAddress: z.string().trim().max(CONNECT_RELAY_ADDRESS_MAX_LENGTH),
   localApps: z.boolean(),
   scheduledTasksEnabled: z.boolean(),
   tailnetConnections: z.boolean(),
@@ -787,6 +790,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Off by default: nothing listens beyond this computer until the owner turns it on (ADR-0033).
   phoneAccess: false,
   phoneAccessName: '',
+  // Off by default on each computer. Nothing reaches a relay until the owner turns it on (ADR-0224).
   connectEnabled: false,
   connectRelayAddress: '',
   // Off by default: no token is written and nothing else listens until the owner turns it on (ADR-0180).
