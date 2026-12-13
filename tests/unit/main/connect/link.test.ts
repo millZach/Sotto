@@ -7,10 +7,19 @@ import { describe, expect, it } from 'vitest'
 import { ConnectLinkError, readConnectLink, writeConnectLink, type ConnectLink } from '../../../../src/main/connect/link'
 import { relayOrigin } from '../../../../src/main/connect/relayAddress'
 
+const reasonText = {
+  otherVersion: 'Update Sotto',
+  missing: 'has no',
+  empty: 'is empty',
+  notAnHTTPSAddress: 'is not an https address',
+  damaged: 'is damaged',
+  cannotBeUsed: 'cannot be used',
+}
+
 interface Vectors {
   key: { handshake_public: string; relay_id: string }
   links: { relay: string; link_id: string; secret: string; code: string; text: string }[]
-  refused: { why: string; text: string; part: string; reason?: string }[]
+  refused: { why: string; text: string; part: string; reason?: keyof typeof reasonText }[]
 }
 
 const vectors = JSON.parse(readFileSync(join(__dirname, '../../../fixtures/connect/link-vectors.json'), 'utf8')) as Vectors
@@ -31,7 +40,7 @@ describe('the Connect link', () => {
   for (const refusal of vectors.refused) {
     it(`refuses a link with ${refusal.why}, naming the ${refusal.part}`, () => {
       expect(() => readConnectLink(refusal.text)).toThrow(expect.objectContaining({
-        name: 'ConnectLinkError', part: refusal.part, message: expect.stringContaining(refusal.reason ?? ''),
+        name: 'ConnectLinkError', part: refusal.part, message: expect.stringContaining(refusal.reason ? reasonText[refusal.reason] : ''),
       }))
     })
   }

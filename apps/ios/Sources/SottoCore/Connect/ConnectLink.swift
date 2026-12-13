@@ -43,7 +43,7 @@ public enum ConnectLinkPart: String, Sendable {
 /// asks for the whole link to be copied again, another version asks for Sotto to be updated, and the rest ask for a
 /// new link.
 public struct ConnectLinkError: Error, Equatable, Sendable {
-    public enum Reason: Sendable {
+    public enum Reason: String, Sendable {
         case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, empty, otherVersion, notAnHTTPSAddress, damaged, cannotBeUsed
     }
     public let part: ConnectLinkPart
@@ -100,8 +100,11 @@ extension ConnectLink {
         }
 
         let encodedRelay = String(try value(.relayAddress))
-        guard let relay = encodedRelay.removingPercentEncoding, Self.isRelayOrigin(relay) else {
+        guard let relay = encodedRelay.removingPercentEncoding else {
             throw ConnectLinkError(part: .relayAddress, reason: .notAnHTTPSAddress)
+        }
+        guard Self.isRelayOrigin(relay) else {
+            throw ConnectLinkError(part: .relayAddress, reason: Self.isHTTPSOrigin(relay) ? .damaged : .notAnHTTPSAddress)
         }
         guard Self.encodeURIComponent(relay).unicodeScalars.elementsEqual(encodedRelay.unicodeScalars) else {
             throw ConnectLinkError(part: .relayAddress, reason: .damaged)
@@ -158,9 +161,27 @@ extension ConnectLink {
     /// or refused there, so here they are refused.
     private static let hostCharacters = Set("!\"$&'()*+,-.0123456789;=_`abcdefghijklmnopqrstuvwxyz{}~".unicodeScalars)
 
+    /// For a refused spelling, would the desktop still get an https origin after rewriting it?
+    private static func isHTTPSOrigin(_ text: String) -> Bool {
+        guard text.utf16.count <= maxRelayAddressLength,
+              text.range(of: #"^https://[^/?#@\\\s]+/?$"#, options: [.regularExpression, .caseInsensitive]) != nil,
+              let url = URL(string: text), let host = url.host(percentEncoded: false)?.lowercased() else { return false }
+        let port = url.port ?? 443
+        guard (1...65_535).contains(port) else { return false }
+        if host.hasPrefix("["), host.hasSuffix("]") { return canonicalIPv6(host.dropFirst().dropLast()) != nil }
+        // The URL standard drops a final dot on an IPv4 address before checking the host.
+        if endsInNumber(host[...]) {
+            var address = in_addr()
+            return inet_aton(host.hasSuffix(".") ? String(host.dropLast()) : host, &address) == 1
+        }
+        return isRelayOrigin("https://\(host)" + (port == 443 ? "" : ":\(port)"))
+    }
+
     /// Whether the desktop's `relayOrigin` would give back this text unchanged: an https origin that the URL standard
     /// (which Node follows) writes the same way it reads. The desktop writes only such origins, so a link whose relay
-    /// address is spelled any other way was not written by Sotto.
+    /// address is spelled any other way was not written by Sotto. We check that an `xn--` label decodes, but skip
+    /// the URL standard's full IDNA validity checks. Swift can accept a host Node refuses, such as `xn--a.example`.
+    /// No link Sotto writes has one.
     static func isRelayOrigin(_ text: String) -> Bool {
         let scalars = text.unicodeScalars
         guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix("https://") else { return false }
@@ -189,30 +210,31 @@ extension ConnectLink {
 
     /// RFC 3492, sections 6.1 and 6.2. To check the scalars we need only the output count, not the decoded label.
     private static func isPunycode(_ text: Substring) -> Bool {
+        let base = 36, tMin = 1, tMax = 26, skew = 38, damp = 700, initialBias = 72, initialN = 128
         let digits = Array("abcdefghijklmnopqrstuvwxyz0123456789")
         var count = text.lastIndex(of: "-").map { text[..<$0].count } ?? 0
         var input = text.dropFirst(count == 0 ? 0 : count + 1)
         guard !input.isEmpty else { return false }
-        var n = 128, i = 0, bias = 72
+        var n = initialN, i = 0, bias = initialBias
         while !input.isEmpty {
             let old = i
-            var weight = 1, k = 36
+            var weight = 1, k = base
             while true {
                 guard let next = input.popFirst(), let digit = digits.firstIndex(of: next) else { return false }
                 i += digit * weight
                 // A larger index cannot give a Unicode scalar. This also bounds the next weight.
                 guard i / (count + 1) <= 0x10FFFF - n else { return false }
-                let threshold = min(26, max(1, k - bias))
+                let threshold = min(tMax, max(tMin, k - bias))
                 if digit < threshold { break }
-                weight *= 36 - threshold
-                k += 36
+                weight *= base - threshold
+                k += base
             }
             count += 1
-            var delta = (i - old) / (old == 0 ? 700 : 2)
+            var delta = (i - old) / (old == 0 ? damp : 2)
             delta += delta / count
             bias = 0
-            while delta > 455 { delta /= 35; bias += 36 }
-            bias += 36 * delta / (delta + 38)
+            while delta > (base - tMin) * tMax / 2 { delta /= base - tMin; bias += base }
+            bias += (base - tMin + 1) * delta / (delta + skew)
             n += i / count
             guard Unicode.Scalar(n) != nil else { return false }
             i = i % count + 1

@@ -83,7 +83,7 @@ export function parseConnectKey(text: string): ConnectKey {
 }
 
 function signingPublicKeyOf(signing: KeyObject): Buffer {
-  // @ts-expect-error Node accepts a private KeyObject here, but @types/node omits that overload.
+  // @ts-expect-error @types/node omits the KeyObject overload. The typed JWK export would copy the private key into a string.
   const publicKey = createPublicKey(signing)
   return publicKey.export({ format: 'der', type: 'spki' }).subarray(ED25519_PUBLIC_DER.length)
 }

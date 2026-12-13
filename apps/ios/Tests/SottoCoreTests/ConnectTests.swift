@@ -348,14 +348,10 @@ final class ConnectTests: XCTestCase {
     func testConnectLinksRefuseThePublishedRefusalsByName() throws {
         let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
         XCTAssertFalse(vectors.refused.isEmpty)
-        let reasons: [String: ConnectLinkError.Reason] = [
-            "Update Sotto": .otherVersion, "is empty": .empty, "is not an https address": .notAnHTTPSAddress,
-            "is damaged": .damaged, "cannot be used": .cannotBeUsed,
-        ]
         for refusal in vectors.refused {
             XCTAssertThrowsError(try ConnectLink(reading: refusal.text), refusal.why) {
                 XCTAssertEqual(($0 as? ConnectLinkError)?.part.rawValue, refusal.part, refusal.why)
-                if let reason = refusal.reason { XCTAssertEqual(($0 as? ConnectLinkError)?.reason, reasons[reason], refusal.why) }
+                if let reason = refusal.reason { XCTAssertEqual(($0 as? ConnectLinkError)?.reason.rawValue, reason, refusal.why) }
                 // A cut-off link asks for the whole link to be copied again, not for a new one.
                 XCTAssertEqual(($0 as? ConnectLinkError)?.reason == .cutOff, refusal.why.hasPrefix("the link cut off"), refusal.why)
             }
