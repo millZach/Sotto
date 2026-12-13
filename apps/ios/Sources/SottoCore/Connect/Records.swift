@@ -175,9 +175,8 @@ func deflatedIfSmaller(_ chunk: Data) -> Data? {
     return written == 0 ? nil : out.prefix(written)
 }
 
-/// Inflates one record's raw deflate body, refusing a body that is malformed, unfinished or would grow past a record.
-/// Bytes after the end of the deflate stream are ignored, as the desktop's `inflateRawSync` ignores them, so both ends
-/// take the same records.
+/// Inflates one record's raw deflate body, refusing a body that is malformed, unfinished, has trailing bytes or would
+/// grow past a record.
 func inflated(_ body: Data) throws -> Data {
     guard !body.isEmpty else { throw RecordError.didNotInflate }
     let capacity = RecordLimits.maxBody + 1
@@ -203,6 +202,6 @@ func inflated(_ body: Data) throws -> Data {
             return (status, capacity - stream.pointee.dst_size)
         }
     }
-    guard status == COMPRESSION_STATUS_END, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
+    guard status == COMPRESSION_STATUS_END, stream.pointee.src_size == 0, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
     return out.prefix(produced)
 }

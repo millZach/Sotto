@@ -295,12 +295,13 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(read, StreamMessage(stream: 0, message: session, deflated: true))
     }
 
-    func testRecordsIgnoreBytesAfterTheDeflateStreamAsTheDesktopDoes() throws {
+    func testRecordsRefuseBytesAfterTheDeflateStream() throws {
         let (send, receive) = try sealedPair()
         let message = Data(String(repeating: "x", count: 200).utf8)
         let body = deflatedIfSmaller(message)! + Data("tail".utf8)
-        let read = try RecordReader(receive: receive, from: .computer).read(send.encrypt(byHand(0x03, stream: 1, body)))
-        XCTAssertEqual(read, StreamMessage(stream: 1, message: message, deflated: true))
+        XCTAssertThrowsError(try RecordReader(receive: receive, from: .computer).read(send.encrypt(byHand(0x03, stream: 1, body)))) {
+            XCTAssertEqual($0 as? RecordError, .didNotInflate)
+        }
     }
 
     /* ---------- the Connect link ---------- */

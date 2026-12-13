@@ -63,14 +63,15 @@ export class RecordWriter {
 
   /**
    * The sealed records for one message. Each is sealed with the next nonce, so they must be sent in this order and
-   * before anything else this writer seals. Stream 0 names its call, which decides whether the
-   * message may be deflated; a socket stream names none.
+   * before anything else this writer seals. Stream 0 names its call, which decides whether the message may be
+   * deflated. A socket stream names none. Send any message carrying a secret beside text a peer chose with
+   * `{ deflate: false }` so its compressed length cannot give the secret away.
    */
-  write(stream: number, message: Uint8Array, call?: ControlCall): Buffer[] {
+  write(stream: number, message: Uint8Array, call?: ControlCall, options?: { deflate?: boolean }): Buffer[] {
     checkStream(stream)
     if ((stream === CONTROL_STREAM) !== (call !== undefined)) throw new RecordError('Stream 0 names its call, and only stream 0 does.')
     if (message.length > MAX_RECORD_MESSAGE) throw new RecordError(TOO_LONG)
-    const deflate = mayDeflate(this.from, stream, call)
+    const deflate = mayDeflate(this.from, stream, call) && options?.deflate !== false
     const records: Buffer[] = []
     let start = 0
     do {
@@ -128,6 +129,16 @@ export class RecordReader {
     }
   }
 
+  /**
+   * Call when the connection ends to check for a truncated message on any stream. By design a cut between whole
+   * messages is indistinguishable from a clean close. Each call expects a reply, so a lost reply leaves it unanswered.
+   */
+  finish(): void {
+    if (this.partial.size === 0) return
+    this.failed = true
+    throw new RecordError(`A message was truncated when the connection ended. ${CONNECT_AGAIN}`)
+  }
+
   private open(record: Uint8Array): StreamMessage | null {
     const plain = this.receive.decrypt(record)
     if (plain.length < HEADER_LENGTH) throw new RecordError('A record is shorter than its header.')
@@ -160,8 +171,14 @@ export class RecordReader {
 
 function inflated(body: Buffer): Buffer {
   try {
-    return inflateRawSync(body, { maxOutputLength: MAX_RECORD_BODY })
+    // Node's types only describe the Buffer returned without info.
+    const { buffer, engine } = inflateRawSync(body, { maxOutputLength: MAX_RECORD_BODY, info: true }) as unknown as {
+      buffer: Buffer
+      engine: { bytesWritten: number }
+    }
+    if (engine.bytesWritten === body.length) return buffer
   } catch {
     throw new RecordError('A record\'s compressed body did not open.')
   }
+  throw new RecordError('A record has bytes after its deflate stream.')
 }

@@ -134,6 +134,25 @@ describe('records between a phone and a computer', () => {
     expect(reader.read(records[0]!)).toBeNull()
     expect(reader.read(records[1]!)).toBeNull()
     expect(reader.read(records[2]!)).toEqual({ stream: 3, message, deflated: false })
+    expect(() => reader.finish()).not.toThrow()
+  })
+
+  it('reports a truncated message even if another stream finished before the connection ended', () => {
+    const { reader, seal } = byHand('computer')
+    reader.read(seal(0x00, 1, Buffer.alloc(MAX_RECORD_BODY)))
+    reader.read(seal(0x01, 2))
+    expect(() => reader.finish()).toThrow(/truncated/)
+  })
+
+  it('joins a message whose records cross a rekey', () => {
+    const key = randomBytes(32)
+    const writer = new RecordWriter(new CipherState(key, 2), 'phone')
+    const reader = new RecordReader(new CipherState(key, 2), 'phone')
+    const message = randomBytes(MAX_RECORD_BODY * 2 + 1)
+    const records = writer.write(1, message)
+    expect(reader.read(records[0]!)).toBeNull()
+    expect(reader.read(records[1]!)).toBeNull()
+    expect(reader.read(records[2]!)?.message.equals(message)).toBe(true)
   })
 
   it('joins messages of streams whose records interleave', () => {
@@ -174,6 +193,13 @@ describe('records between a phone and a computer', () => {
     expect(opened.length).toBeLessThan(200)
   })
 
+  it('can skip deflate for just one computer message', () => {
+    const { writer, reader } = connected('computer')
+    const message = Buffer.alloc(4000, 'a')
+    expect(reader.read(writer.write(7, message, undefined, { deflate: false })[0]!)?.deflated).toBe(false)
+    expect(reader.read(writer.write(7, message)[0]!)?.deflated).toBe(true)
+  })
+
   it('refuses a compressed record on a phone\'s socket stream', () => {
     const { reader, seal } = byHand('phone')
     expect(() => reader.read(seal(0x03, 1, deflateRawSync(Buffer.from('{"op":"hello"}'))))).toThrow(/may carry a session/)
@@ -211,6 +237,36 @@ describe('records between a phone and a computer', () => {
   it('refuses a short record that claims more of its message follows, and says to connect again', () => {
     const { reader, seal } = byHand('computer')
     expect(() => reader.read(seal(0x00, 1, Buffer.from('a')))).toThrow(/must be full.*Connect again/)
+  })
+
+  it('refuses a message that grows past the limit on one stream', () => {
+    const { reader, seal } = byHand('computer')
+    const full = Buffer.alloc(MAX_RECORD_BODY)
+    for (let i = 0; i < Math.floor(MAX_RECORD_MESSAGE / MAX_RECORD_BODY); i++) reader.read(seal(0x00, 1, full))
+    const last = Buffer.alloc(MAX_RECORD_MESSAGE % MAX_RECORD_BODY + 1)
+    expect(() => reader.read(seal(0x01, 1, last))).toThrow(/at most/)
+  })
+
+  it('refuses half-read bodies across streams beyond twice the message limit', () => {
+    const { reader, seal } = byHand('computer')
+    const full = Buffer.alloc(MAX_RECORD_BODY)
+    for (let i = 0; i < Math.floor(MAX_RECORD_MESSAGE / MAX_RECORD_BODY); i++) {
+      reader.read(seal(0x00, 1, full))
+      reader.read(seal(0x00, 2, full))
+    }
+    expect(() => reader.read(seal(0x00, 3, full))).toThrow(/half read/)
+  })
+
+  it('refuses a body that inflates past one record', () => {
+    const { reader, seal } = byHand('computer')
+    const bomb = deflateRawSync(Buffer.alloc(MAX_RECORD_BODY + 1))
+    expect(() => reader.read(seal(0x03, 1, bomb))).toThrow(/compressed body did not open/)
+  })
+
+  it('refuses bytes after the deflate stream', () => {
+    const { reader, seal } = byHand('computer')
+    const body = Buffer.concat([deflateRawSync(Buffer.alloc(200, 'x')), Buffer.from('tail')])
+    expect(() => reader.read(seal(0x03, 1, body))).toThrow(RecordError)
   })
 
   it('refuses unknown flags and a deflated body that does not open', () => {
