@@ -427,6 +427,15 @@ describe('IPC validation and lifecycle', () => {
       expect(settings.update).toHaveBeenLastCalledWith({ phoneAccessName: 'Studio' })
     })
 
+  it('persists the Sotto Connect switch and relay address through the settings allow-list (ADR-0224)', async () => {
+      const { ipc, settings } = createIpcHarness()
+      await expect(ipc.invoke(SETTINGS_UPDATE, { connectEnabled: true })).resolves.toMatchObject({ connectEnabled: true })
+      expect(settings.update).toHaveBeenLastCalledWith({ connectEnabled: true })
+      const connectRelayAddress = 'https://relay.example'
+      await expect(ipc.invoke(SETTINGS_UPDATE, { connectRelayAddress })).resolves.toMatchObject({ connectRelayAddress })
+      expect(settings.update).toHaveBeenLastCalledWith({ connectRelayAddress })
+    })
+
   it('persists and clears working-copy defaults through the settings allow-list', async () => {
       const { ipc, settings } = createIpcHarness()
       const patch = { threadWorkingCopyDefault: 'independent', projectThreadWorkingCopyDefaults: { project: 'shared' } }

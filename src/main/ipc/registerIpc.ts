@@ -194,6 +194,8 @@ const settingKeys = [
   'localHostEnabled',
   'phoneAccess',
   'phoneAccessName',
+  'connectEnabled',
+  'connectRelayAddress',
   'localApps',
   'scheduledTasksEnabled',
   'popupEnabled',

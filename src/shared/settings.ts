@@ -471,6 +471,10 @@ export interface AppSettings {
   phoneAccess: boolean
   /** This computer's name as phones show it. Empty uses the Tailscale machine name, or the computer's own. */
   phoneAccessName: string
+  /** Let paired phones reach this computer through Sotto Connect (Owl `sotto-connect`, ADR-0224). */
+  connectEnabled: boolean
+  /** This computer's Connect relay address. Empty uses Sotto's relay. */
+  connectRelayAddress: string
   /**
    * Let apps on this computer connect (Owl `local-apps`, ADR-0180): a loopback-only host protocol listener and a token
    * file only this user can read, so an app such as Agent Popup connects without a pairing code. Needs the local host.
@@ -632,6 +636,8 @@ const fieldSchemas = {
   localHostEnabled: z.boolean(),
   phoneAccess: z.boolean(),
   phoneAccessName: z.string().trim().max(63),
+  connectEnabled: z.boolean(),
+  connectRelayAddress: z.string().trim().max(300),
   localApps: z.boolean(),
   scheduledTasksEnabled: z.boolean(),
   tailnetConnections: z.boolean(),
@@ -781,6 +787,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // Off by default: nothing listens beyond this computer until the owner turns it on (ADR-0033).
   phoneAccess: false,
   phoneAccessName: '',
+  connectEnabled: false,
+  connectRelayAddress: '',
   // Off by default: no token is written and nothing else listens until the owner turns it on (ADR-0180).
   localApps: false,
   // Off by default: no task starts, no webhook listener opens and GitHub is not asked until the owner turns it on (ADR-0218).
@@ -976,6 +984,8 @@ export function parseSettings(input: unknown, defaults: AppSettings = DEFAULT_SE
     localHostEnabled: parseField(persisted, 'localHostEnabled', defaults),
     phoneAccess: parseField(persisted, 'phoneAccess', defaults),
     phoneAccessName: parseField(persisted, 'phoneAccessName', defaults),
+    connectEnabled: parseField(persisted, 'connectEnabled', defaults),
+    connectRelayAddress: parseField(persisted, 'connectRelayAddress', defaults),
     localApps: parseField(persisted, 'localApps', defaults),
     scheduledTasksEnabled: parseField(persisted, 'scheduledTasksEnabled', defaults),
     tailnetConnections: parseField(persisted, 'tailnetConnections', defaults),
