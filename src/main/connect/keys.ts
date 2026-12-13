@@ -28,6 +28,7 @@ export const ATTACH_CHALLENGE_LENGTH = 32
 const ATTACH_CONTEXT = Buffer.from('sotto-connect attach v1\n')
 
 const WRONG_SIGNING_HALF_LENGTH = 'A Connect key\'s signing half must be 32 bytes.'
+export const INVALID_RELAY_ADDRESS = 'A relay address must be an https origin, such as https://connect.saysotto.com.'
 
 const ED25519_PRIVATE_DER = Buffer.from('302e020100300506032b657004220420', 'hex')
 const ED25519_PUBLIC_DER = Buffer.from('302a300506032b6570032100', 'hex')
@@ -104,7 +105,7 @@ export function relayIdOf(signingPublicKey: Uint8Array): Buffer {
  */
 export function attachMessage(relayAddress: string, relayId: Uint8Array, challenge: Uint8Array): Buffer {
   const origin = relayOrigin(relayAddress)
-  if (origin === null || origin !== relayAddress) throw new ConnectKeyError('A relay address must be an https origin, such as https://connect.saysotto.com.')
+  if (origin === null || origin !== relayAddress) throw new ConnectKeyError(INVALID_RELAY_ADDRESS)
   if (relayId.length !== RELAY_ID_LENGTH) throw new ConnectKeyError(`A relay ID is ${RELAY_ID_LENGTH} bytes.`)
   if (challenge.length !== ATTACH_CHALLENGE_LENGTH) throw new ConnectKeyError(`An attach challenge is ${ATTACH_CHALLENGE_LENGTH} bytes.`)
   const relay = Buffer.from(origin)
