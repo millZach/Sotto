@@ -85,6 +85,7 @@ export const OWL_FEATURES = [
   { id: 'secret-requests', name: 'Secret requests', owlSince: '2026-11-27', owner: 'docs/adr/0219-an-agent-asks-for-a-secret-on-a-private-card.md', sentToStable: false },
   { id: 'browser-parity', name: 'Full browser tools', owlSince: '2026-11-27', owner: 'docs/adr/0220-sottos-browser-does-what-t3-codes-does.md', sentToStable: false },
   { id: 'antigravity-swarm-board', name: 'Antigravity swarm board', owlSince: '2026-11-30', owner: 'docs/adr/0223-antigravity-swarm-board-in-tools.md', sentToStable: false },
+  { id: 'sotto-connect', name: 'Sotto Connect', owlSince: '2026-12-13', owner: 'docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md', sentToStable: false },
 ] as const satisfies readonly OwlFeature[]
 
 export type OwlFeatureId = typeof OWL_FEATURES[number]['id']

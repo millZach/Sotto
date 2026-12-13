@@ -25,6 +25,7 @@ describe('Owl feature list', () => {
     for (const feature of OWL_FEATURES) expect(existsSync(feature.owner)).toBe(true)
     expect(OWL_FEATURES[1]).toMatchObject({ id: 'muse', name: 'Muse provider', owner: 'docs/adr/0079-muse-is-a-thread-provider.md', sentToStable: true })
     expect(OWL_FEATURES[2]).toMatchObject({ id: 'usage', name: 'Usage', owner: 'docs/adr/0078-usage-keeps-numeric-history-on-its-own-host.md', sentToStable: true })
+    expect(OWL_FEATURES.find(feature => feature.id === 'sotto-connect')?.sentToStable).toBe(false)
     expect(owlFeaturesForTrack('stable')).toEqual(Object.fromEntries(OWL_FEATURES.map(feature => [feature.id, feature.sentToStable])))
     expect(owlFeaturesForTrack('owl')).toEqual(Object.fromEntries(OWL_FEATURES.map(feature => [feature.id, true])))
     // Zach sent these nineteen to stable on October 23, 2026 (ADR-0072); features added to the list later start held until
