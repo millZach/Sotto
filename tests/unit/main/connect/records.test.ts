@@ -135,6 +135,7 @@ describe('records between a phone and a computer', () => {
     expect(reader.read(records[1]!)).toBeNull()
     expect(reader.read(records[2]!)).toEqual({ stream: 3, message, deflated: false })
     expect(() => reader.finish()).not.toThrow()
+    expect(() => reader.read(writer.write(3, Buffer.alloc(0))[0]!)).toThrow(/already failed/)
   })
 
   it('reports a truncated message even if another stream finished before the connection ended', () => {
@@ -239,10 +240,12 @@ describe('records between a phone and a computer', () => {
     expect(() => reader.read(seal(0x00, 1, Buffer.from('a')))).toThrow(/must be full.*Connect again/)
   })
 
+  const fullBodiesPerMessage = Math.floor(MAX_RECORD_MESSAGE / MAX_RECORD_BODY)
+
   it('refuses a message that grows past the limit on one stream', () => {
     const { reader, seal } = byHand('computer')
     const full = Buffer.alloc(MAX_RECORD_BODY)
-    for (let i = 0; i < Math.floor(MAX_RECORD_MESSAGE / MAX_RECORD_BODY); i++) reader.read(seal(0x00, 1, full))
+    for (let i = 0; i < fullBodiesPerMessage; i++) reader.read(seal(0x00, 1, full))
     const last = Buffer.alloc(MAX_RECORD_MESSAGE % MAX_RECORD_BODY + 1)
     expect(() => reader.read(seal(0x01, 1, last))).toThrow(/at most/)
   })
@@ -250,7 +253,7 @@ describe('records between a phone and a computer', () => {
   it('refuses half-read bodies across streams beyond twice the message limit', () => {
     const { reader, seal } = byHand('computer')
     const full = Buffer.alloc(MAX_RECORD_BODY)
-    for (let i = 0; i < Math.floor(MAX_RECORD_MESSAGE / MAX_RECORD_BODY); i++) {
+    for (let i = 0; i < fullBodiesPerMessage; i++) {
       reader.read(seal(0x00, 1, full))
       reader.read(seal(0x00, 2, full))
     }
@@ -266,7 +269,7 @@ describe('records between a phone and a computer', () => {
   it('refuses bytes after the deflate stream', () => {
     const { reader, seal } = byHand('computer')
     const body = Buffer.concat([deflateRawSync(Buffer.alloc(200, 'x')), Buffer.from('tail')])
-    expect(() => reader.read(seal(0x03, 1, body))).toThrow(RecordError)
+    expect(() => reader.read(seal(0x03, 1, body))).toThrow(/bytes after its deflate stream/)
   })
 
   it('refuses unknown flags and a deflated body that does not open', () => {

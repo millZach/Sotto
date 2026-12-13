@@ -20,6 +20,7 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  * shows in its length; the relay still sees every record's length, as ADR-0224 says. Never deflated: `pair`,
  * `session` and `revoke` on stream 0, which carry the pairing code, a token or a session, and every phone's record
  * on a socket stream, since each request there names its session.
+ * Send any message carrying a secret beside text a peer chose with `{ deflate: false }`.
  */
 
 export const CONTROL_STREAM = 0
@@ -134,9 +135,9 @@ export class RecordReader {
    * messages is indistinguishable from a clean close. Each call expects a reply, so a lost reply leaves it unanswered.
    */
   finish(): void {
-    if (this.partial.size === 0) return
     this.failed = true
-    throw new RecordError(`A message was truncated when the connection ended. ${CONNECT_AGAIN}`)
+    if (this.partial.size === 0) return
+    throw new RecordError(`A message was truncated when the connection ended. The message is lost, and nothing more can be read on this connection. ${CONNECT_AGAIN}`)
   }
 
   private open(record: Uint8Array): StreamMessage | null {
@@ -176,6 +177,7 @@ function inflated(body: Buffer): Buffer {
       buffer: Buffer
       engine: { bytesWritten: number }
     }
+    // bytesWritten counts compressed input read, so less than body.length means bytes followed the deflate stream.
     if (engine.bytesWritten === body.length) return buffer
   } catch {
     throw new RecordError('A record\'s compressed body did not open.')

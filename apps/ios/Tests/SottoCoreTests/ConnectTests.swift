@@ -265,6 +265,13 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(try readAll(RecordReader(receive: receive, from: .phone), records), StreamMessage(stream: 70_000, message: message, deflated: false))
     }
 
+    func testRecordsReportAHalfReadMessageWhenTheConnectionEnds() throws {
+        let (send, receive) = try sealedPair()
+        let reader = RecordReader(receive: receive, from: .computer)
+        XCTAssertNil(try reader.read(send.encrypt(byHand(0x00, stream: 1, Data(count: RecordLimits.maxBody)))))
+        XCTAssertThrowsError(try reader.finish()) { XCTAssertEqual($0 as? RecordError, .truncatedMessage) }
+    }
+
     func testRecordsRefuseACompressedSessionOnAPhonesSocketStream() throws {
         let (send, receive) = try sealedPair()
         let reader = RecordReader(receive: receive, from: .phone)

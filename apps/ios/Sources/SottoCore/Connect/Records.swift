@@ -45,6 +45,7 @@ public enum RecordError: Error, Equatable, Sendable {
     /// A record that does not end its message was not full.
     case notFull
     case tooManyHalfRead
+    case truncatedMessage
     case didNotInflate
     /// A record did not open: Noise refused it.
     case didNotOpen(NoiseError)
@@ -125,6 +126,12 @@ public final class RecordReader {
             failed = true
             throw error
         }
+    }
+
+    /// Ends the reader and reports a message cut off on any stream.
+    public func finish() throws {
+        failed = true
+        guard partial.isEmpty else { throw RecordError.truncatedMessage }
     }
 
     private func open(_ record: Data) throws -> StreamMessage? {
