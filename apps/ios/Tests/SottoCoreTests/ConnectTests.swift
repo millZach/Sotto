@@ -42,7 +42,7 @@ final class ConnectTests: XCTestCase {
     private struct LinkVectors: Decodable {
         struct Key: Decodable { let handshakePrivate: String; let handshakePublic: String; let relayId: String }
         struct Link: Decodable { let relay: String; let linkId: String; let secret: String; let code: String; let text: String }
-        struct Refused: Decodable { let why: String; let text: String; let part: String }
+        struct Refused: Decodable { let why: String; let text: String; let part: String; let reason: String? }
         let key: Key
         let links: [Link]
         let refused: [Refused]
@@ -308,14 +308,14 @@ final class ConnectTests: XCTestCase {
     func testConnectLinksTakeARelayAddressOnlyInTheDesktopsSpelling() {
         // Each answer is the desktop's: whether `relayOrigin` gives the text back unchanged.
         let answers: [(String, Bool)] = [
-            ("https://connect.saysotto.com", true), ("https://relay.example:0", true), ("https://relay.example:8443", true),
-            ("https://-relay.example", true), ("https://a..b", true), ("https://relay.example.", true), ("https://1.2.3.4", true),
+            ("https://connect.saysotto.com", true), ("https://xn--bcher-kva.example", true), ("https://relay.example:8443", true),
+            ("https://-relay.example", true), ("https://a..b", true), ("https://1.2.3.4", true),
             ("https://[::1]", true), ("https://[1:0:0:2::3]", true), ("https://[::ffff:102:304]", true), ("https://a.0x1g", true),
             ("https://127.1", false), ("https://0x7f.1", false), ("https://01.2.3.4", false), ("https://1.2.3.4.", false), ("https://a.09", false),
             ("https://[0:0::1]", false), ("https://[1::2:0:0:0:3]", false), ("https://[::ffff:1.2.3.4]", false), ("https://[::FFFF:1:2]", false),
             ("https://Relay.example", false), ("https://relay.example:443", false), ("https://relay.example:00", false),
             ("https://relay.example:65536", false), ("https://relay.example:", false), ("https://relay.example/", false),
-            ("http://relay.example", false), ("https://a^b.example", false),
+            ("http://relay.example", false), ("https://a^b.example", false), ("https://relay.example:0", false), ("https://relay.example.", false),
         ]
         for (address, desktop) in answers { XCTAssertEqual(ConnectLink.isRelayOrigin(address), desktop, address) }
     }
@@ -348,9 +348,14 @@ final class ConnectTests: XCTestCase {
     func testConnectLinksRefuseThePublishedRefusalsByName() throws {
         let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
         XCTAssertFalse(vectors.refused.isEmpty)
+        let reasons: [String: ConnectLinkError.Reason] = [
+            "Update Sotto": .otherVersion, "is empty": .empty, "is not an https address": .notAnHTTPSAddress,
+            "is damaged": .damaged, "cannot be used": .cannotBeUsed,
+        ]
         for refusal in vectors.refused {
             XCTAssertThrowsError(try ConnectLink(reading: refusal.text), refusal.why) {
                 XCTAssertEqual(($0 as? ConnectLinkError)?.part.rawValue, refusal.part, refusal.why)
+                if let reason = refusal.reason { XCTAssertEqual(($0 as? ConnectLinkError)?.reason, reasons[reason], refusal.why) }
                 // A cut-off link asks for the whole link to be copied again, not for a new one.
                 XCTAssertEqual(($0 as? ConnectLinkError)?.reason == .cutOff, refusal.why.hasPrefix("the link cut off"), refusal.why)
             }

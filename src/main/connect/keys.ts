@@ -83,8 +83,9 @@ export function parseConnectKey(text: string): ConnectKey {
 }
 
 function signingPublicKeyOf(signing: KeyObject): Buffer {
-  const pem = signing.export({ format: 'pem', type: 'pkcs8' })
-  return createPublicKey(pem).export({ format: 'der', type: 'spki' }).subarray(ED25519_PUBLIC_DER.length)
+  // @ts-expect-error Node accepts a private KeyObject here, but @types/node omits that overload.
+  const publicKey = createPublicKey(signing)
+  return publicKey.export({ format: 'der', type: 'spki' }).subarray(ED25519_PUBLIC_DER.length)
 }
 
 /** The public halves of a Connect key. */
@@ -101,7 +102,7 @@ export function relayIdOf(signingPublicKey: Uint8Array): Buffer {
 /**
  * What the computer signs to attach: the context, the relay's https origin (its length as two big-endian bytes, then
  * its UTF-8), the relay ID and the relay's challenge. Naming the relay means a signature one relay collected cannot
- * attach the computer at another.
+ * attach the computer at another. Only the canonical origin returned by `relayOrigin` is accepted.
  */
 export function attachMessage(relayAddress: string, relayId: Uint8Array, challenge: Uint8Array): Buffer {
   const origin = relayOrigin(relayAddress)

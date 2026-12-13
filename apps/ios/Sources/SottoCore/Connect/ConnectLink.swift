@@ -44,7 +44,7 @@ public enum ConnectLinkPart: String, Sendable {
 /// new link.
 public struct ConnectLinkError: Error, Equatable, Sendable {
     public enum Reason: Sendable {
-        case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, otherVersion, damaged
+        case notALink, unknownPart, cutOff, outOfOrder, repeated, missing, empty, otherVersion, notAnHTTPSAddress, damaged, cannotBeUsed
     }
     public let part: ConnectLinkPart
     public let reason: Reason
@@ -66,9 +66,19 @@ extension ConnectLink {
         let link = Array(scalars[start..<end])
         let prefix = Array(Self.prefix.unicodeScalars)
         guard link.starts(with: prefix) else { throw ConnectLinkError(part: .link, reason: .notALink) }
+        let pairs = link[prefix.count...].split(separator: "&", omittingEmptySubsequences: false)
+        func required(_ part: ConnectLinkPart, _ found: String.UnicodeScalarView?) throws -> String.UnicodeScalarView {
+            guard let found else { throw ConnectLinkError(part: part, reason: .missing) }
+            guard !found.isEmpty else { throw ConnectLinkError(part: part, reason: .empty) }
+            return found
+        }
+        // Another version may use different parts or put them in a different order.
+        let version = pairs.first { $0.elementsEqual("v".unicodeScalars) || $0.starts(with: "v=".unicodeScalars) }
+        let number = version.map { String.UnicodeScalarView($0.dropFirst(2)) }
+        guard try required(.version, number).elementsEqual(Self.version.unicodeScalars) else { throw ConnectLinkError(part: .version, reason: .otherVersion) }
+
         var values: [Int: String.UnicodeScalarView] = [:]
         var last = -1
-        let pairs = link[prefix.count...].split(separator: "&", omittingEmptySubsequences: false)
         for (index, pair) in pairs.enumerated() {
             let equals = pair.firstIndex(of: "=")
             let name = pair[..<(equals ?? pair.endIndex)]
@@ -86,14 +96,14 @@ extension ConnectLink {
         }
         func value(_ part: ConnectLinkPart) throws -> String.UnicodeScalarView {
             let place = Self.parts.firstIndex { $0.part == part }!
-            guard let found = values[place], !found.isEmpty else { throw ConnectLinkError(part: part, reason: .missing) }
-            return found
+            return try required(part, values[place])
         }
 
-        guard try value(.version).elementsEqual(Self.version.unicodeScalars) else { throw ConnectLinkError(part: .version, reason: .otherVersion) }
         let encodedRelay = String(try value(.relayAddress))
-        guard let relay = encodedRelay.removingPercentEncoding, Self.isRelayOrigin(relay),
-              Self.encodeURIComponent(relay).unicodeScalars.elementsEqual(encodedRelay.unicodeScalars) else {
+        guard let relay = encodedRelay.removingPercentEncoding, Self.isRelayOrigin(relay) else {
+            throw ConnectLinkError(part: .relayAddress, reason: .notAnHTTPSAddress)
+        }
+        guard Self.encodeURIComponent(relay).unicodeScalars.elementsEqual(encodedRelay.unicodeScalars) else {
             throw ConnectLinkError(part: .relayAddress, reason: .damaged)
         }
         // Each binary part is checked in the desktop's order, and the Connect key's use after them all, so a link
@@ -103,7 +113,7 @@ extension ConnectLink {
         let key = try binary(.connectKey, length: NoiseLimits.keyLength)
         let linkID = try binary(.linkID, length: Self.linkIDLength)
         let secret = try binary(.secret, length: NoiseLimits.keyLength)
-        guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .connectKey, reason: .damaged) }
+        guard ConnectKeys.isUsableX25519PublicKey(key) else { throw ConnectLinkError(part: .connectKey, reason: .cannotBeUsed) }
         let code = try value(.pairingCode)
         guard code.count == PairingCode.length, code.allSatisfy({ $0.isASCII && PairingCode.alphabet.contains(Character($0)) }) else {
             throw ConnectLinkError(part: .pairingCode, reason: .damaged)
@@ -150,8 +160,7 @@ extension ConnectLink {
 
     /// Whether the desktop's `relayOrigin` would give back this text unchanged: an https origin that the URL standard
     /// (which Node follows) writes the same way it reads. The desktop writes only such origins, so a link whose relay
-    /// address is spelled any other way was not written by Sotto. One difference is left: an `xn--` label is taken as
-    /// written, since checking that it decodes needs the IDNA tables; a label that does not decode names no host.
+    /// address is spelled any other way was not written by Sotto.
     static func isRelayOrigin(_ text: String) -> Bool {
         let scalars = text.unicodeScalars
         guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix("https://") else { return false }
@@ -164,15 +173,51 @@ extension ConnectLink {
             port = rest[rest.index(after: close)...]
         } else {
             let host = rest.prefix(while: { $0 != ":" })
-            guard !host.isEmpty, host.unicodeScalars.allSatisfy({ hostCharacters.contains($0) }) else { return false }
+            guard !host.isEmpty, !host.hasSuffix("."), host.unicodeScalars.allSatisfy({ hostCharacters.contains($0) }) else { return false }
+            for label in host.split(separator: ".") where label.hasPrefix("xn--") {
+                guard isPunycode(label.dropFirst(4)) else { return false }
+            }
             // A host ending in a number is an IPv4 address to the URL standard, rewritten in dotted decimal.
             if endsInNumber(host), !isCanonicalIPv4(host) { return false }
             port = rest[host.endIndex...]
         }
         guard !port.isEmpty else { return true }
         // The URL standard drops 443 for https and leading zeros, so either would be a second spelling.
-        guard port.range(of: "^:(0|[1-9][0-9]{0,4})$", options: .regularExpression) != nil, let number = Int(port.dropFirst()) else { return false }
+        guard port.range(of: "^:[1-9][0-9]{0,4}$", options: .regularExpression) != nil, let number = Int(port.dropFirst()) else { return false }
         return number <= 65_535 && number != 443
+    }
+
+    /// RFC 3492, sections 6.1 and 6.2. To check the scalars we need only the output count, not the decoded label.
+    private static func isPunycode(_ text: Substring) -> Bool {
+        let digits = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+        var count = text.lastIndex(of: "-").map { text[..<$0].count } ?? 0
+        var input = text.dropFirst(count == 0 ? 0 : count + 1)
+        guard !input.isEmpty else { return false }
+        var n = 128, i = 0, bias = 72
+        while !input.isEmpty {
+            let old = i
+            var weight = 1, k = 36
+            while true {
+                guard let next = input.popFirst(), let digit = digits.firstIndex(of: next) else { return false }
+                i += digit * weight
+                // A larger index cannot give a Unicode scalar. This also bounds the next weight.
+                guard i / (count + 1) <= 0x10FFFF - n else { return false }
+                let threshold = min(26, max(1, k - bias))
+                if digit < threshold { break }
+                weight *= 36 - threshold
+                k += 36
+            }
+            count += 1
+            var delta = (i - old) / (old == 0 ? 700 : 2)
+            delta += delta / count
+            bias = 0
+            while delta > 455 { delta /= 35; bias += 36 }
+            bias += 36 * delta / (delta + 38)
+            n += i / count
+            guard Unicode.Scalar(n) != nil else { return false }
+            i = i % count + 1
+        }
+        return true
     }
 
     /// The URL standard's "ends in a number": the last label, after one trailing dot, is decimal digits or `0x` hex.

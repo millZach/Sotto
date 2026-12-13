@@ -17,5 +17,6 @@ export function relayOrigin(address: string): string | null {
   if (address.length > CONNECT_RELAY_ADDRESS_MAX_LENGTH || !ORIGIN_SHAPE.test(address)) return null
   let url: URL
   try { url = new URL(address) } catch { return null }
+  if (url.port === '0' || url.hostname.endsWith('.')) return null
   return url.protocol === 'https:' && url.pathname === '/' && url.origin.length <= CONNECT_RELAY_ADDRESS_MAX_LENGTH ? url.origin : null
 }
