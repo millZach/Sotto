@@ -77,7 +77,7 @@ export function parseConnectKey(text: string): ConnectKey {
     const { signingPrivateKey, handshakePrivateKey } = storedKeySchema.parse(JSON.parse(text))
     return { signingPrivateKey, handshakePrivateKey }
   } catch {
-    throw new ConnectKeyError('The saved Connect key could not be read. Restore the original key.')
+    throw new ConnectKeyError("This computer's Connect key could not be read. Nothing was replaced; restore the saved key to keep its paired phones.")
   }
 }
 
