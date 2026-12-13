@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, type KeyObject } from 'node:crypto'
+import { inspect } from 'node:util'
 
 /**
  * Noise for Sotto Connect (ADR-0224 decision 4): `Noise_IK_25519_ChaChaPoly_SHA256` for every connection after
@@ -65,8 +66,13 @@ export function x25519KeyPair(): X25519KeyPair {
   }
 }
 
+const ZERO_SECRET = Buffer.alloc(KEY_LENGTH)
+
 function dh(privateKey: Uint8Array, publicKey: Uint8Array): Buffer {
-  return diffieHellman({ privateKey: privateKeyObject(privateKey), publicKey: publicKeyObject(publicKey) })
+  const secret = diffieHellman({ privateKey: privateKeyObject(privateKey), publicKey: publicKeyObject(publicKey) })
+  // A backstop in case the derivation ever returns all zeros instead of throwing.
+  if (secret.equals(ZERO_SECRET)) throw new NoiseError('The public key produced an all-zero shared secret.')
+  return secret
 }
 
 /** Any private key will do to try a public one: a low-order key gives an all-zero secret with every one. */
@@ -77,7 +83,7 @@ const X25519_FIELD = 2n ** 255n - 19n
 
 /**
  * Whether a public key can take part in a handshake as written. A low-order X25519 key, such as 32 zero bytes, makes
- * every shared secret zero, which node:crypto refuses. A key that is not canonical (its top bit set, or a number at or
+ * every shared secret zero, which dh refuses. A key that is not canonical (its top bit set, or a number at or
  * past the field) agrees the same secret as another spelling of it, but Noise hashes the bytes as given, so a handshake
  * pinned to it fails against the computer's real key.
  */
@@ -154,12 +160,14 @@ const MAX_NONCE = 2n ** 64n - 1n
  * the same record. Nothing else can rekey it, so the two ends cannot fall out of step.
  */
 export class CipherState {
+  [inspect.custom](): string { return 'CipherState { [redacted] }' }
+
   private key: Buffer
   private n = 0n
   private readonly rekeyEvery: bigint
 
   /** `rekeyEvery` is for tests alone; everything else uses `REKEY_EVERY`, which both ends must share. */
-  constructor(key: Uint8Array, rekeyEvery: number = REKEY_EVERY) {
+  constructor(key: Uint8Array, rekeyEvery: number = REKEY_EVERY, private readonly transport = { failed: false }) {
     if (key.length !== KEY_LENGTH) throw new NoiseError('A cipher key must be 32 bytes.')
     this.key = Buffer.from(key)
     this.rekeyEvery = BigInt(rekeyEvery)
@@ -169,24 +177,31 @@ export class CipherState {
   get count(): bigint { return this.n }
 
   encrypt(plaintext: Uint8Array): Buffer {
-    if (plaintext.length > NOISE_MAX_PLAINTEXT) throw new NoiseError(`A record holds at most ${NOISE_MAX_PLAINTEXT} bytes.`)
-    this.checkNonce()
-    const sealed = seal(this.key, this.n, EMPTY, plaintext)
-    this.afterRecord()
-    return sealed
+    return this.record(() => {
+      if (plaintext.length > NOISE_MAX_PLAINTEXT) throw new NoiseError(`A record holds at most ${NOISE_MAX_PLAINTEXT} bytes.`)
+      return seal(this.key, this.n, EMPTY, plaintext)
+    })
   }
 
   decrypt(ciphertext: Uint8Array): Buffer {
-    if (ciphertext.length > NOISE_MAX_MESSAGE) throw new NoiseError(`A record is at most ${NOISE_MAX_MESSAGE} bytes.`)
-    this.checkNonce()
-    const opened = open(this.key, this.n, EMPTY, ciphertext)
-    this.afterRecord()
-    return opened
+    return this.record(() => {
+      if (ciphertext.length > NOISE_MAX_MESSAGE) throw new NoiseError(`A record is at most ${NOISE_MAX_MESSAGE} bytes.`)
+      return open(this.key, this.n, EMPTY, ciphertext)
+    })
   }
 
-  /** The last nonce is Noise's, for `Rekey()`; a direction that reaches it is finished. */
-  private checkNonce(): void {
-    if (this.n >= MAX_NONCE) throw new NoiseError('This connection has used every nonce. Connect again.')
+  private record(run: () => Buffer): Buffer {
+    if (this.transport.failed) throw new NoiseError('This transport already failed. Connect again.')
+    try {
+      // The last nonce is reserved for Noise's `Rekey()`.
+      if (this.n >= MAX_NONCE) throw new NoiseError('This connection has used every nonce. Connect again.')
+      const result = run()
+      this.afterRecord()
+      return result
+    } catch (error) {
+      this.transport.failed = true
+      throw error
+    }
   }
 
   private afterRecord(): void {
@@ -203,6 +218,8 @@ function rekeyed(key: Buffer): Buffer {
 const EMPTY = new Uint8Array(0)
 
 class SymmetricState {
+  [inspect.custom](): string { return 'SymmetricState { [redacted] }' }
+
   h: Buffer
   ck: Buffer
   private k: Buffer | null = null
@@ -252,10 +269,8 @@ class SymmetricState {
 
 /* ---------- the handshake ---------- */
 
-export interface HandshakeOptions {
+export type HandshakeOptions = {
   pattern: NoisePattern
-  /** The phone starts; the computer answers. */
-  initiator: boolean
   /** Bound into the handshake hash; both ends must use the same bytes. */
   prologue?: Uint8Array
   /** This end's static X25519 private key. */
@@ -264,12 +279,17 @@ export interface HandshakeOptions {
   remoteStaticKey?: Uint8Array
   /** IKpsk2's pre-shared key. The responder may name it later with `setPsk`, once it has read the first message. */
   psk?: Uint8Array
-  /**
-   * For published test vectors alone: a fixed ephemeral private key. Reusing one breaks forward secrecy and repeats
-   * the first message's keys, so everything else leaves it out and each handshake makes a new one.
-   */
-  testOnlyEphemeralPrivateKey?: Uint8Array
-}
+} & (
+  | {
+      /** The phone starts; the computer answers. */
+      initiator: true
+    }
+  | {
+      initiator: false
+      /** Called with the initiator's static key once message 1's payload opens. Returning false refuses message 2. */
+      authorize(remoteStatic: Buffer): boolean
+    }
+)
 
 /** The sending direction of a transport: it can only seal. */
 export interface Sender {
@@ -314,11 +334,16 @@ function receiver(cipher: CipherState): Receiver {
  *   <- e, ee, se        (IKpsk2 adds psk at the end)
  *
  * Two messages, the initiator's then the responder's. Any failure ends the handshake for good.
+ * The first message is replayable in both IK and IKpsk2, since IKpsk2 mixes in the pre-shared key only in message 2.
+ * The responder must allow for a replay when spending a live Connect link.
  */
 export class Handshake {
+  [inspect.custom](): string { return 'Handshake { [redacted] }' }
+
   private readonly pattern: NoisePattern
   private readonly initiator: boolean
-  private readonly fixedEphemeral: Buffer | null
+  private readonly authorize: ((remoteStatic: Buffer) => boolean) | undefined
+  private authorized = false
   private readonly state: SymmetricState
   private readonly s: X25519KeyPair
   private e: X25519KeyPair | null = null
@@ -331,8 +356,8 @@ export class Handshake {
 
   constructor(options: HandshakeOptions) {
     // Everything is copied now, so a caller changing its options or buffers later cannot change this handshake.
-    const { pattern, initiator, staticPrivateKey, remoteStaticKey, psk, testOnlyEphemeralPrivateKey } = options
-    if (!(pattern in PROTOCOL_NAMES)) throw new NoiseError(`Unknown pattern ${String(pattern)}.`)
+    const { pattern, initiator, staticPrivateKey, remoteStaticKey, psk } = options
+    if (!Object.hasOwn(PROTOCOL_NAMES, pattern)) throw new NoiseError(`Unknown pattern ${String(pattern)}.`)
     if (initiator && !remoteStaticKey) throw new NoiseError('The initiator needs the responder\'s static key.')
     if (!initiator && remoteStaticKey) throw new NoiseError('The responder learns the initiator\'s static key from its first message.')
     if (pattern === 'IK' && psk) throw new NoiseError('IK takes no pre-shared key.')
@@ -342,8 +367,8 @@ export class Handshake {
     this.rs = remoteStaticKey ? Buffer.from(remoteStaticKey) : null
     this.psk = psk ? Buffer.from(psk) : null
     this.pattern = pattern
-    this.initiator = Boolean(initiator)
-    this.fixedEphemeral = testOnlyEphemeralPrivateKey ? Buffer.from(testOnlyEphemeralPrivateKey) : null
+    this.initiator = initiator
+    this.authorize = initiator ? undefined : options.authorize
     this.state = new SymmetricState(PROTOCOL_NAMES[pattern])
     this.state.mixHash(options.prologue ?? EMPTY)
     this.state.mixHash(initiator ? this.rs! : this.s.publicKey)
@@ -395,7 +420,13 @@ export class Handshake {
     this.wasSplit = true
     const [one, two] = this.state.split()
     const [send, receive] = this.initiator ? [one, two] : [two, one]
-    return { send: sender(new CipherState(send)), receive: receiver(new CipherState(receive)), handshakeHash: Buffer.from(this.state.h), remoteStaticKey: Buffer.from(this.rs!) }
+    const transport = { failed: false }
+    return {
+      send: sender(new CipherState(send, REKEY_EVERY, transport)),
+      receive: receiver(new CipherState(receive, REKEY_EVERY, transport)),
+      handshakeHash: Buffer.from(this.state.h),
+      remoteStaticKey: Buffer.from(this.rs!),
+    }
   }
 
   /* -> e, es, s, ss */
@@ -420,11 +451,13 @@ export class Handshake {
     const payload = this.state.decryptAndHash(message.subarray(KEY_LENGTH + sealedStatic))
     // Only a message whose payload opened proves the sender holds this key, so only then is it the remote static key.
     this.rs = theirStatic
+    this.authorized = this.authorize?.(Buffer.from(theirStatic)) === true
     return payload
   }
 
   /* <- e, ee, se (, psk) */
   private writeSecond(payload: Uint8Array): Buffer {
+    if (!this.authorized) throw new NoiseError('This phone is not authorized to connect.')
     const e = this.makeEphemeral()
     const parts = [this.writeE(e.publicKey)]
     this.state.mixKey(dh(e.privateKey, this.re!))
@@ -444,9 +477,8 @@ export class Handshake {
   }
 
   private makeEphemeral(): X25519KeyPair {
-    const given = this.fixedEphemeral
-    this.e = given ? { privateKey: Buffer.from(given), publicKey: x25519PublicKey(given) } : x25519KeyPair()
-    return this.e
+    // The vector tests preset e to pin the published ephemeral key.
+    return this.e ??= x25519KeyPair()
   }
 
   private writeE(publicKey: Buffer): Buffer {

@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 
-import { CipherState, Handshake, x25519PublicKey, type Receiver } from '../../../../src/main/connect/noise'
+import { CipherState, x25519PublicKey, type Receiver } from '../../../../src/main/connect/noise'
+import { fixedEphemeral } from '../../../fixtures/connect/fixedEphemeral'
 import { hostRequestSchema, hostResponseSchema, hostStartHandoverSchema } from '../../../../src/shared/hostProtocol'
 import { MAX_RECORD_BODY, MAX_RECORD_MESSAGE, RecordError, RecordReader, RecordWriter, mayDeflate, type ConnectEnd, type ControlCall } from '../../../../src/main/connect/records'
 
@@ -25,8 +26,12 @@ const messageOf = (item: Transcript['exchange'][number]) => Buffer.from(item.par
 
 /** The transcript's handshake, run again from its fixed keys. */
 function fixedHandshake() {
-  const phone = new Handshake({ pattern: 'IK', initiator: true, staticPrivateKey: hex(transcript.phone_static), remoteStaticKey: x25519PublicKey(hex(transcript.computer_static)), testOnlyEphemeralPrivateKey: hex(transcript.phone_ephemeral) })
-  const computer = new Handshake({ pattern: 'IK', initiator: false, staticPrivateKey: hex(transcript.computer_static), testOnlyEphemeralPrivateKey: hex(transcript.computer_ephemeral) })
+  const phone = fixedEphemeral({
+    pattern: 'IK', initiator: true, staticPrivateKey: hex(transcript.phone_static), remoteStaticKey: x25519PublicKey(hex(transcript.computer_static)),
+  }, hex(transcript.phone_ephemeral))
+  const computer = fixedEphemeral({
+    pattern: 'IK', initiator: false, staticPrivateKey: hex(transcript.computer_static), authorize: remote => remote.equals(x25519PublicKey(hex(transcript.phone_static))),
+  }, hex(transcript.computer_ephemeral))
   const one = phone.writeMessage()
   computer.readMessage(one)
   const two = computer.writeMessage()
