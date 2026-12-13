@@ -37,8 +37,12 @@ export class HostCredentialEncryption implements CredentialEncryption {
   }
 }
 
+export async function readHostKeyFile(path: string): Promise<string> {
+  return (await readFile(path, 'utf8')).trimEnd()
+}
+
 export async function openHostCredentials(directory: string, keyFile?: string): Promise<AgentCredentials> {
-  const encryption = new HostCredentialEncryption(keyFile ? (await readFile(keyFile, 'utf8')).trimEnd() : undefined)
+  const encryption = new HostCredentialEncryption(keyFile ? await readHostKeyFile(keyFile) : undefined)
   // AgentCredentials uses desktop recovery semantics. Headless startup validates first so a damaged
   // file, a desktop-encrypted file or the wrong key can never silently become an empty credential set.
   const path = join(directory, 'credentials.json')
