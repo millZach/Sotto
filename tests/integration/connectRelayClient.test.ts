@@ -2,7 +2,7 @@
 import { EventEmitter, once } from 'node:events'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { makeConnectKey } from '../../src/main/connect/keys'
-import { ConnectRelayClient, type ConnectRelayOptions, type ConnectRelayStatus } from '../../src/main/connect/relayClient'
+import { CLOSE, FROM_COMPUTER, ConnectRelayClient, type ConnectRelayOptions, type ConnectRelayStatus } from '../../src/main/connect/relayClient'
 import { fakeConnectRelay } from '../fixtures/fakeConnectRelay'
 
 let relay: Awaited<ReturnType<typeof fakeConnectRelay>>
@@ -14,7 +14,7 @@ afterEach(async () => {
   await relay.close()
 })
 
-function start(phones?: Pick<ConnectRelayOptions, 'onPhoneOpened' | 'onPhoneRecord'>) {
+function start(phones?: Pick<ConnectRelayOptions, 'onPhoneOpened' | 'onPhoneRecord' | 'onPhoneClosed'>) {
   const changes = new EventEmitter()
   const statuses: ConnectRelayStatus[] = []
   client = new ConnectRelayClient({
@@ -36,12 +36,12 @@ it('proves the relay ID, reports attached and sends nothing while no phone is co
   client.stop()
   vi.useRealTimers()
   await expect.poll(() => relay.disconnected).toBe(true)
-  expect(relay.received).toEqual([{ kind: 0x80 }])
+  expect(relay.received).toEqual([{ kind: FROM_COMPUTER.proof }])
 })
 
 it('reports the relay-off kill switch and waits for its backoff before trying again', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-  relay.refuseNext(4000, 'relay-off')
+  relay.refuseNext(CLOSE['relay-off'], 'relay-off')
   const { statuses, changes } = start()
   await once(changes, 'retrying')
   expect(statuses[1]).toEqual({ state: 'refused', reason: 'relay-off' })
@@ -63,14 +63,16 @@ it('reconnects and proves the relay ID again after a dropped socket', async () =
   await once(changes, 'retrying')
   vi.advanceTimersByTime(2_000)
   await once(changes, 'attached')
-  expect(relay.received).toEqual([{ kind: 0x80 }, { kind: 0x80 }])
+  expect(relay.received).toEqual([{ kind: FROM_COMPUTER.proof }, { kind: FROM_COMPUTER.proof }])
 })
 
-it('admits one phone and closes the phone whose handshake fails on its first record', async () => {
-  const admitted = 0x01020304, failed = 0x8090a0b0
+it('admits one phone and reports each close once whether the computer or relay closes the phone', async () => {
+  const admitted = 0x01020304, failed = 0x8090a0b0, unadmitted = 3
   const opened: number[] = []
+  const closed: number[] = []
   const { changes } = start({
     onPhoneOpened(connection) { opened.push(connection) },
+    onPhoneClosed(connection) { closed.push(connection) },
     onPhoneRecord(connection, record) {
       if (record[0] === 1) client.admit(connection)
       else client.close(connection)
@@ -82,7 +84,13 @@ it('admits one phone and closes the phone whose handshake fails on its first rec
   relay.openPhone(failed)
   relay.phoneRecord(failed, Buffer.from([0]))
   await expect.poll(() => relay.received).toEqual([
-    { kind: 0x80 }, { kind: 0x85, connection: admitted }, { kind: 0x86, connection: failed },
+    { kind: FROM_COMPUTER.proof }, { kind: FROM_COMPUTER.admit, connection: admitted }, { kind: FROM_COMPUTER.close, connection: failed },
   ])
-  expect(opened).toEqual([admitted, failed])
+  expect(closed).toEqual([failed])
+  relay.openPhone(unadmitted)
+  // The unadmitted phone's close arrives after the echo, so both have been handled when we count them.
+  relay.phoneClosed(failed)
+  relay.phoneClosed(unadmitted)
+  await expect.poll(() => closed).toEqual([failed, unadmitted])
+  expect(opened).toEqual([admitted, failed, unadmitted])
 })

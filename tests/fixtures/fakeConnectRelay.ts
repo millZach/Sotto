@@ -2,14 +2,18 @@ import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
+import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
 
 const ORIGIN = 'https://relay.example'
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
-// SocketFrames accepts text only. These exchanges need only short, unfragmented RFC 6455 frames.
+// src/host/socketFrames.ts accepts text only. These exchanges need only short, unfragmented RFC 6455 frames.
+const FIN = 1 << 7
+const MASKED = 1 << 7
+
 function frame(opcode: number, body: Buffer): Buffer {
   if (body.length > 125) throw new Error('The fake relay only sends short frames.')
-  return Buffer.concat([Buffer.from([0x80 | opcode, body.length]), body])
+  return Buffer.concat([Buffer.from([FIN | opcode, body.length]), body])
 }
 
 function receive(socket: Duplex, message: (body: Buffer) => void): void {
@@ -18,7 +22,7 @@ function receive(socket: Duplex, message: (body: Buffer) => void): void {
     pending = Buffer.concat([pending, chunk])
     while (pending.length >= 6) {
       const length = pending[1]! & 0x7f
-      if (length > 125 || !(pending[1]! & 0x80)) throw new Error('Expected a short masked frame.')
+      if (length > 125 || !(pending[1]! & MASKED)) throw new Error('Expected a short masked frame.')
       if (pending.length < 6 + length) return
       const opcode = pending[0]! & 0x0f
       const body = pending.subarray(6, 6 + length)
@@ -32,7 +36,7 @@ function receive(socket: Duplex, message: (body: Buffer) => void): void {
 }
 
 function provesAttach(path: string | undefined, challenge: Buffer, proof: Buffer): boolean {
-  if (proof[0] !== 0x80 || proof.length !== 97) return false
+  if (proof[0] !== FROM_COMPUTER.proof || proof.length !== PROOF_LENGTH) return false
   const signing = proof.subarray(1, 33)
   const id = relayIdOf(signing)
   if (path !== '/v1/relay/' + id.toString('base64url') + '/computer') return false
@@ -58,13 +62,13 @@ export async function fakeConnectRelay() {
       return
     }
     const challenge = randomBytes(32)
-    socket.write(frame(2, Buffer.concat([Buffer.from([0x00]), challenge])))
+    socket.write(frame(2, Buffer.concat([Buffer.from([TO_COMPUTER.challenge]), challenge])))
     receive(socket, body => {
       if (socket !== computer) {
         if (!provesAttach(request.url, challenge, body)) throw new Error('The attach proof did not verify.')
-        received.push({ kind: 0x80 })
+        received.push({ kind: FROM_COMPUTER.proof })
         computer = socket
-        socket.write(frame(2, Buffer.from([0x01])))
+        socket.write(frame(2, Buffer.from([TO_COMPUTER.attached])))
       } else {
         received.push({ kind: body[0]!, connection: body.readUInt32BE(1) })
       }
@@ -102,8 +106,9 @@ export async function fakeConnectRelay() {
       refusal = frame(8, body)
     },
     drop() { computer?.destroy() },
-    openPhone(connection: number) { phone(0x02, connection) },
-    phoneRecord(connection: number, record: Uint8Array) { phone(0x03, connection, record) },
+    openPhone(connection: number) { phone(TO_COMPUTER.phoneOpened, connection) },
+    phoneRecord(connection: number, record: Uint8Array) { phone(TO_COMPUTER.phoneRecord, connection, record) },
+    phoneClosed(connection: number) { phone(TO_COMPUTER.phoneClosed, connection) },
     async close() {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>(resolve => server.close(() => resolve()))

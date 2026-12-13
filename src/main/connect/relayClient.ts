@@ -1,19 +1,35 @@
-import { ATTACH_CHALLENGE_LENGTH, connectPublicKey, relayIdOf, signAttach, type ConnectKey } from './keys'
+import { ATTACH_CHALLENGE_LENGTH, ConnectKeyError, INVALID_RELAY_ADDRESS, connectPublicKey, relayIdOf, signAttach, type ConnectKey } from './keys'
 import { NOISE_MAX_MESSAGE as MAX_RECORD } from './noise'
 import { relayOrigin } from './relayAddress'
 
 // Twin of workers/connect/src/wire.ts. The relay is a separate package.
-const TO_COMPUTER = { challenge: 0x00, attached: 0x01, phoneOpened: 0x02, phoneRecord: 0x03, phoneClosed: 0x04 } as const
-const FROM_COMPUTER = { proof: 0x80, record: 0x83, admit: 0x85, close: 0x86 } as const
-const REFUSALS = [
-  'relay-off', 'too-many-attaches', 'too-many-relays', 'over-budget', 'relay-full', 'no-computer', 'not-admitted',
-  'closed-by-computer', 'idle', 'too-much-data', 'not-proven', 'replaced', 'malformed', 'record-too-large', 'computer-gone',
-] as const
-const FIRST_REFUSAL = 4000
+export const TO_COMPUTER = { challenge: 0x00, attached: 0x01, phoneOpened: 0x02, phoneRecord: 0x03, phoneClosed: 0x04 } as const
+export const FROM_COMPUTER = { proof: 0x80, record: 0x83, admit: 0x85, close: 0x86 } as const
+/** The whole proof frame, including its kind byte. */
+export const PROOF_LENGTH = 1 + 32 + 64
+export const CLOSE = {
+  'relay-off': 4000,
+  'too-many-attaches': 4001,
+  'too-many-relays': 4002,
+  'over-budget': 4003,
+  'relay-full': 4004,
+  'no-computer': 4005,
+  'not-admitted': 4006,
+  'closed-by-computer': 4007,
+  idle: 4008,
+  'too-much-data': 4009,
+  'not-proven': 4010,
+  replaced: 4011,
+  malformed: 4012,
+  'record-too-large': 4013,
+  'computer-gone': 4014,
+} as const
+type CloseReason = keyof typeof CLOSE
+const closeReasons = Object.keys(CLOSE) as CloseReason[]
 
 export type ConnectRelayStatus =
   | { state: 'connecting' | 'attached' }
-  | { state: 'refused'; reason: typeof REFUSALS[number] }
+  | { state: 'refused'; reason: CloseReason }
   | { state: 'retrying'; delayMs: number }
 
 export interface ConnectRelayOptions {
@@ -43,7 +59,7 @@ export class ConnectRelayClient {
 
   constructor(private readonly options: ConnectRelayOptions) {
     const origin = relayOrigin(options.relayAddress)
-    if (!origin) throw new Error('The relay address must be an https origin.')
+    if (!origin) throw new ConnectKeyError(INVALID_RELAY_ADDRESS)
     this.origin = origin
     this.signingPublicKey = connectPublicKey(options.key).signingPublicKey
     const id = relayIdOf(this.signingPublicKey).toString('base64url')
@@ -85,15 +101,29 @@ export class ConnectRelayClient {
   }
 
   private connect(): void {
+    if (this.stopped) return
     this.options.onStatus({ state: 'connecting' })
     if (this.stopped) return
     const socket = this.options.webSocket?.(this.url) ?? new WebSocket(this.url)
     this.socket = socket
+    // Only a peer's close code names a refusal. An error may precede the close that carries it.
+    let localClose = false
+    socket.onclose = event => this.disconnected(socket, localClose ? undefined : event.code)
+    const target = URL.parse(socket.url)
+    const loopback = target?.protocol === 'ws:' && ['127.0.0.1', '[::1]', 'localhost'].includes(target.hostname)
+    if (target?.protocol !== 'wss:' && !loopback) {
+      localClose = true
+      socket.close()
+      return
+    }
     socket.binaryType = 'arraybuffer'
-    const malformed = () => socket.close(4012, 'malformed')
+    const malformed = () => {
+      localClose = true
+      socket.close(CLOSE.malformed, 'malformed')
+    }
     let waitingFor: 'challenge' | 'attached' | 'phone' = 'challenge'
     socket.onmessage = event => {
-      if (socket !== this.socket) return
+      if (socket !== this.socket || localClose) return
       if (!(event.data instanceof ArrayBuffer)) return malformed()
       const frame = Buffer.from(event.data)
       const kind = frame[0]
@@ -120,15 +150,13 @@ export class ConnectRelayClient {
         } else malformed()
       }
     }
-    socket.onclose = event => this.disconnected(socket, event.code)
-    socket.onerror = () => this.disconnected(socket)
   }
 
-  private disconnected(socket: WebSocket, code = 0): void {
+  private disconnected(socket: WebSocket, code?: number): void {
     if (socket !== this.socket) return
     this.socket = undefined
     for (const connection of this.phones) this.phoneClosed(connection)
-    const reason = REFUSALS[code - FIRST_REFUSAL]
+    const reason = closeReasons.find(name => CLOSE[name] === code)
     if (reason) this.options.onStatus({ state: 'refused', reason })
     if (this.stopped || reason === 'replaced') return
     // Equal jitter: wait between half the current window and the whole window.
