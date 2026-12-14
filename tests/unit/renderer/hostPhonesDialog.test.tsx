@@ -86,7 +86,8 @@ it('offers Connect only when both computers do, then changes the host’s relay 
   fireEvent.change(dialog.getByRole('textbox', { name: 'Relay address' }), { target: { value: vector.relay } })
   await user.keyboard('{Enter}')
   expect(published.command).toHaveBeenCalledWith({ type: 'host-phones', id: REMOTE, command: { type: 'set-relay-address', address: vector.relay } })
-  act(() => published.publish(snapshot({ connectEnabled: true, connectStatus: { state: 'attached' }, connectRelayAddress: vector.relay })))
+  const ready = snapshot({ connectEnabled: true, connectStatus: { state: 'attached' }, connectRelayAddress: vector.relay })
+  act(() => published.publish(ready))
   expect(dialog.getByText(/Pushed alerts still go through Sotto’s relay/u)).toBeInTheDocument()
   const pair = dialog.getByRole('button', { name: 'Pair a phone' })
   await user.click(pair)
@@ -94,9 +95,15 @@ it('offers Connect only when both computers do, then changes the host’s relay 
   expect(connectLink).toHaveBeenCalledWith(REMOTE, 'mint')
   expect(link.getByRole('img', { name: 'Connect link as a QR code' })).toBeInTheDocument()
   expect(link.getByText(vector.text)).toBeInTheDocument()
+  connectLink.mockImplementationOnce(async () => {
+    published.publish({ phones: [{ ...ready.phones[0]!, busy: true }] })
+    return null
+  })
   await user.keyboard('{Escape}')
   expect(connectLink).toHaveBeenLastCalledWith(REMOTE, 'cancel')
-  expect(pair).toHaveFocus()
+  expect(pair).toBeDisabled()
+  act(() => published.publish(ready))
+  await waitFor(() => expect(pair).toHaveFocus())
 })
 
 it('shows the host’s failed step with what to do there, and the command a Linux host needs', async () => {

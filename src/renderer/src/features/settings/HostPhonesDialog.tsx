@@ -88,6 +88,7 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   const [announcement, setAnnouncement] = useState<LaterWords>('')
   const [now, setNow] = useState(() => Date.now())
   const pairButton = useRef<HTMLButtonElement>(null)
+  const [restorePairFocus, setRestorePairFocus] = useState(false)
   const codeBox = useRef<HTMLDivElement>(null)
   const keepButton = useRef<HTMLButtonElement>(null)
   const previous = useRef<PhonesState | undefined>(undefined)
@@ -141,6 +142,12 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   // What the dialog last read stays on show while Tailscale or SSH holds a new admin connection, but nothing is pressed
   // through it until the user approves or answers: a change would only wait behind the sign-in.
   const busy = view?.busy === true || approving || asking !== undefined
+  // The host can still have Pair a phone disabled when the withdrawal answers.
+  useEffect(() => {
+    if (!restorePairFocus || busy) return
+    setRestorePairFocus(false)
+    queueMicrotask(() => pairButton.current?.focus())
+  }, [restorePairFocus, busy])
   const answer = async (prompt: NonNullable<HostStatus['prompt']>, value: string): Promise<void> => {
     try { await bridge.command({ type: 'ssh-answer', id, promptId: prompt.id, answer: value }) }
     catch { setError(msg`SSH did not take the answer. Close Phones on ${name} and open it again to sign in again.`) }
@@ -264,7 +271,11 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
       {!connectStatus && steps}
       {connectStatus && state ? <PairPhone hostName={name} machine={machine} state={state} connect={!!state.connectEnabled}
         disabled={!live || busy} buttonRef={pairButton} bridge={{
-          connectLink: action => bridge.connectLink!(id, action),
+          connectLink: async action => {
+            const link = await bridge.connectLink!(id, action)
+            if (action === 'cancel') setRestorePairFocus(true)
+            return link
+          },
           command: async command => {
             const reply = await bridge.command({ type: 'host-phones', id, command })
             const updated = reply.phones?.find(view => view.id === id)?.state
