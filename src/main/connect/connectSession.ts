@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 
 import type { HostHealth, HostSession } from '../../shared/hostProtocol'
-import { SESSION_LIFETIME_MS, type PairedClients } from '../agents/pairing'
+import { pushRegistrationSchema, SESSION_LIFETIME_MS, type PairedClients } from '../agents/pairing'
 import { connectPublicKey, relayIdOf, type ConnectKey } from './keys'
 import { LINK_ID_LENGTH, writeConnectLink } from './link'
 import { Handshake, isUsableX25519PublicKey, KEY_LENGTH, NoiseError } from './noise'
@@ -29,6 +29,7 @@ const control = z.discriminatedUnion('call', [
   z.object({ call: z.literal('pair'), code: z.string().min(1).max(32), name: z.string().min(1).max(256) }).strict(),
   z.object({ call: z.literal('session'), token }).strict(),
   z.object({ call: z.literal('revoke'), token }).strict(),
+  z.object({ call: z.literal('push'), push: pushRegistrationSchema.nullable() }).strict(),
 ])
 
 function readCall(message: Buffer, deflated: boolean) {
@@ -47,11 +48,12 @@ interface Computer {
   health(): HostHealth
   onPaired?(clientId: string): void
   onRevoked?(clientId: string): void
+  onPushChanged?(): void
 }
 
 interface Phone {
   send(record: Buffer): void
-  admit(): void
+  admit(clientId: string): void
   close?(): void
   onFrame(stream: number, text: string, session: HostSession): void
 }
@@ -133,11 +135,11 @@ export function connectSessions(computer: Computer) {
       phone.send(reply)
     }
 
-    function answer(call: ControlCall, body: unknown): void {
+    function answer(call: ControlCall, body: unknown, clientId?: string): void {
       if (closed) return
-      if (!admitted && (call === 'pair' || call === 'session')) {
+      if (!admitted && clientId) {
         admitted = true
-        phone.admit()
+        phone.admit(clientId)
       }
       const options = call === 'health' ? undefined : { deflate: false }
       for (const record of writer.write(CONTROL_STREAM, Buffer.from(JSON.stringify(body)), call, options)) phone.send(record)
@@ -152,11 +154,17 @@ export function connectSessions(computer: Computer) {
         // Only dialog pairings join the phone list that grants answers at pairing and every restart (ADR-0050).
         if (link.source === 'dialog') computer.onPaired?.(paired.clientId)
         link = undefined
-        answer('pair', { v: 1, hostId: computer.health().hostId, ...paired })
+        answer('pair', { v: 1, hostId: computer.health().hostId, ...paired }, paired.clientId)
         return
       }
       if (call.call === 'pair') throw new NoiseError('Pairing needs a Connect link.')
       if (call.call === 'health') return answer('health', computer.health())
+      if (call.call === 'push') {
+        if (!session || pairing.verifySession(session.session) !== session.clientId) throw new NoiseError('This phone needs a session.')
+        await pairing.setPush(session.clientId, call.push)
+        computer.onPushChanged?.()
+        return answer('push', { v: 1, hostId: session.hostId, enabled: call.push !== null })
+      }
       const clientId = pairing.verifyToken(call.token)
       if (!clientId || !pairing.hasConnectKey(phoneKey, clientId)) throw new NoiseError('This phone is not paired with this computer.')
       const hostId = computer.health().hostId
@@ -170,7 +178,7 @@ export function connectSessions(computer: Computer) {
       }
       const now = Date.now()
       session = { v: 1, hostId, clientId, session: pairing.signSession(clientId, now), expiresAt: new Date(now + SESSION_LIFETIME_MS).toISOString() }
-      answer('session', session)
+      answer('session', session, clientId)
     }
 
     async function receive(record: Buffer): Promise<void> {

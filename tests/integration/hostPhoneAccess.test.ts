@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createDecipheriv, createPublicKey, verify } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
@@ -7,10 +8,12 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runHeadlessCommandLine, startHeadlessHost, type HeadlessHostOptions } from '../../src/host'
 import { CONNECT_NOT_OFFERED } from '../../src/host/phones'
+import { desktopWindowClient } from '../../src/main/agents/hostService'
+import { relayIdOf } from '../../src/main/connect/keys'
 import { readConnectLink } from '../../src/main/connect/link'
 import { x25519KeyPair } from '../../src/main/connect/noise'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
-import { fakeConnectRelay, openPhone } from '../fixtures/fakeConnectRelay'
+import { fakeConnectRelay, openPhone, pushRegistration, registerPushPhone } from '../fixtures/fakeConnectRelay'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
 import type { PhoneAccessTailscale } from '../../src/main/phones/phoneAccess'
 import { standInTailscale } from '../fixtures/standInTailscale'
@@ -54,7 +57,7 @@ async function start(tailscale: PhoneAccessTailscale, options: Pick<HeadlessHost
   }
   /** What the launch script does over SSH once a desktop's paired client ID is confirmed: its grant, and its record as a desktop. */
   const recordDesktop = (clientId: string) => ensureFixtureDesktopAnswers(root, host.descriptor!.hostId, clientId)
-  return { host, admin, command, read, tailnet, pair, recordDesktop }
+  return { host, admin, command, read, tailnet, pair, recordDesktop, codex: providers.codex }
 }
 const opened: SocketHostService[] = []
 afterEach(async () => { for (const service of opened.splice(0)) await service.close().catch(() => undefined) })
@@ -80,6 +83,81 @@ async function unassignedPort(): Promise<number> {
   throw new Error('No loopback port under the ephemeral ranges was free.')
 }
 
+async function pairedPushPhone() {
+  const relay = await fakeConnectRelay()
+  hosts.push(relay)
+  const { host, command, read, codex } = await start(standInTailscale().tailscale, { owlFeatures: { 'sotto-connect': true }, connectWebSocket: relay.webSocket })
+  await host.service.command({ type: 'connect', provider: 'codex' }, desktopWindowClient('push-test'))
+  await command({ type: 'set-relay-address', address: relay.relayAddress })
+  const { connectLink } = await command({ type: 'connect-link', action: 'print' })
+  await vi.waitFor(async () => expect((await read()).connectStatus?.state).toBe('attached'))
+  const link = readConnectLink(connectLink!.link)
+  return { host, codex, link, relay, ...await registerPushPhone(relay, link) }
+}
+
+it('folds identical questions for one minute, signs and seals each push and forgets a retired token', async ({ onTestFinished }) => {
+  const { host, codex, push, phone, link, relay, key } = await pairedPushPhone()
+  const post = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValue(new Response('token-gone', { status: 410 }))
+  onTestFinished(() => post.mockRestore())
+  const question = () => codex.event({ type: 'question', threadId: 'workshop', text: 'Private question' })
+  question()
+  phone.close()
+  // The next handshake goes through the same relay socket after the close. It has no session.
+  const next = await openPhone(relay, 2, key, link.handshakeKey)
+  next.close()
+  codex.event({ type: 'failure', threadId: 'workshop', text: 'Errors are off for this phone' })
+  await host.pairing.settled()
+  expect(post.mock.calls.length).toBe(0)
+  question()
+  await vi.waitFor(() => expect(post.mock.calls.length).toBe(1))
+  const [url, init] = post.mock.calls[0]!
+  expect([url, init?.method]).toEqual(['https://connect.saysotto.com/v1/push', 'POST'])
+  const { token, grant, relayId, sealed, proof } = JSON.parse(String(init?.body))
+  expect(token === push.token && grant === push.grant && relayId === link.relayId.toString('base64url')).toBe(true)
+  const signed = Buffer.from(proof, 'base64url')
+  expect(relayIdOf(signed.subarray(0, 32))).toEqual(link.relayId)
+  const publicKey = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: signed.subarray(0, 32).toString('base64url') } })
+  expect(verify(null, Buffer.from(`sotto-connect push v1\n${token}\n${relayId}\n${grant}\n${sealed}`), publicKey, signed.subarray(32))).toBe(true)
+  const bytes = Buffer.from(sealed, 'base64url')
+  const cipher = createDecipheriv('chacha20-poly1305', Buffer.from(push.alertKey, 'base64url'), bytes.subarray(0, 12), { authTagLength: 16 })
+  cipher.setAAD(Buffer.concat([link.handshakeKey, Buffer.from(push.token, 'hex')]))
+  cipher.setAuthTag(bytes.subarray(-16))
+  const alert = JSON.parse(Buffer.concat([cipher.update(bytes.subarray(12, -16)), cipher.final()]).toString())
+  expect(alert).toEqual({ computer: expect.any(String), threadId: expect.any(String), title: 'Workshop',
+    body: `Codex is asking a question on ${alert.computer}.`, counter: 1, sentAt: expect.any(Number) })
+
+  question()
+  await host.pairing.settled()
+  expect(post.mock.calls.length).toBe(1)
+  const now = Date.now
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 60_000)
+  onTestFinished(() => clock.mockRestore())
+  question()
+  await vi.waitFor(() => expect(host.pairing.pushClients().length).toBe(0))
+  expect(post.mock.calls.length).toBe(2)
+})
+
+it('sends nothing with the phone switch off or with a saved registration outside the Connect gate', async ({ onTestFinished }) => {
+  const { host, codex, push, phone, paired, link, relay, key } = await pairedPushPhone()
+  const post = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+  onTestFinished(() => post.mockRestore())
+  await phone.call('push', { push: null })
+  phone.close()
+  const next = await openPhone(relay, 2, key, link.handshakeKey)
+  expect(host.pairing.pushClients().length).toBe(0)
+  codex.event({ type: 'question', threadId: 'workshop', text: 'Phone switch off' })
+  await next.call('session', { token: paired.token })
+  await next.call('push', { push })
+  next.close()
+  await host.close()
+  const stable = await start(standInTailscale().tailscale, { owlFeatures: { 'sotto-connect': false }, connectWebSocket: relay.webSocket })
+  expect(stable.host.pairing.pushClients().length).toBe(1)
+  await stable.host.service.command({ type: 'connect', provider: 'codex' }, desktopWindowClient('push-test'))
+  stable.codex.event({ type: 'question', threadId: 'workshop', text: 'Owl gate off' })
+  await stable.host.pairing.settled()
+  expect(post.mock.calls.length).toBe(0)
+})
+
 it('prints a Connect link and QR from the host CLI, grants answers only on request, and turns Connect off', async () => {
   const relay = await fakeConnectRelay()
   hosts.push(relay)
@@ -93,6 +171,8 @@ it('prints a Connect link and QR from the host CLI, grants answers only on reque
     const link = readConnectLink(text)
     const phone = await openPhone(relay, connection, x25519KeyPair(), link.handshakeKey, link)
     const paired = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'iPhone' })).toString()))
+    await phone.call('session', { token: paired.token })
+    await phone.call('push', { push: pushRegistration() })
     phone.close()
     return paired
   }
@@ -107,8 +187,10 @@ it('prints a Connect link and QR from the host CLI, grants answers only on reque
   expect(await mayAnswer()).toBe(true)
   const dialog = await command({ type: 'connect-link', action: 'mint' })
   const listed = await pair(dialog.connectLink!.link, 2)
+  expect(host.pairing.pushClients().length).toBe(2)
   expect((await read()).phones).toMatchObject([{ clientId: listed.clientId, canAnswer: true }])
   await cli('connect', '--off')
+  expect(host.pairing.pushClients().length).toBe(0)
   expect(await read()).toMatchObject({ connectEnabled: false, connectStatus: { state: 'off' } })
 })
 

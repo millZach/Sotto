@@ -1,6 +1,7 @@
 import { startSocketServer, type PeerTransport, type SocketServerOptions } from '../../host/socketServer'
 import { connectSessions } from './connectSession'
 import { ConnectKeyError, INVALID_RELAY_ADDRESS } from './keys'
+import { computerPushes, type PushEvent } from './pushes'
 import { relayOrigin } from './relayAddress'
 import { ConnectRelayClient, type ConnectRelayOptions } from './relayClient'
 
@@ -9,17 +10,30 @@ type ConnectListenerOptions = Pick<ConnectRelayOptions, 'key' | 'relayAddress' |
     'name' | 'about' | 'sottoVersion' | 'receipts' | 'pullRequestConfirmations'> & {
     /** The owner admits phones while phone access or Sotto Connect is on. */
     phonesAdmitted(): boolean
+    onTailnet(clientId: string): boolean
+    logPush?(event: PushEvent): void
   }
 
 /** One outbound relay attachment. Each phone has one Noise session and each socket stream its own host peer. */
 export async function startConnectListener(options: ConnectListenerOptions) {
-  const { key, relayAddress, onStatus, webSocket, phonesAdmitted, ...host } = options
+  const { key, relayAddress, onStatus, webSocket, phonesAdmitted, onTailnet, logPush, ...host } = options
   const origin = relayOrigin(relayAddress)
   if (!origin) throw new ConnectKeyError(INVALID_RELAY_ADDRESS)
   const server = await startSocketServer({
     ...host, admin: false, observationKey: 'connect-observations',
     connect: { port: Number(new URL(origin).port || 443), phonesAdmitted },
   })
+  const phones = new Map<number, { clientId?: string; receive(record: Buffer): void; close(): void }>()
+  const pushes = computerPushes({
+    key, service: host.service, pairing: host.pairing, enabled: phonesAdmitted,
+    name: () => host.name?.() || server.descriptor.hostId,
+    connected(clientId) {
+      for (const phone of phones.values()) if (phone.clientId === clientId) return true
+      return onTailnet(clientId)
+    },
+    ...(logPush ? { log: logPush } : {}),
+  })
+  function dropRevoked() { server.dropRevoked(); pushes.refresh() }
   const sessions = connectSessions({
     key, relayAddress: origin, pairing: host.pairing,
     health() {
@@ -27,10 +41,10 @@ export async function startConnectListener(options: ConnectListenerOptions) {
       return { ...server.descriptor, ...host.about?.(), status: 'ready', ...(name ? { name } : {}) }
     },
     onPaired: id => host.onPaired?.(id),
-    onRevoked(id) { server.dropRevoked(); host.onRevoked?.(id) },
+    onRevoked(id) { dropRevoked(); host.onRevoked?.(id) },
+    onPushChanged: pushes.refresh,
   })
 
-  const phones = new Map<number, { receive(record: Buffer): void; close(): void }>()
   const relay = new ConnectRelayClient({
     key, relayAddress: origin, onStatus, ...(webSocket ? { webSocket } : {}),
     onPhoneOpened(connection) {
@@ -40,7 +54,11 @@ export async function startConnectListener(options: ConnectListenerOptions) {
       let closed = false
       const session = sessions.open({
         send: record => relay.send(connection, record),
-        admit: () => relay.admit(connection),
+        admit(clientId) {
+          const phone = phones.get(connection)
+          if (phone) phone.clientId = clientId
+          relay.admit(connection)
+        },
         close: () => relay.close(connection),
         onFrame(stream, text, auth) {
           let receive = streams.get(stream)
@@ -96,7 +114,7 @@ export async function startConnectListener(options: ConnectListenerOptions) {
     cancelLink: sessions.cancelLink,
     peers: server.peers,
     connectedClients: server.connectedClients,
-    dropRevoked: server.dropRevoked,
-    async close() { relay.stop(); await server.close() },
+    dropRevoked,
+    async close() { pushes.close(); relay.stop(); await server.close() },
   }
 }

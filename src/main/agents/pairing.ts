@@ -23,6 +23,20 @@ export const SESSION_LIFETIME_MS = 12 * 60 * 60_000
 export const PAIRING_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTVWXYZ'
 export const PAIRING_CODE_LENGTH = 8
 
+/** What the iPhone sends over its sealed Connect session. The relay alone can check the grant's MAC. */
+export const pushRegistrationSchema = z.object({
+  token: z.string().regex(/^(?:[0-9a-f]{2}){1,256}$/),
+  grant: z.string().regex(/^[1-9]\d{0,14}\.[A-Za-z0-9_-]{43}$/),
+  alertKey: z.base64url().length(43).refine(value => Buffer.from(value, 'base64url').toString('base64url') === value),
+  needsYou: z.boolean(), finished: z.boolean(), failed: z.boolean(),
+}).strict().refine(push => push.needsYou || push.finished || push.failed)
+export type PushRegistration = z.infer<typeof pushRegistrationSchema>
+
+/** Grants carry their expiry in Unix seconds. */
+export function grantExpiresAt(grant: string): number {
+  return Number(grant.slice(0, grant.indexOf('.'))) * 1000
+}
+
 export const pairedClientSchema = z.object({
   clientId: z.string().min(1).max(512),
   name: z.string().min(1).max(256),
@@ -30,6 +44,9 @@ export const pairedClientSchema = z.object({
   tokenHash: z.string().min(1).max(512),
   /** The phone's X25519 public key, in base64url, when it paired by Connect link (ADR-0224). */
   connectPublicKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
+  push: pushRegistrationSchema.optional(),
+  // Keep the high-water mark even when the phone turns alerts off and later reuses its alert key.
+  pushCounter: z.number().int().nonnegative().optional(),
 }).strict()
 export type PairedClient = z.infer<typeof pairedClientSchema>
 
@@ -113,7 +130,57 @@ export class PairedClients {
     this.loaded = true
   }
 
-  list(): readonly PairedClient[] { return this.file.clients.map(client => ({ ...client, name: deviceName(client.name) })) }
+  list(): readonly PairedClient[] {
+    return this.file.clients.map(({ clientId, name, pairedAt, tokenHash, connectPublicKey }) => ({
+      clientId, name: deviceName(name), pairedAt, tokenHash, ...(connectPublicKey ? { connectPublicKey } : {}),
+    }))
+  }
+
+  hasPushes(): boolean { return this.file.clients.some(client => client.push) }
+
+  /** Only the push sender needs these. Never include them in the list of paired devices. */
+  pushClients() {
+    return this.file.clients.flatMap(({ clientId, push }) => push ? [{ clientId, push }] : [])
+  }
+
+  private replaceClient(client: PairedClient, updated: PairedClient): Promise<void> {
+    return this.write({ ...this.file, clients: this.file.clients.map(row => row === client ? updated : row) })
+  }
+
+  setPush(clientId: string, push: PushRegistration | null, expected?: PushRegistration): Promise<void> {
+    return this.mutate(async () => {
+      const client = this.file.clients.find(row => row.clientId === clientId)
+      // A late token-gone must not remove a registration the phone just renewed.
+      if (!client?.connectPublicKey || (expected && client.push !== expected)) return
+      const updated = { ...client }
+      if (push) updated.push = push
+      else delete updated.push
+      await this.replaceClient(client, updated)
+    })
+  }
+
+  clearPushes(): Promise<void> {
+    return this.mutate(async () => {
+      if (!this.hasPushes()) return
+      const clients = this.file.clients.map(client => {
+        const updated = { ...client }
+        delete updated.push
+        return updated
+      })
+      await this.write({ ...this.file, clients })
+    })
+  }
+
+  /** Reserve before sending, so a restart cannot reuse a counter the phone may already have seen. */
+  nextPushCounter(clientId: string, push: PushRegistration): Promise<number | undefined> {
+    return this.mutate(async () => {
+      const client = this.file.clients.find(row => row.clientId === clientId)
+      if (client?.push !== push) return undefined
+      const pushCounter = (client.pushCounter ?? 0) + 1
+      await this.replaceClient(client, { ...client, pushCounter })
+      return pushCounter
+    })
+  }
 
   /** A short-lived, single-use code for the user to read to the machine being paired. */
   issuePairingCode(kind: 'ordinary' | 'connect' = 'ordinary'): PairingCode {

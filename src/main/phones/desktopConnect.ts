@@ -6,7 +6,10 @@ import type { ConnectKeyStore } from '../connect/keyStore'
 import { relayOrigin } from '../connect/relayAddress'
 
 type ListenerOptions = Parameters<typeof startConnectListener>[0]
-type PhoneListenerHooks = Omit<ListenerOptions, 'key' | 'relayAddress' | 'onStatus' | 'webSocket' | 'phonesAdmitted'>
+type PhoneListenerHooks = Omit<ListenerOptions, 'key' | 'relayAddress' | 'onStatus' | 'webSocket' | 'phonesAdmitted'> & {
+  hasPushes(): boolean
+  forgetPushes(): Promise<void>
+}
 
 export interface DesktopConnectOptions {
   readonly keys: ConnectKeyStore
@@ -33,7 +36,7 @@ export class DesktopConnect {
 
   settingsChanged(): void {
     const settings = this.options.settings()
-    this.change(settings.connectEnabled ? settings.connectRelayAddress || SOTTO_CONNECT_RELAY : undefined)
+    this.change(settings.connectEnabled ? settings.connectRelayAddress || SOTTO_CONNECT_RELAY : undefined, !settings.connectEnabled)
   }
 
   settled(): Promise<void> { return this.queue }
@@ -46,8 +49,8 @@ export class DesktopConnect {
     this.publish()
   }
 
-  private change(address: string | undefined): void {
-    if (address === this.address) return
+  private change(address: string | undefined, switchedOff = false): void {
+    if (address === this.address && !(switchedOff && this.phoneListenerHooks.hasPushes())) return
     this.address = address
     // Finish closing the old attachment before opening another, even across a pending credential write.
     this.queue = this.queue.then(async () => {
@@ -55,6 +58,8 @@ export class DesktopConnect {
       this.active = undefined
       previous?.cancelLink()
       await previous?.close()
+      // Quitting or changing relays leaves registrations alone. An explicit switch-off forgets them.
+      if (switchedOff) await this.phoneListenerHooks.forgetPushes()
       if (address !== this.address) return
       if (address === undefined) return this.report({ state: 'off' })
       const key = await this.options.keys.ensure()

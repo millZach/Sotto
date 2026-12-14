@@ -9,6 +9,7 @@ import { PairedClients } from '../agents/pairing'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { PHONE_ACCESS_SERVE_PORTS, type PhoneAccessServePort, type PhonesCommand, type PhonesState, type ServeCheck, type TailscaleCheck } from '../../shared/phones'
 import { DesktopConnect, type DesktopConnectOptions } from './desktopConnect'
+import type { PushEvent } from '../connect/pushes'
 import { servePortOwner, TailscaleAccessDenied, type ServeConfig, type ServeResult, type TailscaleStatus } from './tailscale'
 
 /**
@@ -47,6 +48,7 @@ export { phonesCompressed } from './phoneCompression'
 
 /** What phone access logs: stable event names only, never a name, a code or an address. */
 export type PhoneAccessEvent =
+  | PushEvent
   | 'connect-listener-start-failed'
   | 'phone-access-on' | 'phone-access-failed' | 'phone-access-start-failed' | 'phone-access-close-failed'
   | 'phone-access-record-unreadable' | 'phone-access-record-write-failed' | 'phone-access-pairing-unreadable'
@@ -180,6 +182,10 @@ export class PhoneAccess {
     if (options.connect && options.service) {
       this.connect = new DesktopConnect(options.connect, {
         ...this.phoneListenerHooks(),
+        hasPushes: () => this.pairing.hasPushes(),
+        forgetPushes: () => this.pairing.clearPushes(),
+        onTailnet: id => !this.listenerStopped && this.listener?.connectedClients().includes(id) === true,
+        ...(options.log ? { logPush: options.log } : {}),
         about: options.listener?.about ?? (() => ({
           tailnetAddress: this.phonesWanted() && !this.listenerStopped ? this.address ?? undefined : undefined,
         })),
