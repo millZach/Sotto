@@ -180,7 +180,9 @@ export class PhoneAccess {
     if (options.connect && options.service) {
       this.connect = new DesktopConnect(options.connect, {
         ...this.phoneListenerHooks(),
-        ...(options.listener?.about ? { about: options.listener.about } : {}),
+        about: options.listener?.about ?? (() => ({
+          tailnetAddress: this.phonesWanted() && !this.listenerStopped ? this.address ?? undefined : undefined,
+        })),
         ...(options.listener?.receipts ? { receipts: options.listener.receipts } : {}),
         ...(options.listener?.pullRequestConfirmations ? { pullRequestConfirmations: options.listener.pullRequestConfirmations } : {}),
         ...(options.listener?.sottoVersion ? { sottoVersion: options.listener.sottoVersion } : {}),
