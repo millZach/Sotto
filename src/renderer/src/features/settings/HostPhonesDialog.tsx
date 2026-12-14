@@ -223,7 +223,7 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   return <HostsModal title={t`Phones on ${name}`} onClose={onClose} busy={busy || starting} className="host-phones-dialog"
     footer={<Button onClick={onClose}>{t({ message: 'Done', comment: 'Closes a dialog.' })}</Button>}>
     <div className="hosts-settings phones-settings host-phones">
-      <p className="host-phones__intro tt-paragraph">{connectStatus ? <Trans>Reach {name}’s threads from Sotto on your iPhone. Changes go to {name} over its admin connection.</Trans>
+      <p className="host-phones__intro tt-paragraph">{connectStatus ? <Trans>Reach {name}’s threads from Sotto on your iPhone. Changes go straight to {name}.</Trans>
         : <Trans>Reach {name}’s threads from Sotto on your iPhone, over Tailscale.</Trans>}</p>
       {/* On a tailnet connection the dialog reads and changes phone access over an admin connection, whose sign-in Tailscale may hold (ADR-0053). */}
       {approving ? <div className="hosts-notice host-phones-approval" role="status">

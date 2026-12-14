@@ -840,7 +840,7 @@ Turn on **Let phones reach forge**. The host checks the same three steps the Pho
 
 Then **Pair a phone** shows a code from the host, with the same countdown, **Make a new code** and **Cancel code** (or Escape). On the iPhone, tap **Add computer**, enter the host's name on your tailnet, then the code.
 
-When both the desktop and the host have [Sotto Connect in Owl](#sotto-connect-in-owl), **Phones on forge** has a second card. Turn on **Reach forge from anywhere** to use Sotto's relay, or choose **Use my own** beside **Relay address** and save your relay's `https://` address. The card shows whether forge has reached the relay. **Pair a phone** asks forge for a Connect link over the admin connection. Scan the QR code or use **Copy link**. Closing the pairing dialog withdraws the link. To stop phone access without unpairing your phones, turn off both switches.
+When both the desktop and the host have [Sotto Connect in Owl](#sotto-connect-in-owl), **Phones on forge** has a second card. Turn on **Reach forge from anywhere** to use Sotto's relay, or choose **Use my own** beside **Relay address** and save your relay's `https://` address. The card shows whether forge has reached the relay. **Pair a phone** asks forge for a Connect link. Scan the QR code or use **Copy link**. Closing the pairing dialog withdraws the link. To stop phone access without unpairing your phones, turn off both switches.
 
 A phone paired from this dialog by code or link appears under **Paired phones** and can answer on the host. **Remove** asks in place before it unpairs the phone. While the dialog is open it reads the host every couple of seconds, so a phone that pairs or connects shows up there.
 

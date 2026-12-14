@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -31,7 +32,7 @@ afterEach(async () => {
   if (dirname(root) === tmpdir() && root.includes('sotto-host-phones-')) await rm(root, { recursive: true, force: true })
 })
 
-async function start(tailscale: PhoneAccessTailscale, options: Pick<HeadlessHostOptions, 'startedBy' | 'log' | 'compressPhones' | 'sottoVersion' | 'connectWebSocket'> = {}) {
+async function start(tailscale: PhoneAccessTailscale, options: Pick<HeadlessHostOptions, 'startedBy' | 'log' | 'compressPhones' | 'sottoVersion' | 'owlFeatures' | 'connectWebSocket'> = {}) {
   const providers = { codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost() }
   const host = await startHeadlessHost({ dataDirectory: root, port: 0, providers, reasoner: e2eAgentReasoner, tailscale, ...options })
   hosts.push(host)
@@ -84,7 +85,7 @@ it('prints a Connect link and QR from the host CLI, grants answers only on reque
   const { host, command, read } = await start(standInTailscale().tailscale, { sottoVersion: '0.1.43-owl.20261213.1', connectWebSocket: relay.webSocket })
   const cli = async (...args: string[]) => {
     let output = ''
-    await runHeadlessCommandLine([...args, '--data', root], text => { output += text })
+    await runHeadlessCommandLine([...args, '--data', root], text => { output += text }, false)
     return output
   }
   const pair = async (text: string, connection: number) => {
@@ -112,7 +113,16 @@ it('prints a Connect link and QR from the host CLI, grants answers only on reque
 
 it('turns phone access on from the administrative routes, serves the host on a loopback port of its own, and pairs a phone there', async () => {
   const stand = standInTailscale()
-  const { host, admin, command, read } = await start(stand.tailscale)
+  const { host, admin, command, read } = await start(stand.tailscale, { owlFeatures: { 'sotto-connect': false } })
+  const path = join(root, 'settings.json')
+  const settings = () => existsSync(path) ? readFile(path, 'utf8') : null
+  const before = await settings()
+  const exitCode = process.exitCode
+  const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  try { await runHeadlessCommandLine(['connect', '--data', root], () => undefined, false) }
+  finally { process.exitCode = exitCode; quiet.mockRestore() }
+  expect({ settings: await settings(), key: existsSync(join(root, 'connect-key.json')) }).toEqual({ settings: before, key: false })
+
   expect((await admin('phones', {}, 'not-the-token-0000000000000000000000000')).status).toBe(401)
   // Never used, it never runs Tailscale.
   expect(await read()).toMatchObject({ enabled: false, phase: 'off', phones: [] })

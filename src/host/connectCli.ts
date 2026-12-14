@@ -2,7 +2,7 @@ import { readConnectLink } from '../main/connect/link'
 import { connectQr } from '../shared/connectQr'
 
 /** Two rows per character, with a four-module quiet zone. Keep the modules dark even in a dark terminal. */
-export function terminalConnectLink(link: string): string {
+export function terminalConnectLink(link: string, color: boolean): string {
   const { relayAddress } = readConnectLink(link)
   const rows = connectQr(link)
   const lines: string[] = []
@@ -13,7 +13,7 @@ export function terminalConnectLink(link: string): string {
       line += ' ▀▄█'[top + 2 * bottom]
     }
     line += '    '
-    lines.push(process.stdout.isTTY ? '\x1b[30;107m' + line + '\x1b[0m' : line)
+    lines.push(color ? '\x1b[30;107m' + line + '\x1b[0m' : line)
   }
   return [
     'Reach this computer from anywhere: on (' + new URL(relayAddress).host + ')', '',
@@ -21,6 +21,6 @@ export function terminalConnectLink(link: string): string {
     'Scan it with Sotto on your iPhone. Tap Add computer, then Scan code.',
     'Or open this link on the iPhone:', link, '',
     'Works once, for five minutes. Showing a new link cancels this one.',
-    'A phone paired here can read and reply. To let it answer, run sotto-host --allow-answers <client ID>.', '',
+    'A phone paired here can read and reply. To let it answer, run sotto-host --data /path/to/sotto-data --allow-answers <client ID>.', '',
   ].join('\n')
 }

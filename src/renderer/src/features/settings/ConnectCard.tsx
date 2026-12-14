@@ -92,12 +92,17 @@ function RelayAddress({ address, disabled, onSave }: { address: string; disabled
   </>
 }
 
+function useComputerName(hostName?: string): string {
+  const { t } = useLingui()
+  return hostName ?? t({ message: 'this computer', comment: 'Stands in for this computer\'s name, as in "Enter this computer" on a phone.' })
+}
+
 export function TailnetCard({ hostName, enabled, ready, servePort, disabled, onChange, errors, steps, connectEnabled }: {
   hostName?: string; enabled: boolean; ready: boolean; servePort: number; disabled: boolean
   onChange: (enabled: boolean) => void; errors?: ReactNode; steps: ReactNode; connectEnabled: boolean
 }): ReactNode {
   const { t } = useLingui()
-  const computer = hostName ?? t({ message: 'this computer', comment: 'Stands in for this computer\'s name, as in "Enter this computer" on a phone.' })
+  const computer = useComputerName(hostName)
   return <div className="connect-way">
     <h4><Network size={18} aria-hidden="true" /><span>{t`On your tailnet`}</span>
       <PhoneSwitch setting="phone-access" label={hostName ? t`Let phones reach ${hostName}` : t`Let phones connect`} checked={enabled} disabled={disabled} onChange={onChange} />
@@ -114,7 +119,7 @@ export function ConnectCard({ hostName, enabled, address, status, disabled, onUp
   onUpdateSettings: (patch: { connectEnabled: boolean } | { connectRelayAddress: string }) => Promise<boolean>
 }): ReactNode {
   const { t } = useLingui()
-  const computer = hostName ?? t({ message: 'this computer', comment: 'Stands in for this computer\'s name, as in "Enter this computer" on a phone.' })
+  const computer = useComputerName(hostName)
   const words = useRelayWords(status, address)
   const [failed, setFailed] = useState(false)
   return <div className="connect-way">

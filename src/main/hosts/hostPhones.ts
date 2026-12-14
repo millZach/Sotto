@@ -130,7 +130,8 @@ export class HostPhones {
     const entry = this.entries.get(id), link = this.link(id)
     if (!entry || !link) throw new Error(t`This host is not connected, so its phone access cannot be changed. Nothing was changed. Connect it, then try again.`)
     if (command.type === 'set-connect' || command.type === 'set-relay-address' || command.type === 'connect-link') {
-      if (!this.options.connectAvailable || !entry.view.state?.connectStatus) throw new HostAdminRefused(400, t`The host refused the request.`)
+      if (!this.options.connectAvailable) throw new Error(t`This computer doesn’t offer Sotto Connect. Nothing was changed. Open Sotto Owl and try again.`)
+      if (!entry.view.state?.connectStatus) throw new Error(t`This host doesn’t offer Sotto Connect. Nothing was changed. Update the host to Sotto Owl and try again.`)
     }
     entry.pendingCommands++
     const run = entry.pending.then(async () => {

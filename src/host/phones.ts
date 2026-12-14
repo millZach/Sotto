@@ -68,6 +68,7 @@ const NO_PAGE = 'Tailscale did not give a page to open. Open the Tailscale admin
 /** For the first 5 minutes after a host starts, its phone access looks again at a Tailscale that is missing or a Serve that failed. */
 export const HOST_START_RETRY_WINDOW_MS = 5 * 60_000
 const NOT_SAVED = 'Phone access could not be saved on this host. Nothing was changed. Try again.'
+export const CONNECT_NOT_OFFERED = 'This host does not offer Sotto Connect.'
 const ALWAYS_ANSWERS = 'A paired phone can always answer now. To stop a phone answering, remove it. Nothing was changed.'
 const TAILNET_NOT_SAVED = 'Tailnet connections could not be saved on this host. Nothing was changed. Try again.'
 
@@ -118,7 +119,7 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
     await started
     if (request.type === 'set-connect' || request.type === 'set-relay-address' || request.type === 'connect-link') {
       const connect = access.connect
-      if (!connect || !connectSettings) return { state: access.get(), error: 'This host does not offer Sotto Connect.' }
+      if (!connect || !connectSettings) return { state: access.get(), error: CONNECT_NOT_OFFERED }
       if (request.type === 'set-relay-address' && request.address && !relayOrigin(request.address)) {
         return { state: access.get(), error: 'Enter the https:// address of your Connect relay. Nothing was changed.' }
       }

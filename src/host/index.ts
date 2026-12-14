@@ -21,7 +21,7 @@ import { PullRequestConfirmations } from './pullRequestConfirmations'
 import { githubPullRequestMerged, githubPullRequestState } from '../main/agents/worktreeCleanup'
 import { acquireHostLock, HOST_LOCK_HELD_EXIT_CODE, HostLockError, HostLockHeldError, readBootId, releaseHostLock, type HostLease } from './lock'
 import { ProviderSignIns, type ProviderSignInOptions } from './providerSignIn'
-import { startHostPhoneAccess, type HostPhoneAccess } from './phones'
+import { CONNECT_NOT_OFFERED, startHostPhoneAccess, type HostPhoneAccess } from './phones'
 import { hostConnectKeyStore } from '../main/connect/keyStore'
 import { DesktopClients } from './desktopClients'
 import { CommandReceipts } from './commandReceipts'
@@ -547,7 +547,7 @@ export function hostStartExitCode(error: unknown): number {
 }
 
 /** The process stays available without a provider connection; SIGTERM and SIGINT stop it cleanly. */
-export async function runHeadlessCommandLine(args = process.argv.slice(2), write: (text: string) => void = text => process.stdout.write(text)): Promise<void> {
+export async function runHeadlessCommandLine(args = process.argv.slice(2), write: (text: string) => void = text => process.stdout.write(text), color = process.stdout.isTTY === true): Promise<void> {
   const adminFlags = ['--pairing-code', '--allow-answers', '--deny-answers', '--revoke-client']
   const action = args[0] === 'connect' ? 'connect' : args.find(argument => adminFlags.includes(argument))
   if (action) {
@@ -571,8 +571,11 @@ export async function runHeadlessCommandLine(args = process.argv.slice(2), write
       const result = await response.json() as { hostId?: string; error?: string; state?: { connectEnabled?: boolean }; connectLink?: { link: string } | null }
       if (result.hostId !== descriptor.hostId) throw new Error('The host identity changed.')
       if (connect) {
-        if (result.error || result.state?.connectEnabled !== !off || (!off && !result.connectLink)) throw new HostArgumentError('Sotto Connect could not be changed. Check the running host and its Relay address, then try again.')
-        write(off ? 'Reach this computer from anywhere: off\n' : terminalConnectLink(result.connectLink!.link))
+        if (result.error === CONNECT_NOT_OFFERED) throw new HostArgumentError(CONNECT_NOT_OFFERED)
+        if (result.error || result.state?.connectEnabled !== !off) throw new HostArgumentError('Sotto Connect could not be changed. Check the running host and its Relay address, then try again.')
+        if (off) write('Reach this computer from anywhere: off\n')
+        else if (result.connectLink) write(terminalConnectLink(result.connectLink.link, color))
+        else throw new HostArgumentError('Sotto Connect is on, but no Connect link was made. Check the host’s Relay address and run sotto-host connect again.')
       } else write(JSON.stringify(result) + '\n')
     } catch (error) {
       console.error(error instanceof HostArgumentError ? error.message : 'The running host could not complete this action. Check its data folder and try again.')

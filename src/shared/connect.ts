@@ -1,3 +1,5 @@
+import { z } from 'zod'
+
 export const CONNECT_RENDERER_ARGUMENT = '--sotto-connect-enabled'
 export const CONNECT_LINK = 'phones:connect-link'
 
@@ -26,9 +28,16 @@ export const CONNECT_CLOSE = {
   'computer-gone': 4014,
 } as const
 
-export type ConnectRelayStatus =
-  | { state: 'connecting' | 'attached' }
-  | { state: 'refused'; reason: keyof typeof CONNECT_CLOSE }
-  | { state: 'retrying'; delayMs: number }
+const connectRelayStatusSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.enum(['connecting', 'attached']) }),
+  z.object({ state: z.literal('refused'), reason: z.enum(Object.keys(CONNECT_CLOSE) as (keyof typeof CONNECT_CLOSE)[]) }),
+  z.object({ state: z.literal('retrying'), delayMs: z.number() }),
+])
+export type ConnectRelayStatus = z.infer<typeof connectRelayStatusSchema>
 
-export type DesktopConnectStatus = ConnectRelayStatus | { state: 'off' } | { state: 'failed'; reason: 'invalid-address' | 'start-failed' }
+export const desktopConnectStatusSchema = z.discriminatedUnion('state', [
+  ...connectRelayStatusSchema.options,
+  z.object({ state: z.literal('off') }),
+  z.object({ state: z.literal('failed'), reason: z.enum(['invalid-address', 'start-failed']) }),
+])
+export type DesktopConnectStatus = z.infer<typeof desktopConnectStatusSchema>

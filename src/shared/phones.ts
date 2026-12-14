@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { CONNECT_CLOSE, type DesktopConnectLink, type DesktopConnectStatus } from './connect'
+import { desktopConnectStatusSchema, type DesktopConnectLink, type DesktopConnectStatus } from './connect'
 import { CONNECT_RELAY_ADDRESS_MAX_LENGTH } from './settings'
 
 export const PHONES_GET = 'phones:get'
@@ -139,12 +139,7 @@ export type HostAdminPhonesCommand = z.infer<typeof hostAdminPhonesCommandSchema
 export const phonesStateSchema = z.object({
   connectEnabled: z.boolean().optional(),
   connectRelayAddress: z.string().max(CONNECT_RELAY_ADDRESS_MAX_LENGTH).optional(),
-  connectStatus: z.discriminatedUnion('state', [
-    z.object({ state: z.enum(['off', 'connecting', 'attached']) }),
-    z.object({ state: z.literal('retrying'), delayMs: z.number() }),
-    z.object({ state: z.literal('refused'), reason: z.enum(Object.keys(CONNECT_CLOSE) as (keyof typeof CONNECT_CLOSE)[]) }),
-    z.object({ state: z.literal('failed'), reason: z.enum(['invalid-address', 'start-failed']) }),
-  ]).optional(),
+  connectStatus: desktopConnectStatusSchema.optional(),
   enabled: z.boolean(), localHostRunning: z.boolean(),
   phase: z.enum(['off', 'starting', 'on', 'failed', 'cleanup-failed']),
   tailscale: z.union([
