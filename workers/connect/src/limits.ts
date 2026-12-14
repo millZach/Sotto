@@ -65,6 +65,31 @@ export class AddressLimits extends DurableObject<Env> {
  * storage, since an eviction must not hand the day's budget back.
  */
 export class RelayBudget extends DurableObject<Env> {
+  // Pushes also come from computers on other relays, with no socket here. Check both rolling limits and reserve
+  // the APNs payload's bytes together. Only the aggregate day goes to storage.
+  private readonly pushes = new Map<string, number[]>()
+
+  takePush(relayId: string, address: string, bytes: number): 'over-budget' | 'too-many-pushes' | null {
+    if (this.spent() + bytes > this.budget()) return 'over-budget'
+    const now = Date.now()
+    const since = now - 60_000
+    // Updated entries move to the end, so only the expired ones need visiting.
+    for (const [key, times] of this.pushes) {
+      if (times[times.length - 1] > since) break
+      this.pushes.delete(key)
+    }
+    const ip = `ip:${address}`
+    const relayTimes = (this.pushes.get(relayId) ?? []).filter(at => at > since)
+    const addressTimes = (this.pushes.get(ip) ?? []).filter(at => at > since)
+    if (relayTimes.length >= LIMITS.relayPushesPerMinute || addressTimes.length >= LIMITS.addressPushesPerMinute) return 'too-many-pushes'
+    this.pushes.delete(relayId)
+    this.pushes.delete(ip)
+    this.pushes.set(relayId, [...relayTimes, now])
+    this.pushes.set(ip, [...addressTimes, now])
+    this.spend(bytes)
+    return null
+  }
+
   /** True once today's bytes are past the budget. */
   isOver(): boolean {
     return this.spent() > this.budget()

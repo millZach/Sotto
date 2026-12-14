@@ -1,4 +1,5 @@
 import { ADDRESS_HEADER, BUDGET_NAME, ROLE_HEADER, type Env } from './env'
+import { push } from './push'
 import { logEvent, readRelayId, refuse } from './wire'
 
 export { Relay } from './relay'
@@ -13,13 +14,17 @@ const PATH = /^\/v1\/relay\/([A-Za-z0-9_-]{22})\/(computer|phone)$/
  */
 export default {
   async fetch(request, env): Promise<Response> {
-    const match = PATH.exec(new URL(request.url).pathname)
+    const { pathname } = new URL(request.url)
+    // Cloudflare sets this on every request it serves; a run without it shares one address.
+    const address = request.headers.get('CF-Connecting-IP') ?? 'unknown'
+    if (request.method === 'POST' && (pathname === '/v1/push/grant' || pathname === '/v1/push')) {
+      return push(request, env, address, pathname === '/v1/push/grant' ? 'background' : 'alert')
+    }
+    const match = PATH.exec(pathname)
     if (!match || !readRelayId(match[1])) return new Response(null, { status: 404 })
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return new Response(null, { status: 426, headers: { Upgrade: 'websocket' } })
     if (env.RELAY_OFF === 'true') return refuse('relay-off')
     const [, relayId, role] = match
-    // Cloudflare sets this on every request it serves; a run without it shares one address.
-    const address = request.headers.get('CF-Connecting-IP') ?? 'unknown'
     if (await env.BUDGET.getByName(BUDGET_NAME).isOver()) return refuse('over-budget')
     const refusal = await env.ADDRESSES.getByName(address).attach(relayId)
     if (refusal) return refuse(refusal)

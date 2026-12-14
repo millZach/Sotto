@@ -1,6 +1,6 @@
 # Sotto Connect relay
 
-The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decision 3: a Cloudflare Worker that joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. It reads none of them and stores nothing about anyone. This is part 0's spike, slice 5 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
+The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decisions 3 and 8, is a Cloudflare Worker. It joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. Sotto's relay also sends push grants and sealed alerts through Apple. These are slices 5 and 16 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
 
 It has its own `package.json`, outside the app's dependencies. Its tests run inside workerd, Cloudflare's runtime:
 
@@ -17,7 +17,7 @@ Two WebSocket paths, each for one relay ID written as the Connect link writes it
 - `GET /v1/relay/<relay ID>/computer`: the computer that holds the relay ID.
 - `GET /v1/relay/<relay ID>/phone`: a phone reaching that computer.
 
-Anything else is `404`; a request that is not a WebSocket upgrade is `426`.
+These paths need a WebSocket upgrade (`426` without one). Apart from the two push requests below, anything else is `404`.
 
 **A phone's socket** carries records and nothing else: one binary message is one Noise transport message, at most 65,535 bytes, sent on as it is. Text, an empty message or a longer one closes the socket.
 
@@ -37,9 +37,33 @@ Anything else is `404`; a request that is not a WebSocket upgrade is `426`.
 
 The attach message is the desktop's `attachMessage` in `src/main/connect/keys.ts`: `sotto-connect attach v1\n`, the relay's origin as UTF-8 after its length (2 bytes, big-endian), the relay ID and the challenge. The relay takes the origin from the address it was reached at, so a signature for one relay attaches nowhere else. The proof holds when the first 16 bytes of the key's SHA-256 are the relay ID and the signature verifies. A computer that proves the relay ID again, after a reconnect, replaces the one before, whose phones are closed.
 
-## Refusals
+## Pushes
 
-Every refusal is a WebSocket close with a code and its name as the reason, which the apps word themselves. An attach refused before it reaches the relay ID's object is accepted and closed at once, so the apps read every refusal the same way.
+Both requests go to Sotto's relay, even for a computer with its own relay. Send JSON in the POST body, at most 8 KiB. Write the Apple device `token` in lowercase hex (up to 256 bytes before encoding). All other binary fields use base64url without padding. Signed messages below are UTF-8, one LF between fields and none at the end.
+
+- **Phone → `POST /v1/push/grant`** with `token`, `relayId` and `requestId` (16 fresh random bytes). The phone uses the request ID to match the background push to its pending request without naming the computer to Apple. Apple gets `aps` with only `content-available: 1`, plus `requestId` and `grant` outside it. The grant is `<expiry>.<MAC>`. Expiry is decimal Unix seconds 30 days ahead. The MAC is HMAC-SHA-256 over `sotto-connect grant v1\n<token>\n<relayId>\n<expiry>`. The relay keeps no copy and never returns it over HTTP.
+- **Computer → `POST /v1/push`** with `token`, `relayId`, `grant`, `sealed` and `proof`. The proof is the 32-byte Ed25519 public signing key followed by its 64-byte signature over `sotto-connect push v1\n<token>\n<relayId>\n<grant>\n<sealed>`. The relay checks the key against the relay ID, the signature, the MAC and the expiry. Apple gets only `sealed` (nonce, ciphertext and tag) and `aps` with `mutable-content: 1` and the alert body “A thread on your computer needs a look.” The computer folds identical alerts for one thread within a minute before sealing them (slice 17). The relay never sees a thread ID.
+
+Both count toward **30 pushes per relay ID and 60 per IP address in the last minute**. Before each attempt `RelayBudget` reserves the Apple payload's bytes against the same UTC day's budget as the sockets. Minute counts live in memory and can lapse on eviction. No token, grant or alert goes to storage or a log.
+
+Apple's acceptance gives an empty `204`. A refusal gives only its name. A `400` means `malformed`, `403` means `not-proven`, `410` means `token-gone` (stop using it), and `413` means `push-too-large` (Apple's payload exceeds 4,096 bytes). A `429` names `too-many-pushes` or `over-budget`, `502` says `push-failed` and `503` says `relay-off` or `push-off`.
+
+### Push secrets
+
+Only the operator of Sotto's relay sets these with `wrangler secret put` from this folder. Supply the values privately at the prompts. Leave them unset on an own relay. Its sockets work with pushes off.
+
+| Secret | What to supply |
+|---|---|
+| `APNS_AUTH_KEY` | The full Apple APNs signing key in PEM format from the `.p8` file |
+| `APNS_KEY_ID` | Its Apple Key ID |
+| `APNS_TEAM_ID` | The Apple Developer Team ID |
+| `PUSH_GRANT_KEY` | 32 random bytes encoded as base64url without padding |
+
+The Worker signs an ES256 provider token with WebCrypto and reuses it for up to 50 minutes. It sends only to `api.push.apple.com` for `com.millzach.sotto.ios`. Tests generate their own keys and intercept the request with a fake Apple endpoint. The live check waits for slice 18.
+
+## WebSocket refusals
+
+Every socket refusal is a WebSocket close with a code and its name as the reason, which the apps word themselves. An attach refused before it reaches the relay ID's object is accepted and closed at once, so the apps read every refusal the same way.
 
 | Code | Reason | When |
 |---|---|---|
@@ -59,9 +83,9 @@ Every refusal is a WebSocket close with a code and its name as the reason, which
 | 4013 | `record-too-large` | A record over 65,535 bytes. From the computer it closes the computer, and so its phones |
 | 4014 | `computer-gone` | The phone's computer went away |
 
-## Limits and what is kept
+## Socket limits and what is kept
 
-The numbers are ADR-0224's, to be tuned on the personal stage (`src/wire.ts`, `LIMITS`). Each limit is held three times, since a relay ID costs nothing to make: per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
+The numbers are ADR-0224's, to be tuned on the personal stage (`src/wire.ts`, `LIMITS`). A relay ID costs nothing to make, so sockets have limits per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
 
 - A relay ID's 64 MiB a minute is checked before each record is passed on. The address and whole-relay limits are counted in batches: a relay reports its bytes to its addresses every MiB and to the budget every 16 MiB, and once a minute while phones are connected, and closes what is over when the answer comes. So an address can pass its limit by up to a MiB from each relay ID it is on, and the relay its budget by up to 16 MiB from each busy relay ID, before the close. Checking those on every record would cost a call to another object for each one.
 - At each minute's report a relay with phones asks the budget even when it has nothing to add, so a quiet phone closes too once other relays have spent the day.

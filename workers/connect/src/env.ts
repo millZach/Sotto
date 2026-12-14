@@ -9,6 +9,11 @@ export interface Env {
   RELAY_OFF?: string
   /** The whole relay's bytes a UTC day, both ways. */
   DAILY_BYTE_BUDGET?: string
+  /** Only Sotto's relay has the four push secrets. */
+  APNS_AUTH_KEY?: string
+  APNS_KEY_ID?: string
+  APNS_TEAM_ID?: string
+  PUSH_GRANT_KEY?: string
 }
 
 /** The name of the one `RelayBudget` object, which counts the whole relay's day. */

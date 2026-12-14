@@ -20,6 +20,8 @@ export const LIMITS = {
   addressAttachesPerMinute: 30,
   addressRelaysAtOnce: 4,
   addressBytesPerMinute: 128 * MiB,
+  relayPushesPerMinute: 30,
+  addressPushesPerMinute: 60,
   /** A phone the computer has not admitted by then is closed, so nobody can sit on a relay ID. */
   admitWithinMs: 10_000,
   /** A computer that has not signed the challenge by then is closed. */
@@ -137,7 +139,13 @@ export function readComputerFrame(data: ArrayBuffer): ComputerFrame | null {
 
 /** A relay ID as a path names it: base64url without padding, in its one spelling, as the Connect link writes it. */
 export function readRelayId(text: string): Uint8Array | null {
-  if (!/^[A-Za-z0-9_-]{22}$/.test(text)) return null
+  return readBase64url(text, RELAY_ID_LENGTH)
+}
+
+/** Only the unpadded, canonical spelling may enter a signed message. */
+export function readBase64url(text: string, length?: number): Uint8Array | null {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]+$/.test(text) || text.length % 4 === 1) return null
+  if (length !== undefined && text.length !== Math.ceil(length * 4 / 3)) return null
   const bytes = decodeBase64url(text)
   return base64url(bytes) === text ? bytes : null
 }
@@ -184,6 +192,11 @@ export function attachMessage(origin: string, relayId: Uint8Array, challenge: Ui
  * of its SHA-256), and the signature must be over this relay's attach message for this challenge.
  */
 export async function provesRelayId(origin: string, relayId: Uint8Array, challenge: Uint8Array, proof: Uint8Array): Promise<boolean> {
+  return verifiesRelaySignature(relayId, attachMessage(origin, relayId, challenge), proof)
+}
+
+/** Both attach and push proofs carry the public signing key followed by its signature. */
+export async function verifiesRelaySignature(relayId: Uint8Array, message: Uint8Array, proof: Uint8Array): Promise<boolean> {
   if (proof.length !== PROOF_LENGTH) return false
   const signingKey = proof.slice(0, SIGNING_KEY_LENGTH)
   const signature = proof.slice(SIGNING_KEY_LENGTH)
@@ -191,7 +204,7 @@ export async function provesRelayId(origin: string, relayId: Uint8Array, challen
   if (!equalBytes(digest.subarray(0, RELAY_ID_LENGTH), relayId)) return false
   try {
     const key = await crypto.subtle.importKey('raw', signingKey, { name: 'Ed25519' }, false, ['verify'])
-    return await crypto.subtle.verify({ name: 'Ed25519' }, key, signature, attachMessage(origin, relayId, challenge))
+    return await crypto.subtle.verify({ name: 'Ed25519' }, key, signature, message)
   } catch {
     // A key Web Crypto will not take proves nothing.
     return false
