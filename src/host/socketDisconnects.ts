@@ -53,7 +53,7 @@ export interface SocketCloseInfo {
 /** One closed WebSocket's diagnostic record, written to `socket-disconnect-diagnostics.jsonl`. */
 export interface SocketDisconnectEvent extends SocketCloseInfo {
   readonly side: 'client' | 'host'
-  readonly route?: 'tailnet' | 'ssh' | 'loopback' | undefined
+  readonly route?: 'tailnet' | 'ssh' | 'loopback' | 'connect' | undefined
   readonly peerKind?: 'desktop' | 'phone' | undefined
   readonly inFlight?: number | undefined
   readonly count?: number | undefined

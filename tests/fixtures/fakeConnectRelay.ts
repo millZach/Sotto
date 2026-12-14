@@ -5,15 +5,19 @@ import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
 import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
 
 const ORIGIN = 'https://relay.example'
-const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+export const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
-// src/host/socketFrames.ts accepts text only. These exchanges need only short, unfragmented RFC 6455 frames.
+// src/host/socketFrames.ts accepts text only. The relay carries unfragmented binary RFC 6455 frames.
 const FIN = 1 << 7
 const MASKED = 1 << 7
 
 function frame(opcode: number, body: Buffer): Buffer {
-  if (body.length > 125) throw new Error('The fake relay only sends short frames.')
-  return Buffer.concat([Buffer.from([FIN | opcode, body.length]), body])
+  const header = Buffer.alloc(body.length < 126 ? 2 : body.length <= 0xffff ? 4 : 10)
+  header[0] = FIN | opcode
+  header[1] = header.length === 2 ? body.length : header.length === 4 ? 126 : 127
+  if (header.length === 4) header.writeUInt16BE(body.length, 2)
+  if (header.length === 10) header.writeBigUInt64BE(BigInt(body.length), 2)
+  return Buffer.concat([header, body])
 }
 
 function receive(socket: Duplex, message: (body: Buffer) => void): void {
@@ -21,13 +25,17 @@ function receive(socket: Duplex, message: (body: Buffer) => void): void {
   socket.on('data', (chunk: Buffer) => {
     pending = Buffer.concat([pending, chunk])
     while (pending.length >= 6) {
-      const length = pending[1]! & 0x7f
-      if (length > 125 || !(pending[1]! & MASKED)) throw new Error('Expected a short masked frame.')
-      if (pending.length < 6 + length) return
+      if (!(pending[1]! & MASKED)) throw new Error('Expected a masked frame.')
+      const size = pending[1]! & 0x7f
+      const mask = size === 127 ? 10 : size === 126 ? 4 : 2
+      if (pending.length < mask + 4) return
+      const length = size === 127 ? Number(pending.readBigUInt64BE(2)) : size === 126 ? pending.readUInt16BE(2) : size
+      const end = mask + 4 + length
+      if (pending.length < end) return
       const opcode = pending[0]! & 0x0f
-      const body = pending.subarray(6, 6 + length)
-      for (let i = 0; i < length; i++) body[i] = body[i]! ^ pending[2 + i % 4]!
-      pending = pending.subarray(6 + length)
+      const body = pending.subarray(mask + 4, end)
+      for (let i = 0; i < length; i++) body[i] = body[i]! ^ pending[mask + i % 4]!
+      pending = pending.subarray(end)
       if (opcode === 8) { socket.end(frame(8, body)); return }
       if (opcode !== 2) throw new Error('Expected a binary message.')
       message(body)
@@ -48,6 +56,7 @@ export async function fakeConnectRelay() {
   const server = createServer()
   const sockets = new Set<Duplex>()
   const received: { kind: number; connection?: number }[] = []
+  const phones = new Map<number, (record: Buffer) => void>()
   let refusal: Buffer | undefined
   let computer: Duplex | undefined
   server.on('upgrade', (request, socket) => {
@@ -70,7 +79,10 @@ export async function fakeConnectRelay() {
         computer = socket
         socket.write(frame(2, Buffer.from([TO_COMPUTER.attached])))
       } else {
-        received.push({ kind: body[0]!, connection: body.readUInt32BE(1) })
+        const kind = body[0]!, connection = body.readUInt32BE(1)
+        received.push({ kind, connection })
+        if (kind === FROM_COMPUTER.record) phones.get(connection)?.(body.subarray(5))
+        if (kind === FROM_COMPUTER.close) phones.delete(connection)
       }
     })
   })
@@ -106,9 +118,12 @@ export async function fakeConnectRelay() {
       refusal = frame(8, body)
     },
     drop() { computer?.destroy() },
-    openPhone(connection: number) { phone(TO_COMPUTER.phoneOpened, connection) },
+    openPhone(connection: number, receive?: (record: Buffer) => void) {
+      if (receive) phones.set(connection, receive)
+      phone(TO_COMPUTER.phoneOpened, connection)
+    },
     phoneRecord(connection: number, record: Uint8Array) { phone(TO_COMPUTER.phoneRecord, connection, record) },
-    phoneClosed(connection: number) { phone(TO_COMPUTER.phoneClosed, connection) },
+    phoneClosed(connection: number) { phones.delete(connection); phone(TO_COMPUTER.phoneClosed, connection) },
     async close() {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>(resolve => server.close(() => resolve()))
