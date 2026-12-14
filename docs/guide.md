@@ -815,7 +815,7 @@ Sotto compresses what it sends a phone whose app offers it, as the iPhone's does
 
 ### Sotto Connect in Owl
 
-The desktop can make a Connect link now. Sotto's Connect relay is not live yet, and **Scan code** is coming to the iPhone. Until then you can pair on your tailnet as described above.
+The desktop and a [headless host](#phones-on-a-host) can make a Connect link now. Sotto's Connect relay is not live yet, and **Scan code** is coming to the iPhone. Until then you can pair on your tailnet as described above.
 
 1. In **Settings › Hosts & phones**, make sure **Run the local host** is on. Under **Phones**, turn on **Reach this computer from anywhere** on the **From anywhere** card. The card says whether this computer has reached the Connect relay.
 2. To use your own Connect relay, choose **Use my own** beside **Relay address**, enter its `https://` address and press **Save**. If you change the address, pair each phone again with a new Connect link. Pushed alerts will still go through Sotto's relay, sealed to the phone.
@@ -838,9 +838,27 @@ A host you added in **Settings › Hosts & phones** can serve its own threads to
 
 Turn on **Let phones reach forge**. The host checks the same three steps the Phones page does, on its own machine: **Tailscale on forge**, **Tailscale Serve on port 8443** and **Address phones use**. If another app on the host already uses 8443, the host uses 10000 instead and the step says so, as on this computer. Sotto installs nothing there. If Tailscale is not installed on the host, or not signed in, the first step says so and **Try again** checks again once it is. For its first five minutes after it starts, the host also checks again by itself every half minute, since a host that starts with its machine can come up before Tailscale does. If the tailnet has not turned Serve on, **Turn on Serve in Tailscale** opens Tailscale's page on this computer. On Linux, Tailscale lets an account change Serve only once that account is its operator; the step says so and shows `sudo tailscale set --operator=$USER`, with **Copy command**, to run on the host. Sotto never runs it.
 
-Then **Pair a phone** shows a code from the host, with the same countdown, **Make a new code** and **Cancel code** (or Escape). On the iPhone, **Add computer**, enter the host's name on your tailnet, then the code. The phone appears under **Paired phones**, able to answer on the host, with **Remove**, which asks in place before it unpairs the phone. While the dialog is open it reads the host every couple of seconds, so a phone that pairs or connects shows up there.
+Then **Pair a phone** shows a code from the host, with the same countdown, **Make a new code** and **Cancel code** (or Escape). On the iPhone, tap **Add computer**, enter the host's name on your tailnet, then the code.
 
-Phone access is the host's own setting. The host serves phones on a loopback port it remembers, puts Sotto's Serve setting back each time it starts and takes it away when it stops. Phones reach the host only while its host runs, and a host Sotto started runs until you stop it; after the machine restarts, it starts again when this computer connects. While the host is not connected, the dialog shows what it last said and changes nothing. Only phones that paired through phone access are listed; this computer, and any other desktop paired with the host, are not phones. A phone paired earlier with the host's own `--pairing-code` command stays paired but is not listed; use `--allow-answers` and `--revoke-client` for it.
+When both the desktop and the host have [Sotto Connect in Owl](#sotto-connect-in-owl), **Phones on forge** has a second card. Turn on **Reach forge from anywhere** to use Sotto's relay, or choose **Use my own** beside **Relay address** and save your relay's `https://` address. The card shows whether forge has reached the relay. **Pair a phone** asks forge for a Connect link over the admin connection. Scan the QR code or use **Copy link**. Closing the pairing dialog withdraws the link. To stop phone access without unpairing your phones, turn off both switches.
+
+A phone paired from this dialog by code or link appears under **Paired phones** and can answer on the host. **Remove** asks in place before it unpairs the phone. While the dialog is open it reads the host every couple of seconds, so a phone that pairs or connects shows up there.
+
+The host remembers both switches. For tailnet access it serves phones on a loopback port it remembers, puts Sotto's Serve setting back each time it starts and takes it away when it stops. Phones reach the host only while it runs. A host Sotto started runs until you stop it. After the machine restarts, the host starts again when this computer connects. While the desktop is disconnected, the dialog shows what it last read and changes nothing.
+
+#### Pair from the host's terminal
+
+On a running Owl host, `sotto-host connect` turns on **Reach this computer from anywhere** and prints a QR code and the Connect link. The link works once, for five minutes. Printing another replaces it. Keep the terminal private.
+
+From an extracted host archive, run the command with Node in a second terminal. Use the running host's data folder.
+
+```sh
+node host/index.js connect --data /path/to/sotto-data
+```
+
+To turn it off, run `sotto-host connect --off` (`node host/index.js connect --off --data /path/to/sotto-data`). The host keeps its key and paired phones.
+
+As with `--pairing-code`, a phone paired from a printed link can read and reply, stays outside the dialog's list and needs a separate grant to answer permission requests. Use `node host/index.js --data /path/to/sotto-data --allow-answers CLIENT_UUID` to give that phone permission or `--revoke-client CLIENT_UUID` to unpair it.
 
 ## Headless host
 

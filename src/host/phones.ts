@@ -1,11 +1,13 @@
 import type { HostService } from '../main/agents/hostService'
 import type { PairedClients } from '../main/agents/pairing'
 import type { SecureSettings } from '../main/agents/secureSettings'
+import type { DesktopConnectOptions } from '../main/phones/desktopConnect'
 import { PhoneAccess, type PhoneAccessEvent, type PhoneAccessOptions, type PhoneAccessPolicy, type PhoneAccessTailscale } from '../main/phones/phoneAccess'
 import { TailscaleCli } from '../main/phones/tailscale'
 import type { AppSettings } from '../shared/settings'
 import type { HostPhoneAccessSummary } from '../shared/hostProtocol'
 import type { HostAdminPhonesCommand, PhonesState } from '../shared/phones'
+import { relayOrigin } from '../shared/relayAddress'
 import type { DesktopClients } from './desktopClients'
 import type { HostPhonesAdministration, HostPhonesAnswer, HostTailnetAnswer } from './socketServer'
 
@@ -30,7 +32,8 @@ export interface HostPhoneAccessOptions {
   readonly pairing: PairedClients
   readonly policy?: PhoneAccessPolicy | undefined
   readonly settings: Pick<SecureSettings, 'update'>
-  readonly startup: Pick<AppSettings, 'phoneAccess' | 'phoneAccessName' | 'tailnetConnections'>
+  readonly startup: Pick<AppSettings, 'phoneAccess' | 'phoneAccessName' | 'tailnetConnections' | 'connectEnabled' | 'connectRelayAddress'>
+  readonly connect?: Omit<DesktopConnectOptions, 'settings'>
   /** The clients the launch script recorded as desktops. */
   readonly desktops: DesktopClients
   /** What the tailnet listener takes for desktops besides: provider sign-in, client updates, the shared receipts, and what health says. */
@@ -82,6 +85,9 @@ export function phoneAccessSummary(state: Pick<PhonesState, 'enabled' | 'phase'>
 
 export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhoneAccess {
   let current = { phoneAccess: options.startup.phoneAccess, phoneAccessName: options.startup.phoneAccessName, tailnetConnections: options.startup.tailnetConnections }
+  let connectSettings = options.connect
+    ? { connectEnabled: options.startup.connectEnabled, connectRelayAddress: options.startup.connectRelayAddress }
+    : undefined
   let revoking: Promise<void> = Promise.resolve()
   const revoked = (clientId: string): void => {
     options.onClientRevoked?.(clientId)
@@ -98,6 +104,7 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
     directory: options.directory, service: options.service, pairing: options.pairing,
     tailscale: options.tailscale ?? new TailscaleCli(),
     settings: () => current, policy: options.policy,
+    ...(options.connect ? { connect: { ...options.connect, settings: () => connectSettings! } } : {}),
     // A host has no browser. The desktop asks for the page with `open-serve-setup` and opens it itself.
     openExternal: async () => { throw new Error(NO_PAGE) },
     // A host its boot unit started may come up before tailscaled, which a user unit cannot wait for (ADR-0054).
@@ -109,6 +116,30 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
   const started = access.start().catch(() => options.log?.('phone-access-start-failed'))
   const command = async (request: HostAdminPhonesCommand): Promise<HostPhonesAnswer> => {
     await started
+    if (request.type === 'set-connect' || request.type === 'set-relay-address' || request.type === 'connect-link') {
+      const connect = access.connect
+      if (!connect || !connectSettings) return { state: access.get(), error: 'This host does not offer Sotto Connect.' }
+      if (request.type === 'set-relay-address' && request.address && !relayOrigin(request.address)) {
+        return { state: access.get(), error: 'Enter the https:// address of your Connect relay. Nothing was changed.' }
+      }
+      if (request.type !== 'connect-link' || request.action === 'print') {
+        const patch = request.type === 'set-relay-address'
+          ? { connectRelayAddress: request.address }
+          : { connectEnabled: request.type === 'connect-link' || request.enabled }
+        try { await options.settings.update(patch) }
+        catch { return { state: access.get(), error: 'Sotto Connect could not be saved on this host. Nothing was changed. Try again.' } }
+        connectSettings = { ...connectSettings, ...patch }
+        connect.settingsChanged()
+      }
+      await connect.settled()
+      if (request.type !== 'connect-link') return { state: access.get() }
+      if (request.action === 'cancel') {
+        connect.listener?.cancelLink()
+        return { state: access.get() }
+      }
+      const connectLink = connect.listener?.mintLink(request.action === 'print' ? 'terminal' : 'dialog') ?? null
+      return { state: access.get(), connectLink }
+    }
     if (request.type === 'set-enabled') {
       try { await options.settings.update({ phoneAccess: request.enabled }) }
       catch { options.log?.('phone-access-setting-failed'); return { state: access.get(), error: NOT_SAVED } }

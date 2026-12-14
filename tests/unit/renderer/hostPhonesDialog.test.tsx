@@ -1,16 +1,18 @@
 // @vitest-environment jsdom
 import { hostsBridgeFixture, hostsState, hostStatus, phonesState } from '../../fixtures/renderer/hostBridges'
 import React from 'react'
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
+import vectors from '../../fixtures/connect/link-vectors.json'
+import * as owl from '../../../src/renderer/src/state/owlFeature'
 import { HostsSettings } from '../../../src/renderer/src/features/settings/HostsSettings'
 import { hostPhonesFailure, hostPhonesLabel } from '../../../src/renderer/src/features/settings/HostPhonesDialog'
 import { TAILSCALE_OPERATOR_COMMAND } from '../../../src/renderer/src/features/settings/hostTailnetWords'
 import type { HostPhonesView, HostsCommand, HostStatus } from '../../../src/shared/hosts'
 import type { PhonesState } from '../../../src/shared/phones'
 
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.restoreAllMocks() })
 
 const REMOTE = '22222222-2222-4222-8222-222222222222'
 const PHONE = { clientId: 'phone-1', name: 'Zach’s iPhone', pairedAt: '2026-10-03T09:00:00.000Z', connected: true, canAnswer: true }
@@ -56,6 +58,45 @@ it('sends the switch and each press on to the host', async () => {
   const dialog = await open(user)
   await user.click(within(dialog).getByRole('switch', { name: 'Let phones reach forge' }))
   expect(sent()).toContainEqual({ type: 'host-phones', id: REMOTE, command: { type: 'set-enabled', enabled: true } })
+})
+
+it('offers Connect only when both computers do, then changes the host’s relay and pairs over its admin connection', async () => {
+  const user = userEvent.setup()
+  const feature = vi.spyOn(owl, 'useOwlFeature').mockReturnValue(false)
+  const vector = vectors.links[1]!
+  const connectLink = vi.fn(async (_id: string, action: string) => action === 'mint'
+    ? { link: vector.text, expiresAt: new Date(Date.now() + 300_000).toISOString() } : null)
+  const snapshot = (patch: Partial<PhonesState>) => ({ phones: [{ id: REMOTE, state: phones({ enabled: false, phase: 'off', ...patch }) }] })
+  const off = snapshot({ connectEnabled: false, connectStatus: { state: 'off' } })
+  const published = hostsBridgeFixture({ initial: hostsState({ hosts: [host()], ...off }), commands: { connectLink } })
+  render(<HostsSettings localHostEnabled onLocalHostChange={async () => true} bridge={published.bridge} />)
+  const dialog = within(await open(user))
+  const name = 'Reach forge from anywhere'
+  expect(dialog.queryByRole('switch', { name })).toBeNull()
+  feature.mockImplementation(id => id === 'sotto-connect')
+  act(() => published.publish(snapshot({})))
+  expect(dialog.queryByRole('switch', { name })).toBeNull()
+  act(() => published.publish(off))
+  expect(dialog.getByRole('switch', { name: 'Let phones reach forge' })).not.toBeChecked()
+  await user.click(dialog.getByRole('switch', { name }))
+  expect(published.command).toHaveBeenCalledWith({ type: 'host-phones', id: REMOTE, command: { type: 'set-connect', enabled: true } })
+  act(() => published.publish(snapshot({ connectEnabled: true, connectStatus: { state: 'attached' } })))
+  expect(dialog.getByText(/Connected to Sotto’s relay/u)).toBeInTheDocument()
+  await user.click(dialog.getByRole('button', { name: 'Use my own' }))
+  fireEvent.change(dialog.getByRole('textbox', { name: 'Relay address' }), { target: { value: vector.relay } })
+  await user.keyboard('{Enter}')
+  expect(published.command).toHaveBeenCalledWith({ type: 'host-phones', id: REMOTE, command: { type: 'set-relay-address', address: vector.relay } })
+  act(() => published.publish(snapshot({ connectEnabled: true, connectStatus: { state: 'attached' }, connectRelayAddress: vector.relay })))
+  expect(dialog.getByText(/Pushed alerts still go through Sotto’s relay/u)).toBeInTheDocument()
+  const pair = dialog.getByRole('button', { name: 'Pair a phone' })
+  await user.click(pair)
+  const link = within(await screen.findByRole('dialog', { name: 'Pair a phone with forge' }))
+  expect(connectLink).toHaveBeenCalledWith(REMOTE, 'mint')
+  expect(link.getByRole('img', { name: 'Connect link as a QR code' })).toBeInTheDocument()
+  expect(link.getByText(vector.text)).toBeInTheDocument()
+  await user.keyboard('{Escape}')
+  expect(connectLink).toHaveBeenLastCalledWith(REMOTE, 'cancel')
+  expect(pair).toHaveFocus()
 })
 
 it('shows the host’s failed step with what to do there, and the command a Linux host needs', async () => {

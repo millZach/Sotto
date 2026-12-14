@@ -1,6 +1,6 @@
 import { isCompositionKey } from '../../agents/composerKeys'
 import React, { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Check, Copy, ExternalLink, Info, Network } from 'lucide-react'
+import { AlertTriangle, Check, Copy, ExternalLink, Info } from 'lucide-react'
 import { i18n } from '@lingui/core'
 import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
@@ -12,10 +12,10 @@ import { ConfirmationDialog } from '../../components/ConfirmationDialog'
 import { Field } from '../../components/Field'
 import { Toggle } from '../../components/Toggle'
 import { writeClipboard } from '../../agents/richActions'
-import { countdown, PhoneRow, PhoneSwitch, StepMark, usePhoneAccessSwitch, type Step } from './phoneParts'
+import { countdown, PhoneRow, StepMark, usePhoneAccessSwitch, type Step } from './phoneParts'
 import { useTailscale } from './TailscaleConnect'
 import { shownWords, type LaterWords } from './laterWords'
-import { ConnectCard } from './ConnectCard'
+import { ConnectCard, TailnetCard } from './ConnectCard'
 import { PairPhone } from './PairPhoneDialog'
 import './hosts.css'
 import './phones.css'
@@ -228,15 +228,8 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, connectSettings, 
     {connectSettings ? <>
       {betaRow}
       <div className="connect-ways">
-        <div className="connect-way">
-          <h4><Network size={18} aria-hidden="true" /><span>{t`On your tailnet`}</span>
-            <PhoneSwitch setting="phone-access" label={t`Let phones connect`} checked={phoneAccess} disabled={disabled} onChange={turn} />
-          </h4>
-          <p className="tt-paragraph"><Trans>Phones reach this computer over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect.</Trans></p>
-          {switchErrors}
-          {on ? <details><summary><Check size={15} aria-hidden="true" /><Trans>Ready on port {servePort}.</Trans></summary>{steps}</details> : phoneAccess || failure ? steps : null}
-          {connectSettings.connectEnabled && <p className="tt-paragraph"><Trans>Turning this off does not stop paired phones while Sotto Connect is on.</Trans></p>}
-        </div>
+        <TailnetCard enabled={phoneAccess} ready={on} servePort={servePort} disabled={disabled} onChange={turn}
+          errors={switchErrors} steps={on || phoneAccess || failure ? steps : null} connectEnabled={connectSettings.connectEnabled} />
         <ConnectCard enabled={connectSettings.connectEnabled} address={connectSettings.connectRelayAddress}
           status={state?.connectStatus ?? { state: 'off' }} disabled={!bridge || (!localHostRunning && !connectSettings.connectEnabled)} onUpdateSettings={onUpdateSettings} />
       </div>

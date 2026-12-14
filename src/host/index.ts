@@ -22,6 +22,7 @@ import { githubPullRequestMerged, githubPullRequestState } from '../main/agents/
 import { acquireHostLock, HOST_LOCK_HELD_EXIT_CODE, HostLockError, HostLockHeldError, readBootId, releaseHostLock, type HostLease } from './lock'
 import { ProviderSignIns, type ProviderSignInOptions } from './providerSignIn'
 import { startHostPhoneAccess, type HostPhoneAccess } from './phones'
+import { hostConnectKeyStore } from '../main/connect/keyStore'
 import { DesktopClients } from './desktopClients'
 import { CommandReceipts } from './commandReceipts'
 import { phonesCompressed, type PhoneAccessTailscale } from '../main/phones/phoneAccess'
@@ -54,6 +55,7 @@ import { MODEL_VISUAL_KIND } from '../shared/models3d'
 import { SOUND_VISUAL_KIND } from '../shared/sounds'
 import { phoneSendsFor } from './phoneSends'
 import { socketDisconnects } from './socketDisconnects'
+import { terminalConnectLink } from './connectCli'
 
 export interface HeadlessHostOptions {
   dataDirectory: string
@@ -83,6 +85,8 @@ export interface HeadlessHostOptions {
   locateClient?: AgentRuntimeOptions['locateClient']
   /** Tests and end-to-end runs stand in for this machine's Tailscale, which phone access runs (ADR-0050). */
   tailscale?: PhoneAccessTailscale
+  /** Tests send the host's relay attachment to a loopback relay. */
+  connectWebSocket?: (url: string) => WebSocket
   /**
    * The host's own entry, `host/index.js` in its installation folder, which the command line passes. With it, a host Sotto
    * started can update itself when a paired desktop asks over its socket (ADR-0088); without it, it offers no such thing.
@@ -429,10 +433,14 @@ async function startHostRuntime(options: HeadlessHostOptions) {
         const opencodeSignIn = runtime.opencodeSignIn ? { opencodeSignIn: runtime.opencodeSignIn } : {}
         const onDisconnect = socketDisconnects(directory)
         phones = startHostPhoneAccess({ directory, service: runtime.hostService, pairing, policy, settings, startup,
+          ...(owlFeatures['sotto-connect'] ? { connect: {
+            keys: await hostConnectKeyStore(directory, options.keyFile),
+            ...(options.connectWebSocket ? { webSocket: options.connectWebSocket } : {}),
+          } } : {}),
           // A revoked desktop's account copies, and their secrets, are deleted with it (ADR-0205, amending ADR-0025).
           ...(pluginAccountCopies ? { onClientRevoked: (clientId: string) => { void pluginAccountCopies.forgetDesktop(clientId).catch(() => options.log?.('plugin-account-copies-not-forgotten')) } } : {}),
           desktops, listener: { signIns, ...opencodeSignIn, watcherDesktops: desktops, clientUpdates: true, receipts, pullRequestConfirmations, about, delegation, ...hostUpdate, ...listenerServices, ...(options.sottoVersion ? { sottoVersion: options.sottoVersion } : {}),
-            // Phones reach only the tailnet listener; the one with the administrative routes counts every client a desktop.
+            // The listener with the administrative routes counts every client a desktop.
             ...(options.compressPhones === false ? { compressPhones: false } : {}), phoneSends: phoneSendsFor(directory), onDisconnect },
           ...(options.tailscale ? { tailscale: options.tailscale } : {}), ...(options.log ? { log: options.log } : {}) })
         const tailnet = phones
@@ -539,26 +547,33 @@ export function hostStartExitCode(error: unknown): number {
 }
 
 /** The process stays available without a provider connection; SIGTERM and SIGINT stop it cleanly. */
-export async function runHeadlessCommandLine(): Promise<void> {
-  const args = process.argv.slice(2)
+export async function runHeadlessCommandLine(args = process.argv.slice(2), write: (text: string) => void = text => process.stdout.write(text)): Promise<void> {
   const adminFlags = ['--pairing-code', '--allow-answers', '--deny-answers', '--revoke-client']
-  const action = args.find(argument => adminFlags.includes(argument))
+  const action = args[0] === 'connect' ? 'connect' : args.find(argument => adminFlags.includes(argument))
   if (action) {
     try {
       const index = args.indexOf(action)
-      const clientId = action === '--pairing-code' ? undefined : args[index + 1]
-      if (action !== '--pairing-code' && (!clientId || clientId.startsWith('--'))) throw new HostArgumentError('Choose a paired client by its client ID.')
-      const options = parseHostArguments(args.filter((_, position) => position !== index && (clientId === undefined || position !== index + 1)))
+      const connect = action === 'connect', off = connect && args.includes('--off')
+      const needsClient = !connect && action !== '--pairing-code'
+      const clientId = needsClient ? args[index + 1] : undefined
+      if (needsClient && (!clientId || clientId.startsWith('--'))) throw new HostArgumentError('Choose a paired client by its client ID.')
+      const options = parseHostArguments(args.filter((arg, position) => position !== index && (!needsClient || position !== index + 1) && !(off && arg === '--off')))
       const descriptor = JSON.parse(await readFile(join(options.dataDirectory, 'host-listener.json'), 'utf8')) as { port: number; hostId: string; adminToken: string }
       if (!Number.isInteger(descriptor.port) || descriptor.port < 1 || descriptor.port > 65535 || typeof descriptor.adminToken !== 'string') throw new Error('The host descriptor is invalid.')
-      const response = await fetch('http://127.0.0.1:' + descriptor.port + '/v1/admin/' + action.slice(2), {
+      const route = connect ? 'phones-command' : action.slice(2)
+      const body = connect ? { command: off ? { type: 'set-connect', enabled: false } : { type: 'connect-link', action: 'print' } }
+        : clientId ? { clientId } : undefined
+      const response = await fetch('http://127.0.0.1:' + descriptor.port + '/v1/admin/' + route, {
         method: 'POST', headers: { Authorization: 'Bearer ' + descriptor.adminToken, 'Content-Type': 'application/json' },
-        ...(clientId ? { body: JSON.stringify({ clientId }) } : {}), signal: AbortSignal.timeout(10000), redirect: 'error',
+        ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(10000), redirect: 'error',
       })
       if (!response.ok) throw new Error('The host refused this administration request.')
-      const result = await response.json() as { hostId?: string }
+      const result = await response.json() as { hostId?: string; error?: string; state?: { connectEnabled?: boolean }; connectLink?: { link: string } | null }
       if (result.hostId !== descriptor.hostId) throw new Error('The host identity changed.')
-      process.stdout.write(JSON.stringify(result) + '\n')
+      if (connect) {
+        if (result.error || result.state?.connectEnabled !== !off || (!off && !result.connectLink)) throw new HostArgumentError('Sotto Connect could not be changed. Check the running host and its Relay address, then try again.')
+        write(off ? 'Reach this computer from anywhere: off\n' : terminalConnectLink(result.connectLink!.link))
+      } else write(JSON.stringify(result) + '\n')
     } catch (error) {
       console.error(error instanceof HostArgumentError ? error.message : 'The running host could not complete this action. Check its data folder and try again.')
       process.exitCode = 1
@@ -579,7 +594,7 @@ export async function runHeadlessCommandLine(): Promise<void> {
   process.on('SIGTERM', stop)
   process.on('SIGINT', stop)
   try {
-    const options = parseHostArguments(process.argv.slice(2))
+    const options = parseHostArguments(args)
     // Read once: the provider processes this host starts must not inherit the mark, nor the phone compression switch.
     delete process.env.SOTTO_HOST_STARTED_BY
     delete process.env.SOTTO_HOST_COMPRESS_PHONES
@@ -588,7 +603,7 @@ export async function runHeadlessCommandLine(): Promise<void> {
     // The entry this process runs is where the host was installed, which a host that updates itself reads (ADR-0088).
     host = await startHeadlessHost({ ...options, ...(process.argv[1] ? { entryPath: process.argv[1] } : {}), log: event => console.error('[Sotto] ' + event) })
     if (stopping) stop()
-    else { console.error('[Sotto] host-ready'); if (host.descriptor) process.stdout.write(JSON.stringify({ ...host.descriptor, event: 'ready' }) + '\n') }
+    else { console.error('[Sotto] host-ready'); if (host.descriptor) write(JSON.stringify({ ...host.descriptor, event: 'ready' }) + '\n') }
   } catch (error) {
     clearInterval(keepAlive)
     process.removeListener('SIGTERM', stop)

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { expect, it } from 'vitest'
 import vectors from '../../fixtures/connect/link-vectors.json'
-import { connectQr } from '../../../src/renderer/src/features/settings/connectQr'
+import { connectQr } from '../../../src/shared/connectQr'
 
 it('encodes the published Connect link as a version 10-L byte-mode QR code', () => {
   // Independent vector from qrcode-terminal's QRCode, makeImpl(false, 0). Hash all 57 rows, no border.

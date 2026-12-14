@@ -49,6 +49,7 @@ import { ProviderSignInRefusal, type ProviderSignIns } from './providerSignIn'
 import { DEFLATE_RESPONSE, deflateOffered, SocketFrames } from './socketFrames'
 import { CutBodies, deltaWithoutAgentSteps, detailWithoutAgentSteps, stripAgentSteps } from '../shared/activityBodies'
 import { hostAdminPhonesCommandSchema, type HostAdminPhonesCommand, type PhonesState } from '../shared/phones'
+import type { DesktopConnectLink } from '../shared/connect'
 import { CommandReceipts, type CommandReceipt } from './commandReceipts'
 import { HttpBudgets } from './httpBudgets'
 import { PAGE_REQUESTS_PER_MINUTE, QUESTION_PAGE_PATH, serveQuestionPage } from './questionPageRoute'
@@ -525,7 +526,12 @@ export interface TailnetAdmission {
   readonly phonesAdmitted: () => boolean
 }
 /** What the administrative phone routes answer: the state after the command, and Tailscale's page or a refusal when it gave one. */
-export interface HostPhonesAnswer { readonly state: PhonesState; readonly url?: string | undefined; readonly error?: string | undefined }
+export interface HostPhonesAnswer {
+  readonly state: PhonesState
+  readonly connectLink?: DesktopConnectLink | null
+  readonly url?: string | undefined
+  readonly error?: string | undefined
+}
 /**
  * What the administrative tailnet route answers (ADR-0053): the host's `tailnetConnections` setting after the request,
  * its phone access state, whose checks and address say how Serve came out, and the sentence it refused a change with.

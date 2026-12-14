@@ -5,7 +5,7 @@ import type { DesktopConnectLink } from '../../../../shared/connect'
 import type { PhonesBridge, PhonesState } from '../../../../shared/phones'
 import { writeClipboard } from '../../agents/richActions'
 import { Button } from '../../components/Button'
-import { connectQr } from './connectQr'
+import { connectQr } from '../../../../shared/connectQr'
 import { HostsModal } from './HostsModal'
 import { countdown } from './phoneParts'
 
@@ -27,15 +27,16 @@ interface Pairing {
 }
 
 /** A link's own code can only be redeemed inside the Connect handshake. */
-export function PairPhone({ bridge, state, machine, connect, buttonRef }: {
-  bridge: PhonesBridge | undefined; state: PhonesState | null; machine: string; connect: boolean
-  buttonRef: RefObject<HTMLButtonElement | null>
+export function PairPhone({ bridge, state, machine, connect, buttonRef, hostName, disabled }: {
+  bridge: Pick<PhonesBridge, 'command' | 'connectLink'> | undefined; state: PhonesState | null; machine: string; connect: boolean
+  buttonRef: RefObject<HTMLButtonElement | null>; hostName?: string; disabled?: boolean
 }): ReactNode {
   const { t } = useLingui()
   const [pairing, setPairing] = useState<Pairing | null>(null)
   const errors = {
     'make-link': t`Sotto couldn’t make a Connect link. Nothing was paired. Check the relay status above and try again.`,
-    'make-code': t`Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again.`,
+    'make-code': hostName ? t`Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones reach ${hostName} and try again.`
+      : t`Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again.`,
     'cancel-link': t`Sotto couldn’t cancel the Connect link. Make a new link to replace it or wait five minutes for it to expire.`,
     'cancel-code': t`Sotto couldn’t cancel the pairing code. Make a new code to replace it or wait five minutes for it to expire.`,
   }
@@ -75,18 +76,18 @@ export function PairPhone({ bridge, state, machine, connect, buttonRef }: {
     setPairing(null)
   }
   return <div className="connect-pair">
-    <Button ref={buttonRef} disabled={!state?.localHostRunning || !(tailnet || withLink)} onClick={() => void show()}>
+    <Button ref={buttonRef} disabled={disabled || !state?.localHostRunning || !(tailnet || withLink)} onClick={() => void show()}>
       <Plus size={16} aria-hidden="true" />{t`Pair a phone`}
     </Button>
     <p className="tt-paragraph">{withLink ? t`Shows a Connect link to scan. It works once, for five minutes.`
       : tailnet ? t`Shows a code to type. It works once, for five minutes.` : t`Turn on one of the switches above first.`}</p>
     {failure && <p role="alert" className="tt-paragraph">{errors[failure]}</p>}
-    {pairing && <PairPhoneDialog pairing={pairing} machine={machine} busy={busy} onClose={close} onNew={() => void show()} />}
+    {pairing && <PairPhoneDialog pairing={pairing} machine={machine} hostName={hostName} busy={busy} onClose={close} onNew={() => void show()} />}
   </div>
 }
 
-function PairPhoneDialog({ pairing, machine, busy, onClose, onNew }: {
-  pairing: Pairing; machine: string; busy: boolean; onClose: () => void; onNew: () => void
+function PairPhoneDialog({ pairing, machine, hostName, busy, onClose, onNew }: {
+  pairing: Pairing; machine: string; hostName: string | undefined; busy: boolean; onClose: () => void; onNew: () => void
 }): ReactNode {
   const { t } = useLingui()
   const { link, code } = pairing
@@ -120,7 +121,7 @@ function PairPhoneDialog({ pairing, machine, busy, onClose, onNew }: {
   }, [copied])
   const { text: expires, fraction } = countdown((link ?? code!).expiresAt, now)
   const spelled = code?.code.split('').join(' ')
-  return <HostsModal className="connect-dialog" title={t`Pair a phone with this computer`} onClose={onClose} footer={null}>
+  return <HostsModal className="connect-dialog" title={hostName ? t`Pair a phone with ${hostName}` : t`Pair a phone with this computer`} onClose={onClose} footer={null}>
     <Button className="connect-close" variant="ghost" iconOnly aria-label={t`Close`} onClick={onClose}><X size={16} /></Button>
     <p className="tt-paragraph">{words.intro}</p>
     <div className="connect-link" role="group" aria-label={words.label}>
@@ -133,7 +134,8 @@ function PairPhoneDialog({ pairing, machine, busy, onClose, onNew }: {
               <p className="tt-paragraph">{words.instructions}</p>
               <span className="phones-code__value" aria-hidden="true">{code.code.slice(0, 4)}<i />{code.code.slice(4)}</span>
               <span className="tt-visually-hidden"><Trans>Pairing code {spelled}</Trans></span>
-            </> : <p className="tt-paragraph"><Trans>Typing a code instead needs Let phones connect.</Trans></p>}
+            </> : <p className="tt-paragraph">{hostName ? <Trans>Typing a code instead needs Let phones reach {hostName}.</Trans>
+              : <Trans>Typing a code instead needs Let phones connect.</Trans>}</p>}
           </div>
         </div>
         <span className="phones-count">

@@ -4,13 +4,17 @@ import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { startHeadlessHost } from '../../src/host'
+import { runHeadlessCommandLine, startHeadlessHost, type HeadlessHostOptions } from '../../src/host'
+import { readConnectLink } from '../../src/main/connect/link'
+import { x25519KeyPair } from '../../src/main/connect/noise'
+import { hostPairingSchema } from '../../src/shared/hostProtocol'
+import { fakeConnectRelay, openPhone } from '../fixtures/fakeConnectRelay'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
 import type { PhoneAccessTailscale } from '../../src/main/phones/phoneAccess'
 import { standInTailscale } from '../fixtures/standInTailscale'
-import type { HostAdminPhonesCommand, PhonesState } from '../../src/shared/phones'
+import type { HostAdminPhonesCommand } from '../../src/shared/phones'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
-import { phonesOff } from '../../src/host/socketServer'
+import { phonesOff, type HostPhonesAnswer } from '../../src/host/socketServer'
 import { ensureFixtureDesktopAnswers } from '../fixtures/sshDesktopAnswers'
 import { rawPeer } from '../fixtures/rawHostPeer'
 
@@ -27,7 +31,7 @@ afterEach(async () => {
   if (dirname(root) === tmpdir() && root.includes('sotto-host-phones-')) await rm(root, { recursive: true, force: true })
 })
 
-async function start(tailscale: PhoneAccessTailscale, options: { startedBy?: 'launch-script'; log?: (event: string) => void; compressPhones?: boolean } = {}) {
+async function start(tailscale: PhoneAccessTailscale, options: Pick<HeadlessHostOptions, 'startedBy' | 'log' | 'compressPhones' | 'sottoVersion' | 'connectWebSocket'> = {}) {
   const providers = { codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost() }
   const host = await startHeadlessHost({ dataDirectory: root, port: 0, providers, reasoner: e2eAgentReasoner, tailscale, ...options })
   hosts.push(host)
@@ -35,7 +39,7 @@ async function start(tailscale: PhoneAccessTailscale, options: { startedBy?: 'la
   const url = `http://127.0.0.1:${host.descriptor!.port}`
   const admin = async (route: 'phones' | 'phones-command' | 'tailnet' | 'pairing-code' | 'revoke-client' | 'deny-answers', body: unknown, token = adminToken) => {
     const response = await fetch(`${url}/v1/admin/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    return { status: response.status, body: await response.json() as { hostId: string; state: PhonesState; enabled?: boolean; url?: string; error?: string; code?: string; revoked?: boolean } }
+    return { status: response.status, body: await response.json() as HostPhonesAnswer & { hostId: string; enabled?: boolean; code?: string; revoked?: boolean } }
   }
   const command = async (input: HostAdminPhonesCommand) => (await admin('phones-command', { command: input })).body
   const read = async () => (await admin('phones', {})).body.state
@@ -73,6 +77,38 @@ async function unassignedPort(): Promise<number> {
   }
   throw new Error('No loopback port under the ephemeral ranges was free.')
 }
+
+it('prints a Connect link and QR from the host CLI, grants answers only on request, and turns Connect off', async () => {
+  const relay = await fakeConnectRelay()
+  hosts.push(relay)
+  const { host, command, read } = await start(standInTailscale().tailscale, { sottoVersion: '0.1.43-owl.20261213.1', connectWebSocket: relay.webSocket })
+  const cli = async (...args: string[]) => {
+    let output = ''
+    await runHeadlessCommandLine([...args, '--data', root], text => { output += text })
+    return output
+  }
+  const pair = async (text: string, connection: number) => {
+    const link = readConnectLink(text)
+    const phone = await openPhone(relay, connection, x25519KeyPair(), link.handshakeKey, link)
+    const paired = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'iPhone' })).toString()))
+    phone.close()
+    return paired
+  }
+  await command({ type: 'set-relay-address', address: relay.relayAddress })
+  const output = await cli('connect')
+  expect(/[▀▄]/u.test(output)).toBe(true)
+  await vi.waitFor(async () => expect((await read()).connectStatus?.state).toBe('attached'))
+  const printed = await pair(output.split('\n').find(line => line.startsWith('sotto://connect#'))!, 1)
+  const mayAnswer = async () => (await client(host.descriptor!.port, printed.token).connect()).capabilities.mayAnswer
+  expect(await mayAnswer()).toBe(false)
+  await cli('--allow-answers', printed.clientId)
+  expect(await mayAnswer()).toBe(true)
+  const dialog = await command({ type: 'connect-link', action: 'mint' })
+  const listed = await pair(dialog.connectLink!.link, 2)
+  expect((await read()).phones).toMatchObject([{ clientId: listed.clientId, canAnswer: true }])
+  await cli('connect', '--off')
+  expect(await read()).toMatchObject({ connectEnabled: false, connectStatus: { state: 'off' } })
+})
 
 it('turns phone access on from the administrative routes, serves the host on a loopback port of its own, and pairs a phone there', async () => {
   const stand = standInTailscale()

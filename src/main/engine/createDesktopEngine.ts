@@ -20,7 +20,6 @@ import { MEMORY_CHANGED } from '../../shared/memory'
 import { MODEL_VISUAL_KIND, MODELS_3D_LISTED_MAX, PLUGINS_MODEL_3D_CHANGED, PLUGINS_MODELS_3D_REMOVED } from '../../shared/models3d'
 import { NEXT_PROMPT_CHANGED } from '../../shared/nextPrompt'
 import { PHONES_CHANGED } from '../../shared/phones'
-import { SOTTO_CONNECT_RELAY } from '../../shared/relayAddress'
 import { isMailPlugin, PLUGIN_USE_THREAD_TITLE_MAX, PLUGINS_COPIES_CHANGED, PLUGINS_ELEVENLABS_SPENT_CHANGED, PLUGINS_MAIL_GRANTS_CHANGED, PLUGINS_MESHY_CREDITS_CHANGED } from '../../shared/plugins'
 import { POPUP_THREAD } from '../../shared/popup'
 import { REQUEST_DRAFT_CHANGED } from '../../shared/requestDrafts'
@@ -959,6 +958,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
   desktopHosts.useBoot(hostBoot)
 
   const hostPhones = new HostPhones({
+    connectAvailable: owlFeatures['sotto-connect'],
     hosts: { links: () => desktopHosts.phonesLinks(), subscribe: listener => desktopHosts.subscribe(() => listener()) },
     openExternal: async url => { if (e2eConfiguration === null) await shellBridge.openExternal(url) },
     log,
@@ -974,7 +974,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
         keys: desktopConnectKeyStore(shellBridge.credentials),
         settings: () => ({
           connectEnabled: workingCopySettings.connectEnabled,
-          connectRelayAddress: workingCopySettings.connectRelayAddress || SOTTO_CONNECT_RELAY,
+          connectRelayAddress: workingCopySettings.connectRelayAddress,
         }),
       },
     } : {}),
@@ -1230,7 +1230,7 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
   })
   const cleanupHosts = registerHostsIpc(ipc, desktopHosts, senders, state => shellBridge.sendToMain(HOSTS_CHANGED, state), hostTailscale, { opencode: !heldProviders.has('opencode') })
   const cleanupPhones = registerPhonesIpc(ipc, phoneAccess, senders, state => shellBridge.sendToMain(PHONES_CHANGED, state))
-  const cleanupConnect = phoneAccess.connect && registerConnectIpc(ipc, phoneAccess.connect, senders)
+  const cleanupConnect = owlFeatures['sotto-connect'] ? registerConnectIpc(ipc, phoneAccess.connect, hostPhones, senders) : undefined
   const cleanupTeams = teams ? registerTeamsIpc(ipc, teams, senders, state => shellBridge.sendToMain(TEAMS_CHANGED, state)) : undefined
   const cleanupLocalApps = localApps ? registerLocalAppsIpc(ipc, localApps, senders, state => shellBridge.sendToMain(LOCAL_APPS_CHANGED, state)) : undefined
 

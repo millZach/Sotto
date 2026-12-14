@@ -1,4 +1,5 @@
 import type { DesktopConnectStatus } from '../../shared/connect'
+import { SOTTO_CONNECT_RELAY } from '../../shared/relayAddress'
 import type { AppSettings } from '../../shared/settings'
 import { startConnectListener } from '../connect/connectListener'
 import type { ConnectKeyStore } from '../connect/keyStore'
@@ -13,7 +14,7 @@ export interface DesktopConnectOptions {
   readonly webSocket?: (url: string) => WebSocket
 }
 
-/** The desktop's one relay attachment. It shares phone access's pairings but never waits for Tailscale. */
+/** One relay attachment per computer. It shares phone access's pairings but never waits for Tailscale. */
 export class DesktopConnect {
   private address: string | undefined
   private queue = Promise.resolve()
@@ -32,7 +33,7 @@ export class DesktopConnect {
 
   settingsChanged(): void {
     const settings = this.options.settings()
-    this.change(settings.connectEnabled ? settings.connectRelayAddress : undefined)
+    this.change(settings.connectEnabled ? settings.connectRelayAddress || SOTTO_CONNECT_RELAY : undefined)
   }
 
   settled(): Promise<void> { return this.queue }

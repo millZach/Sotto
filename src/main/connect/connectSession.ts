@@ -65,6 +65,7 @@ export interface ConnectSession {
 }
 
 interface LiveLink {
+  source: 'dialog' | 'terminal'
   linkId: Buffer
   secret: Buffer
   code: string
@@ -87,12 +88,12 @@ export function connectSessions(computer: Computer) {
     if (live) spend(live)
   }
 
-  function mintLink() {
+  function mintLink(source: LiveLink['source'] = 'dialog') {
     cancelLink()
     const { signingPublicKey, handshakePublicKey } = connectPublicKey(key)
     const { code, expiresAt } = pairing.issuePairingCode('connect')
     const linkId = randomBytes(LINK_ID_LENGTH), secret = randomBytes(KEY_LENGTH)
-    live = { linkId, secret, code, expiresAt, claimed: false }
+    live = { source, linkId, secret, code, expiresAt, claimed: false }
     const link = writeConnectLink({ relayAddress, relayId: relayIdOf(signingPublicKey), handshakeKey: handshakePublicKey, linkId, secret, code })
     return { link, expiresAt }
   }
@@ -148,8 +149,9 @@ export function connectSessions(computer: Computer) {
         // The first sealed call is the phone's proof of the PSK. Never redeem a code from another link.
         const paired = await pairing.redeem(link.code, call.name, phoneKey)
         spend(link)
+        // Only dialog pairings join the phone list that grants answers at pairing and every restart (ADR-0050).
+        if (link.source === 'dialog') computer.onPaired?.(paired.clientId)
         link = undefined
-        computer.onPaired?.(paired.clientId)
         answer('pair', { v: 1, hostId: computer.health().hostId, ...paired })
         return
       }

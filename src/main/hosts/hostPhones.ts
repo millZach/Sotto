@@ -2,6 +2,7 @@ import { t } from '@lingui/core/macro'
 import { z } from 'zod'
 
 import { phonesStateSchema, type HostPhonesCommand } from '../../shared/phones'
+import type { DesktopConnectLink } from '../../shared/connect'
 import type { HostPhonesView } from '../../shared/hosts'
 import type { PressConnection } from './adminConnection'
 import { HOST_ADMIN_COMMAND_TIMEOUT_MS, HostAdminRefused, hostAdminRequest } from './hostAdminRequest'
@@ -44,6 +45,7 @@ export interface HostPhonesHosts {
 }
 export interface HostPhonesOptions {
   readonly hosts: HostPhonesHosts
+  readonly connectAvailable?: boolean
   /** Opens Tailscale's page for turning Serve on, on this computer, on the user's press. */
   readonly openExternal: (url: string) => Promise<void>
   readonly fetch?: typeof fetch
@@ -56,6 +58,7 @@ export interface HostPhonesOptions {
 /** What the host's phone access routes answer: its state, and a page to open or a sentence when there is one. */
 export const hostPhonesAnswerSchema = z.object({
   v: z.literal(1), hostId: z.uuid(), state: phonesStateSchema,
+  connectLink: z.object({ link: z.string().startsWith('sotto://connect#').max(2048), expiresAt: z.iso.datetime() }).nullish(),
   url: z.string().max(2100).optional(), error: z.string().max(1000).optional(),
 })
 type Answer = z.infer<typeof hostPhonesAnswerSchema>
@@ -116,8 +119,19 @@ export class HostPhones {
 
   /** One press in the dialog. A refusal throws its sentence; the state the host answered with is shown either way. */
   async command(id: string, command: HostPhonesCommand): Promise<void> {
+    await this.press(id, command)
+  }
+
+  connectLink(id: string, action: 'mint' | 'cancel'): Promise<DesktopConnectLink | null> {
+    return this.press(id, { type: 'connect-link', action })
+  }
+
+  private async press(id: string, command: HostPhonesCommand | { type: 'connect-link'; action: 'mint' | 'cancel' }): Promise<DesktopConnectLink | null> {
     const entry = this.entries.get(id), link = this.link(id)
     if (!entry || !link) throw new Error(t`This host is not connected, so its phone access cannot be changed. Nothing was changed. Connect it, then try again.`)
+    if (command.type === 'set-connect' || command.type === 'set-relay-address' || command.type === 'connect-link') {
+      if (!this.options.connectAvailable || !entry.view.state?.connectStatus) throw new HostAdminRefused(400, t`The host refused the request.`)
+    }
     entry.pendingCommands++
     const run = entry.pending.then(async () => {
       let answer: Answer
@@ -132,13 +146,15 @@ export class HostPhones {
         if (!answer.url || !isTailscaleApprovalUrl(answer.url)) throw new Error(t`Tailscale did not give a page to open. Open the Tailscale admin console to turn on Serve.`)
         await this.options.openExternal(answer.url)
       }
+      return answer.connectLink ?? null
     }).finally(() => {
       entry.pendingCommands--
       this.set(id, { busy: entry.pendingCommands > 0 })
     })
-    entry.pending = run.catch(() => undefined)
+    // Never retain the one-use link on the queue or in the state sent to every window.
+    entry.pending = run.then(() => undefined, () => undefined)
     this.set(id, { busy: true })
-    await run
+    return run
   }
 
   close(): void {

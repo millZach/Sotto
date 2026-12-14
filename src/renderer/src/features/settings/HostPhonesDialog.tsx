@@ -9,8 +9,11 @@ import type { HostPhoneAccessSummary } from '../../../../shared/hostProtocol'
 import { Button } from '../../components/Button'
 import { Toggle } from '../../components/Toggle'
 import { writeClipboard } from '../../agents/richActions'
+import { useOwlFeature } from '../../state/owlFeature'
+import { ConnectCard, TailnetCard } from './ConnectCard'
 import { HostSshQuestion } from './HostSshQuestion'
 import { HostsModal } from './HostsModal'
+import { PairPhone } from './PairPhoneDialog'
 import { countdown, PhoneRow, StepMark, type Step } from './phoneParts'
 import { TAILSCALE_GUIDE_URL, TAILSCALE_OPERATOR_COMMAND } from './hostTailnetWords'
 import { shownWords, type LaterWords } from './laterWords'
@@ -91,6 +94,7 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   const id = host.id, name = host.name
   const connected = host.phase === 'connected'
   const state = view?.state
+  const connectStatus = useOwlFeature('sotto-connect') && bridge.connectLink ? state?.connectStatus : undefined
   // While the dialog is open main reads the host every couple of seconds; it is told again in time, and told when it closes.
   useEffect(() => {
     const watch = (watching: boolean): void => { void bridge.command({ type: 'watch-host-phones', id, watching }).catch(() => undefined) }
@@ -98,7 +102,7 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
     const timer = setInterval(() => watch(true), RENEW_WATCH_MS)
     return () => { clearInterval(timer); watch(false) }
   }, [bridge, id])
-  const code = state?.code ?? null
+  const code = connectStatus ? null : state?.code ?? null
   useEffect(() => {
     if (!code) return
     setNow(Date.now())
@@ -111,13 +115,14 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   useEffect(() => {
     const before = previous.current
     previous.current = state
-    if (!before?.code || state?.code) return
+    if (!before || (!connectStatus && (!before.code || state?.code))) return
     const added = state?.phones.find(phone => !before.phones.some(known => known.clientId === phone.clientId))
     const phone = added?.name ?? ''
     if (added) setAnnouncement(msg`${phone} is paired with ${name}.`)
+    if (connectStatus) return
     const focused = document.activeElement
     if (focused === null || focused === document.body || !focused.isConnected) queueMicrotask(() => pairButton.current?.focus())
-  }, [state, name])
+  }, [state, name, connectStatus])
 
   const run = async (command: HostPhonesCommand): Promise<boolean> => {
     setError(null)
@@ -155,66 +160,7 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
   const denied = state?.serve.status === 'failed' && state.serve.reason === 'denied'
   const readAt = view?.readAt ? time(view.readAt) : ''
 
-  const pairing = !on || !live ? null : code
-    ? (() => {
-      const left = countdown(code.expiresAt, now)
-      const spelled = [...code.code].join(' '), expires = left.text
-      return <div ref={codeBox} className="host-phones-code" role="group" aria-label={t`Pairing code from ${name}`} tabIndex={-1}
-        onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void run({ type: 'cancel-code' }) } }}>
-        <span className="phones-code__value" aria-hidden="true">{code.code.slice(0, 4)}<i />{code.code.slice(4)}</span>
-        <span className="tt-visually-hidden"><Trans>Pairing code {spelled}</Trans></span>
-        <div className="host-phones-code__copy">
-          <p className="tt-paragraph"><Trans>On your iPhone, tap <b>Add computer</b>, enter <b className="phones-mono">{machine}</b>, then this code.</Trans></p>
-          <span className="phones-count">
-            <span className="phones-count__bar" aria-hidden="true"><i style={{ width: `${left.fraction * 100}%` }} /></span>
-            <span><Trans>Works once. Expires in <b>{expires}</b></Trans></span>
-          </span>
-        </div>
-        <span className="host-phones-code__actions">
-          <Button variant="ghost" disabled={busy} onClick={() => void run({ type: 'show-code' })}>{t`Make a new code`}</Button>
-          <Button variant="ghost" disabled={busy} onClick={() => void run({ type: 'cancel-code' })}>{t`Cancel code`}</Button>
-        </span>
-      </div>
-    })()
-    : <div className="host-phones-pair">
-      <Button ref={pairButton} variant="secondary" disabled={busy} onClick={() => void run({ type: 'show-code' })}><Plus size={16} aria-hidden="true" />{t`Pair a phone`}</Button>
-      <p className="tt-paragraph"><Trans>Shows a code from {name} to type on your iPhone. It works once, for five minutes. A paired phone reads threads and replies; answering is its own switch.</Trans></p>
-    </div>
-
-  return <HostsModal title={t`Phones on ${name}`} onClose={onClose} busy={busy || starting} className="host-phones-dialog"
-    footer={<Button onClick={onClose}>{t({ message: 'Done', comment: 'Closes a dialog.' })}</Button>}>
-    <div className="hosts-settings phones-settings host-phones">
-      <p className="host-phones__intro tt-paragraph"><Trans>Reach {name}’s threads from Sotto on your iPhone, over Tailscale.</Trans></p>
-      {/* On a tailnet connection the dialog reads and changes phone access over an admin connection, whose sign-in Tailscale may hold (ADR-0053). */}
-      {approving ? <div className="hosts-notice host-phones-approval" role="status">
-        <Info size={16} aria-hidden="true" />
-        <div className="host-phones-approval__copy">
-          <p className="tt-paragraph"><Trans>Waiting for your approval in Tailscale. {name} uses Tailscale SSH, which asks you to approve this connection in your browser. The dialog fills in once you approve. Sotto waits up to 5 minutes.</Trans></p>
-          <span className="host-phones-approval__actions">
-            {host.tailscale?.url ? <Button aria-label={t`Open the Tailscale approval page for ${name}`} onClick={() => void bridge.command({ type: 'open-approval', id }).catch(() => undefined)}>{t`Open approval page`}</Button> : null}
-            <button type="button" className="host-setup__link tt-focusable" data-outside-link="" onClick={() => void window.sotto?.openExternalLink?.(TAILSCALE_GUIDE_URL)}>{t`Why Tailscale asks`}</button>
-          </span>
-        </div>
-      </div> : null}
-      {asking ? <HostSshQuestion prompt={asking} onAnswer={value => answer(asking, value)}
-        actions={<Button variant="secondary" onClick={() => void bridge.command({ type: 'stop-admin-sign-in', id }).catch(() => undefined)}>{t`Stop signing in`}</Button>} /> : null}
-      {/* Until the host is read, nothing here is known: the switch shows once it is, rather than reading off. */}
-      {connected && !state ? <ol className="phones-steps host-phones-steps host-phones-unread" aria-label={t`Phone access on ${name}`} aria-busy={!view?.error || undefined}>
-        <li data-step="waiting"><StepMark step="waiting" /><div className="phones-step__copy"><b>{t`Let phones reach ${name}`}</b>
-          <p className="tt-paragraph" role="status">{view?.error ? t`Not read.` : approving || asking ? t`Not read yet. The switch shows once Sotto reaches ${name} over SSH.` : t`Reading phone access on ${name}…`}</p></div></li>
-        {[t`Tailscale on ${name}`, t`Tailscale Serve on port 8443`, t`Paired phones`].map(title => <li key={title} data-step="waiting"><StepMark step="waiting" />
-          <div className="phones-step__copy"><b>{title}</b><p className="tt-paragraph">{t`Waits for the step above.`}</p></div></li>)}
-      </ol> : <div className="phones-switch">
-        <Toggle label={t`Let phones reach ${name}`} checked={state?.enabled ?? false} disabled={!live || busy}
-          onCheckedChange={enabled => void run({ type: 'set-enabled', enabled })}
-          description={t`Sotto runs Tailscale Serve on ${name}, port 8443, or 10000 when another app uses 8443, so Sotto on your iPhone can reach ${name}’s threads over your tailnet. Only phones you pair can connect. Phones reach ${name} while its host runs. Turning this off removes the setting and disconnects them.`} />
-      </div>}
-      {!connected ? <div className="hosts-notice">
-        <Info size={16} aria-hidden="true" />
-        <p className="tt-paragraph"><Trans>Connect to {name} to change phone access or pair a phone. Phones already paired keep reaching it while its host runs.</Trans></p>
-      </div> : null}
-      {view?.error ? <div className="hosts-notice hosts-notice--error" role="alert"><AlertTriangle size={16} aria-hidden="true" /><p>{view.error}</p></div> : null}
-      {live && state.enabled ? <ol className="phones-steps host-phones-steps" aria-label={t`Phone access on ${name}`} aria-busy={starting || undefined}>
+  const steps = live && state.enabled ? <ol className="phones-steps host-phones-steps" aria-label={t`Phone access on ${name}`} aria-busy={starting || undefined}>
         <li data-step={tailscaleStep}>
           <StepMark step={tailscaleStep} />
           <div className="phones-step__copy"><b>{t`Tailscale on ${name}`}</b>
@@ -246,10 +192,88 @@ export function HostPhonesDialog({ host, view, bridge, onClose }: {
           </div>
           {state.address ? <Button variant="ghost" onClick={() => void copy(state.address!, 'address')}>{copied === 'address' ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied === 'address' ? t`Copied` : t`Copy address`}</Button> : null}
         </li>
-      </ol> : null}
-      {pairing}
+      </ol> : null
+
+  const pairing = connectStatus || !on || !live ? null : code
+    ? (() => {
+      const left = countdown(code.expiresAt, now)
+      const spelled = [...code.code].join(' '), expires = left.text
+      return <div ref={codeBox} className="host-phones-code" role="group" aria-label={t`Pairing code from ${name}`} tabIndex={-1}
+        onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void run({ type: 'cancel-code' }) } }}>
+        <span className="phones-code__value" aria-hidden="true">{code.code.slice(0, 4)}<i />{code.code.slice(4)}</span>
+        <span className="tt-visually-hidden"><Trans>Pairing code {spelled}</Trans></span>
+        <div className="host-phones-code__copy">
+          <p className="tt-paragraph"><Trans>On your iPhone, tap <b>Add computer</b>, enter <b className="phones-mono">{machine}</b>, then this code.</Trans></p>
+          <span className="phones-count">
+            <span className="phones-count__bar" aria-hidden="true"><i style={{ width: `${left.fraction * 100}%` }} /></span>
+            <span><Trans>Works once. Expires in <b>{expires}</b></Trans></span>
+          </span>
+        </div>
+        <span className="host-phones-code__actions">
+          <Button variant="ghost" disabled={busy} onClick={() => void run({ type: 'show-code' })}>{t`Make a new code`}</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => void run({ type: 'cancel-code' })}>{t`Cancel code`}</Button>
+        </span>
+      </div>
+    })()
+    : <div className="host-phones-pair">
+      <Button ref={pairButton} variant="secondary" disabled={busy} onClick={() => void run({ type: 'show-code' })}><Plus size={16} aria-hidden="true" />{t`Pair a phone`}</Button>
+      <p className="tt-paragraph"><Trans>Shows a code from {name} to type on your iPhone. It works once, for five minutes. A paired phone reads threads and replies; answering is its own switch.</Trans></p>
+    </div>
+
+  return <HostsModal title={t`Phones on ${name}`} onClose={onClose} busy={busy || starting} className="host-phones-dialog"
+    footer={<Button onClick={onClose}>{t({ message: 'Done', comment: 'Closes a dialog.' })}</Button>}>
+    <div className="hosts-settings phones-settings host-phones">
+      <p className="host-phones__intro tt-paragraph">{connectStatus ? <Trans>Reach {name}’s threads from Sotto on your iPhone. Changes go to {name} over its admin connection.</Trans>
+        : <Trans>Reach {name}’s threads from Sotto on your iPhone, over Tailscale.</Trans>}</p>
+      {/* On a tailnet connection the dialog reads and changes phone access over an admin connection, whose sign-in Tailscale may hold (ADR-0053). */}
+      {approving ? <div className="hosts-notice host-phones-approval" role="status">
+        <Info size={16} aria-hidden="true" />
+        <div className="host-phones-approval__copy">
+          <p className="tt-paragraph"><Trans>Waiting for your approval in Tailscale. {name} uses Tailscale SSH, which asks you to approve this connection in your browser. The dialog fills in once you approve. Sotto waits up to 5 minutes.</Trans></p>
+          <span className="host-phones-approval__actions">
+            {host.tailscale?.url ? <Button aria-label={t`Open the Tailscale approval page for ${name}`} onClick={() => void bridge.command({ type: 'open-approval', id }).catch(() => undefined)}>{t`Open approval page`}</Button> : null}
+            <button type="button" className="host-setup__link tt-focusable" data-outside-link="" onClick={() => void window.sotto?.openExternalLink?.(TAILSCALE_GUIDE_URL)}>{t`Why Tailscale asks`}</button>
+          </span>
+        </div>
+      </div> : null}
+      {asking ? <HostSshQuestion prompt={asking} onAnswer={value => answer(asking, value)}
+        actions={<Button variant="secondary" onClick={() => void bridge.command({ type: 'stop-admin-sign-in', id }).catch(() => undefined)}>{t`Stop signing in`}</Button>} /> : null}
+      {/* Until the host is read, nothing here is known: the switch shows once it is, rather than reading off. */}
+      {connected && !state ? <ol className="phones-steps host-phones-steps host-phones-unread" aria-label={t`Phone access on ${name}`} aria-busy={!view?.error || undefined}>
+        <li data-step="waiting"><StepMark step="waiting" /><div className="phones-step__copy"><b>{t`Let phones reach ${name}`}</b>
+          <p className="tt-paragraph" role="status">{view?.error ? t`Not read.` : approving || asking ? t`Not read yet. The switch shows once Sotto reaches ${name} over SSH.` : t`Reading phone access on ${name}…`}</p></div></li>
+        {[t`Tailscale on ${name}`, t`Tailscale Serve on port 8443`, t`Paired phones`].map(title => <li key={title} data-step="waiting"><StepMark step="waiting" />
+          <div className="phones-step__copy"><b>{title}</b><p className="tt-paragraph">{t`Waits for the step above.`}</p></div></li>)}
+      </ol> : connectStatus && state ? <div className="connect-ways">
+        <TailnetCard hostName={name} enabled={state.enabled} ready={live && on} servePort={servePort} disabled={!live || busy}
+          onChange={enabled => void run({ type: 'set-enabled', enabled })} steps={steps} connectEnabled={!!state.connectEnabled} />
+        <ConnectCard hostName={name} enabled={!!state.connectEnabled} address={state.connectRelayAddress ?? ''}
+          status={connectStatus} disabled={!live || busy} onUpdateSettings={patch => 'connectEnabled' in patch
+            ? run({ type: 'set-connect', enabled: patch.connectEnabled })
+            : run({ type: 'set-relay-address', address: patch.connectRelayAddress })} />
+      </div> : <div className="phones-switch">
+        <Toggle label={t`Let phones reach ${name}`} checked={state?.enabled ?? false} disabled={!live || busy}
+          onCheckedChange={enabled => void run({ type: 'set-enabled', enabled })}
+          description={t`Sotto runs Tailscale Serve on ${name}, port 8443, or 10000 when another app uses 8443, so Sotto on your iPhone can reach ${name}’s threads over your tailnet. Only phones you pair can connect. Phones reach ${name} while its host runs. Turning this off removes the setting and disconnects them.`} />
+      </div>}
+      {!connected ? <div className="hosts-notice">
+        <Info size={16} aria-hidden="true" />
+        <p className="tt-paragraph"><Trans>Connect to {name} to change phone access or pair a phone. Phones already paired keep reaching it while its host runs.</Trans></p>
+      </div> : null}
+      {view?.error ? <div className="hosts-notice hosts-notice--error" role="alert"><AlertTriangle size={16} aria-hidden="true" /><p>{view.error}</p></div> : null}
+      {!connectStatus && steps}
+      {connectStatus && state ? <PairPhone hostName={name} machine={machine} state={state} connect={!!state.connectEnabled}
+        disabled={!live || busy} buttonRef={pairButton} bridge={{
+          connectLink: action => bridge.connectLink!(id, action),
+          command: async command => {
+            const reply = await bridge.command({ type: 'host-phones', id, command })
+            const updated = reply.phones?.find(view => view.id === id)?.state
+            if (!updated) throw new Error()
+            return updated
+          },
+        }} /> : pairing}
       <p className="phones-live tt-paragraph" role="status" aria-live="polite">{shownWords(announcement)}</p>
-      {state && (state.enabled || state.phones.length) ? <section className="host-phones-list" aria-label={t`Phones paired with ${name}`}>
+      {state && (state.enabled || (connectStatus && state.connectEnabled) || state.phones.length) ? <section className="host-phones-list" aria-label={t`Phones paired with ${name}`}>
         <h3>{connected || !view?.readAt ? t`Paired phones` : t`Paired phones, as of ${readAt}`}</h3>
         {state.phones.length ? <div className="hosts-list phones-list">
           {state.phones.map(phone => { const phoneName = phone.name; return <React.Fragment key={phone.clientId}>

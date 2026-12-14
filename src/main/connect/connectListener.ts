@@ -94,6 +94,7 @@ export async function startConnectListener(options: ConnectListenerOptions) {
   return {
     mintLink: sessions.mintLink,
     cancelLink: sessions.cancelLink,
+    peers: server.peers,
     connectedClients: server.connectedClients,
     dropRevoked: server.dropRevoked,
     async close() { relay.stop(); await server.close() },
