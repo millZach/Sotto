@@ -63,6 +63,47 @@
   .phones-card .phones-code:not([data-code]) { justify-items: start; text-align: start; }
 }
 
+/* Sotto Connect (ADR-0224). Stack the two ways in when the Settings column is narrow. */
+.connect-ways { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; min-width: 0; }
+.connect-way { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 10px; border: 1px solid var(--tt-hairline); border-radius: var(--tt-radius-inset); background: var(--tt-surface); padding: 14px 16px; }
+.connect-way h4 { display: flex; align-items: center; gap: 10px; }
+.connect-way h4 > span:first-of-type { flex: 1; overflow-wrap: anywhere; }
+.connect-way h4 > svg, .connect-note > svg { flex: none; color: var(--tt-accent-text); }
+.hosts-settings .connect-way p, .hosts-settings .connect-pair p { margin: 0; font-size: var(--tt-type-small); line-height: 1.5; overflow-wrap: anywhere; }
+.connect-way summary { cursor: pointer; color: var(--tt-text-muted); font-size: var(--tt-type-small); }
+.connect-way summary svg { vertical-align: middle; margin-right: 6px; color: var(--tt-success); }
+.connect-way .phones-steps { margin-top: 8px; }
+.connect-way .phones-step__copy { flex-basis: 160px; }
+.connect-way .tt-button { max-width: 100%; white-space: normal; }
+.connect-status { display: flex; align-items: baseline; gap: 8px; }
+.connect-status::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: var(--tt-radius-full); background: var(--tt-warning); }
+.connect-status[data-state='attached']::before { background: var(--tt-success); }
+.connect-status[data-state='connecting']::before, .connect-status[data-state='off']::before { background: var(--tt-text-faint); }
+.connect-address, .connect-pair, .connect-link__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.connect-address { font-size: var(--tt-type-small); overflow-wrap: anywhere; }
+.connect-address > span:first-child { color: var(--tt-text-muted); }
+.connect-address .phones-mono, .connect-link__text.phones-mono { font-size: var(--tt-type-caption); }
+.connect-address .tt-input { flex: 1 1 240px; min-width: 0; }
+.connect-note { display: flex; gap: 8px; align-items: flex-start; border-left: 2px solid var(--tt-accent); border-radius: var(--tt-radius-control); padding: 8px 10px; background: var(--tt-card); }
+.connect-note > svg { margin-top: 2px; }
+.hosts-settings .connect-note p, .hosts-settings .connect-pair [role='alert'], .hosts-settings .connect-way [role='alert'] { color: var(--tt-text); }
+.connect-pair { gap: 14px; min-width: 0; }
+.connect-pair > p { flex: 1 1 240px; }
+.connect-dialog.hosts-dialog { position: relative; width: min(520px, 100%); min-width: 0; max-height: calc(100dvh - 40px); }
+.connect-dialog h2 { padding-right: 36px; }
+.connect-close { position: absolute; top: 16px; right: 16px; }
+.connect-dialog > .tt-dialog__actions { display: none; }
+.connect-link { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; padding: 16px; border: 1px solid var(--tt-hairline); border-radius: var(--tt-radius-inset); background: var(--tt-surface); }
+.connect-link__top { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.connect-link__how { display: grid; flex: 1 1 180px; min-width: 0; gap: 8px; }
+.connect-link__how b { color: var(--tt-text); }
+.connect-link__how .phones-code__value { font-size: var(--tt-type-figure); }
+/* Keep dark modules on a light quiet zone in either appearance. */
+.connect-qr { display: block; width: 220px; max-width: 100%; height: auto; border-radius: var(--tt-radius-inset); background: light-dark(var(--tt-canvas), var(--tt-text)); color: light-dark(var(--tt-text), var(--tt-canvas)); }
+.connect-link__text { width: 100%; min-width: 0; color: var(--tt-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
+.connect-link__actions { gap: 6px; }
+.connect-link__actions .tt-button, .connect-address .tt-button { padding-inline: 9px; }
+
 /* A remote host's Phones dialog (ADR-0050): the same switch, checklist and phones, set closer together. */
 .host-phones-dialog { width: min(620px, 100%); max-height: calc(100% - 40px); overflow: auto; }
 .host-phones { gap: 14px; }

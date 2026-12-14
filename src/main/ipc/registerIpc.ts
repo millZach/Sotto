@@ -1,5 +1,7 @@
 import { DICTATION_TIMING, dictationTimingMarkSchema, type DictationTimingMark } from '../../shared/dictationTiming'
 import { z } from 'zod'
+import { CONNECT_LINK, type DesktopConnectLink } from '../../shared/connect'
+import type { DesktopConnect } from '../phones/desktopConnect'
 import { WATCHER_GET, WATCHER_OPEN, WATCHER_PREPARE_STOP_ALL, WATCHER_STOP_ALL, WATCHER_SET_PERMISSION, WATCHER_WATCH_THREAD, WATCHER_UNWATCH_THREAD,
   WATCHER_READ_HANDOVER, WATCHER_CONTINUE_HANDOVER, WATCHER_DISMISS_HANDOVER, WATCHER_START_NEW, WATCHER_TRY_NOW, WATCHER_READ_MACHINES, watcherContinueHandoverRequestSchema,
   watcherOpenRequestSchema, watcherStopAllRequestSchema, watcherSetPermissionRequestSchema, watcherWatchThreadRequestSchema, type WatcherBridge } from '../../shared/watcherRoom'
@@ -553,6 +555,23 @@ export function findAuthorizedIpcSenderRole(
   } catch {
     return null
   }
+}
+
+const connectLinkArguments = z.tuple([z.enum(['mint', 'cancel'])])
+
+/** Engine-owned, like the Phones page. Only a direct reply to Settings may carry a Connect link. */
+export function registerConnectIpc(ipc: IpcMainAdapter, connect: DesktopConnect, senders: () => readonly TrustedIpcSender[]): () => void {
+  ipc.handle(CONNECT_LINK, async (event, ...args): Promise<DesktopConnectLink | null> => {
+    if (!isAuthorizedIpcSender(event, senders(), ['main'])) throw new UnauthorizedIpcSenderError()
+    const [action] = parsePayload(connectLinkArguments, args)
+    await connect.settled()
+    if (action === 'cancel') {
+      connect.listener?.cancelLink()
+      return null
+    }
+    return connect.listener?.mintLink() ?? null
+  })
+  return () => ipc.removeHandler(CONNECT_LINK)
 }
 
 export function registerIpc(

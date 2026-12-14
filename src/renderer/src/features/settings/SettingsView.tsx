@@ -386,6 +386,7 @@ export function SettingsView({
   const inlineMediaOn = useOwlFeature('inline-media')
   const popupOn = useOwlFeature('popup') && window.sotto?.popup !== undefined
   const localAppsOn = useOwlFeature('local-apps')
+  const connectOn = useOwlFeature('sotto-connect')
   const pluginsOn = useOwlFeature('plugins')
   const modsOn = useOwlFeature('mods') && window.sotto?.mods !== undefined
   const scheduledTasksOn = useOwlFeature('scheduled-tasks') && window.sotto?.scheduledTasks !== undefined
@@ -418,7 +419,7 @@ export function SettingsView({
   const notificationsShown = useDesktopNotifications() !== undefined
   const dynamicThreadsOn = useOwlFeature('dynamic-threads')
   const modelRouterOn = useOwlFeature('model-router')
-  const gates: Record<SettingGate, boolean> = { 'dynamic-threads': dynamicThreadsOn, 'model-router': modelRouterOn, 'inline-media': inlineMediaOn, dictation, 'dictation-off': dictationSwitch, watcher: watcherOn, 'worker-roles': workerRoles, 'worker-swarms': workerSwarms, 'cross-machine-work': workerMachine, 'main-freeze': performanceOn, 'resume-after-restart': resumeAfterRestart && !restartStopped, 'restart-stopped-threads': restartStopped, babysitting: !restartStopped, 'next-prompt': nextPromptOn, muse: !museHeld, 'menu-bar-owl': menuBarOwlOn, 'night-falls': nightFallsOn, notifications: notificationsShown, 'creature-toggle': creatureToggle, 'cleanup-model': dictation && cleanupModelOn, 'cloud-dictation': dictation && cloudDictationOn, 'own-model-servers': ownServersOn, plugins: pluginsOn, 'keep-main-current': keepMainCurrent, 'clear-threads': clearThreadsOn, 'click-effect': clickEffect, usage: usageOn, council: councilOn, popup: popupOn, 'popup-shortcut': popupOn && settings.popupEnabled, 'local-apps': localAppsOn, mods: modsOn, 'scheduled-tasks': scheduledTasksOn }
+  const gates: Record<SettingGate, boolean> = { 'dynamic-threads': dynamicThreadsOn, 'model-router': modelRouterOn, 'inline-media': inlineMediaOn, dictation, 'dictation-off': dictationSwitch, watcher: watcherOn, 'worker-roles': workerRoles, 'worker-swarms': workerSwarms, 'cross-machine-work': workerMachine, 'main-freeze': performanceOn, 'resume-after-restart': resumeAfterRestart && !restartStopped, 'restart-stopped-threads': restartStopped, babysitting: !restartStopped, 'next-prompt': nextPromptOn, muse: !museHeld, 'menu-bar-owl': menuBarOwlOn, 'night-falls': nightFallsOn, notifications: notificationsShown, 'creature-toggle': creatureToggle, 'cleanup-model': dictation && cleanupModelOn, 'cloud-dictation': dictation && cloudDictationOn, 'own-model-servers': ownServersOn, plugins: pluginsOn, 'keep-main-current': keepMainCurrent, 'clear-threads': clearThreadsOn, 'click-effect': clickEffect, usage: usageOn, council: councilOn, popup: popupOn, 'popup-shortcut': popupOn && settings.popupEnabled, 'local-apps': localAppsOn, 'sotto-connect': connectOn, mods: modsOn, 'scheduled-tasks': scheduledTasksOn }
   // Find a setting reaches only what the page shows now. While it holds text it reads the mounted pages: a setting
   // whose page is not showing it (Providers with the local host off, say) is left out, and what the page says about
   // each one is matched as well as its name.
@@ -723,7 +724,7 @@ export function SettingsView({
                 <HostsSettings localHostEnabled={settings.localHostEnabled} onLocalHostChange={enabled => onUpdateSettings({ localHostEnabled: enabled })} />
                 <SettingsGroup id="settings-phones" setting="phone-pairing" title={t`Phones`} icon={Smartphone} rows={false}>
                   {/* Run the local host is on this page, above: the press brings it into view with focus on it. */}
-                  <PhonesSettings phoneAccess={settings.phoneAccess} phoneAccessName={settings.phoneAccessName} onUpdateSettings={onUpdateSettings}
+                  <PhonesSettings connectSettings={connectOn ? settings : undefined} phoneAccess={settings.phoneAccess} phoneAccessName={settings.phoneAccessName} onUpdateSettings={onUpdateSettings}
                     onOpenHosts={() => { const panel = document.getElementById('settings-hosts'); const control = panel && findSettingControl(panel, 'local-host'); if (control) revealSetting(control) }} />
                 </SettingsGroup>
                 <TeamLinksOnHosts />

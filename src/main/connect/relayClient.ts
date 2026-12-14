@@ -1,3 +1,4 @@
+import { CONNECT_CLOSE as CLOSE, type ConnectRelayStatus } from '../../shared/connect'
 import { ATTACH_CHALLENGE_LENGTH, ConnectKeyError, INVALID_RELAY_ADDRESS, connectPublicKey, relayIdOf, signAttach, type ConnectKey } from './keys'
 import { NOISE_MAX_MESSAGE as MAX_RECORD } from './noise'
 import { relayOrigin } from './relayAddress'
@@ -7,30 +8,9 @@ export const TO_COMPUTER = { challenge: 0x00, attached: 0x01, phoneOpened: 0x02,
 export const FROM_COMPUTER = { proof: 0x80, record: 0x83, admit: 0x85, close: 0x86 } as const
 /** The whole proof frame, including its kind byte. */
 export const PROOF_LENGTH = 1 + 32 + 64
-export const CLOSE = {
-  'relay-off': 4000,
-  'too-many-attaches': 4001,
-  'too-many-relays': 4002,
-  'over-budget': 4003,
-  'relay-full': 4004,
-  'no-computer': 4005,
-  'not-admitted': 4006,
-  'closed-by-computer': 4007,
-  idle: 4008,
-  'too-much-data': 4009,
-  'not-proven': 4010,
-  replaced: 4011,
-  malformed: 4012,
-  'record-too-large': 4013,
-  'computer-gone': 4014,
-} as const
+export { CLOSE, type ConnectRelayStatus }
 type CloseReason = keyof typeof CLOSE
 const closeReasons = Object.keys(CLOSE) as CloseReason[]
-
-export type ConnectRelayStatus =
-  | { state: 'connecting' | 'attached' }
-  | { state: 'refused'; reason: CloseReason }
-  | { state: 'retrying'; delayMs: number }
 
 export interface ConnectRelayOptions {
   relayAddress: string
