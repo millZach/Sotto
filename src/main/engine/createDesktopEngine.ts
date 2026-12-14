@@ -90,6 +90,7 @@ import { windowHistories } from '../agents/windowActivityBodies'
 import { githubBaseBranchChecks, githubOpenPullRequestBranches, githubPullRequestMerged, githubPullRequestState } from '../agents/worktreeCleanup'
 import { ScheduledTaskService } from '../automation/scheduledTasks'
 import { registerScheduledTasksIpc } from '../automation/scheduledTasksIpc'
+import { desktopConnectKeyStore } from '../connect/keyStore'
 import { registerCouncilIpc } from '../council/councilIpc'
 import { CouncilService } from '../council/councilService'
 import { E2EAgentHost, e2eAgentReasoner } from '../e2e/agentEffects'
@@ -967,6 +968,9 @@ export async function createDesktopEngine(options: DesktopEngineOptions, shellBr
 
   const phoneAccess = new PhoneAccess({
     directory: userDataPath,
+    ...(owlFeatures['sotto-connect'] && startupSettings.localHostEnabled ? {
+      connect: { keys: desktopConnectKeyStore(shellBridge.credentials), settings: () => workingCopySettings },
+    } : {}),
     listener: { sottoVersion: hostVersion, delegation: delegationEnabled, phoneSends: phoneSendsFor(userDataPath), ...(phoneCompression ? {} : { compressPhones: false }), ...(phoneModelViews ? { phoneModels: phoneModelViews } : {}) },
     service: startupSettings.localHostEnabled ? hostService : undefined,
     tailscale: e2eConfiguration === null ? new TailscaleCli() : e2eTailscale(userDataPath),

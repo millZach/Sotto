@@ -1,10 +1,14 @@
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto'
+import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
 import type { Duplex } from 'node:stream'
+import { CONNECT_PATTERN } from '../../src/main/connect/connectSession'
 import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
+import type { ConnectLink } from '../../src/main/connect/link'
+import { Handshake, type X25519KeyPair } from '../../src/main/connect/noise'
+import { RecordReader, RecordWriter, type ControlCall } from '../../src/main/connect/records'
 import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
 
-const ORIGIN = 'https://relay.example'
 export const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 // src/host/socketFrames.ts accepts text only. The relay carries unfragmented binary RFC 6455 frames.
@@ -43,16 +47,16 @@ function receive(socket: Duplex, message: (body: Buffer) => void): void {
   })
 }
 
-function provesAttach(path: string | undefined, challenge: Buffer, proof: Buffer): boolean {
+function provesAttach(origin: string, path: string | undefined, challenge: Buffer, proof: Buffer): boolean {
   if (proof[0] !== FROM_COMPUTER.proof || proof.length !== PROOF_LENGTH) return false
   const signing = proof.subarray(1, 33)
   const id = relayIdOf(signing)
   if (path !== '/v1/relay/' + id.toString('base64url') + '/computer') return false
   const key = createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x: signing.toString('base64url') } })
-  return verify(null, attachMessage(ORIGIN, id, challenge), key, proof.subarray(33))
+  return verify(null, attachMessage(origin, id, challenge), key, proof.subarray(33))
 }
 
-export async function fakeConnectRelay() {
+export async function fakeConnectRelay(relayAddress = 'https://relay.example') {
   const server = createServer()
   const sockets = new Set<Duplex>()
   const received: { kind: number; connection?: number }[] = []
@@ -74,7 +78,7 @@ export async function fakeConnectRelay() {
     socket.write(frame(2, Buffer.concat([Buffer.from([TO_COMPUTER.challenge]), challenge])))
     receive(socket, body => {
       if (socket !== computer) {
-        if (!provesAttach(request.url, challenge, body)) throw new Error('The attach proof did not verify.')
+        if (!provesAttach(relayAddress, request.url, challenge, body)) throw new Error('The attach proof did not verify.')
         received.push({ kind: FROM_COMPUTER.proof })
         computer = socket
         socket.write(frame(2, Buffer.from([TO_COMPUTER.attached])))
@@ -103,13 +107,14 @@ export async function fakeConnectRelay() {
   }
 
   return {
-    relayAddress: ORIGIN,
+    relayAddress,
     webSocket(url: string) {
       const target = new URL(url)
-      if (target.origin !== 'wss://relay.example') throw new Error('Unexpected relay origin.')
+      if (target.origin !== relayAddress.replace(/^https:/, 'wss:')) throw new Error('Unexpected relay origin.')
       return new WebSocket('ws://127.0.0.1:' + address.port + target.pathname)
     },
     received,
+    get connections() { return sockets.size },
     get disconnected() { return sockets.size === 0 },
     refuseNext(code: number, reason: string) {
       const body = Buffer.alloc(2 + Buffer.byteLength(reason))
@@ -128,5 +133,43 @@ export async function fakeConnectRelay() {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>(resolve => server.close(() => resolve()))
     },
+  }
+}
+
+type Relay = Awaited<ReturnType<typeof fakeConnectRelay>>
+
+/** The phone end of one relay connection. Only pairing gets the link ID and secret. */
+export async function openPhone(relay: Relay, connection: number, key: X25519KeyPair, computer: Buffer, link?: ConnectLink) {
+  const prologue = link ? Buffer.concat([Buffer.of(CONNECT_PATTERN.IKpsk2), link.linkId]) : Buffer.of(CONNECT_PATTERN.IK)
+  const handshake = new Handshake({
+    pattern: link ? 'IKpsk2' : 'IK', initiator: true, staticPrivateKey: key.privateKey, remoteStaticKey: computer,
+    prologue, ...(link ? { psk: link.secret } : {}),
+  })
+  const incoming = new EventEmitter()
+  relay.openPhone(connection, record => incoming.emit('record', record))
+  const second = once(incoming, 'record')
+  relay.phoneRecord(connection, Buffer.concat([prologue, handshake.writeMessage()]))
+  handshake.readMessage((await second)[0])
+  const transport = handshake.split()
+  const reader = new RecordReader(transport.receive, 'computer')
+  const writer = new RecordWriter(transport.send, 'phone')
+  incoming.on('record', (record: Buffer) => {
+    const message = reader.read(record)
+    if (message) incoming.emit(String(message.stream), message.message)
+  })
+  function send(stream: number, text: string, call?: ControlCall) {
+    for (const record of writer.write(stream, Buffer.from(text), call)) relay.phoneRecord(connection, record)
+  }
+  return {
+    async call(call: ControlCall, fields: Record<string, string> = {}): Promise<Buffer> {
+      const answer = once(incoming, '0')
+      send(0, JSON.stringify({ call, ...fields }), call)
+      return (await answer)[0]
+    },
+    socket(stream: number, receive: (message: Buffer) => void) {
+      incoming.on(String(stream), receive)
+      return (text: string) => send(stream, text)
+    },
+    close() { relay.phoneClosed(connection); reader.finish() },
   }
 }
