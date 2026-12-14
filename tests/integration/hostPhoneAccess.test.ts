@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runHeadlessCommandLine, startHeadlessHost, type HeadlessHostOptions } from '../../src/host'
+import { CONNECT_NOT_OFFERED } from '../../src/host/phones'
 import { readConnectLink } from '../../src/main/connect/link'
 import { x25519KeyPair } from '../../src/main/connect/noise'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
@@ -119,8 +120,12 @@ it('turns phone access on from the administrative routes, serves the host on a l
   const before = await settings()
   const exitCode = process.exitCode
   const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-  try { await runHeadlessCommandLine(['connect', '--data', root], () => undefined, false) }
-  finally { process.exitCode = exitCode; quiet.mockRestore() }
+  try {
+    process.exitCode = undefined
+    await runHeadlessCommandLine(['connect', '--data', root], () => undefined, false)
+    expect(quiet).toHaveBeenCalledWith(CONNECT_NOT_OFFERED)
+    expect(process.exitCode).toBe(1)
+  } finally { process.exitCode = exitCode; quiet.mockRestore() }
   expect({ settings: await settings(), key: existsSync(join(root, 'connect-key.json')) }).toEqual({ settings: before, key: false })
 
   expect((await admin('phones', {}, 'not-the-token-0000000000000000000000000')).status).toBe(401)
