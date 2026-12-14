@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import type { DesktopConnectLink, DesktopConnectStatus } from './connect'
+import { desktopConnectStatusSchema, type DesktopConnectLink, type DesktopConnectStatus } from './connect'
+import { CONNECT_RELAY_ADDRESS_MAX_LENGTH } from './settings'
 
 export const PHONES_GET = 'phones:get'
 export const PHONES_COMMAND = 'phones:command'
@@ -53,8 +54,10 @@ export interface PairedPhone {
 }
 
 export interface PhonesState {
-  /** Only the desktop reports this. Connect links never go out with the phone list. */
-  readonly connectStatus?: DesktopConnectStatus
+  /** Present where this computer offers Connect. The link itself never goes out with the phone list. */
+  readonly connectStatus?: DesktopConnectStatus | undefined
+  readonly connectEnabled?: boolean | undefined
+  readonly connectRelayAddress?: string | undefined
   /** The `phoneAccess` setting. */
   readonly enabled: boolean
   /** Phone access serves the local host's threads, so it needs the local host running. */
@@ -114,6 +117,8 @@ export interface PhonesBridge {
 export const hostPhonesCommandSchema = z.discriminatedUnion('type', [
   ...phonesCommandSchema.options,
   z.object({ type: z.literal('set-enabled'), enabled: z.boolean() }).strict(),
+  z.object({ type: z.literal('set-connect'), enabled: z.boolean() }).strict(),
+  z.object({ type: z.literal('set-relay-address'), address: z.string().trim().max(CONNECT_RELAY_ADDRESS_MAX_LENGTH) }).strict(),
 ])
 export type HostPhonesCommand = z.infer<typeof hostPhonesCommandSchema>
 
@@ -124,12 +129,17 @@ export type HostPhonesCommand = z.infer<typeof hostPhonesCommandSchema>
  */
 export const hostAdminPhonesCommandSchema = z.discriminatedUnion('type', [
   ...hostPhonesCommandSchema.options,
+  // Only a direct reply can carry a link. The terminal's print command grants no answers.
+  z.object({ type: z.literal('connect-link'), action: z.enum(['mint', 'cancel', 'print']) }).strict(),
   z.object({ type: z.literal('set-can-answer'), clientId: z.string().min(1).max(512), allowed: z.boolean() }).strict(),
 ])
 export type HostAdminPhonesCommand = z.infer<typeof hostAdminPhonesCommandSchema>
 
 /** What a host's administrative route answers with, checked before the desktop shows any of it. */
 export const phonesStateSchema = z.object({
+  connectEnabled: z.boolean().optional(),
+  connectRelayAddress: z.string().max(CONNECT_RELAY_ADDRESS_MAX_LENGTH).optional(),
+  connectStatus: desktopConnectStatusSchema.optional(),
   enabled: z.boolean(), localHostRunning: z.boolean(),
   phase: z.enum(['off', 'starting', 'on', 'failed', 'cleanup-failed']),
   tailscale: z.union([

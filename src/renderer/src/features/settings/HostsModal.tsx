@@ -28,12 +28,17 @@ export function HostsModal({ title, onClose, busy = false, children, footer, cla
     start?.focus()
     // Escape is heard on the document, so it still answers while focus sits on a control that just turned off.
     // Anything open inside the dialog (Add host's device list) answers it first and stops it there.
-    const onEscape = (event: globalThis.KeyboardEvent): void => { if (event.key === 'Escape' && !event.defaultPrevented) { event.preventDefault(); close.current() } }
+    const onEscape = (event: globalThis.KeyboardEvent): void => {
+      // Pair a phone opens inside Phones on a host. Only the inner dialog answers Escape.
+      if (event.key !== 'Escape' || event.defaultPrevented || dialog.current?.querySelector('[role="dialog"]')) return
+      event.preventDefault()
+      close.current()
+    }
     document.addEventListener('keydown', onEscape)
     return () => { document.removeEventListener('keydown', onEscape); queueMicrotask(() => { if (opener?.isConnected) opener.focus() }) }
   }, [])
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
-    if (event.key !== 'Tab') return
+    if (event.key !== 'Tab' || event.defaultPrevented) return
     const focusable = [...dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"])') ?? []]
     const first = focusable[0], last = focusable.at(-1)
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }

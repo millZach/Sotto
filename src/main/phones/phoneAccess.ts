@@ -80,7 +80,7 @@ export interface PhoneAccessOptions {
    * the headless host gives: a desktop's settings file naming it never raises the desktop's own phone listener.
    */
   readonly settings: () => { readonly phoneAccess: boolean; readonly phoneAccessName: string; readonly tailnetConnections?: boolean | undefined }
-  /** Only the desktop with the sotto-connect Owl answer on supplies this. */
+  /** Supplied only when this computer's sotto-connect Owl answer is on. */
   readonly connect?: DesktopConnectOptions
   readonly policy?: PhoneAccessPolicy | undefined
   readonly openExternal: (url: string) => Promise<void>
@@ -180,6 +180,9 @@ export class PhoneAccess {
     if (options.connect && options.service) {
       this.connect = new DesktopConnect(options.connect, {
         ...this.phoneListenerHooks(),
+        ...(options.listener?.about ? { about: options.listener.about } : {}),
+        ...(options.listener?.receipts ? { receipts: options.listener.receipts } : {}),
+        ...(options.listener?.pullRequestConfirmations ? { pullRequestConfirmations: options.listener.pullRequestConfirmations } : {}),
         ...(options.listener?.sottoVersion ? { sottoVersion: options.listener.sottoVersion } : {}),
         onPaired: id => this.phonePaired(id),
         onRevoked: id => this.phoneRevoked(id),
@@ -280,6 +283,7 @@ export class PhoneAccess {
 
   get(): PhonesState {
     const settings = this.options.settings()
+    const connect = this.options.connect?.settings()
     const defaultName = this.defaultName()
     const connected = new Set(!this.listenerStopped && this.listenerWanted() ? this.listener?.connectedClients() ?? [] : [])
     for (const id of this.connect?.listener?.connectedClients() ?? []) connected.add(id)
@@ -289,7 +293,9 @@ export class PhoneAccess {
     })) : []
     return {
       enabled: settings.phoneAccess, localHostRunning: this.options.service !== undefined,
-      ...(this.connect ? { connectStatus: this.connect.status } : {}),
+      ...(this.connect && connect ? {
+        connectStatus: this.connect.status, connectEnabled: connect.connectEnabled, connectRelayAddress: connect.connectRelayAddress,
+      } : {}),
       phase: this.listenerStopped && this.phase === 'on' && this.listenerWanted() ? 'starting' : this.phase,
       tailscale: this.tailscaleCheck, serve: this.serveCheck, servePort: this.servePort, address: this.listenerStopped ? null : this.address,
       computerName: this.computerName(), defaultName,
@@ -420,7 +426,7 @@ export class PhoneAccess {
   }
 
   /** How many paired clients hold an open socket on the listener now, phones and desktops alike. */
-  peers(): number { return this.listenerStopped ? 0 : this.listener?.peers() ?? 0 }
+  peers(): number { return (this.listenerStopped ? 0 : this.listener?.peers() ?? 0) + (this.connect?.listener?.peers() ?? 0) }
   /** Whether a desktop on the tailnet listener wants the host's next prompts now (ADR-0173). */
   nextPromptsWanted(): boolean { return !this.listenerStopped && (this.listener?.nextPromptsWanted() ?? false) }
 

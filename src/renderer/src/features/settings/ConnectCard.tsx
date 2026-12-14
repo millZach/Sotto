@@ -1,9 +1,9 @@
 import React, { useId, useRef, useState, type ReactNode } from 'react'
-import { Globe, Info } from 'lucide-react'
+import { Check, Globe, Info, Network } from 'lucide-react'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { DesktopConnectStatus } from '../../../../shared/connect'
 import { relayOrigin, SOTTO_CONNECT_RELAY } from '../../../../shared/relayAddress'
-import { CONNECT_RELAY_ADDRESS_MAX_LENGTH, type SettingsPatch } from '../../../../shared/settings'
+import { CONNECT_RELAY_ADDRESS_MAX_LENGTH } from '../../../../shared/settings'
 import { isCompositionKey } from '../../agents/composerKeys'
 import { Button } from '../../components/Button'
 import { PhoneSwitch } from './phoneParts'
@@ -46,7 +46,7 @@ function useRelayWords(status: DesktopConnectStatus, address: string): string {
   }
 }
 
-function RelayAddress({ address, onSave }: { address: string; onSave: (address: string) => Promise<boolean> }): ReactNode {
+function RelayAddress({ address, disabled, onSave }: { address: string; disabled: boolean; onSave: (address: string) => Promise<boolean> }): ReactNode {
   const { t } = useLingui()
   const [draft, setDraft] = useState<string | null>(null)
   const [error, setError] = useState<'invalid' | 'save' | null>(null)
@@ -67,18 +67,18 @@ function RelayAddress({ address, onSave }: { address: string; onSave: (address: 
     {draft === null ? <div className="connect-address">
       <span>{t`Relay address`}</span>
       <span>{!address && <>{t`Sotto’s relay`} </>}<span className="phones-mono">{address || relayHost(SOTTO_CONNECT_RELAY)}</span></span>
-      {address && <Button variant="ghost" onClick={() => void save(null)}>{t`Use Sotto’s relay`}</Button>}
-      <Button ref={edit} variant="ghost" onClick={() => { setDraft(address || 'https://'); setError(null) }}>{address ? t`Change` : t`Use my own`}</Button>
+      {address && <Button variant="ghost" disabled={disabled} onClick={() => void save(null)}>{t`Use Sotto’s relay`}</Button>}
+      <Button ref={edit} variant="ghost" disabled={disabled} onClick={() => { setDraft(address || 'https://'); setError(null) }}>{address ? t`Change` : t`Use my own`}</Button>
     </div> : <>
       <form className="connect-address" onSubmit={event => { event.preventDefault(); void save(draft) }}
         onKeyDown={event => {
           if (isCompositionKey(event.nativeEvent)) { event.stopPropagation(); return }
           if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish() }
         }}>
-        <input className="tt-input phones-mono" autoFocus aria-label={t`Relay address`} spellCheck={false} maxLength={CONNECT_RELAY_ADDRESS_MAX_LENGTH}
+        <input className="tt-input phones-mono" autoFocus disabled={disabled} aria-label={t`Relay address`} spellCheck={false} maxLength={CONNECT_RELAY_ADDRESS_MAX_LENGTH}
           value={draft} aria-invalid={!!error} aria-describedby={error ? errorId : undefined}
           onChange={event => { setDraft(event.target.value); setError(null) }} />
-        <Button type="submit">{t`Save`}</Button>
+        <Button type="submit" disabled={disabled}>{t`Save`}</Button>
         <Button variant="ghost" onClick={finish}>{t`Cancel`}</Button>
       </form>
       <p className="tt-paragraph"><Trans>The https:// address of the Connect relay deployed to your own Cloudflare account.</Trans></p>
@@ -92,24 +92,48 @@ function RelayAddress({ address, onSave }: { address: string; onSave: (address: 
   </>
 }
 
-export function ConnectCard({ enabled, address, status, disabled, onUpdateSettings }: {
-  enabled: boolean; address: string; status: DesktopConnectStatus; disabled: boolean
-  onUpdateSettings: (patch: SettingsPatch) => Promise<boolean>
+function useComputerName(hostName?: string): string {
+  const { t } = useLingui()
+  return hostName ?? t({ message: 'this computer', comment: 'Stands in for this computer\'s name, as in "Enter this computer" on a phone.' })
+}
+
+export function TailnetCard({ hostName, enabled, ready, servePort, disabled, onChange, errors, steps, connectEnabled }: {
+  hostName?: string; enabled: boolean; ready: boolean; servePort: number; disabled: boolean
+  onChange: (enabled: boolean) => void; errors?: ReactNode; steps: ReactNode; connectEnabled: boolean
 }): ReactNode {
   const { t } = useLingui()
+  const computer = useComputerName(hostName)
+  return <div className="connect-way">
+    <h4><Network size={18} aria-hidden="true" /><span>{t`On your tailnet`}</span>
+      <PhoneSwitch setting="phone-access" label={hostName ? t`Let phones reach ${hostName}` : t`Let phones connect`} checked={enabled} disabled={disabled} onChange={onChange} />
+    </h4>
+    <p className="tt-paragraph"><Trans>Phones reach {computer} over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect.</Trans></p>
+    {errors}
+    {ready ? <details><summary><Check size={15} aria-hidden="true" /><Trans>Ready on port {servePort}.</Trans></summary>{steps}</details> : steps}
+    {connectEnabled && <p className="tt-paragraph"><Trans>Turning this off does not stop paired phones while Sotto Connect is on.</Trans></p>}
+  </div>
+}
+
+export function ConnectCard({ hostName, enabled, address, status, disabled, onUpdateSettings }: {
+  hostName?: string; enabled: boolean; address: string; status: DesktopConnectStatus; disabled: boolean
+  onUpdateSettings: (patch: { connectEnabled: boolean } | { connectRelayAddress: string }) => Promise<boolean>
+}): ReactNode {
+  const { t } = useLingui()
+  const computer = useComputerName(hostName)
   const words = useRelayWords(status, address)
   const [failed, setFailed] = useState(false)
   return <div className="connect-way">
     <h4><Globe size={18} aria-hidden="true" /><span>{t`From anywhere`}</span>
-      <PhoneSwitch setting="sotto-connect" label={t`Reach this computer from anywhere`} checked={enabled} disabled={disabled}
+      <PhoneSwitch setting="sotto-connect" label={t`Reach ${computer} from anywhere`} checked={enabled} disabled={disabled}
         onChange={connectEnabled => void onUpdateSettings({ connectEnabled }).catch(() => false).then(saved => setFailed(!saved))} />
     </h4>
-    <p className="tt-paragraph"><Trans>Paired phones reach this computer through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect.</Trans></p>
+    <p className="tt-paragraph"><Trans>Paired phones reach {computer} through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect.</Trans></p>
     {failed && <p className="tt-paragraph" role="alert">{t`Sotto Connect couldn’t be saved. Nothing was changed. Try again.`}</p>}
     {enabled && <>
       <p className="connect-status tt-paragraph" role="status" data-state={status.state}>{words}</p>
-      <RelayAddress address={address} onSave={connectRelayAddress => onUpdateSettings({ connectRelayAddress })} />
-      <p className="tt-paragraph"><Trans>While this is on, turning off Let phones connect does not stop paired phones.</Trans></p>
+      <RelayAddress address={address} disabled={disabled} onSave={connectRelayAddress => onUpdateSettings({ connectRelayAddress })} />
+      <p className="tt-paragraph">{hostName ? <Trans>While this is on, turning off Let phones reach {hostName} does not stop paired phones.</Trans>
+        : <Trans>While this is on, turning off Let phones connect does not stop paired phones.</Trans>}</p>
     </>}
   </div>
 }

@@ -3537,6 +3537,10 @@ msgstr ""
 msgid "This computer doesn't know the time zone {zone}."
 msgstr ""
 
+#: src/main/hosts/hostPhones.ts
+msgid "This computer doesn’t offer Sotto Connect. Nothing was changed. Open Sotto Owl and try again."
+msgstr ""
+
 #: src/main/agents/retainedDraftStore.ts
 msgid "This computer has too many unsent remote drafts. Save or clear a draft before starting another."
 msgstr ""
@@ -3677,6 +3681,10 @@ msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host could not check the worktree. Nothing was removed. Update the host and try again."
+msgstr ""
+
+#: src/main/hosts/hostPhones.ts
+msgid "This host doesn’t offer Sotto Connect. Nothing was changed. Update the host to Sotto Owl and try again."
 msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts

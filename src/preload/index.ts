@@ -756,6 +756,7 @@ export function createSottoBridge(
       ...(watcherMachinesEnabled ? { readMachines: async () => invokeParsed(renderer, WATCHER_READ_MACHINES, watcherMachinesReadSchema) } : {}),
     }) } : {}),
     hosts: Object.freeze<import('../shared/hosts').HostsBridge>({ get: async () => renderer.invoke(HOSTS_GET) as Promise<HostsState>, command: async command => renderer.invoke(HOSTS_COMMAND, hostsCommandSchema.parse(command)) as Promise<HostsState>, onChanged: listener => subscribe(renderer, HOSTS_CHANGED, trustedState<HostsState>('hosts'), listener),
+      ...(connectEnabled ? { connectLink: async (id, action) => renderer.invoke(CONNECT_LINK, action, id) as Promise<DesktopConnectLink | null> } : {}),
       devices: async () => renderer.invoke(HOSTS_DEVICES) as Promise<HostDeviceList>, tailscale: async () => renderer.invoke(HOSTS_TAILSCALE) as Promise<TailscaleSummary>,
       connectTailscale: async () => renderer.invoke(HOSTS_TAILSCALE_CONNECT) as Promise<TailscaleConnectOutcome>, openTailscaleDownload: async () => renderer.invoke(HOSTS_TAILSCALE_DOWNLOAD) as Promise<void>,
       providerAction: async action => invokeParsed(renderer, HOSTS_PROVIDER_ACTION, hostProviderActionResultSchema, hostProviderActionSchema.parse(action)),

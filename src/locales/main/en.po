@@ -3538,6 +3538,10 @@ msgstr "This computer doesn't host agents, so it runs no scheduled tasks. Turn o
 msgid "This computer doesn't know the time zone {zone}."
 msgstr "This computer doesn't know the time zone {zone}."
 
+#: src/main/hosts/hostPhones.ts
+msgid "This computer doesn’t offer Sotto Connect. Nothing was changed. Open Sotto Owl and try again."
+msgstr "This computer doesn’t offer Sotto Connect. Nothing was changed. Open Sotto Owl and try again."
+
 #: src/main/agents/retainedDraftStore.ts
 msgid "This computer has too many unsent remote drafts. Save or clear a draft before starting another."
 msgstr "This computer has too many unsent remote drafts. Save or clear a draft before starting another."
@@ -3679,6 +3683,10 @@ msgstr "This host could not check the worktree. Nothing was removed. Check its c
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host could not check the worktree. Nothing was removed. Update the host and try again."
 msgstr "This host could not check the worktree. Nothing was removed. Update the host and try again."
+
+#: src/main/hosts/hostPhones.ts
+msgid "This host doesn’t offer Sotto Connect. Nothing was changed. Update the host to Sotto Owl and try again."
+msgstr "This host doesn’t offer Sotto Connect. Nothing was changed. Update the host to Sotto Owl and try again."
 
 #: src/main/hosts/desktopHostRouter.ts
 msgid "This host is already connected."

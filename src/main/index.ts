@@ -853,7 +853,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
         ...(nextPromptEnabled ? [NEXT_PROMPT_RENDERER_ARGUMENT] : []),
         // A Dynamic thread overseer's record and Give it to another model… (ADR-0191), only while its Owl feature is on.
         ...(owlFeatures['dynamic-threads'] ? [DYNAMIC_THREADS_RENDERER_ARGUMENT] : []),
-        ...(owlFeatures['sotto-connect'] && startupSettings.localHostEnabled ? [CONNECT_RENDERER_ARGUMENT] : []),
+        ...(owlFeatures['sotto-connect'] ? [CONNECT_RENDERER_ARGUMENT] : []),
         ...(mainActivity ? [MAIN_ACTIVITY_RENDERER_ARGUMENT] : []),
         ...(keepMainCurrentEnabled ? [MAIN_CHECKOUT_RENDERER_ARGUMENT] : []),
         ...(desktopNotificationsEnabled ? [DESKTOP_NOTIFICATIONS_RENDERER_ARGUMENT] : []),

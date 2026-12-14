@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { DesktopConnectLink } from './connect'
 import type { HostDeviceList, TailscaleConnectOutcome, TailscaleSummary } from './hostDevices'
 import { hostProviderIdSchema, type HostOpenCodeAnswer, type HostOpenCodeCall, type HostClientUpdateRequest, type HostProviderAction, type HostProviderActionResult, type HostProviderJobState, type HostSignInRequest, type ProviderSignInView } from './hostProviders'
 import { hostUpdateCommandSchema, type HostUpdateState } from './hostUpdates'
@@ -298,6 +299,7 @@ export interface SshHostSuggestion {
   readonly source: 'config' | 'known-hosts'
 }
 export interface HostsBridge {
+  connectLink?(id: string, action: 'mint' | 'cancel'): Promise<DesktopConnectLink | null>
   get(): Promise<HostsState>
   command(command: HostsCommand): Promise<HostsState>
   onChanged(listener: (state: HostsState) => void): () => void
