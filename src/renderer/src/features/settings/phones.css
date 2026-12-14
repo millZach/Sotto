@@ -70,7 +70,7 @@
 .connect-way h4 > span:first-of-type { flex: 1; overflow-wrap: anywhere; }
 .connect-way h4 > svg, .connect-note > svg { flex: none; color: var(--tt-accent-text); }
 .hosts-settings .connect-way p, .hosts-settings .connect-pair p { margin: 0; font-size: var(--tt-type-small); line-height: 1.5; overflow-wrap: anywhere; }
-.connect-way summary { cursor: pointer; color: var(--tt-text-muted); font-size: var(--tt-type-small); }
+.connect-way summary { color: var(--tt-text-muted); font-size: var(--tt-type-small); }
 .connect-way summary svg { vertical-align: middle; margin-right: 6px; color: var(--tt-success); }
 .connect-way .phones-steps { margin-top: 8px; }
 .connect-way .phones-step__copy { flex-basis: 160px; }
@@ -99,7 +99,7 @@
 .connect-link__how b { color: var(--tt-text); }
 .connect-link__how .phones-code__value { font-size: var(--tt-type-figure); }
 /* Keep dark modules on a light quiet zone in either appearance. */
-.connect-qr { display: block; width: 220px; max-width: 100%; height: auto; border-radius: var(--tt-radius-inset); background: light-dark(var(--tt-canvas), var(--tt-text)); color: light-dark(var(--tt-text), var(--tt-canvas)); }
+.connect-qr { display: block; width: 220px; max-width: 100%; height: auto; border-radius: var(--tt-radius-inset); background: light-dark(var(--tt-surface), var(--tt-text)); color: light-dark(var(--tt-text), var(--tt-surface)); }
 .connect-link__text { width: 100%; min-width: 0; color: var(--tt-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 .connect-link__actions { gap: 6px; }
 .connect-link__actions .tt-button, .connect-address .tt-button { padding-inline: 9px; }
