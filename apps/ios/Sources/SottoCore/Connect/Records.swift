@@ -45,6 +45,7 @@ public enum RecordError: Error, Equatable, Sendable {
     /// A record that does not end its message was not full.
     case notFull
     case tooManyHalfRead
+    case truncatedMessage
     case didNotInflate
     /// A record did not open: Noise refused it.
     case didNotOpen(NoiseError)
@@ -127,6 +128,12 @@ public final class RecordReader {
         }
     }
 
+    /// Ends the reader and reports a message cut off on any stream.
+    public func finish() throws {
+        failed = true
+        guard partial.isEmpty else { throw RecordError.truncatedMessage }
+    }
+
     private func open(_ record: Data) throws -> StreamMessage? {
         let plain = try receive.decrypt(record)
         guard plain.count >= RecordLimits.headerLength else { throw RecordError.tooShort }
@@ -175,25 +182,37 @@ func deflatedIfSmaller(_ chunk: Data) -> Data? {
     return written == 0 ? nil : out.prefix(written)
 }
 
-/// Inflates one record's raw deflate body, refusing a body that is malformed, unfinished or would grow past a record.
-/// Bytes after the end of the deflate stream are ignored, as the desktop's `inflateRawSync` ignores them, so both ends
-/// take the same records.
+/// Inflates one record's raw deflate body, refusing a body that is malformed, unfinished, has trailing bytes or would
+/// grow past a record.
 func inflated(_ body: Data) throws -> Data {
     guard !body.isEmpty else { throw RecordError.didNotInflate }
-    let capacity = RecordLimits.maxBody + 1
+    var out = Data(count: RecordLimits.maxBody + 1)
+    let (status, produced) = try decodeBody(body, into: &out)
+    guard status == COMPRESSION_STATUS_END, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
+
+    // Apple's decoder reports trailing bytes as consumed. A deflate stream needs at least two bytes.
+    // If it still ends without the last byte, that byte was trailing data.
+    guard body.count > 1 else { throw RecordError.didNotInflate }
+    var scratch = Data(count: out.count)
+    let (shorterStatus, _) = try decodeBody(Data(body.dropLast()), into: &scratch)
+    guard shorterStatus != COMPRESSION_STATUS_END else { throw RecordError.didNotInflate }
+    return out.prefix(produced)
+}
+
+private func decodeBody(_ body: Data, into out: inout Data) throws -> (compression_status, Int) {
+    let capacity = out.count
     let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
     defer { stream.deallocate() }
     guard compression_stream_init(stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else { throw RecordError.didNotInflate }
     defer { compression_stream_destroy(stream) }
-    var out = Data(count: capacity)
-    let (status, produced) = out.withUnsafeMutableBytes { destination in
+    return out.withUnsafeMutableBytes { destination in
         body.withUnsafeBytes { source -> (compression_status, Int) in
             stream.pointee.src_ptr = source.bindMemory(to: UInt8.self).baseAddress!
             stream.pointee.src_size = body.count
             stream.pointee.dst_ptr = destination.bindMemory(to: UInt8.self).baseAddress!
             stream.pointee.dst_size = capacity
             // Compression may stop with OK before it has used all it was given, so it is called again while it has
-            // room to write and is still moving. Once the room is full the body is too large, and OK is refused below.
+            // room to write and is still moving. Once the room is full the body is too large.
             var status: compression_status
             repeat {
                 let (unread, room) = (stream.pointee.src_size, stream.pointee.dst_size)
@@ -203,6 +222,4 @@ func inflated(_ body: Data) throws -> Data {
             return (status, capacity - stream.pointee.dst_size)
         }
     }
-    guard status == COMPRESSION_STATUS_END, produced <= RecordLimits.maxBody else { throw RecordError.didNotInflate }
-    return out.prefix(produced)
 }
