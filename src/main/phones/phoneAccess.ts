@@ -183,7 +183,7 @@ export class PhoneAccess {
         ...(options.listener?.sottoVersion ? { sottoVersion: options.listener.sottoVersion } : {}),
         onPaired: id => this.phonePaired(id),
         onRevoked: id => this.phoneRevoked(id),
-      }, options.log)
+      }, () => this.publish(), options.log)
     }
     if (options.pairing) this.phoneStore = new AtomicJsonStore(join(options.directory, 'phone-clients.json'), parsePhoneClients, () => [])
     this.store = new AtomicJsonStore(join(options.directory, 'phone-access.json'), recordSchema.parse, () => { this.recordUncertain = true; return { port: null, mapped: true } })
@@ -289,6 +289,7 @@ export class PhoneAccess {
     })) : []
     return {
       enabled: settings.phoneAccess, localHostRunning: this.options.service !== undefined,
+      ...(this.connect ? { connectStatus: this.connect.status } : {}),
       phase: this.listenerStopped && this.phase === 'on' && this.listenerWanted() ? 'starting' : this.phase,
       tailscale: this.tailscaleCheck, serve: this.serveCheck, servePort: this.servePort, address: this.listenerStopped ? null : this.address,
       computerName: this.computerName(), defaultName,
@@ -624,6 +625,9 @@ export class PhoneAccess {
   }
 
   private phonePaired(clientId: string): void {
+    // The dialog can offer a separate tailnet code beside the Connect link. Either pairing ends both.
+    this.cancelCode()
+    this.connect?.listener?.cancelLink()
     // Grant before the phone's first hello, whether it paired by code or by Connect link.
     if (this.options.policy) this.grantAnswers(this.options.policy, clientId)
     if (this.phoneIds) { this.phoneIds.add(clientId); void this.rememberPhones() }
@@ -648,7 +652,7 @@ export class PhoneAccess {
       ...this.phoneListenerHooks(), admin: false,
       // Its own key: on a headless host the listener with the administrative routes observes threads over the same service.
       observationKey: 'tailnet-observations',
-      onPaired: (clientId: string) => { this.cancelCode(); this.phonePaired(clientId) },
+      onPaired: (clientId: string) => this.phonePaired(clientId),
     }
     // The remembered port first, so the Serve setting a crash left behind still reads as Sotto's; any free port otherwise.
     if (this.record.port !== null) {

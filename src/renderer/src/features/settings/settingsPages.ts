@@ -74,7 +74,7 @@ export function settingsSectionHome(id: SettingsSectionId): { readonly page: Set
 }
 
 /** What has to be on for a setting to show: dictation itself, or an Owl feature that holds it back. `babysitting` is on while restarting stopped threads (ADR-0144), which takes babysitting away, is off. */
-export type SettingGate = 'dynamic-threads' | 'model-router' | 'inline-media' | 'popup-shortcut' | 'dictation' | 'dictation-off' | 'watcher' | 'worker-roles' | 'worker-swarms' | 'cross-machine-work' | 'main-freeze' | 'resume-after-restart' | 'next-prompt' | 'muse' | 'menu-bar-owl' | 'night-falls' | 'notifications' | 'creature-toggle' | 'cleanup-model' | 'own-model-servers' | 'plugins' | 'keep-main-current' | 'clear-threads' | 'restart-stopped-threads' | 'babysitting' | 'click-effect' | 'usage' | 'cloud-dictation' | 'council' | 'popup' | 'local-apps' | 'mods' | 'scheduled-tasks'
+export type SettingGate = 'dynamic-threads' | 'model-router' | 'inline-media' | 'popup-shortcut' | 'dictation' | 'dictation-off' | 'watcher' | 'worker-roles' | 'worker-swarms' | 'cross-machine-work' | 'main-freeze' | 'resume-after-restart' | 'next-prompt' | 'muse' | 'menu-bar-owl' | 'night-falls' | 'notifications' | 'creature-toggle' | 'cleanup-model' | 'own-model-servers' | 'plugins' | 'keep-main-current' | 'clear-threads' | 'restart-stopped-threads' | 'babysitting' | 'click-effect' | 'usage' | 'cloud-dictation' | 'council' | 'popup' | 'local-apps' | 'sotto-connect' | 'mods' | 'scheduled-tasks'
 
 /**
  * The attribute that marks a setting's control on its page with the setting's id: Find a setting lands on a control by
@@ -241,6 +241,7 @@ export function settingsIndex(platform: SottoPlatform): readonly SettingEntry[] 
     { id: 'local-host', label: msg`Run the local host`, section: 'settings-hosts', words: 'this computer' },
     { id: 'remote-hosts', label: msg`Remote hosts`, section: 'settings-hosts', words: 'ssh tailscale add host computers' },
     { id: 'phone-access', label: msg`Let phones connect`, section: 'settings-phones', words: 'iphone' },
+    { id: 'sotto-connect', label: msg`Reach this computer from anywhere`, section: 'settings-phones', words: 'sotto connect relay address iphone', gate: 'sotto-connect' },
     { id: 'phone-name', label: msg`Name on phones`, section: 'settings-phones', words: 'iphone' },
     { id: 'phone-pairing', label: msg`Pairing code`, section: 'settings-phones', words: 'pair iphone' },
     { id: 'plugin-github', label: 'GitHub', section: 'settings-plugins', words: 'plugin gh sign in account issues pull requests repositories', gate: 'plugins' },

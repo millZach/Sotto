@@ -18,6 +18,7 @@ import { DYNAMIC_THREADS_RENDERER_ARGUMENT } from '../shared/dynamicThreads'
 import { CONTINUE_RENDERER_ARGUMENT } from '../shared/continueThread'
 import { COUNCIL_RENDERER_ARGUMENT } from '../shared/council'
 import { SCHEDULED_TASKS_RENDERER_ARGUMENT } from '../shared/scheduledTasks'
+import { CONNECT_RENDERER_ARGUMENT } from '../shared/connect'
 import type { QuestionPageOpenResult } from '../shared/questionPageOpen'
 import { installVisualSandbox, type VisualContentsLike } from './agents/visualSandbox'
 import { startDeadProxy, VISUAL_SCHEME_PRIVILEGES } from './agents/visualSeal'
@@ -852,6 +853,7 @@ const cloudDictationEnabled = owlFeatures['cloud-dictation']
         ...(nextPromptEnabled ? [NEXT_PROMPT_RENDERER_ARGUMENT] : []),
         // A Dynamic thread overseer's record and Give it to another model… (ADR-0191), only while its Owl feature is on.
         ...(owlFeatures['dynamic-threads'] ? [DYNAMIC_THREADS_RENDERER_ARGUMENT] : []),
+        ...(owlFeatures['sotto-connect'] && startupSettings.localHostEnabled ? [CONNECT_RENDERER_ARGUMENT] : []),
         ...(mainActivity ? [MAIN_ACTIVITY_RENDERER_ARGUMENT] : []),
         ...(keepMainCurrentEnabled ? [MAIN_CHECKOUT_RENDERER_ARGUMENT] : []),
         ...(desktopNotificationsEnabled ? [DESKTOP_NOTIFICATIONS_RENDERER_ARGUMENT] : []),

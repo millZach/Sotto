@@ -1,20 +1,22 @@
 import { isCompositionKey } from '../../agents/composerKeys'
 import React, { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, Check, Copy, ExternalLink, Info } from 'lucide-react'
+import { AlertTriangle, Check, Copy, ExternalLink, Info, Network } from 'lucide-react'
 import { i18n } from '@lingui/core'
 import { msg } from '@lingui/core/macro'
 import { Trans, useLingui } from '@lingui/react/macro'
 import type { HostsBridge } from '../../../../shared/hosts'
 import { IPHONE_BETA_URL, type PhonesBridge, type PhonesCommand, type PhonesState } from '../../../../shared/phones'
-import type { SettingsPatch } from '../../../../shared/settings'
+import type { AppSettings, SettingsPatch } from '../../../../shared/settings'
 import { Button } from '../../components/Button'
 import { ConfirmationDialog } from '../../components/ConfirmationDialog'
 import { Field } from '../../components/Field'
 import { Toggle } from '../../components/Toggle'
 import { writeClipboard } from '../../agents/richActions'
-import { countdown, PhoneRow, StepMark, usePhoneAccessSwitch, type Step } from './phoneParts'
+import { countdown, PhoneRow, PhoneSwitch, StepMark, usePhoneAccessSwitch, type Step } from './phoneParts'
 import { useTailscale } from './TailscaleConnect'
 import { shownWords, type LaterWords } from './laterWords'
+import { ConnectCard } from './ConnectCard'
+import { PairPhone } from './PairPhoneDialog'
 import './hosts.css'
 import './phones.css'
 
@@ -60,9 +62,11 @@ function NameField({ name, defaultName, onSave }: { readonly name: string; reado
   </Field>
 }
 
-export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings, onOpenHosts, bridge = window.sotto?.phones, hostsBridge = window.sotto?.hosts }: {
+export function PhonesSettings({ phoneAccess, phoneAccessName, connectSettings, onUpdateSettings, onOpenHosts, bridge = window.sotto?.phones, hostsBridge = window.sotto?.hosts }: {
   readonly phoneAccess: boolean
   readonly phoneAccessName: string
+  /** Supplied only while the desktop's sotto-connect Owl answer is on. */
+  readonly connectSettings?: Pick<AppSettings, 'connectEnabled' | 'connectRelayAddress'> | undefined
   readonly onUpdateSettings: (patch: SettingsPatch) => Promise<boolean>
   /** Brings Run the local host, above on the same page, into view with focus on it. */
   readonly onOpenHosts: () => void
@@ -91,7 +95,7 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
     const off = bridge.onChanged(value => { if (alive) setState(value) })
     return () => { alive = false; off() }
   }, [bridge])
-  const code = state?.code ?? null
+  const code = connectSettings ? null : state?.code ?? null
   useEffect(() => {
     if (!code) return
     setNow(Date.now())
@@ -103,14 +107,15 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
   useEffect(() => {
     const before = previous.current
     previous.current = state
-    if (!before?.code || state?.code) return
+    if (!before || (!connectSettings && (!before.code || state?.code))) return
     const added = state?.phones.find(phone => !before.phones.some(known => known.clientId === phone.clientId))
     const phone = added?.name ?? ''
     if (added) setAnnouncement(msg`${phone} is paired.`)
+    if (connectSettings) return
     // Focus that was inside the code went with it to the page's body; anywhere else, it stays where it is.
     const focused = document.activeElement
     if (focused === null || focused === document.body || !focused.isConnected) queueMicrotask(() => showButton.current?.focus())
-  }, [state])
+  }, [state, connectSettings])
   useEffect(() => { if (code) codeBox.current?.focus() }, [code?.code])
   const run = async (command: PhonesCommand): Promise<boolean> => {
     if (!bridge) return false
@@ -173,16 +178,7 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
         <Button ref={showButton} variant="primary" onClick={() => void run({ type: 'show-code' })}>{t`Show a pairing code`}</Button>
       </div>
 
-  return <div className="hosts-settings phones-settings">
-    {!localHostRunning ? <div className="hosts-notice phones-needs-host">
-      <Info size={16} aria-hidden="true" />
-      <p className="tt-paragraph"><Trans>Phone access needs the local host. Turn on Run the local host above, then restart Sotto.</Trans></p>
-      <Button variant="secondary" onClick={onOpenHosts}>{t`Show Run the local host`}</Button>
-    </div> : null}
-    {/* One card, as on every other Settings page (ADR-0110, #1831): the switch, its three checks as rows, and Pair a phone
-        as a row with its button. */}
-    <div className="hosts-card phones-card">
-    <div className="phones-beta" data-setting="iphone-beta">
+  const betaRow = <div className="phones-beta" data-setting="iphone-beta">
       <div className="phones-step__copy"><b>{t`Install the beta`}</b>
         <p className="tt-paragraph">{t`Sotto for iPhone is in beta on TestFlight. Install TestFlight on the iPhone first.`}</p>
         {beta === 'opened' ? <p className="phones-beta__opened tt-paragraph" role="status"><Check size={14} aria-hidden="true" />{t`Opened in your browser`}</p> : null}
@@ -190,15 +186,14 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
       </div>
       <Button variant="secondary" onClick={() => void openBeta()}><ExternalLink size={15} aria-hidden="true" />{t`Get the iPhone beta`}</Button>
     </div>
-    <div className="phones-switch">
-      <Toggle setting="phone-access" label={t`Let phones connect`} checked={phoneAccess} disabled={!bridge || (!localHostRunning && !phoneAccess)}
-        onCheckedChange={enabled => { setError(null); access.turn(enabled) }}
-        description={t`Adds this computer to Tailscale Serve, on port 8443 or 10000, while this is on and Sotto is open. Only phones you pair can connect.`} />
+  const turn = (enabled: boolean): void => { setError(null); access.turn(enabled) }
+  const disabled = !bridge || (!localHostRunning && !phoneAccess)
+  const switchErrors = <>
       {access.needsTailscale === 'off' ? <p className="tt-field__error tt-paragraph" role="alert"><Trans>Phones reach this computer over Tailscale, which is not installed here, so this stayed off. Get Tailscale above, then turn it on.</Trans></p> : null}
       {access.needsTailscale === 'still-on' ? <p className="tt-field__error tt-paragraph" role="alert"><Trans>Phones reach this computer over Tailscale, which is not installed here, and Sotto could not turn this back off. Turn it off, get Tailscale above, then turn it on.</Trans></p> : null}
       {access.saveFailed ? <p className="tt-field__error tt-paragraph" role="alert"><Trans>Phone access could not be saved. Nothing was changed. Try again.</Trans></p> : null}
-    </div>
-    <ol className="phones-steps" aria-label={t({ message: 'Setup', comment: 'The steps that set up phone access.' })} aria-busy={starting || undefined}>
+    </>
+  const steps = <ol className="phones-steps" aria-label={t({ message: 'Setup', comment: 'The steps that set up phone access.' })} aria-busy={starting || undefined}>
       <li data-step={tailscaleStep}>
         <StepMark step={tailscaleStep} />
         <div className="phones-step__copy"><b>{t`Tailscale is running`}</b>
@@ -224,6 +219,36 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
         {state?.address ? <Button variant="ghost" onClick={() => void copyAddress(state.address!)}>{copied ? <Check size={16} aria-hidden="true" /> : <Copy size={16} aria-hidden="true" />}{copied ? t`Copied` : t`Copy address`}</Button> : null}
       </li>
     </ol>
+  return <div className="hosts-settings phones-settings">
+    {!localHostRunning ? <div className="hosts-notice phones-needs-host">
+      <Info size={16} aria-hidden="true" />
+      <p className="tt-paragraph"><Trans>Phone access needs the local host. Turn on Run the local host above, then restart Sotto.</Trans></p>
+      <Button variant="secondary" onClick={onOpenHosts}>{t`Show Run the local host`}</Button>
+    </div> : null}
+    {connectSettings ? <>
+      {betaRow}
+      <div className="connect-ways">
+        <div className="connect-way">
+          <h4><Network size={18} aria-hidden="true" /><span>{t`On your tailnet`}</span>
+            <PhoneSwitch setting="phone-access" label={t`Let phones connect`} checked={phoneAccess} disabled={disabled} onChange={turn} />
+          </h4>
+          <p className="tt-paragraph"><Trans>Phones reach this computer over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect.</Trans></p>
+          {switchErrors}
+          {on ? <details><summary><Check size={15} aria-hidden="true" /><Trans>Ready on port {servePort}.</Trans></summary>{steps}</details> : phoneAccess || failure ? steps : null}
+          {connectSettings.connectEnabled && <p className="tt-paragraph"><Trans>Turning this off does not stop paired phones while Sotto Connect is on.</Trans></p>}
+        </div>
+        <ConnectCard enabled={connectSettings.connectEnabled} address={connectSettings.connectRelayAddress}
+          status={state?.connectStatus ?? { state: 'off' }} disabled={!bridge || (!localHostRunning && !connectSettings.connectEnabled)} onUpdateSettings={onUpdateSettings} />
+      </div>
+      <PairPhone bridge={bridge} state={state} machine={machine} connect={connectSettings.connectEnabled} buttonRef={showButton} />
+    </> : <div className="hosts-card phones-card">
+    {betaRow}
+    <div className="phones-switch">
+      <Toggle setting="phone-access" label={t`Let phones connect`} checked={phoneAccess} disabled={disabled} onCheckedChange={turn}
+        description={t`Adds this computer to Tailscale Serve, on port 8443 or 10000, while this is on and Sotto is open. Only phones you pair can connect.`} />
+      {switchErrors}
+    </div>
+    {steps}
     <section className="phones-pair" aria-labelledby={pairHeading}>
       <div>
         <h3 id={pairHeading}>{t`Pair a phone`}</h3>
@@ -236,7 +261,7 @@ export function PhonesSettings({ phoneAccess, phoneAccessName, onUpdateSettings,
       </div>
       {codeCard}
     </section>
-    </div>
+    </div>}
     <p className="phones-live tt-paragraph" role="status" aria-live="polite">{shownWords(announcement)}</p>
     {state?.phones.length ? <section aria-labelledby={`${pairHeading}-phones`}>
       <h3 id={`${pairHeading}-phones`}>{t`Paired phones`}</h3>

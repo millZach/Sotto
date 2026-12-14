@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { DesktopConnectLink, DesktopConnectStatus } from './connect'
 
 export const PHONES_GET = 'phones:get'
 export const PHONES_COMMAND = 'phones:command'
@@ -52,6 +53,8 @@ export interface PairedPhone {
 }
 
 export interface PhonesState {
+  /** Only the desktop reports this. Connect links never go out with the phone list. */
+  readonly connectStatus?: DesktopConnectStatus
   /** The `phoneAccess` setting. */
   readonly enabled: boolean
   /** Phone access serves the local host's threads, so it needs the local host running. */
@@ -97,6 +100,7 @@ export type PhonesCommand = z.infer<typeof phonesCommandSchema>
 export const IPHONE_BETA_URL = 'https://testflight.apple.com/join/dJFTeyzp'
 
 export interface PhonesBridge {
+  connectLink?(action: 'mint' | 'cancel'): Promise<DesktopConnectLink | null>
   get(): Promise<PhonesState>
   command(command: PhonesCommand): Promise<PhonesState>
   onChanged(listener: (state: PhonesState) => void): () => void

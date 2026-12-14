@@ -83,8 +83,12 @@ export function connectSessions(computer: Computer) {
     live = undefined
   }
 
-  function mintLink() {
+  function cancelLink(): void {
     if (live) spend(live)
+  }
+
+  function mintLink() {
+    cancelLink()
     const { signingPublicKey, handshakePublicKey } = connectPublicKey(key)
     const { code, expiresAt } = pairing.issuePairingCode('connect')
     const linkId = randomBytes(LINK_ID_LENGTH), secret = randomBytes(KEY_LENGTH)
@@ -200,5 +204,5 @@ export function connectSessions(computer: Computer) {
     return { receive, sendFrame, close }
   }
 
-  return { mintLink, open }
+  return { mintLink, cancelLink, open }
 }

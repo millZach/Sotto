@@ -1,12 +1,11 @@
+import type { DesktopConnectStatus } from '../../shared/connect'
 import type { AppSettings } from '../../shared/settings'
 import { startConnectListener } from '../connect/connectListener'
 import type { ConnectKeyStore } from '../connect/keyStore'
 import { relayOrigin } from '../connect/relayAddress'
-import type { ConnectRelayStatus } from '../connect/relayClient'
 
 type ListenerOptions = Parameters<typeof startConnectListener>[0]
 type PhoneListenerHooks = Omit<ListenerOptions, 'key' | 'relayAddress' | 'onStatus' | 'webSocket' | 'phonesAdmitted'>
-type DesktopConnectStatus = ConnectRelayStatus | { state: 'off' } | { state: 'failed'; reason: 'invalid-address' | 'start-failed' }
 
 export interface DesktopConnectOptions {
   readonly keys: ConnectKeyStore
@@ -24,6 +23,7 @@ export class DesktopConnect {
   constructor(
     private readonly options: DesktopConnectOptions,
     private readonly phoneListenerHooks: PhoneListenerHooks,
+    private readonly publish: () => void,
     private readonly log?: (event: 'connect-listener-start-failed') => void,
   ) {}
 
@@ -38,6 +38,13 @@ export class DesktopConnect {
   settled(): Promise<void> { return this.queue }
   close(): Promise<void> { this.change(undefined); return this.queue }
 
+  private report(status: DesktopConnectStatus): void {
+    // The client schedules its retry immediately after a refusal. Keep the reason until it tries again.
+    if (status.state === 'retrying' && this.current.state === 'refused') return
+    this.current = status
+    this.publish()
+  }
+
   private change(address: string | undefined): void {
     if (address === this.address) return
     this.address = address
@@ -45,24 +52,25 @@ export class DesktopConnect {
     this.queue = this.queue.then(async () => {
       const previous = this.active
       this.active = undefined
+      previous?.cancelLink()
       await previous?.close()
-      this.current = { state: 'off' }
-      if (address === undefined || address !== this.address) return
+      if (address !== this.address) return
+      if (address === undefined) return this.report({ state: 'off' })
       const key = await this.options.keys.ensure()
       if (address !== this.address) return
       const origin = relayOrigin(address)
       if (!origin) {
-        this.current = { state: 'failed', reason: 'invalid-address' }
+        this.report({ state: 'failed', reason: 'invalid-address' })
         return
       }
       this.active = await startConnectListener({
         ...this.phoneListenerHooks, key, relayAddress: origin,
         ...(this.options.webSocket ? { webSocket: this.options.webSocket } : {}),
         phonesAdmitted: () => this.address === address,
-        onStatus: status => { this.current = status },
+        onStatus: status => this.report(status),
       })
     }).catch(() => {
-      this.current = { state: 'failed', reason: 'start-failed' }
+      this.report({ state: 'failed', reason: 'start-failed' })
       this.log?.('connect-listener-start-failed')
     })
   }

@@ -6,6 +6,7 @@ import { HOSTS_GET, HOSTS_COMMAND, HOSTS_CHANGED, hostsCommandSchema, type Hosts
 import { HOSTS_DEVICES, HOSTS_TAILSCALE, HOSTS_TAILSCALE_CONNECT, HOSTS_TAILSCALE_DOWNLOAD, type HostDeviceList, type TailscaleConnectOutcome, type TailscaleSummary } from '../shared/hostDevices'
 import { HOSTS_OPENCODE_SIGN_IN, HOSTS_PROVIDER_ACTION, HOSTS_SIGN_IN, HOSTS_UPDATE_CLIENTS, hostOpenCodeSignInRequestSchema, hostClientUpdateRequestSchema, hostProviderActionSchema, hostProviderActionResultSchema, hostSignInRequestSchema, providerSignInResultSchema, parseHostOpenCodeAnswer } from '../shared/hostProviders'
 import { PHONES_GET, PHONES_COMMAND, PHONES_CHANGED, phonesCommandSchema, type PhonesState } from '../shared/phones'
+import { CONNECT_LINK, CONNECT_RENDERER_ARGUMENT, type DesktopConnectLink } from '../shared/connect'
 import { LOCAL_APPS_CHANGED, LOCAL_APPS_GET, type LocalAppsState } from '../shared/localApps'
 import {
   mailGrantsOfSchema, mailGrantStopSchema, PLUGINS_MAIL_GRANT_STOP, PLUGINS_MAIL_GRANTS, PLUGINS_MAIL_GRANTS_CHANGED, threadMailGrantsSchema,
@@ -531,6 +532,7 @@ export function createSottoBridge(
   secretRequestsEnabled = false,
   /** Antigravity native `/swarm` board (ADR-0223): only while the `antigravity-swarm-board` Owl feature is on. */
   antigravitySwarmBoardEnabled = false,
+  connectEnabled = false,
 ): SottoBridge {
   const onDictationCommand = createBufferedSubscription(
     renderer,
@@ -765,7 +767,12 @@ export function createSottoBridge(
         const action = request.call.action
         return renderer.invoke(HOSTS_OPENCODE_SIGN_IN, parsed).then(answer => parseHostOpenCodeAnswer(action, answer))
       } } : {}) }),
-    phones: Object.freeze<import('../shared/phones').PhonesBridge>({ get: async () => renderer.invoke(PHONES_GET) as Promise<PhonesState>, command: async command => renderer.invoke(PHONES_COMMAND, phonesCommandSchema.parse(command)) as Promise<PhonesState>, onChanged: listener => subscribe(renderer, PHONES_CHANGED, trustedState<PhonesState>('phones'), listener) }),
+    phones: Object.freeze<import('../shared/phones').PhonesBridge>({
+      get: async () => renderer.invoke(PHONES_GET) as Promise<PhonesState>,
+      command: async command => renderer.invoke(PHONES_COMMAND, phonesCommandSchema.parse(command)) as Promise<PhonesState>,
+      onChanged: listener => subscribe(renderer, PHONES_CHANGED, trustedState<PhonesState>('phones'), listener),
+      ...(connectEnabled ? { connectLink: async action => renderer.invoke(CONNECT_LINK, action) as Promise<DesktopConnectLink | null> } : {}),
+    }),
     teams: Object.freeze<TeamsBridge>({ get: async () => renderer.invoke(TEAMS_GET) as Promise<TeamsState>, command: async command => renderer.invoke(TEAMS_COMMAND, teamsCommandSchema.parse(command)) as Promise<TeamsCommandResult>, ownDesk: async () => renderer.invoke(TEAMS_OWN_DESK) as Promise<TeamDesk>, subscribe: listener => subscribe(renderer, TEAMS_CHANGED, trustedState<TeamsState>('links'), listener) }),
     localApps: Object.freeze<import('../shared/localApps').LocalAppsBridge>({ get: async () => renderer.invoke(LOCAL_APPS_GET) as Promise<LocalAppsState>, onChanged: listener => subscribe(renderer, LOCAL_APPS_CHANGED, trustedState<LocalAppsState>('phase'), listener) }),
     // Settings › Plugins (ADR-0205); main answers it only while the `plugins` Owl feature is on.
@@ -1113,7 +1120,8 @@ export function exposeRendererBridge(
       arguments_.includes(DYNAMIC_THREADS_RENDERER_ARGUMENT), arguments_.includes(COORDINATION_RENDERER_ARGUMENT), arguments_.includes(MODS_RENDERER_ARGUMENT),
       arguments_.includes(SCHEDULED_TASKS_RENDERER_ARGUMENT),
       arguments_.includes(SECRET_REQUESTS_RENDERER_ARGUMENT),
-      arguments_.includes(ANTIGRAVITY_SWARM_RENDERER_ARGUMENT)))
+      arguments_.includes(ANTIGRAVITY_SWARM_RENDERER_ARGUMENT),
+      arguments_.includes(CONNECT_RENDERER_ARGUMENT)))
     return true
   }
   if (rendererRole === 'popup') {

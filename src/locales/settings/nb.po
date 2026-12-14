@@ -1071,6 +1071,10 @@ msgstr ""
 msgid "A merged thread stays put until you settle it."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "A message was too large for the Connect relay. Sotto will reconnect."
+msgstr ""
+
 #: src/renderer/src/features/settings/ScheduledTaskEditor.tsx
 msgid "A missed time"
 msgstr ""
@@ -1485,6 +1489,10 @@ msgstr ""
 msgid "Another app on {name} already uses port 8443 in Tailscale Serve. Sotto left it alone, and nothing was changed. Free port 8443 on {name}, then press Try again."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Another connection took this computer’s place on the Connect relay. Turn this off and back on to reconnect."
+msgstr ""
+
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 msgid "Another of your computers already sent {computer} an account called {name}. Rename one of the two. Nothing was kept there."
 msgstr ""
@@ -1872,16 +1880,22 @@ msgstr ""
 msgid "Can't be started"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Can’t reach the Connect relay at {host}. Phones use your tailnet until it answers. Sotto will try again in a minute or less."
+msgstr ""
+
 #: src/renderer/src/features/settings/DevicePicker.tsx
 msgid "Can't use now"
 msgstr ""
 
 #: src/renderer/src/features/settings/ClearThreadsSettings.tsx
+#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/HostBootStart.tsx
 #: src/renderer/src/features/settings/HostDialog.tsx
 #: src/renderer/src/features/settings/HostProviderAgent.tsx
 #: src/renderer/src/features/settings/HostProviderSignIn.tsx
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 #: src/renderer/src/features/settings/ScheduledTaskEditor.tsx
 #: src/renderer/src/features/settings/ScheduledTasksSettings.tsx
@@ -1896,12 +1910,17 @@ msgid "Cancel and clear the selection"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Cancel code"
 msgstr ""
 
 #: src/renderer/src/features/settings/themes/ThemeEditor.tsx
 msgid "Cancel inspecting app colors"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Cancel link"
 msgstr ""
 
 #: src/renderer/src/features/settings/DictationShortcuts.tsx
@@ -1943,6 +1962,7 @@ msgid "Cancelled a deployment’s build"
 msgstr ""
 
 #. Goes back to change which host to add.
+#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
 #: src/renderer/src/features/settings/ScheduledTasksSettings.tsx
 msgid "Change"
@@ -2342,6 +2362,7 @@ msgstr ""
 #: src/renderer/src/features/settings/HostClientUpdates.tsx
 #: src/renderer/src/features/settings/HostDialog.tsx
 #: src/renderer/src/features/settings/HostProviderSignIn.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 msgid "Close"
 msgstr ""
 
@@ -2535,6 +2556,14 @@ msgstr ""
 msgid "Connect it to use it on {host}."
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Connect link"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Connect link as a QR code"
+msgstr ""
+
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
 msgid "Connect this provider to read its installed version."
 msgstr ""
@@ -2570,6 +2599,14 @@ msgstr ""
 msgid "Connected providers"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Connected to Sotto’s relay. Nothing passes through it until a phone connects."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Connected to your relay. Nothing passes through it until a phone connects."
+msgstr ""
+
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 msgid "Connected. Copies kept there: {kept}."
 msgstr ""
@@ -2584,6 +2621,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
 msgid "Connecting to {name}"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Connecting to the Connect relay at {host}…"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostDialog.tsx
@@ -2632,6 +2673,7 @@ msgstr ""
 #: src/renderer/src/features/settings/HostProviderSignIn.tsx
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
@@ -2676,6 +2718,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
 msgid "Copy Devin login command"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Copy link"
 msgstr ""
 
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
@@ -3516,6 +3562,10 @@ msgstr ""
 #. A group of theme colors in the theme editor
 #: src/renderer/src/features/settings/themes/ThemeEditor.tsx
 msgid "Foundation"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "From anywhere"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostDialog.tsx
@@ -4461,8 +4511,13 @@ msgid "Make a mod"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Make a new code"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Make a new link"
 msgstr ""
 
 #: src/renderer/src/features/settings/ScheduledTasksSettings.tsx
@@ -5213,10 +5268,12 @@ msgid "now {installed}"
 msgstr ""
 
 #. A switch that is off.
+#. A switch that is off.
 #. Keep this project's main up to date: off
 #. The Git fetch interval: never fetch
 #: src/renderer/src/features/settings/GitSettings.tsx
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/phoneParts.tsx
 #: src/renderer/src/features/settings/ProjectThreadDefaults.tsx
 msgid "Off"
 msgstr ""
@@ -5292,8 +5349,10 @@ msgid "Omarchy setup"
 msgstr ""
 
 #. A switch that is on.
+#. A switch that is on.
 #. Keep this project's main up to date: on
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/phoneParts.tsx
 #: src/renderer/src/features/settings/ProjectThreadDefaults.tsx
 msgid "On"
 msgstr ""
@@ -5338,8 +5397,20 @@ msgstr ""
 msgid "On your iPhone, open Sotto and tap <0>Add computer</0>."
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "On your iPhone, open Sotto, tap <0>Add computer</0>, then <1>Scan code</1>."
+msgstr ""
+
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
 msgid "On your iPhone, tap <0>Add computer</0>, enter <1>{machine}</1>, then this code."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "On your iPhone, tap <0>Add computer</0>, then enter <1>{machine}</1> and this code:"
+msgstr ""
+
+#: src/renderer/src/features/settings/PhonesSettings.tsx
+msgid "On your tailnet"
 msgstr ""
 
 #: src/renderer/src/features/settings/ScheduledTaskEditor.tsx
@@ -5590,6 +5661,10 @@ msgstr ""
 msgid "Or run this on {host}:"
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Or, on your tailnet, enter <0>{machine}</0> and this code:"
+msgstr ""
+
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Other apps already use ports 8443 and 10000 in Tailscale Serve on this computer. Sotto left those settings alone, and nothing was changed. Stop one of those apps, then press Try again."
 msgstr ""
@@ -5632,8 +5707,13 @@ msgid "Painting the window now."
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Pair a phone"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Pair a phone with this computer"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
@@ -5654,16 +5734,22 @@ msgstr ""
 msgid "Paired phones"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Paired phones reach this computer through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect."
+msgstr ""
+
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
 msgid "Paired phones, as of {readAt}"
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 #: src/renderer/src/features/settings/settingsPages.ts
 msgid "Pairing code"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Pairing code {spelled}"
 msgstr ""
@@ -5820,6 +5906,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Phones reach this computer over Tailscale, which is not installed here, so this stayed off. Get Tailscale above, then turn it on."
+msgstr ""
+
+#: src/renderer/src/features/settings/PhonesSettings.tsx
+msgid "Phones reach this computer over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect."
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
@@ -6065,6 +6155,10 @@ msgstr ""
 msgid "Pull requests"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Pushed alerts still go through Sotto’s relay, because only it can send through Apple. They are sealed, so it cannot read them. Phones paired before the change need a new Connect link."
+msgstr ""
+
 #: src/renderer/src/features/settings/ThreadShortcutsSettings.tsx
 msgid "Put the cursor in the focused pane’s composer."
 msgstr ""
@@ -6096,6 +6190,11 @@ msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
 msgid "Reach {name}’s threads from Sotto on your iPhone, over Tailscale."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+#: src/renderer/src/features/settings/settingsPages.ts
+msgid "Reach this computer from anywhere"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
@@ -6207,6 +6306,10 @@ msgstr ""
 msgid "Ready"
 msgstr ""
 
+#: src/renderer/src/features/settings/PhonesSettings.tsx
+msgid "Ready on port {servePort}."
+msgstr ""
+
 #: src/renderer/src/features/settings/CloudIphoneSettings.tsx
 msgid "Recent sessions"
 msgstr ""
@@ -6248,6 +6351,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
 msgid "Refreshing…"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Relay address"
 msgstr ""
 
 #: src/renderer/src/features/settings/ThreadShortcutsSettings.tsx
@@ -6706,6 +6813,10 @@ msgstr "Samme som denne datamaskinen ({computerLanguage})"
 msgid "saturation {saturation}, brightness {brightness}"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Save"
+msgstr ""
+
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 msgid "Save API key"
 msgstr ""
@@ -6765,6 +6876,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ModsSettings.tsx
 msgid "Say what to change. A thread in the Mods project writes the mod, and Sotto paints it as soon as its files are saved."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Scan this with Sotto on your iPhone: Add computer › Scan code."
 msgstr ""
 
 #: src/renderer/src/features/settings/ScheduledTaskEditor.tsx
@@ -7102,6 +7217,14 @@ msgstr ""
 msgid "Shows a code from {name} to type on your iPhone. It works once, for five minutes. A paired phone reads threads and replies; answering is its own switch."
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Shows a code to type. It works once, for five minutes."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Shows a Connect link to scan. It works once, for five minutes."
+msgstr ""
+
 #: src/renderer/src/features/settings/PopupShortcutSetting.tsx
 msgid "Shows the popup over any app, or hides it. It works outside Sotto, like dictation’s keys."
 msgstr ""
@@ -7323,6 +7446,22 @@ msgstr ""
 msgid "Sotto checks it with Vercel first. The token saved now stays in use until the new one is accepted."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Sotto Connect couldn’t be saved. Nothing was changed. Try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Sotto Connect couldn’t start. Enter the https:// address of your Connect relay or use Sotto’s relay."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Sotto Connect couldn’t start. Your phones are still paired. Turn this off and back on to try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Sotto Connect is off."
+msgstr ""
+
 #: src/renderer/src/features/settings/SettingsView.tsx
 msgid "Sotto could not check for updates: {problem}"
 msgstr ""
@@ -7381,6 +7520,22 @@ msgstr ""
 
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 msgid "Sotto couldn’t ask its gh who is signed in."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t cancel the Connect link. Make a new link to replace it or wait five minutes for it to expire."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t cancel the pairing code. Make a new code to replace it or wait five minutes for it to expire."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t make a Connect link. Nothing was paired. Check the relay status above and try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again."
 msgstr ""
 
 #: src/renderer/src/features/settings/PhonesSettings.tsx
@@ -7568,6 +7723,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ThreadShortcutsSettings.tsx
 msgid "Sotto’s menu"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Sotto’s relay"
 msgstr ""
 
 #: src/renderer/src/features/settings/PopupShortcutSetting.tsx
@@ -8140,6 +8299,10 @@ msgstr ""
 msgid "That is not valid JSON. Check for a missing comma or quote."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "That isn’t an https:// address for a Connect relay. Nothing was changed. Enter the address your relay answers at, such as https://connect.example.com."
+msgstr ""
+
 #: src/renderer/src/features/settings/ThreadShortcutsSettings.tsx
 msgid "That key can’t be part of a shortcut here. Try a letter, a number, an F key, Space, Enter or an arrow key."
 msgstr ""
@@ -8260,6 +8423,34 @@ msgstr ""
 msgid "The composer’s own key. Shift+Enter adds a line."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay closed an idle connection. Sotto will try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay couldn’t find this computer. Sotto will try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay couldn’t read a message from Sotto. Check the Relay address."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay couldn’t verify this computer. Check the Relay address."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay has reached its daily data limit. Try again tomorrow."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay is full. Sotto will try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Connect relay is switched off. Sotto will try again."
+msgstr ""
+
 #: src/renderer/src/features/settings/HostDialog.tsx
 msgid "The connection could not be saved. Nothing was changed. Try again."
 msgstr ""
@@ -8345,6 +8536,10 @@ msgstr ""
 msgid "The host Sotto started restarts under the unit. Turns running there stop; drafts and history stay. If a thread is working, Sotto asks first."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The https:// address of the Connect relay deployed to your own Cloudflare account."
+msgstr ""
+
 #: src/renderer/src/features/settings/hostClientUpdateWords.ts
 msgid "The install step did not finish, so {host} still starts {installed}."
 msgstr ""
@@ -8375,6 +8570,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
 msgid "The last check stopped here."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "The link could not be copied. Select it and copy it instead."
 msgstr ""
 
 #: src/renderer/src/features/settings/themes/CreatureChoice.tsx
@@ -8494,6 +8693,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/GitSettings.tsx
 msgid "The pull request checklist starts on the method you used last, or Merge the first time."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "The Relay address couldn’t be saved. Nothing was changed. Try again."
 msgstr ""
 
 #: src/renderer/src/features/settings/themes/WatcherSceneChoice.tsx
@@ -8724,6 +8927,10 @@ msgstr ""
 msgid "These shortcuts are Hyprland bindings, so keys Hyprland already uses can’t be one of them. Press Cancel on the widget to stop without transcribing."
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "This code expired. Nothing was paired with it."
+msgstr ""
+
 #. Stands in for this computer's name, as in "Enter this computer" on a phone.
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 #: src/renderer/src/features/settings/PluginsSettings.tsx
@@ -8740,6 +8947,18 @@ msgstr ""
 
 #: src/renderer/src/features/settings/NotificationSettings.tsx
 msgid "This computer cannot show notifications."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "This computer closed the phone’s connection. Try again on the phone."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "This computer didn’t let the phone connect in time. Try again on the phone."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "This computer lost its connection to the Connect relay. Sotto will try again."
 msgstr ""
 
 #: src/renderer/src/features/settings/DevicePicker.tsx
@@ -8776,6 +8995,14 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ProvidersSettings.tsx
 msgid "This computer’s local host is off, so Sotto can’t run agents here. Turn on Run the local host in Settings › Hosts & phones, then restart Sotto. A host’s own providers are on its tiles there."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "This connection reached the Connect relay’s data limit. Sotto will try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "This link expired. Nothing was paired with it."
 msgstr ""
 
 #: src/renderer/src/features/settings/WorkerMachineSettings.tsx
@@ -8943,6 +9170,14 @@ msgstr ""
 msgid "Tokens"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Too many computers are using the Connect relay from this network. Sotto will try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Too many computers tried to connect at once. Sotto will try again."
+msgstr ""
+
 #: src/renderer/src/features/settings/themes/themeLibrary.ts
 msgid "Too many copies of \"{name}\"."
 msgstr ""
@@ -9070,6 +9305,10 @@ msgstr ""
 msgid "Turn on Let phones connect first."
 msgstr ""
 
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Turn on one of the switches above first."
+msgstr ""
+
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Turn on Serve in Tailscale"
@@ -9088,12 +9327,24 @@ msgstr ""
 msgid "Turning on linger, then installing the unit on {name}."
 msgstr ""
 
+#: src/renderer/src/features/settings/PhonesSettings.tsx
+msgid "Turning this off does not stop paired phones while Sotto Connect is on."
+msgstr ""
+
 #: src/renderer/src/features/settings/themes/ThemeEditor.tsx
 msgid "Two colors, rest derived"
 msgstr ""
 
 #: src/renderer/src/features/settings/DevicePicker.tsx
 msgid "Type a host name or user@server"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Type this code on your iPhone after its name."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Typing a code instead needs Let phones connect."
 msgstr ""
 
 #: src/renderer/src/features/settings/settingsPages.ts
@@ -9368,6 +9619,14 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ProjectThreadDefaults.tsx
 msgid "Use global default (Project folder)"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Use my own"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Use Sotto’s relay"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostDialog.tsx
@@ -9824,6 +10083,10 @@ msgstr ""
 msgid "While the toast at the sidebar’s foot offers Undo. A text field keeps these keys for its own typing."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "While this is on, turning off Let phones connect does not stop paired phones."
+msgstr ""
+
 #: src/renderer/src/features/settings/GitSettings.tsx
 msgid "While Tools is closed, Changes opens on its own when a turn leaves 3 more changed files or 50 more changed lines."
 msgstr ""
@@ -9899,6 +10162,7 @@ msgid "Working..."
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Works once. Expires in <0>{expires}</0>"
 msgstr ""
