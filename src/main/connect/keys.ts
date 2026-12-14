@@ -120,3 +120,13 @@ export function signAttach(key: ConnectKey, relayAddress: string, challenge: Uin
   const signing = signingKeyObject(key.signingPrivateKey)
   return sign(null, attachMessage(relayAddress, relayIdOf(signingPublicKeyOf(signing)), challenge), signing)
 }
+
+/** The relay's /v1/push proof is the same public key and signature layout as an attach, over a different message. */
+export function signPush(key: ConnectKey, token: string, grant: string, sealed: string) {
+  const signing = signingKeyObject(key.signingPrivateKey)
+  const publicKey = signingPublicKeyOf(signing)
+  const relayId = relayIdOf(publicKey).toString('base64url')
+  const message = Buffer.from(`sotto-connect push v1\n${token}\n${relayId}\n${grant}\n${sealed}`)
+  const proof = Buffer.concat([publicKey, sign(null, message, signing)]).toString('base64url')
+  return { token, relayId, grant, sealed, proof }
+}
