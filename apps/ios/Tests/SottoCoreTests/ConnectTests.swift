@@ -126,6 +126,24 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(saved.address, "https://studio.example.ts.net:8443")
     }
 
+    func testNewRelayUsesTheSavedPairingAndOnlyChangesTheAddress() async throws {
+        let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
+        let old = ConnectPairing(link: try ConnectLink(reading: vectors.links[0].text))
+        let link = try ConnectLink(reading: vectors.links[1].text)
+        let saved = SavedComputer(address: nil, pairing: pairing, localName: "Studio", connect: old)
+        let socket = ComputerSocket(key: hex(vectors.key.handshakePrivate), pairing: pairing)
+        var verified = false
+        let updated = try await saved.updatingRelay(from: link) { keys, pairing in
+            XCTAssertEqual(try keys.socketURL().host, "sotto-connect.example.workers.dev")
+            _ = try await ConnectChannel.connect(keys, pairing: pairing, socket: socket)
+            verified = true
+        }
+        XCTAssertTrue(verified)
+        XCTAssertTrue(updated.pairing == saved.pairing && updated.connect?.phoneKey == old.phoneKey)
+        XCTAssertEqual(updated.connect?.relayAddress, link.relayAddress)
+        XCTAssertEqual(updated.name, saved.name)
+    }
+
     /// Answer pairing or a returning phone's session on stream 0. The host uses a single
     /// pair of ciphers throughout, so either resetting the nonces or swapping streams fails.
     private actor ComputerSocket: ConnectSocket {

@@ -30,6 +30,16 @@ public struct ConnectPairing: Codable, Equatable, Sendable {
     }
 }
 
+extension SavedComputer {
+    /// Only the address changes. Prove the saved pairing there before replacing its Keychain item.
+    public func updatingRelay(from link: ConnectLink, verify: (ConnectPairing, Pairing) async throws -> Void) async throws -> SavedComputer {
+        guard let connect, connect.matches(link) else { throw ClientError.invalidIdentity }
+        let moved = ConnectPairing(link: link, phoneKey: connect.phoneKey)
+        try await verify(moved, pairing)
+        return SavedComputer(address: address, pairing: pairing, reportedName: reportedName, localName: localName, connect: moved)
+    }
+}
+
 extension HostFinder {
     /// Every new connection starts here, including a return to the foreground. Only failure to find
     /// a running Sotto on the tailnet allows the second path. A refusal is still a refusal.

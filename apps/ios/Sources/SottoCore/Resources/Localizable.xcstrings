@@ -60622,193 +60622,194 @@
         }
       }
     },
-    "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link." : {
+    "This computer isn’t on the saved Connect relay. If you changed the Relay address, scan a new Connect link and tap Pair." : {
+      "comment" : "Shown when a computer is missing from its Connect relay. Pair checks the new address and keeps the existing pairing.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "هذا الكمبيوتر غير متصل بمرحّل Connect المحفوظ. إذا غيّرت عنوان المرحّل، فأعد الإقران باستخدام رابط Connect جديد."
+            "value" : "هذا الكمبيوتر غير متصل بمرحّل Connect المحفوظ. إذا غيّرت عنوان المرحّل، فامسح رابط Connect جديدًا واضغط على «إقران»."
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "এই কম্পিউটারটি সংরক্ষিত Connect রিলেতে নেই। আপনি রিলের ঠিকানা বদলে থাকলে নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
+            "value" : "এই কম্পিউটারটি সংরক্ষিত Connect রিলেতে নেই। রিলের ঠিকানা বদলে থাকলে একটি নতুন Connect লিঙ্ক স্ক্যান করে ‘পেয়ার করুন’ চাপুন।"
           }
         },
         "cs" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tento počítač není připojený k uloženému přenosovému serveru Connect. Pokud jste změnili adresu serveru, spárujte počítač znovu pomocí nového odkazu Connect."
+            "value" : "Tento počítač není připojený k uloženému přenosovému serveru Connect. Pokud jste změnili adresu serveru, naskenujte nový odkaz Connect a klepněte na Spárovat."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Computeren er ikke tilsluttet det gemte Connect-relæ. Hvis du har ændret relæets adresse, skal du danne par igen med et nyt Connect-link."
+            "value" : "Computeren er ikke tilsluttet det gemte Connect-relæ. Hvis du har ændret relæets adresse, skal du scanne et nyt Connect-link og trykke på Par."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dieser Computer ist nicht mit dem gespeicherten Connect-Relay verbunden. Wenn du die Relay-Adresse geändert hast, kopple ihn erneut mit einem neuen Connect-Link."
+            "value" : "Dieser Computer ist nicht mit dem gespeicherten Connect-Relay verbunden. Wenn du die Relay-Adresse geändert hast, scanne einen neuen Connect-Link und tippe auf „Koppeln“."
           }
         },
         "el" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Αυτός ο υπολογιστής δεν είναι συνδεδεμένος στον αποθηκευμένο αναμεταδότη Connect. Αν αλλάξατε τη διεύθυνση του αναμεταδότη, κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
+            "value" : "Αυτός ο υπολογιστής δεν είναι συνδεδεμένος στον αποθηκευμένο αναμεταδότη Connect. Αν αλλάξατε τη διεύθυνση του αναμεταδότη, σαρώστε έναν νέο σύνδεσμο Connect και πατήστε «Σύζευξη»."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link."
+            "value" : "This computer isn’t on the saved Connect relay. If you changed the Relay address, scan a new Connect link and tap Pair."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este ordenador no está conectado al servidor de retransmisión de Connect guardado. Si has cambiado la dirección del servidor, vuelve a enlazarlo con un nuevo enlace de Connect."
+            "value" : "Este ordenador no está conectado al servidor de retransmisión de Connect guardado. Si has cambiado la dirección del servidor, escanea un nuevo enlace de Connect y toca Enlazar."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
+            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, escanea un nuevo enlace de Connect y toca Enlazar."
           }
         },
         "es-MX" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
+            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, escanea un nuevo enlace de Connect y toca Enlazar."
           }
         },
         "fi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tämä tietokone ei ole yhteydessä tallennettuun Connect-välityspalvelimeen. Jos muutit palvelimen osoitetta, tee pariliitos uudelleen uudella Connect-linkillä."
+            "value" : "Tämä tietokone ei ole yhteydessä tallennettuun Connect-välityspalvelimeen. Jos muutit palvelimen osoitetta, skannaa uusi Connect-linkki ja napauta Muodosta pari."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cet ordinateur n’est pas connecté au relais Connect enregistré. Si vous avez changé l’adresse du relais, jumelez-le à nouveau avec un nouveau lien Connect."
+            "value" : "Cet ordinateur n’est pas connecté au relais Connect enregistré. Si vous avez changé l’adresse du relais, scannez un nouveau lien Connect et touchez Jumeler."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "यह कंप्यूटर सहेजे गए Connect रिले से जुड़ा नहीं है। अगर आपने रिले का पता बदला है, तो नए Connect लिंक से फिर से पेयर करें।"
+            "value" : "यह कंप्यूटर सहेजे गए Connect रिले से जुड़ा नहीं है। अगर आपने रिले का पता बदला है, तो नया Connect लिंक स्कैन करें और ‘पेयर करें’ पर टैप करें।"
           }
         },
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ez a számítógép nem kapcsolódik a mentett Connect-közvetítőszerverhez. Ha módosítottad a szerver címét, párosítsd újra egy új Connect-hivatkozással."
+            "value" : "Ez a számítógép nem kapcsolódik a mentett Connect-közvetítőszerverhez. Ha módosítottad a szerver címét, olvass be egy új Connect-hivatkozást, majd koppints a Párosítás gombra."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Questo computer non è connesso al relay Connect salvato. Se hai cambiato l’indirizzo del relay, abbinalo di nuovo con un nuovo link Connect."
+            "value" : "Questo computer non è connesso al relay Connect salvato. Se hai cambiato l’indirizzo del relay, scansiona un nuovo link Connect e tocca Abbina."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このコンピュータは保存済みの Connect リレーに接続していません。リレーのアドレスを変更した場合は、新しい Connect リンクでもう一度ペアリングしてください。"
+            "value" : "このコンピュータは保存済みの Connect リレーに接続していません。リレーのアドレスを変更した場合は、新しい Connect リンクをスキャンして「ペアリング」をタップしてください。"
           }
         },
         "mr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "हा संगणक सेव्ह केलेल्या Connect रिलेशी जोडलेला नाही. तुम्ही रिलेचा पत्ता बदलला असल्यास नवीन Connect लिंक वापरून पुन्हा पेअर करा."
+            "value" : "हा संगणक सेव्ह केलेल्या Connect रिलेशी जोडलेला नाही. तुम्ही रिलेचा पत्ता बदलला असल्यास, नवीन Connect लिंक स्कॅन करा आणि ‘पेअर करा’ वर टॅप करा."
           }
         },
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Denne datamaskinen er ikke koblet til det lagrede Connect-reléet. Hvis du har endret adressen til reléet, må du sammenkoble på nytt med en ny Connect-lenke."
+            "value" : "Denne datamaskinen er ikke koblet til det lagrede Connect-reléet. Hvis du har endret adressen til reléet, skanner du en ny Connect-lenke og trykker på Sammenkoble."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deze computer is niet verbonden met de opgeslagen Connect-relay. Als je het adres van de relay hebt gewijzigd, koppel je de computer opnieuw met een nieuwe Connect-link."
+            "value" : "Deze computer is niet verbonden met de opgeslagen Connect-relay. Als je het adres van de relay hebt gewijzigd, scan je een nieuwe Connect-link en tik je op Koppel."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ten komputer nie jest połączony z zapisanym serwerem pośredniczącym Connect. Jeśli zmieniono adres serwera, sparuj komputer ponownie za pomocą nowego łącza Connect."
+            "value" : "Ten komputer nie jest połączony z zapisanym serwerem pośredniczącym Connect. Jeśli zmieniono adres serwera, zeskanuj nowe łącze Connect i stuknij Sparuj."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este computador não está conectado ao retransmissor do Connect salvo. Se você mudou o endereço do retransmissor, emparelhe de novo com um novo link do Connect."
+            "value" : "Este computador não está conectado ao retransmissor do Connect salvo. Se você mudou o endereço do retransmissor, escaneie um novo link do Connect e toque em Parear."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este computador não está ligado ao retransmissor do Connect guardado. Se alterou o endereço do retransmissor, volte a emparelhar o computador com uma nova ligação do Connect."
+            "value" : "Este computador não está ligado ao retransmissor do Connect guardado. Se alterou o endereço do retransmissor, leia uma nova ligação do Connect e toque em Emparelhar."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Acest computer nu este conectat la releul Connect salvat. Dacă ai schimbat adresa releului, asociază-l din nou cu un link Connect nou."
+            "value" : "Acest computer nu este conectat la releul Connect salvat. Dacă ai schimbat adresa releului, scanează un link Connect nou și atinge Asociază."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Den här datorn är inte ansluten till det sparade Connect-reläet. Om du ändrade reläets adress behöver du parkoppla igen med en ny Connect-länk."
+            "value" : "Den här datorn är inte ansluten till det sparade Connect-reläet. Om du ändrade reläets adress skannar du en ny Connect-länk och trycker på Parkoppla."
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "இந்தக் கணினி சேமித்த Connect ரிலேவுடன் இணைக்கப்படவில்லை. ரிலே முகவரியை மாற்றியிருந்தால், புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
+            "value" : "இந்தக் கணினி சேமித்த Connect ரிலேவுடன் இணைக்கப்படவில்லை. ரிலே முகவரியை மாற்றியிருந்தால், புதிய Connect இணைப்பை ஸ்கேன் செய்து ‘ஜோடி சேர்’ என்பதைத் தட்டவும்."
           }
         },
         "te" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ఈ కంప్యూటర్ సేవ్ చేసిన Connect రిలేకు కనెక్ట్ కాలేదు. మీరు రిలే చిరునామాను మార్చితే, కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
+            "value" : "ఈ కంప్యూటర్ సేవ్ చేసిన Connect రిలేకు కనెక్ట్ కాలేదు. మీరు రిలే చిరునామాను మార్చితే, కొత్త Connect లింక్‌ను స్కాన్ చేసి, ‘జత చేయండి’ నొక్కండి."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu bilgisayar kayıtlı Connect aktarıcısına bağlı değil. Aktarıcının adresini değiştirdiyseniz yeni bir Connect bağlantısıyla tekrar eşleyin."
+            "value" : "Bu bilgisayar kayıtlı Connect aktarıcısına bağlı değil. Aktarıcının adresini değiştirdiyseniz yeni bir Connect bağlantısı tarayıp Eşle’ye dokunun."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Цей комп’ютер не під’єднано до збереженого ретранслятора Connect. Якщо ви змінили адресу ретранслятора, знову створіть пару за новим посиланням Connect."
+            "value" : "Цей комп’ютер не під’єднано до збереженого ретранслятора Connect. Якщо ви змінили адресу ретранслятора, відскануйте нове посилання Connect і торкніть «Створити пару»."
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "یہ کمپیوٹر محفوظ کردہ Connect ریلے سے منسلک نہیں ہے۔ اگر آپ نے ریلے کا پتہ بدلا ہے تو نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
+            "value" : "یہ کمپیوٹر محفوظ کردہ Connect ریلے سے منسلک نہیں ہے۔ اگر آپ نے ریلے کا پتہ بدلا ہے تو نیا Connect لنک اسکین کریں اور «پیئر کریں» پر ٹیپ کریں۔"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台电脑未连接到已保存的 Connect 中继服务器。如果你更改了中继地址，请使用新的 Connect 链接重新配对。"
+            "value" : "这台电脑未连接到已保存的 Connect 中继服务器。如果你更改了中继地址，请扫描新的 Connect 链接，然后轻点“配对”。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這部電腦未連接至已儲存的 Connect 中繼伺服器。如果你更改了中繼位址，請使用新的 Connect 連結重新配對。"
+            "value" : "這部電腦未連接至已儲存的 Connect 中繼伺服器。如果你更改了中繼位址，請掃描新的 Connect 連結，然後點一下「配對」。"
           }
         }
       }

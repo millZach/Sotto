@@ -105,6 +105,12 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     func pair(link: ConnectLink) async throws -> SavedComputer {
         try await ConnectChannel.pair(link, in: network)
     }
+    /// Go straight to the new Connect relay. A reply on the tailnet cannot verify its address.
+    func verifyRelay(_ keys: ConnectPairing, pairing: Pairing) async throws {
+        let task = try ConnectChannel.socket(for: HostEndpoint(connect: keys), in: network)
+        defer { task.cancel(with: .goingAway, reason: nil) }
+        _ = try await ConnectChannel.connect(keys, pairing: pairing, task: task)
+    }
     private func path(_ saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing?) async throws -> HostEndpoint {
         try await HostFinder.path(to: preferredEndpoint(for: saved), fallback: fallback) { candidate in
             let health = try await self.health(endpoint: candidate, reconnecting: true)

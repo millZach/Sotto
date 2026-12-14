@@ -4317,7 +4317,7 @@ struct WatcherPageWatch: Equatable {
     /// The sheet closed. A code already spent still finishes pairing; anything else is dropped.
     func closeAdding() { adding = false; pairGeneration = UUID(); working = false; addStep = .choose; changeComputer() }
 
-    /// Both entry points stop at confirmation. Even the first handshake spends a one-use link.
+    /// Both entry points stop at confirmation. A new pairing spends the link at the first handshake.
     func readConnectLink(_ text: String) {
         guard !working else { return }
         if !computers.isEmpty { adding = true }
@@ -4326,12 +4326,16 @@ struct WatcherPageWatch: Equatable {
             let link = try ConnectLink(reading: text)
             addStep = .confirm(link)
             // The link has no name. Only a saved computer with the same key can be named before Pair.
-            if let known = computers.first(where: { $0.connect?.matches(link) == true }) {
+            if let known = pairedComputer(for: link), known.connect?.relayAddress == link.relayAddress {
                 pairFeedback = alreadyPaired(known)
             }
         } catch { addStep = .choose; pairFeedback = Self.invalidLink }
     }
     private static let invalidLink = String(localized: "This isn’t a valid Connect link. Nothing changed. Open Pair a phone on the computer and scan the new code.", comment: "A QR code or a link opened in Sotto could not be read as a Connect link.")
+
+    private func pairedComputer(for link: ConnectLink) -> SavedComputer? {
+        computers.first { $0.connect?.matches(link) == true }
+    }
 
     private func alreadyPaired(_ existing: SavedComputer) -> String {
         String(localized: "This iPhone is already paired with \(existing.name). To pair it again, remove it in Computers first.", comment: "%@ is the computer's name. Computers is the name of a tab")
@@ -4371,6 +4375,24 @@ struct WatcherPageWatch: Equatable {
 
     func pair(link: ConnectLink) async {
         guard case .confirm(let current) = addStep, current == link, pairFeedback == nil else { return }
+        if let saved = pairedComputer(for: link) {
+            guard !working, storageReady, saved.connect?.relayAddress != link.relayAddress else { return }
+            let generation = pairGeneration
+            working = true
+            do {
+                let updated = try await saved.updatingRelay(from: link, verify: finder.verifyRelay)
+                guard generation == pairGeneration else { return }
+                guard let index = computers.firstIndex(of: saved) else { throw ClientError.invalidIdentity }
+                try keychain.write(updated, account: ComputerStore.account(saved.hostID))
+                computers[index] = updated
+                closeAdding()
+                await connect(saved.hostID)
+            } catch {
+                guard generation == pairGeneration else { return }
+                pairFeedback = error.localizedDescription; working = false
+            }
+            return
+        }
         await pair {
             do { return try await finder.pair(link: link) }
             catch ConnectProblem.refused {

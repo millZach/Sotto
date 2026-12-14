@@ -8,7 +8,8 @@ public enum ConnectProblem: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case .keyChanged: return String(localized: "This computer’s key has changed. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
         case .refused: return String(localized: "This computer no longer accepts this iPhone. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
-        case .missingComputer: return String(localized: "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link.", bundle: .module)
+        case .missingComputer: return String(localized: "This computer isn’t on the saved Connect relay. If you changed the Relay address, scan a new Connect link and tap Pair.", bundle: .module,
+                                             comment: "Shown when a computer is missing from its Connect relay. Pair checks the new address and keeps the existing pairing.")
         }
     }
 }
