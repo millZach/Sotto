@@ -4376,9 +4376,14 @@ msgstr ""
 msgid "Let go to save. Esc cancels."
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 #: src/renderer/src/features/settings/settingsPages.ts
 msgid "Let phones connect"
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Let phones reach {hostName}"
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
@@ -5409,7 +5414,7 @@ msgstr ""
 msgid "On your iPhone, tap <0>Add computer</0>, then enter <1>{machine}</1> and this code:"
 msgstr ""
 
-#: src/renderer/src/features/settings/PhonesSettings.tsx
+#: src/renderer/src/features/settings/ConnectCard.tsx
 msgid "On your tailnet"
 msgstr ""
 
@@ -5713,6 +5718,10 @@ msgid "Pair a phone"
 msgstr ""
 
 #: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Pair a phone with {hostName}"
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
 msgid "Pair a phone with this computer"
 msgstr ""
 
@@ -5735,7 +5744,7 @@ msgid "Paired phones"
 msgstr ""
 
 #: src/renderer/src/features/settings/ConnectCard.tsx
-msgid "Paired phones reach this computer through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect."
+msgid "Paired phones reach {computer} through Sotto Connect when your tailnet doesn’t answer, with Tailscale off or on another network. The Connect relay passes along sealed data it cannot read. It sees your IP addresses and when phones connect."
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
@@ -5900,16 +5909,16 @@ msgstr ""
 msgid "Phones paired with {name}"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Phones reach {computer} over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect."
+msgstr ""
+
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Phones reach this computer over Tailscale, which is not installed here, and Sotto could not turn this back off. Turn it off, get Tailscale above, then turn it on."
 msgstr ""
 
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Phones reach this computer over Tailscale, which is not installed here, so this stayed off. Get Tailscale above, then turn it on."
-msgstr ""
-
-#: src/renderer/src/features/settings/PhonesSettings.tsx
-msgid "Phones reach this computer over your tailnet, through Tailscale Serve on port {servePort}. Only phones you pair can connect."
 msgstr ""
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
@@ -6180,6 +6189,10 @@ msgstr ""
 msgid "Raised surface"
 msgstr ""
 
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "Reach {computer} from anywhere"
+msgstr ""
+
 #: src/renderer/src/features/settings/HostSetupChecklist.tsx
 msgid "Reach {name}"
 msgstr ""
@@ -6192,7 +6205,10 @@ msgstr ""
 msgid "Reach {name}’s threads from Sotto on your iPhone, over Tailscale."
 msgstr ""
 
-#: src/renderer/src/features/settings/ConnectCard.tsx
+#: src/renderer/src/features/settings/HostPhonesDialog.tsx
+msgid "Reach {name}’s threads from Sotto on your iPhone. Changes go to {name} over its admin connection."
+msgstr ""
+
 #: src/renderer/src/features/settings/settingsPages.ts
 msgid "Reach this computer from anywhere"
 msgstr ""
@@ -6306,7 +6322,7 @@ msgstr ""
 msgid "Ready"
 msgstr ""
 
-#: src/renderer/src/features/settings/PhonesSettings.tsx
+#: src/renderer/src/features/settings/ConnectCard.tsx
 msgid "Ready on port {servePort}."
 msgstr ""
 
@@ -7536,6 +7552,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/PairPhoneDialog.tsx
 msgid "Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones reach {hostName} and try again."
 msgstr ""
 
 #: src/renderer/src/features/settings/PhonesSettings.tsx
@@ -8932,6 +8952,9 @@ msgid "This code expired. Nothing was paired with it."
 msgstr ""
 
 #. Stands in for this computer's name, as in "Enter this computer" on a phone.
+#. Stands in for this computer's name, as in "Enter this computer" on a phone.
+#. Stands in for this computer's name, as in "Enter this computer" on a phone.
+#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 #: src/renderer/src/features/settings/PluginsSettings.tsx
 msgid "this computer"
@@ -9327,7 +9350,7 @@ msgstr ""
 msgid "Turning on linger, then installing the unit on {name}."
 msgstr ""
 
-#: src/renderer/src/features/settings/PhonesSettings.tsx
+#: src/renderer/src/features/settings/ConnectCard.tsx
 msgid "Turning this off does not stop paired phones while Sotto Connect is on."
 msgstr ""
 
@@ -9345,6 +9368,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/PairPhoneDialog.tsx
 msgid "Typing a code instead needs Let phones connect."
+msgstr ""
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Typing a code instead needs Let phones reach {hostName}."
 msgstr ""
 
 #: src/renderer/src/features/settings/settingsPages.ts
@@ -10085,6 +10112,10 @@ msgstr ""
 
 #: src/renderer/src/features/settings/ConnectCard.tsx
 msgid "While this is on, turning off Let phones connect does not stop paired phones."
+msgstr ""
+
+#: src/renderer/src/features/settings/ConnectCard.tsx
+msgid "While this is on, turning off Let phones reach {hostName} does not stop paired phones."
 msgstr ""
 
 #: src/renderer/src/features/settings/GitSettings.tsx

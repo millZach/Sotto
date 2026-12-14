@@ -2982,6 +2982,7 @@ msgid "The host refused the administrative token."
 msgstr ""
 
 #: src/main/hosts/hostAdminRequest.ts
+#: src/main/hosts/hostPhones.ts
 msgid "The host refused the request."
 msgstr ""
 
