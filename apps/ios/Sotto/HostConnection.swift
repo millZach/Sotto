@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SottoCore
 
 /// Credentials must never follow redirects, including to another private host.
@@ -14,6 +15,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     static let reconnectTimeout: TimeInterval = 5
     var onPush: ((IncomingFrame, Int) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onTailnetAvailable: (() -> Void)?
     var onLiveness: (() -> Void)?
     /// The address the last connect reached, which can be phone access's other port rather than the saved one. A
     /// question's pages open there (ADR-0085).
@@ -35,6 +37,9 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         return session
     }
     private var socket: URLSessionWebSocketTask?
+    private var channel: ConnectChannel?
+    private var monitor: NWPathMonitor?
+    private var lastPath: NWPath?
     private var reader: Task<Void, Never>?
     private var heartbeat: Task<Void, Never>?
     private var pending: [String: CheckedContinuation<Received<Reply>, Error>] = [:]
@@ -60,7 +65,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 
     /// Prefers the Serve port this connection last reached on the same host, avoiding a 5-second fallback timeout on reconnect.
     private func preferredEndpoint(for saved: HostEndpoint) -> HostEndpoint {
-        guard let prior = reached, prior.host == saved.host,
+        guard saved.connect == nil, let prior = reached, prior.connect == nil, prior.host == saved.host,
               HostFinder.phoneAccessPorts.contains(saved.port),
               HostFinder.phoneAccessPorts.contains(prior.port) else { return saved }
         return prior
@@ -73,6 +78,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 
     /// Confirms Sotto is listening before pairing, reconnecting or removing a computer.
     func health(endpoint: HostEndpoint, reconnecting: Bool = false) async throws -> Health {
+        guard endpoint.connect == nil else { throw ClientError.invalidHost }
         let name = endpoint.machine
         var request = URLRequest(url: endpoint.route("/v1/health")); request.httpMethod = "GET"
         request.timeoutInterval = reconnecting ? Self.reconnectTimeout : Self.httpTimeout
@@ -96,42 +102,58 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         guard pairing.hostId == expectedHostID else { throw ClientError.invalidIdentity }
         return pairing
     }
-    func revoke(endpoint saved: HostEndpoint, pairing: Pairing) async throws {
-        // Phone access can come back on its other Serve port; only the paired host is used there.
-        let endpoint = try await HostFinder.reconnect(preferredEndpoint(for: saved)) { candidate -> Health in
+    private func path(_ saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing?) async throws -> HostEndpoint {
+        try await HostFinder.path(to: preferredEndpoint(for: saved), fallback: fallback) { candidate in
             let health = try await self.health(endpoint: candidate, reconnecting: true)
             guard health.hostId == pairing.hostId else { throw ClientError.invalidIdentity }
-            return health
-        }.endpoint
+        }
+    }
+    func revoke(endpoint saved: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws {
+        let endpoint = try await path(saved, pairing: pairing, fallback: connectPath)
+        if let keys = endpoint.connect {
+            let task = try ConnectChannel.socket(for: endpoint, in: network)
+            defer { task.cancel(with: .goingAway, reason: nil) }
+            return try await ConnectChannel.revoke(keys, pairing: pairing, task: task)
+        }
         let result = try await post(endpoint: endpoint, route: "/v1/revoke", token: pairing.token, as: RevokeResponse.self)
         guard result.v == 1, result.revoked == true else { throw ClientError.invalidProtocol }
     }
-    func connect(endpoint saved: HostEndpoint, pairing: Pairing) async throws -> Received<Hello> {
+    func connect(endpoint saved: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws -> Received<Hello> {
         disconnect()
         let current = generation
-        // Phone access can come back on its other Serve port; only the paired host is used there.
-        let endpoint = try await HostFinder.reconnect(preferredEndpoint(for: saved)) { candidate -> Health in
-            let health = try await self.health(endpoint: candidate, reconnecting: true)
-            guard current == self.generation else { throw CancellationError() }
-            guard health.hostId == pairing.hostId else { throw ClientError.invalidIdentity }
-            return health
-        }.endpoint
+        let endpoint = try await path(saved, pairing: pairing, fallback: connectPath)
         guard current == generation else { throw CancellationError() }
         reached = endpoint
-        let access = try await post(endpoint: endpoint, route: "/v1/session", token: pairing.token, as: HostSession.self)
-        guard current == generation else { throw CancellationError() }
-        try access.validate(pairing: pairing)
-        session = access.session
-        var request = URLRequest(url: endpoint.route("/v1/socket", socket: true))
-        request.setValue("Bearer " + session, forHTTPHeaderField: "Authorization")
-        let task = network.webSocketTask(with: request); task.maximumMessageSize = Wire.maximumFrameBytes
-        socket = task; task.resume()
-        reader = Task.detached { [weak self] in
+        let task: URLSessionWebSocketTask
+        if let keys = endpoint.connect {
+            task = try ConnectChannel.socket(for: endpoint, in: network)
+            socket = task
+            let (opened, access) = try await ConnectChannel.connect(keys, pairing: pairing, task: task)
+            guard current == generation else { throw CancellationError() }
+            channel = opened
+            session = access.session
+        } else {
+            let access = try await post(endpoint: endpoint, route: "/v1/session", token: pairing.token, as: HostSession.self)
+            guard current == generation else { throw CancellationError() }
+            try access.validate(pairing: pairing)
+            session = access.session
+            var request = URLRequest(url: endpoint.route("/v1/socket", socket: true))
+            request.setValue("Bearer " + session, forHTTPHeaderField: "Authorization")
+            task = network.webSocketTask(with: request); task.maximumMessageSize = Wire.maximumFrameBytes
+            socket = task; task.resume()
+        }
+        reader = Task.detached { [weak self, channel] in
             while !Task.isCancelled {
                 do {
-                    let message = try await task.receive()
                     let data: Data
-                    switch message { case .string(let text): data = Data(text.utf8); case .data(let bytes): data = bytes; @unknown default: throw ClientError.invalidProtocol }
+                    if let channel { data = try await channel.receiveFrame() }
+                    else {
+                        switch try await task.receive() {
+                        case .string(let text): data = Data(text.utf8)
+                        case .data(let bytes): data = bytes
+                        @unknown default: throw ClientError.invalidProtocol
+                        }
+                    }
                     let frame = try await Wire.readFrame(data)
                     let active = await MainActor.run { [weak self] () -> Bool in
                         guard let self, self.generation == current else { return false }
@@ -181,7 +203,27 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         let hello = helloResult.value
         guard hello.hostId == pairing.hostId, hello.clientId == pairing.clientId else { disconnect(); throw ClientError.invalidIdentity }
         try hello.shell.validate(hostID: pairing.hostId)
+        if current == generation, channel != nil, saved.connect == nil { watchTailnet(saved, pairing: pairing) }
         return Received(hello, sequence: helloResult.sequence)
+    }
+    /// Keep the working relay while checking a changed network. The monitor's first update
+    /// describes the network we just tried. Foregrounding already opens a fresh connection.
+    private func watchTailnet(_ saved: HostEndpoint, pairing: Pairing) {
+        let current = generation
+        let monitor = NWPathMonitor()
+        self.monitor = monitor
+        monitor.pathUpdateHandler = { [weak self] next in
+            Task { @MainActor in
+                guard let self, current == self.generation else { return }
+                let previous = self.lastPath
+                self.lastPath = next
+                guard let previous, previous != next, next.status == .satisfied,
+                      (try? await self.path(saved, pairing: pairing, fallback: nil)) != nil,
+                      current == self.generation else { return }
+                self.onTailnetAvailable?()
+            }
+        }
+        monitor.start(queue: .main)
     }
     /// Ends the connection and its URL session for good, when its computer is removed.
     func close() {
@@ -191,6 +233,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         generation = UUID(); liveness = LivenessProgress(); received = 0; answeredPing = nil; reader?.cancel(); reader = nil
         catalog = ModelCatalogCache(); threadRecords = ThreadRecordsCache(); keptParts = KeptPartsCache()
         heartbeat?.cancel(); heartbeat = nil
+        monitor?.cancel(); monitor = nil; lastPath = nil; channel = nil
         socket?.cancel(with: .goingAway, reason: nil); socket = nil; session = ""
         let waiting = pending; pending.removeAll()
         deadlines.values.forEach { $0.cancel() }; deadlines.removeAll()
@@ -241,9 +284,15 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
                 do { try await Task.sleep(nanoseconds: timeout) } catch { return }
                 self?.finish(id: id, result: .failure(Self.requestFailure(operation: operationName)))
             }
-            Task { [weak self] in
-                do { try await socket.send(.string(text)) }
-                catch { self?.finish(id: id, result: .failure(Self.requestFailure(operation: operationName))) }
+            Task { [weak self, channel] in
+                do {
+                    if let channel { try await channel.sendFrame(text) }
+                    else { try await socket.send(.string(text)) }
+                } catch {
+                    guard let self, self.socket === socket else { return }
+                    self.finish(id: id, result: .failure(Self.requestFailure(operation: operationName)))
+                    if channel != nil { self.disconnect(); self.onDisconnect?() }
+                }
             }
         }
     }
@@ -275,6 +324,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         deadlines.removeValue(forKey: id)?.cancel(); pending.removeValue(forKey: id)?.resume(with: result)
     }
     private func post<T: Decodable>(endpoint: HostEndpoint, route: String, token: String? = nil, body: JSONValue? = nil, as type: T.Type) async throws -> T {
+        guard endpoint.connect == nil else { throw ClientError.invalidHost }
         var request = URLRequest(url: endpoint.route(route)); request.httpMethod = "POST"
         request.timeoutInterval = Self.httpTimeout
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

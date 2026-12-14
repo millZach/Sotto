@@ -88,11 +88,17 @@ private struct ComputerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             NavigationLink(value: ComputerRoute(hostID: hostID)) {
-                header
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint("Opens this computer’s details")
+                VStack(alignment: .leading, spacing: Space.s2) {
+                    header
+                    if status == .unreachable, let problem = model.connectProblem(hostID) {
+                        Text(problem.localizedDescription).font(.sotto(.small)).foregroundStyle(Palette.warningText)
+                            .fixedSize(horizontal: false, vertical: true).paragraphDirection()
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+                .accessibilityHint("Opens this computer’s details")
             }
             .buttonStyle(PressStyle())
             // Half the page wide, Try again ends the state line instead (below), so the two cards match.
@@ -133,8 +139,7 @@ private struct ComputerCard: View {
         Text("Try again").font(.sotto(.small, .semibold)).foregroundStyle(Palette.accentText).lineLimit(1).fixedSize()
     }
 
-    /// The name with one line under it, and the computer's state at the trailing edge. At the largest text sizes the
-    /// state goes under the name instead, so the name keeps the width.
+    /// The connected path goes under the name. Other states sit at the trailing edge unless the text is large.
     @ViewBuilder private var header: some View {
         if stateUnderName {
             HStack(alignment: .top, spacing: Space.s3) {
@@ -157,7 +162,7 @@ private struct ComputerCard: View {
                 Spacer(minLength: Space.s2)
                 chevron.padding(.top, 6)
             }
-        } else if textSize.isAccessibilitySize {
+        } else if textSize.isAccessibilitySize || status == .online {
             HStack(spacing: Space.s3) {
                 VStack(alignment: .leading, spacing: Space.s1) {
                     title
@@ -186,8 +191,14 @@ private struct ComputerCard: View {
     private var state: some View {
         HStack(spacing: Space.s2) {
             ComputerDot(status: status)
-            Text(status.words).font(.sotto(.small)).foregroundStyle(Palette.muted)
+            Text(status == .online ? pathWords : status.words).font(.sotto(.small)).foregroundStyle(Palette.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+    private var pathWords: String {
+        model.throughConnect(hostID)
+            ? String(localized: "through Sotto Connect", comment: "Below a computer’s name when this iPhone reaches it through Sotto Connect.")
+            : String(localized: "on your tailnet", comment: "Below a computer’s name when this iPhone reaches it over the user’s Tailscale network.")
     }
     private var detail: some View {
         Text(verbatim: line).font(.sotto(.small)).foregroundStyle(Palette.muted)
@@ -241,9 +252,11 @@ private struct ComputerDetails: View {
                 ComputerStatusCard(hostID: hostID, status: status)
                 if model.feedback != nil { FeedbackBanner() }
                 VStack(spacing: 0) {
-                    DetailRow(label: String(localized: "Name on tailnet"), value: computer.machineName, mono: true)
-                    Rectangle().fill(Palette.hairline).frame(height: 1)
-                    DetailRow(label: String(localized: "Address", comment: "A computer’s network address."), value: computer.endpoint?.address ?? computer.address, mono: true)
+                    if computer.address != nil {
+                        DetailRow(label: String(localized: "Name on tailnet"), value: computer.machineName, mono: true)
+                        Rectangle().fill(Palette.hairline).frame(height: 1)
+                    }
+                    DetailRow(label: String(localized: "Address", comment: "A computer’s network address."), value: computer.endpoint?.address ?? computer.address ?? "", mono: true)
                     Rectangle().fill(Palette.hairline).frame(height: 1)
                     ClientIDRow(clientID: computer.pairing.clientId)
                 }

@@ -70,6 +70,128 @@ final class ConnectTests: XCTestCase {
 
     private func hexText(_ bytes: Data) -> String { bytes.map { String(format: "%02x", $0) }.joined() }
 
+    /* ---------- The phone's way in ---------- */
+
+    private var pairing: Pairing {
+        Pairing(v: 1, hostId: "11111111-1111-4111-8111-111111111111", clientId: "phone", token: "fixture")
+    }
+
+    func testFirstPairingMessageIncludesTheDesktopPrologue() throws {
+        struct First: Decodable { let phoneStatic: String, phoneEphemeral: String, frame: String }
+        let vector = try fixture("first-message.json", as: First.self)
+        let link = try ConnectLink(reading: fixture("link-vectors.json", as: LinkVectors.self).links[0].text)
+        let keys = ConnectPairing(link: link, phoneKey: hex(vector.phoneStatic))
+        let (_, frame) = try ConnectChannel.firstMessage(keys, link: link, testOnlyEphemeralPrivateKey: hex(vector.phoneEphemeral))
+        XCTAssertEqual(frame, hex(vector.frame))
+    }
+
+    func testTailnetFirstThenConnectAndBackWhenTheTailnetAnswers() async throws {
+        let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
+        let link = try ConnectLink(reading: vectors.links[0].text)
+        let keys = ConnectPairing(link: link)
+        let saved = try HostEndpoint("https://forge.example.ts.net:8443")
+        var ports: [Int] = []
+        let relay = try await HostFinder.path(to: saved, fallback: keys) { candidate in
+            ports.append(candidate.port)
+            throw ClientError.hostUnreachable(candidate.machine)
+        }
+        XCTAssertEqual(ports, [8443, 10000])
+        XCTAssertEqual(relay.url.absoluteString, "wss://connect.saysotto.com/v1/relay/XR2xRDzwbwbPuzyr3tHyIA/phone")
+        let socket = ComputerSocket(key: hex(vectors.key.handshakePrivate), pairing: pairing)
+        let (channel, access) = try await ConnectChannel.connect(XCTUnwrap(relay.connect), pairing: pairing, socket: socket)
+        let hello = try Wire.request(id: "one", session: access.session, operation: Wire.snapshotHello)
+        try await channel.sendFrame(String(decoding: hello, as: UTF8.self))
+        let echoed = try await channel.receiveFrame()
+        XCTAssertEqual(echoed, hello)
+
+        let back = try await HostFinder.path(to: saved, fallback: keys) { ports.append($0.port) }
+        XCTAssertEqual(back, saved)
+        XCTAssertEqual(ports, [8443, 10000, 8443])
+        do {
+            _ = try await HostFinder.path(to: saved, fallback: keys) { _ in throw ClientError.invalidIdentity }
+            XCTFail("A different host answering is not a timeout")
+        } catch { XCTAssertEqual(error as? ClientError, .invalidIdentity) }
+    }
+
+    /// Answer the session on stream 0, then echo one socket frame. The host uses a single
+    /// pair of ciphers for both, so either resetting the nonces or swapping streams fails.
+    private actor ComputerSocket: ConnectSocket {
+        let relayClose = (code: 0, reason: "")
+        let key: Data, pairing: Pairing
+        var reader: RecordReader?
+        var writer: RecordWriter?
+        var replies: [Data] = []
+        init(key: Data, pairing: Pairing) { self.key = key; self.pairing = pairing }
+
+        func sendRecord(_ data: Data) throws {
+            guard let reader, let writer else {
+                let handshake = try NoiseHandshake(pattern: .ik, initiator: false, prologue: Data([1]), staticPrivateKey: key)
+                XCTAssertEqual(data.first, 1)
+                _ = try handshake.readMessage(data.dropFirst())
+                replies = [try handshake.writeMessage()]
+                let transport = try handshake.split()
+                self.reader = RecordReader(receive: transport.receive, from: .phone)
+                self.writer = RecordWriter(send: transport.send, from: .computer)
+                return
+            }
+            let message = try XCTUnwrap(reader.read(data))
+            if message.stream == 0 {
+                XCTAssertFalse(message.deflated)
+                XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: message.message), ["call": "session", "token": pairing.token])
+                let answer = #"{"v":1,"hostId":"\#(pairing.hostId)","clientId":"phone","session":"live","expiresAt":"later"}"#
+                replies = try writer.write(stream: 0, message: Data(answer.utf8), call: .session)
+            } else {
+                XCTAssertEqual(message.stream, 1)
+                replies = try writer.write(stream: 1, message: message.message)
+            }
+        }
+        func receiveRecord() throws -> Data {
+            guard !replies.isEmpty else { throw ClientError.disconnected }
+            return replies.removeFirst()
+        }
+    }
+
+    func testConnectOnlyPairingKeepsNoLinkSecretAndNeedsNoTailnet() async throws {
+        let link = try ConnectLink(reading: fixture("link-vectors.json", as: LinkVectors.self).links[0].text)
+        let saved = SavedComputer(address: nil, pairing: pairing, connect: ConnectPairing(link: link))
+        let data = try JSONEncoder().encode(saved)
+        let stored = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["connect"] as? [String: Any])
+        XCTAssertEqual(Set(stored.keys), ["relayAddress", "relayID", "handshakeKey", "phoneKey"])
+        let restored = try JSONDecoder().decode(SavedComputer.self, from: data)
+        try restored.validate()
+        XCTAssertEqual(restored, saved)
+        let endpoint = try await HostFinder.path(to: XCTUnwrap(restored.endpoint), fallback: restored.connect) { _ in XCTFail("No tailnet to probe") }
+        XCTAssertEqual(endpoint.connect, saved.connect)
+    }
+
+    func testUnprovedKeyRefusedPhoneAndAbsentComputerGetNoSessionCall() async throws {
+        let link = try ConnectLink(reading: fixture("link-vectors.json", as: LinkVectors.self).links[0].text)
+        // A reply that cannot authenticate, the listener closing on message 1, and the Worker's no-computer.
+        for (code, reason, problem) in [(0, "", ConnectProblem.keyChanged), (4007, "", .refused),
+                                        (4005, "", .missingComputer), (1003, "no-computer", .missingComputer)] {
+            let socket = RefusedSocket(code, reason)
+            do {
+                _ = try await ConnectChannel.connect(ConnectPairing(link: link), pairing: pairing, socket: socket)
+                XCTFail("No computer proved the pinned key")
+            } catch { XCTAssertEqual(error as? ConnectProblem, problem) }
+            let sent = await socket.sent
+            XCTAssertEqual(sent.count, 1)
+            XCTAssertEqual(sent.first?.first, 0x01)
+            XCTAssertEqual(sent.first?.count, 97, "Just the prefix and empty-payload IK message")
+        }
+    }
+
+    private actor RefusedSocket: ConnectSocket {
+        let relayClose: (code: Int, reason: String)
+        var sent: [Data] = []
+        init(_ code: Int, _ reason: String) { relayClose = (code, reason) }
+        func sendRecord(_ data: Data) { sent.append(data) }
+        func receiveRecord() throws -> Data {
+            if relayClose.code != 0 { throw ClientError.disconnected }
+            return Data(repeating: 7, count: 48)
+        }
+    }
+
     /* ---------- Noise ---------- */
 
     func testNoiseGivesThePublishedBytesOnBothEnds() throws {

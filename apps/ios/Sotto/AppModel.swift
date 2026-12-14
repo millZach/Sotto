@@ -1171,6 +1171,7 @@ struct Live: Equatable {
     var features: [String] = []
     /// Why the last connection ended, for the computer's own page.
     var problem: String?
+    var connectProblem: ConnectProblem?
     /// What the rest of the app reads of Watcher's page, from a computer that runs Watcher and offers it to this iPhone
     /// (`watcher-phone`). The page itself is in `WatcherStore`.
     var watcherSummary: WatcherSummary?
@@ -1185,7 +1186,7 @@ struct Live: Equatable {
     }
     private func equals(_ other: Live, sameCatalog: Bool, besideThreads: Bool) -> Bool {
         guard status == other.status, mayAnswer == other.mayAnswer, features == other.features,
-              problem == other.problem, watcherSummary == other.watcherSummary else { return false }
+              problem == other.problem, connectProblem == other.connectProblem, watcherSummary == other.watcherSummary else { return false }
         switch (shell, other.shell) {
         case (nil, nil): return true
         case (let a?, let b?):
@@ -3528,6 +3529,8 @@ struct WatcherPageWatch: Equatable {
         computer(hostID)?.name ?? String(localized: "the computer", comment: "Stands in for a computer's name in a sentence when the name isn't known")
     }
     func status(_ hostID: String) -> ComputerStatus { live[hostID]?.status ?? .connecting }
+    func throughConnect(_ hostID: String) -> Bool { connections[hostID]?.reached?.connect != nil }
+    func connectProblem(_ hostID: String) -> ConnectProblem? { live[hostID]?.connectProblem }
     func online(_ hostID: String) -> Bool { status(hostID) == .online }
 
     // MARK: The Settled shelf's threads read from the computers
@@ -4175,14 +4178,14 @@ struct WatcherPageWatch: Equatable {
         shellSequences[hostID] = 0; watches[hostID] = nil; watcherWatches[hostID] = nil
         modelsByHost[hostID] = nil; catalogRevisions[hostID] = nil; shellCatalogVersion[hostID] = nil
         defer { if generations[hostID] == current { connecting.remove(hostID) } }
-        update(hostID, sameCatalog: true) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil }
+        update(hostID, sameCatalog: true) { $0.status = .connecting; $0.mayAnswer = false; $0.problem = nil; $0.connectProblem = nil }
         if selected?.hostID == hostID { cancelDetailReload(); holdDetail(); if detailProblem != nil { detailProblem = nil } }
         var helloCarriedWatcher = false
         // Hello's page is made after every send over an earlier connection ended: it says where their drafts stand.
         let proof = watcherDrafts[hostID]?.endedSends ?? [:]
         do {
             guard let endpoint = saved.endpoint else { throw ClientError.invalidHost }
-            let greeting = try await connection(hostID).connect(endpoint: endpoint, pairing: saved.pairing)
+            let greeting = try await connection(hostID).connect(endpoint: endpoint, pairing: saved.pairing, connectPath: saved.connect)
             guard generations[hostID] == current else { return }
             // The thread open here, as this iPhone last held it. One settled while the last connection lasted stayed
             // in that list but is left out of the new one, and it stays open as one read from the shelf does.
@@ -4206,6 +4209,10 @@ struct WatcherPageWatch: Equatable {
         } catch {
             guard generations[hostID] == current else { return }
             connections[hostID]?.disconnect()
+            if let problem = error as? ConnectProblem {
+                connectionEnded(hostID, problem: problem.localizedDescription, retrying: problem == .missingComputer, connectProblem: problem)
+                return
+            }
             var retrying = true
             if let error = error as? ClientError {
                 switch error {
@@ -4233,7 +4240,7 @@ struct WatcherPageWatch: Equatable {
     /// A connection that failed or was lost. A computer that has been online is tried again quietly, reading
     /// Connecting, until its quiet retries run out; any other gives up: it reads Can't reach it, with the problem on its
     /// own page, and nothing connects it until the user presses Try again or Reconnect.
-    private func connectionEnded(_ hostID: String, problem: String, retrying: Bool) {
+    private func connectionEnded(_ hostID: String, problem: String, retrying: Bool, connectProblem: ConnectProblem? = nil) {
         let since = retryingSince[hostID] ?? Date()
         if retrying, active, wasOnline.contains(hostID), (retryAttempts[hostID] ?? 0) < Self.quietRetries,
            Date().timeIntervalSince(since) < Self.quietRetryWindow {
@@ -4243,7 +4250,7 @@ struct WatcherPageWatch: Equatable {
             return
         }
         retries.removeValue(forKey: hostID)?.cancel(); retryAttempts[hostID] = nil; retryingSince[hostID] = nil; wasOnline.remove(hostID)
-        update(hostID) { $0.status = .unreachable; $0.mayAnswer = false; $0.problem = problem }
+        update(hostID) { $0.status = .unreachable; $0.mayAnswer = false; $0.problem = problem; $0.connectProblem = connectProblem }
     }
     /// Why a connection failed, naming the computer as this iPhone does. A computer that didn't answer reads the same
     /// on either of phone access's ports.
@@ -4275,6 +4282,7 @@ struct WatcherPageWatch: Equatable {
     private func connection(_ hostID: String) -> HostConnection {
         if let existing = connections[hostID] { return existing }
         let made = HostConnection()
+        made.onTailnetAvailable = { [weak self] in Task { await self?.connect(hostID) } }
         made.onLiveness = { [weak self] in self?.retryAttempts[hostID] = nil; self?.retryingSince[hostID] = nil }
         made.onPush = { [weak self] frame, sequence in self?.push(frame, from: hostID, sequence: sequence) }
         made.onDisconnect = { [weak self] in
@@ -4394,7 +4402,7 @@ struct WatcherPageWatch: Equatable {
         defer { removing = nil }
         var outcome = Revocation.confirmed
         if let endpoint = saved.endpoint {
-            do { try await connection(hostID).revoke(endpoint: endpoint, pairing: saved.pairing) }
+            do { try await connection(hostID).revoke(endpoint: endpoint, pairing: saved.pairing, connectPath: saved.connect) }
             catch is URLError { outcome = .unreachable }
             catch ClientError.hostUnreachable(_) { outcome = .unreachable }
             catch { outcome = .unconfirmed }

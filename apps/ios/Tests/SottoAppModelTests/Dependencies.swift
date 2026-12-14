@@ -71,6 +71,7 @@ struct HostRefusal: Error, LocalizedError {
     var onPush: ((IncomingFrame, Int) -> Void)?
     var onLiveness: (() -> Void)?
     var onDisconnect: (() -> Void)?
+    var onTailnetAvailable: (() -> Void)?
     var operations: [String] = []
     var commands: [JSONValue] = []
     /// Every Watcher operation this connection carried, with its request ID.
@@ -83,7 +84,7 @@ struct HostRefusal: Error, LocalizedError {
     var afterReply: ((String) -> Void)?
     var received = 0
     init() { Self.instances.append(self) }
-    func connect(endpoint: HostEndpoint, pairing: Pairing) async throws -> Received<Hello> {
+    func connect(endpoint: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws -> Received<Hello> {
         Self.connectAttempts += 1
         if Self.failConnect { throw URLError(.networkConnectionLost) }
         hostID = pairing.hostId
@@ -155,7 +156,7 @@ struct HostRefusal: Error, LocalizedError {
     func close() { disconnect() }
     func health(endpoint: HostEndpoint) async throws -> Health { guard let health = Self.foundHealth else { throw ClientError.disconnected }; return health }
     func pair(endpoint: HostEndpoint, expectedHostID: String, code: String) async throws -> Pairing { Self.pairCalls += 1; guard let pairing = Self.freshPairing else { throw ClientError.disconnected }; return pairing }
-    func revoke(endpoint: HostEndpoint, pairing: Pairing) async throws {
+    func revoke(endpoint: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws {
         Self.revoked.append(pairing.clientId)
         if let failure = Self.revokeFailure { throw failure }
         try await Self.revokeHandler?(pairing)
