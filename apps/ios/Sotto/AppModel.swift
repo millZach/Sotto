@@ -2160,6 +2160,8 @@ struct WatcherPageWatch: Equatable {
     /// Hands a sent reply's photos to whatever draws the thread, so it has them before their message arrives.
     var photosSent: (([DraftPhoto], ThreadRef) -> Void)?
     private let receiptSleep: @Sendable (UInt64) async throws -> Void
+    enum AddStep { case choose, scan, name, confirm(ConnectLink) }
+    @Published var addStep = AddStep.choose
     /// The computer step 1 of adding found, waiting for its code in step 2.
     @Published private(set) var found: FoundHost?
     /// Whether the Add computer sheet is over the tabs.
@@ -4311,9 +4313,29 @@ struct WatcherPageWatch: Equatable {
 
     // MARK: Adding a computer
 
-    func startAdding() { found = nil; pairFeedback = nil; adding = true }
+    func startAdding() { addStep = .choose; changeComputer(); adding = true }
     /// The sheet closed. A code already spent still finishes pairing; anything else is dropped.
-    func closeAdding() { adding = false; pairGeneration = UUID(); working = false; found = nil; pairFeedback = nil }
+    func closeAdding() { adding = false; pairGeneration = UUID(); working = false; addStep = .choose; changeComputer() }
+
+    /// Both entry points stop at confirmation. Even the first handshake spends a one-use link.
+    func readConnectLink(_ text: String) {
+        guard !working else { return }
+        if !computers.isEmpty { adding = true }
+        changeComputer()
+        do {
+            let link = try ConnectLink(reading: text)
+            addStep = .confirm(link)
+            // The link has no name. Only a saved computer with the same key can be named before Pair.
+            if let known = computers.first(where: { $0.connect?.matches(link) == true }) {
+                pairFeedback = alreadyPaired(known)
+            }
+        } catch { addStep = .choose; pairFeedback = Self.invalidLink }
+    }
+    private static let invalidLink = String(localized: "This isn’t a valid Connect link. Nothing changed. Open Pair a phone on the computer and scan the new code.", comment: "A QR code or a link opened in Sotto could not be read as a Connect link.")
+
+    private func alreadyPaired(_ existing: SavedComputer) -> String {
+        String(localized: "This iPhone is already paired with \(existing.name). To pair it again, remove it in Computers first.", comment: "%@ is the computer's name. Computers is the name of a tab")
+    }
     /// Step 1: find the computer from its machine name (or full address) and confirm Sotto answers there:
     /// on 8443, where phone access serves it, then on 10000, where it serves it when another app holds
     /// 8443, then on 443.
@@ -4330,7 +4352,7 @@ struct WatcherPageWatch: Equatable {
             let hit = try await HostFinder.probe(candidates) { endpoint in try await finder.health(endpoint: endpoint) }
             guard current == pairGeneration else { return }
             if let existing = computer(hit.found.hostId) {
-                pairFeedback = String(localized: "This iPhone is already paired with \(existing.name). To pair it again, remove it in Computers first.", comment: "%@ is the computer's name. Computers is the name of a tab")
+                pairFeedback = alreadyPaired(existing)
                 return
             }
             found = FoundHost(endpoint: hit.endpoint, health: hit.found)
@@ -4339,22 +4361,46 @@ struct WatcherPageWatch: Equatable {
     func changeComputer() { found = nil; pairFeedback = nil }
     /// Step 2: spend the code on the computer step 1 found.
     func pair(code typed: String) async {
+        guard let found else { return }
+        await pair {
+            let code = try PairingCode.normalized(typed)
+            let pairing = try await finder.pair(endpoint: found.endpoint, expectedHostID: found.health.hostId, code: code)
+            return SavedComputer(address: found.endpoint.url.absoluteString, pairing: pairing, reportedName: found.health.computerName)
+        }
+    }
+
+    func pair(link: ConnectLink) async {
+        guard case .confirm(let current) = addStep, current == link, pairFeedback == nil else { return }
+        await pair {
+            do { return try await finder.pair(link: link) }
+            catch ConnectProblem.refused {
+                throw ClientError.rejected(String(localized: "This Connect link may have expired or been used. Nothing changed. Make a new link on the computer and scan it again.", comment: "The computer refused a one-use Connect link."))
+            } catch ConnectProblem.missingComputer {
+                throw ClientError.rejected(String(localized: "The Connect relay can’t find this computer. Nothing changed. Check that the computer is on and scan a new Connect link.", comment: "The computer is absent from the Connect relay while pairing."))
+            } catch ConnectProblem.keyChanged {
+                throw ClientError.rejected(Self.invalidLink)
+            } catch {
+                throw ClientError.rejected(String(localized: "Sotto couldn’t finish pairing. Check the connection and try a new Connect link.", comment: "The connection failed while pairing, so the result on the computer is unknown."))
+            }
+        }
+    }
+
+    /// Check storage before spending either kind of code. Once spent, keep the pairing even after Cancel.
+    private func pair(_ redeem: () async throws -> SavedComputer) async {
         #if DEBUG && os(iOS)
         if isUIFixture { return }
         #endif
-        guard !working, storageReady, let found else { return }; working = true; pairFeedback = nil
+        guard !working, storageReady else { return }; working = true; pairFeedback = nil
         let current = pairGeneration
         do {
-            let code = try PairingCode.normalized(typed)
             try keychain.checkWritable()
-            // Kept even if the sheet closed or the app went to the background meanwhile: the code is spent
-            // and the computer holds this client.
-            let pairing = try await finder.pair(endpoint: found.endpoint, expectedHostID: found.health.hostId, code: code)
-            let computer = SavedComputer(address: found.endpoint.url.absoluteString, pairing: pairing, reportedName: found.health.computerName)
+            let computer = try await redeem()
             // Markers from an earlier pairing with this computer must never attach to the new client.
             let markers = pending.filter { $0.hostID != computer.hostID }
             var savedCredential = false
             do {
+                // A Connect link gives us the host ID only after redemption. Never overwrite a saved pairing.
+                if let existing = self.computer(computer.hostID) { throw ClientError.rejected(alreadyPaired(existing)) }
                 try keychain.write(computer, account: ComputerStore.account(computer.hostID))
                 savedCredential = true
                 if let computerIndexAccount { try keychain.write(computers.map(\.hostID).filter { $0 != computer.hostID } + [computer.hostID], account: computerIndexAccount) }
@@ -4366,7 +4412,9 @@ struct WatcherPageWatch: Equatable {
                     try? keychain.remove(account: ComputerStore.account(computer.hostID))
                     if let computerIndexAccount { try? keychain.write(computers.map(\.hostID), account: computerIndexAccount) }
                 }
-                try? await finder.revoke(endpoint: found.endpoint, pairing: pairing)
+                if let endpoint = computer.endpoint {
+                    try? await finder.revoke(endpoint: endpoint, pairing: computer.pairing, connectPath: computer.connect)
+                }
                 throw error
             }
             pending = markers
@@ -4374,9 +4422,12 @@ struct WatcherPageWatch: Equatable {
             live[computer.hostID] = Live()
             // Sheet state belongs to whichever Add computer is open now; a pairing that finishes after
             // Cancel is saved but leaves a newer sheet alone.
-            if current == pairGeneration { self.found = nil; working = false; adding = false }
+            if current == pairGeneration { addStep = .choose; found = nil; working = false; adding = false }
             await connect(computer.hostID)
-        } catch { if current == pairGeneration { pairFeedback = error.localizedDescription; working = false } }
+        } catch {
+            guard current == pairGeneration else { return }
+            pairFeedback = error.localizedDescription; working = false
+        }
     }
 
     // MARK: Looking after a computer

@@ -102,6 +102,9 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         guard pairing.hostId == expectedHostID else { throw ClientError.invalidIdentity }
         return pairing
     }
+    func pair(link: ConnectLink) async throws -> SavedComputer {
+        try await ConnectChannel.pair(link, in: network)
+    }
     private func path(_ saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing?) async throws -> HostEndpoint {
         try await HostFinder.path(to: preferredEndpoint(for: saved), fallback: fallback) { candidate in
             let health = try await self.health(endpoint: candidate, reconnecting: true)

@@ -307,7 +307,7 @@ struct MainTabs: View {
             keyboard = ((note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.height ?? 0) > 120
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboard = false }
-        .sheet(isPresented: Binding(get: { model.adding }, set: { model.adding = $0 }), onDismiss: { model.closeAdding() }) { AddComputerSheet() }
+        .sheet(isPresented: Binding(get: { model.adding }, set: { model.adding = $0 }), onDismiss: { model.closeAdding() }) { PairFlow() }
         // A tapped alert opens its thread on Threads (ADR-0051), and Watcher's own opens the Watcher tab.
         .onChange(of: model.alertOpened) { _, ref in openAlerted(ref) }
         .onChange(of: model.watcherAlertOpened) { _, hostID in openWatcher(hostID) }

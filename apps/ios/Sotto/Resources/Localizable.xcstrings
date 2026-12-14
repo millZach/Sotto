@@ -29012,6 +29012,198 @@
         }
       }
     },
+    "Also on your tailnet" : {
+      "comment" : "Additional way to reach the computer on the user’s Tailscale network.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "على شبكة tailnet أيضًا"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "আপনার tailnet-এও"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "I ve vaší síti tailnet"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Også på dit tailnet"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Auch in deinem Tailnet"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Και στο tailnet σας"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Also on your tailnet"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "También en tu tailnet"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "También en tu tailnet"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "También en tu tailnet"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Myös tailnet-verkossasi"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aussi sur votre tailnet"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "आपके tailnet पर भी"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A tailnet hálózatodon is"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Anche sulla tua tailnet"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自分の tailnet でも接続"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "तुमच्या tailnet वरही"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Også på tailnet-et ditt"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ook op je tailnet"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Także w Twojej sieci tailnet"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Também na sua tailnet"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Também na sua tailnet"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Și în rețeaua ta tailnet"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Även på ditt tailnet"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "உங்கள் tailnet இலும்கூட"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "మీ tailnetలో కూడా"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tailnet ağınızda da"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Також у вашій мережі tailnet"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "آپ کے tailnet پر بھی"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "也可通过你的 tailnet 连接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "也可透過你的 tailnet 連線"
+          }
+        }
+      }
+    },
     "Amber ink" : {
       "comment" : "A mark-up colour: the theme's amber.",
       "extractionState" : "manual",
@@ -46424,6 +46616,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在 %@ 上連接 Claude Code 或 Codex，才能在那裡建立 Owlet。Owlet 只在這兩者上執行，Sotto 會關閉它們內建的記憶。"
+          }
+        }
+      }
+    },
+    "Connect relay" : {
+      "comment" : "Label for the server address in the Connect link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مرحّل Connect"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect রিলে"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Přenosový server Connect"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relæ"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-Relay"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αναμεταδότης Connect"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect relay"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Servidor de retransmisión de Connect"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Servidor de retransmisión de Connect"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Servidor de retransmisión de Connect"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-välityspalvelin"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relais Connect"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिले"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-közvetítőszerver"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Relay Connect"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect リレー"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिले"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relé"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relay"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serwer pośredniczący Connect"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retransmissor do Connect"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retransmissor do Connect"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Releu Connect"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relä"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ரிலே"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect రిలే"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect aktarıcısı"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ретранслятор Connect"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ریلے"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中继服务器"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中繼伺服器"
           }
         }
       }
@@ -83094,6 +83478,390 @@
         }
       }
     },
+    "On the computer: Settings › Hosts & phones › Pair a phone. For a server, run sotto-host connect there." : {
+      "comment" : "Where to find the QR code. Keep the terminal command sotto-host connect unchanged.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "على الكمبيوتر، اختر الإعدادات › المضيفون والهواتف › إقران هاتف. إذا كان خادمًا، فشغّل عليه الأمر ⁦sotto-host connect⁩."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "কম্পিউটারে: সেটিংস › হোস্ট ও ফোন › ফোন পেয়ার করুন। সার্ভার হলে তাতে sotto-host connect চালান।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na počítači zvolte Nastavení › Hostitelé a telefony › Spárovat telefon. Na serveru spusťte příkaz sotto-host connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åbn Indstillinger › Værter og telefoner › Par en telefon på computeren. Hvis det er en server, skal du køre kommandoen sotto-host connect på den."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öffne auf dem Computer Einstellungen › Hosts & Telefone › Telefon koppeln. Auf einem Server führst du den Befehl sotto-host connect aus."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Στον υπολογιστή, επιλέξτε Ρυθμίσεις › Κεντρικοί υπολογιστές και τηλέφωνα › Σύζευξη τηλεφώνου. Αν πρόκειται για διακομιστή, εκτελέστε εκεί την εντολή sotto-host connect."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On the computer: Settings › Hosts & phones › Pair a phone. For a server, run sotto-host connect there."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En el ordenador, ve a Ajustes › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta allí el comando sotto-host connect."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta ahí el comando sotto-host connect."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta ahí el comando sotto-host connect."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Valitse tietokoneella Asetukset › Isännät ja puhelimet › Muodosta pari puhelimen kanssa. Jos kyseessä on palvelin, suorita siinä komento sotto-host connect."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sur l’ordinateur, ouvrez Réglages › Hôtes et téléphones › Jumeler un téléphone. S’il s’agit d’un serveur, exécutez-y la commande sotto-host connect."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कंप्यूटर पर: सेटिंग्ज़ › होस्ट और फ़ोन › फ़ोन पेयर करें। सर्वर के लिए, उस पर sotto-host connect चलाएँ।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A számítógépen válaszd a Beállítások › Gazdagépek és telefonok › Telefon párosítása menüpontot. Szerveren futtasd a sotto-host connect parancsot."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sul computer, vai in Impostazioni › Host e telefoni › Abbina un telefono. Se è un server, esegui lì il comando sotto-host connect."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンピュータで「設定 › ホストとスマートフォン › スマートフォンをペアリング」を開きます。サーバーの場合は、そのサーバーで sotto-host connect を実行してください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कॉम्प्युटरवर: सेटिंग्ज › होस्ट आणि फोन › फोन पेअर करा. सर्व्हर असल्यास त्यावर sotto-host connect चालवा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Åpne Innstillinger › Verter og telefoner › Sammenkoble en telefon på datamaskinen. Hvis det er en server, kjører du kommandoen sotto-host connect der."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Open op de computer Instellingen › Hosts en telefoons › Koppel een telefoon. Voer op een server de opdracht sotto-host connect uit."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na komputerze wybierz Ustawienia › Hosty i telefony › Sparuj telefon. Na serwerze uruchom polecenie sotto-host connect."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No computador, acesse Configurações › Hosts e celulares › Parear um celular. Se for um servidor, execute nele o comando sotto-host connect."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No computador, abra Definições › Anfitriões e telemóveis › Emparelhar um telemóvel. Se for um servidor, execute nele o comando sotto-host connect."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pe computer, deschide Configurări › Gazde și telefoane › Asociază un telefon. Pentru un server, rulează acolo comanda sotto-host connect."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Öppna Inställningar › Värdar och telefoner › Parkoppla en telefon på datorn. Om det är en server kör du kommandot sotto-host connect där."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "கணினியில்: அமைப்புகள் › ஹோஸ்ட்கள் & ஃபோன்கள் › ஃபோனை ஜோடி சேர். சேவையகம் என்றால் அதில் sotto-host connect ஐ இயக்கவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "కంప్యూటర్‌లో: సెట్టింగ్‌లు › హోస్ట్‌లు & ఫోన్‌లు › ఫోన్‌ను జత చేయండి. సర్వర్ అయితే అందులో sotto-host connect అమలు చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bilgisayarda Ayarlar › Ana makineler ve telefonlar › Telefon eşle’yi seçin. Sunucuda ise sotto-host connect komutunu çalıştırın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "На комп’ютері виберіть «Параметри › Хости й телефони › Створити пару з телефоном». Якщо це сервер, виконайте на ньому команду sotto-host connect."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "کمپیوٹر پر: سیٹنگز › ہوسٹس اور فونز › فون پیئر کریں۔ سرور کے لیے اس پر sotto-host connect چلائیں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在电脑上打开“设置 › 主机与手机 › 配对手机”。如果是服务器，请在上面运行 sotto-host connect。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "在電腦上打開「設定 › 主機與手機 › 配對手機」。如果是伺服器，請在上面執行 sotto-host connect。"
+          }
+        }
+      }
+    },
+    "On your tailnet. Needs Tailscale on this iPhone and the computer." : {
+      "comment" : "Below Type a machine name. A tailnet is the user’s private Tailscale network.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "على شبكة tailnet الخاصة بك. تحتاج إلى Tailscale على هذا الـ iPhone وعلى الكمبيوتر."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "আপনার tailnet-এ। এই iPhone আর কম্পিউটার দুটোতেই Tailscale লাগবে।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ve vaší síti tailnet. Na tomto iPhonu i na počítači je potřeba Tailscale."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "På dit tailnet. Du skal have Tailscale på både denne iPhone og computeren."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "In deinem Tailnet. Du brauchst Tailscale auf diesem iPhone und auf dem Computer."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Στο tailnet σας. Χρειάζεται το Tailscale σε αυτό το iPhone και στον υπολογιστή."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "On your tailnet. Needs Tailscale on this iPhone and the computer."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En tu tailnet. Necesitas Tailscale en este iPhone y en el ordenador."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En tu tailnet. Necesitas Tailscale en este iPhone y en la computadora."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "En tu tailnet. Necesitas Tailscale en este iPhone y en la computadora."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tailnet-verkossasi. Tarvitset Tailscalen tähän iPhoneen ja tietokoneeseen."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sur votre tailnet. Tailscale doit être installé sur cet iPhone et sur l’ordinateur."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "आपके tailnet पर। इस iPhone और कंप्यूटर, दोनों पर Tailscale चाहिए।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A tailnet hálózatodon. Az iPhone-on és a számítógépen is szükség van a Tailscale-re."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sulla tua tailnet. Serve Tailscale su questo iPhone e sul computer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自分の tailnet 上で接続します。この iPhone とコンピュータの両方に Tailscale が必要です。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "तुमच्या tailnet वर. या iPhone वर आणि कॉम्प्युटरवर Tailscale असणे आवश्यक आहे."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "På tailnet-et ditt. Du trenger Tailscale på både denne iPhonen og datamaskinen."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Op je tailnet. Je hebt Tailscale nodig op deze iPhone en op de computer."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "W Twojej sieci tailnet. Wymaga Tailscale na tym iPhonie i na komputerze."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na sua tailnet. É preciso ter o Tailscale neste iPhone e no computador."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na sua tailnet. É necessário ter o Tailscale neste iPhone e no computador."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "În rețeaua ta tailnet. Ai nevoie de Tailscale pe acest iPhone și pe computer."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "På ditt tailnet. Du behöver Tailscale på både denna iPhone och datorn."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "உங்கள் tailnet இல். இந்த iPhone மற்றும் கணினி இரண்டிலும் Tailscale தேவை."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "మీ tailnetలో. ఈ iPhoneలో, కంప్యూటర్‌లో Tailscale ఉండాలి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tailnet ağınızda. Bu iPhone’da ve bilgisayarda Tailscale gerekir."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "У вашій мережі tailnet. На цьому iPhone і комп’ютері потрібен Tailscale."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "آپ کے tailnet پر۔ اس iPhone اور کمپیوٹر دونوں پر Tailscale درکار ہے۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过你的 tailnet 连接。这台 iPhone 和电脑上都需要安装 Tailscale。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "透過你的 tailnet 連線。這部 iPhone 和電腦都需要安裝 Tailscale。"
+          }
+        }
+      }
+    },
     "Once the box is empty" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -89599,6 +90367,198 @@
         }
       }
     },
+    "Pair this iPhone with Sotto on a computer." : {
+      "comment" : "Introduction to the two ways to add a computer.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "أقرن هذا الـ iPhone بتطبيق Sotto على كمبيوتر."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই iPhone-টি কম্পিউটারের Sotto-র সাথে পেয়ার করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spárujte tento iPhone s aplikací Sotto na počítači."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Par denne iPhone med Sotto på en computer."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kopple dieses iPhone mit Sotto auf einem Computer."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Κάντε σύζευξη αυτού του iPhone με το Sotto σε έναν υπολογιστή."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pair this iPhone with Sotto on a computer."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlaza este iPhone con Sotto en un ordenador."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlaza este iPhone con Sotto en una computadora."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Enlaza este iPhone con Sotto en una computadora."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Muodosta pari tämän iPhonen ja tietokoneen Sotto-sovelluksen välille."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jumelez cet iPhone avec Sotto sur un ordinateur."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इस iPhone को कंप्यूटर पर Sotto के साथ पेयर करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Párosítsd ezt az iPhone-t a számítógépen futó Sotto alkalmazással."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbina questo iPhone a Sotto su un computer."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この iPhone をコンピュータの Sotto とペアリングします。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "हा iPhone कॉम्प्युटरवरील Sotto शी पेअर करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sammenkoble denne iPhonen med Sotto på en datamaskin."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Koppel deze iPhone met Sotto op een computer."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparuj tego iPhone’a z aplikacją Sotto na komputerze."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pareie este iPhone com o Sotto em um computador."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Emparelhe este iPhone com o Sotto num computador."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Asociază acest iPhone cu Sotto pe un computer."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parkoppla denna iPhone med Sotto på en dator."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்த iPhone ஐக் கணினியில் உள்ள Sotto உடன் ஜோடி சேர்க்கவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ iPhoneను కంప్యూటర్‌లోని Sottoతో జత చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu iPhone’u bilgisayardaki Sotto ile eşleyin."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Створіть пару між цим iPhone і програмою Sotto на комп’ютері."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اس iPhone کو کمپیوٹر پر موجود Sotto کے ساتھ پیئر کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "将这台 iPhone 与电脑上的 Sotto 配对。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "將這部 iPhone 與電腦上的 Sotto 配對。"
+          }
+        }
+      }
+    },
     "Pair with %@" : {
       "comment" : "%@ is the computer’s name.",
       "extractionState" : "manual",
@@ -89787,6 +90747,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "與 %@ 配對"
+          }
+        }
+      }
+    },
+    "Pair with this computer?" : {
+      "comment" : "Confirmation before using a Connect link from a computer whose name is not yet known.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "هل تريد الإقران بهذا الكمبيوتر؟"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই কম্পিউটারের সাথে পেয়ার করবেন?"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Spárovat s tímto počítačem?"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Par med denne computer?"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit diesem Computer koppeln?"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Να γίνει σύζευξη με αυτόν τον υπολογιστή;"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pair with this computer?"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enlazar con este ordenador?"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enlazar con esta computadora?"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "¿Enlazar con esta computadora?"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Muodostetaanko pari tämän tietokoneen kanssa?"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Jumeler avec cet ordinateur ?"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इस कंप्यूटर के साथ पेयर करें?"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Párosítod ezzel a számítógéppel?"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abbinare a questo computer?"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このコンピュータとペアリングしますか？"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "या कॉम्प्युटरशी पेअर करायचे?"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sammenkoble med denne datamaskinen?"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Koppelen met deze computer?"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sparować z tym komputerem?"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parear com este computador?"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Emparelhar com este computador?"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Asociezi acest iPhone cu acest computer?"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Parkoppla med den här datorn?"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்தக் கணினியுடன் ஜோடி சேர்க்கவா?"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ కంప్యూటర్‌తో జత చేయాలా?"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu bilgisayarla eşlensin mi?"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Створити пару з цим комп’ютером?"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اس کمپیوٹر کے ساتھ پیئر کریں؟"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "与这台电脑配对？"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要與這部電腦配對嗎？"
           }
         }
       }
@@ -96491,6 +97643,390 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "正在加入佇列…"
+          }
+        }
+      }
+    },
+    "Reached" : {
+      "comment" : "How this iPhone can reach the computer, followed by “from anywhere”.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "الوصول"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "সংযোগ করা যায়"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Přístup"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adgang"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erreichbar"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Πρόσβαση"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reached"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acceso"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acceso"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acceso"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Yhteys"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accès"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कहाँ से जुड़ें"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elérhető"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accesso"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接続できる場所"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कनेक्ट होता येते"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tilgang"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereikbaar"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dostęp"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acesso"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acesso"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acces"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nås"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "அணுகலாம்"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "కనెక్ట్ కావచ్చు"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erişim"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Доступ"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رسائی"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "访问范围"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連線範圍"
+          }
+        }
+      }
+    },
+    "Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts & phones › Pair a phone." : {
+      "comment" : "Below Scan code. The last three names are controls in the desktop app.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يمكنك الوصول إلى الكمبيوتر من أي مكان عبر Sotto Connect. لعرض رابط Connect عليه، اختر الإعدادات › المضيفون والهواتف › إقران هاتف."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect-এর মাধ্যমে যেকোনো জায়গা থেকে কম্পিউটারে সংযোগ করুন। তাতে Connect লিঙ্ক দেখান: সেটিংস › হোস্ট ও ফোন › ফোন পেয়ার করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Připojte se k počítači odkudkoli přes Sotto Connect. Zobrazte na něm odkaz Connect v nabídce Nastavení › Hostitelé a telefony › Spárovat telefon."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Få adgang til computeren overalt via Sotto Connect. Vis et Connect-link på computeren via Indstillinger › Værter og telefoner › Par en telefon."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Erreiche den Computer von überall über Sotto Connect. Lass dir dort einen Connect-Link anzeigen unter Einstellungen › Hosts & Telefone › Telefon koppeln."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Συνδεθείτε στον υπολογιστή από οπουδήποτε μέσω του Sotto Connect. Εμφανίστε έναν σύνδεσμο Connect στον υπολογιστή από τις Ρυθμίσεις › Κεντρικοί υπολογιστές και τηλέφωνα › Σύζευξη τηλεφώνου."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts & phones › Pair a phone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accede al ordenador desde cualquier lugar a través de Sotto Connect. Para mostrar un enlace de Connect en él, ve a Ajustes › Hosts y teléfonos › Enlazar un teléfono."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accede a la computadora desde cualquier lugar a través de Sotto Connect. Para mostrar un enlace de Connect en ella, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accede a la computadora desde cualquier lugar a través de Sotto Connect. Para mostrar un enlace de Connect en ella, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saat yhteyden tietokoneeseen mistä tahansa Sotto Connectin kautta. Näytä Connect-linkki tietokoneella valitsemalla Asetukset › Isännät ja puhelimet › Muodosta pari puhelimen kanssa."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accédez à l’ordinateur où que vous soyez via Sotto Connect. Pour y afficher un lien Connect, ouvrez Réglages › Hôtes et téléphones › Jumeler un téléphone."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect के ज़रिए कहीं से भी कंप्यूटर से जुड़ें। उस पर Connect लिंक दिखाएँ: सेटिंग्ज़ › होस्ट और फ़ोन › फ़ोन पेयर करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A Sotto Connect segítségével bárhonnan elérheted a számítógépet. Itt jeleníthetsz meg rajta egy Connect-hivatkozást: Beállítások › Gazdagépek és telefonok › Telefon párosítása."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Raggiungi il computer ovunque ti trovi tramite Sotto Connect. Per visualizzare un link Connect sul computer, vai in Impostazioni › Host e telefoni › Abbina un telefono."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect を使ってどこからでもコンピュータに接続できます。コンピュータで「設定 › ホストとスマートフォン › スマートフォンをペアリング」を開いて Connect リンクを表示してください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect द्वारे कुठूनही कॉम्प्युटरशी कनेक्ट व्हा. त्यावर Connect लिंक दाखवा: सेटिंग्ज › होस्ट आणि फोन › फोन पेअर करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nå datamaskinen uansett hvor du er via Sotto Connect. Vis en Connect-lenke på datamaskinen via Innstillinger › Verter og telefoner › Sammenkoble en telefon."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bereik de computer overal via Sotto Connect. Toon op de computer een Connect-link via Instellingen › Hosts en telefoons › Koppel een telefoon."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Łącz się z komputerem z dowolnego miejsca przez Sotto Connect. Wyświetl na nim łącze Connect w sekcji Ustawienia › Hosty i telefony › Sparuj telefon."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acesse o computador de qualquer lugar pelo Sotto Connect. Para exibir um link do Connect no computador, acesse Configurações › Hosts e celulares › Parear um celular."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aceda ao computador a partir de qualquer lugar através do Sotto Connect. Para mostrar uma ligação do Connect no computador, abra Definições › Anfitriões e telemóveis › Emparelhar um telemóvel."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Te poți conecta la computer de oriunde prin Sotto Connect. Afișează pe computer un link Connect din Configurări › Gazde și telefoane › Asociază un telefon."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nå datorn var du än är via Sotto Connect. Visa en Connect-länk på datorn via Inställningar › Värdar och telefoner › Parkoppla en telefon."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect வழியாக எங்கிருந்தும் கணினியை அணுகலாம். அதில் Connect இணைப்பைக் காட்டவும்: அமைப்புகள் › ஹோஸ்ட்கள் & ஃபோன்கள் › ஃபோனை ஜோடி சேர்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect ద్వారా ఎక్కడి నుంచైనా కంప్యూటర్‌కు కనెక్ట్ అవ్వండి. దానిపై Connect లింక్‌ను చూపించండి: సెట్టింగ్‌లు › హోస్ట్‌లు & ఫోన్‌లు › ఫోన్‌ను జత చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect üzerinden bilgisayara her yerden erişin. Bilgisayarda bir Connect bağlantısı göstermek için Ayarlar › Ana makineler ve telefonlar › Telefon eşle’yi seçin."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Підключайтеся до комп’ютера звідусіль через Sotto Connect. Щоб показати на ньому посилання Connect, виберіть «Параметри › Хости й телефони › Створити пару з телефоном»."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto Connect کے ذریعے کہیں سے بھی کمپیوٹر تک رسائی حاصل کریں۔ اس پر Connect لنک دکھائیں: سیٹنگز › ہوسٹس اور فونز › فون پیئر کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过 Sotto Connect，你可以从任何地方访问电脑。在电脑上打开“设置 › 主机与手机 › 配对手机”，显示 Connect 链接。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "透過 Sotto Connect，你可以從任何地方連線到電腦。在電腦上打開「設定 › 主機與手機 › 配對手機」，顯示 Connect 連結。"
           }
         }
       }
@@ -109205,6 +110741,390 @@
         }
       }
     },
+    "Scan code" : {
+      "comment" : "Opens the camera to scan the QR code for a Connect link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مسح الرمز"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "কোড স্ক্যান করুন"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Naskenovat kód"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan kode"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Code scannen"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Σάρωση κωδικού"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan code"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanear código"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanear código"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanear código"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skannaa koodi"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scanner un code"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कोड स्कैन करें"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kód beolvasása"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scansiona codice"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コードをスキャン"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कोड स्कॅन करा"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skann kode"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan code"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeskanuj kod"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanear código"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ler código"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scanează codul"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skanna kod"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "குறியீட்டை ஸ்கேன் செய்"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "కోడ్‌ను స్కాన్ చేయండి"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kodu tara"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сканувати код"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "کوڈ اسکین کریں"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "扫描二维码"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "掃描 QR 碼"
+          }
+        }
+      }
+    },
+    "Scan the Connect link" : {
+      "comment" : "Heading over the camera while looking for the QR code.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "امسح رابط Connect"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect লিঙ্ক স্ক্যান করুন"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Naskenujte odkaz Connect"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan Connect-linket"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-Link scannen"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Σαρώστε τον σύνδεσμο Connect"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan the Connect link"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanea el enlace de Connect"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanea el enlace de Connect"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escanea el enlace de Connect"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skannaa Connect-linkki"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scannez le lien Connect"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect लिंक स्कैन करें"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Olvasd be a Connect-hivatkozást"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scansiona il link Connect"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect リンクをスキャン"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect लिंक स्कॅन करा"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skann Connect-lenken"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scan de Connect-link"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zeskanuj łącze Connect"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escaneie o link do Connect"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Leia a ligação do Connect"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scanează linkul Connect"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skanna Connect-länken"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect இணைப்பை ஸ்கேன் செய்யவும்"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect లింక్‌ను స్కాన్ చేయండి"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect bağlantısını tarayın"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Відскануйте посилання Connect"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect لنک اسکین کریں"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "扫描 Connect 链接"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "掃描 Connect 連結"
+          }
+        }
+      }
+    },
     "Search owlets" : {
       "comment" : "The search field on the Owlets page.",
       "extractionState" : "manual",
@@ -120548,6 +122468,198 @@
         }
       }
     },
+    "Sotto can’t use the camera. Allow camera access in Settings or open the Connect link on this iPhone." : {
+      "comment" : "The camera is unavailable for scanning a Connect link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يتعذّر على Sotto استخدام الكاميرا. اسمح بالوصول إلى الكاميرا في الإعدادات أو افتح رابط Connect على هذا الـ iPhone."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ক্যামেরা ব্যবহার করতে পারছে না। সেটিংসে ক্যামেরা ব্যবহারের অনুমতি দিন অথবা এই iPhone-এ Connect লিঙ্ক খুলুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto nemůže použít fotoaparát. Povolte přístup k fotoaparátu v Nastavení nebo na tomto iPhonu otevřete odkaz Connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kan ikke bruge kameraet. Giv adgang til kameraet i Indstillinger, eller åbn Connect-linket på denne iPhone."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kann die Kamera nicht verwenden. Erlaube den Kamerazugriff in den Einstellungen oder öffne den Connect-Link auf diesem iPhone."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Το Sotto δεν μπορεί να χρησιμοποιήσει την κάμερα. Επιτρέψτε την πρόσβαση στην κάμερα στις Ρυθμίσεις ή ανοίξτε τον σύνδεσμο Connect σε αυτό το iPhone."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto can’t use the camera. Allow camera access in Settings or open the Connect link on this iPhone."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no puede usar la cámara. Permite el acceso a la cámara en Ajustes o abre el enlace de Connect en este iPhone."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no puede usar la cámara. Permite el acceso a la cámara en Configuración o abre el enlace de Connect en este iPhone."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no puede usar la cámara. Permite el acceso a la cámara en Configuración o abre el enlace de Connect en este iPhone."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ei voi käyttää kameraa. Salli kameran käyttö Asetuksissa tai avaa Connect-linkki tässä iPhonessa."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ne peut pas utiliser l’appareil photo. Autorisez son utilisation dans Réglages ou ouvrez le lien Connect sur cet iPhone."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto कैमरे का इस्तेमाल नहीं कर पा रहा है। सेटिंग्ज़ में कैमरे की अनुमति दें या इस iPhone पर Connect लिंक खोलें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A Sotto nem tudja használni a kamerát. Engedélyezd a kamera használatát a Beállításokban, vagy nyisd meg a Connect-hivatkozást ezen az iPhone-on."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto non può usare la fotocamera. Consenti l’accesso alla fotocamera in Impostazioni o apri il link Connect su questo iPhone."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto がカメラを使えません。「設定」でカメラへのアクセスを許可するか、この iPhone で Connect リンクを開いてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ला कॅमेरा वापरता येत नाही. सेटिंग्जमध्ये कॅमेरा वापरण्याची परवानगी द्या किंवा या iPhone वर Connect लिंक उघडा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kan ikke bruke kameraet. Gi tilgang til kameraet i Innstillinger, eller åpne Connect-lenken på denne iPhonen."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kan de camera niet gebruiken. Geef toegang tot de camera in Instellingen of open de Connect-link op deze iPhone."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto nie może użyć aparatu. Zezwól na dostęp do aparatu w Ustawieniach lub otwórz łącze Connect na tym iPhonie."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Sotto não pode usar a câmera. Permita o acesso à câmera nos Ajustes ou abra o link do Connect neste iPhone."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Sotto não pode usar a câmara. Permita o acesso à câmara nas Definições ou abra a ligação do Connect neste iPhone."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto nu poate folosi camera. Permite accesul la cameră în Configurări sau deschide linkul Connect pe acest iPhone."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kan inte använda kameran. Tillåt åtkomst till kameran i Inställningar eller öppna Connect-länken på denna iPhone."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ஆல் கேமராவைப் பயன்படுத்த முடியவில்லை. அமைப்புகளில் கேமராவைப் பயன்படுத்த அனுமதிக்கவும் அல்லது இந்த iPhone இல் Connect இணைப்பைத் திறக்கவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto కెమెరాను ఉపయోగించలేకపోతోంది. సెట్టింగ్‌లలో కెమెరా వాడటానికి అనుమతి ఇవ్వండి లేదా ఈ iPhoneలో Connect లింక్‌ను తెరవండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kamerayı kullanamıyor. Ayarlar’dan kamera erişimine izin verin veya Connect bağlantısını bu iPhone’da açın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto не має доступу до камери. Надайте доступ до камери в Параметрах або відкрийте посилання Connect на цьому iPhone."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto کیمرا استعمال نہیں کر پا رہا۔ سیٹنگز میں کیمرا استعمال کرنے کی اجازت دیں یا اس iPhone پر Connect لنک کھولیں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto 无法使用相机。请在“设置”中允许访问相机，或在这台 iPhone 上打开 Connect 链接。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto 無法使用相機。請在「設定」中允許取用相機，或在這部 iPhone 上打開 Connect 連結。"
+          }
+        }
+      }
+    },
     "Sotto can’t use the camera. Turn it on in Settings › Sotto › Camera." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -121118,6 +123230,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Sotto 無法存取安全儲存空間。請解鎖此 iPhone 並回到 Sotto。"
+          }
+        }
+      }
+    },
+    "Sotto couldn’t finish pairing. Check the connection and try a new Connect link." : {
+      "comment" : "The connection failed while pairing, so the result on the computer is unknown.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تعذّر على Sotto إكمال الإقران. تحقق من الاتصال وجرّب رابط Connect جديدًا."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto পেয়ার করা শেষ করতে পারেনি। সংযোগ পরীক্ষা করে নতুন Connect লিঙ্ক দিয়ে আবার চেষ্টা করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto nemohlo dokončit párování. Zkontrolujte připojení a zkuste nový odkaz Connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kunne ikke fuldføre pardannelsen. Tjek forbindelsen, og prøv med et nyt Connect-link."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto konnte die Kopplung nicht abschließen. Prüfe die Verbindung und versuche es mit einem neuen Connect-Link."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Το Sotto δεν μπόρεσε να ολοκληρώσει τη σύζευξη. Ελέγξτε τη σύνδεση και δοκιμάστε έναν νέο σύνδεσμο Connect."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto couldn’t finish pairing. Check the connection and try a new Connect link."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no ha podido completar el enlace con el ordenador. Comprueba la conexión y prueba con otro enlace de Connect."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no pudo completar el enlace con la computadora. Revisa la conexión y prueba con otro enlace de Connect."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto no pudo completar el enlace con la computadora. Revisa la conexión y prueba con otro enlace de Connect."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ei voinut viimeistellä pariliitosta. Tarkista yhteys ja kokeile uutta Connect-linkkiä."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto n’a pas pu terminer le jumelage. Vérifiez la connexion et réessayez avec un nouveau lien Connect."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto पेयरिंग पूरी नहीं कर पाया। कनेक्शन जाँचें और नए Connect लिंक से फिर कोशिश करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A Sotto nem tudta befejezni a párosítást. Ellenőrizd a kapcsolatot, és próbálkozz egy új Connect-hivatkozással."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto non ha potuto completare l’abbinamento. Controlla la connessione e prova con un nuovo link Connect."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto でペアリングを完了できませんでした。接続を確認し、新しい Connect リンクでお試しください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ला पेअरिंग पूर्ण करता आले नाही. कनेक्शन तपासा आणि नवीन Connect लिंक वापरून पुन्हा प्रयत्न करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kunne ikke fullføre sammenkoblingen. Sjekk forbindelsen og prøv med en ny Connect-lenke."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kon het koppelen niet voltooien. Controleer de verbinding en probeer het met een nieuwe Connect-link."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nie udało się dokończyć parowania w Sotto. Sprawdź połączenie i spróbuj użyć nowego łącza Connect."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Sotto não conseguiu concluir o pareamento. Verifique a conexão e tente usar um novo link do Connect."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O Sotto não conseguiu concluir o emparelhamento. Verifique a ligação à rede e tente com uma nova ligação do Connect."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto nu a putut finaliza asocierea. Verifică conexiunea și încearcă un link Connect nou."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto kunde inte slutföra parkopplingen. Kontrollera anslutningen och försök med en ny Connect-länk."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto ஆல் ஜோடி சேர்க்க முடியவில்லை. இணைப்பைச் சரிபார்த்து புதிய Connect இணைப்புடன் மீண்டும் முயலவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto జత చేయడం పూర్తి చేయలేకపోయింది. కనెక్షన్‌ని తనిఖీ చేసి కొత్త Connect లింక్‌తో మళ్లీ ప్రయత్నించండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto eşlemeyi tamamlayamadı. Bağlantınızı kontrol edin ve yeni bir Connect bağlantısı deneyin."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto не вдалося створити пару. Перевірте з’єднання та спробуйте нове посилання Connect."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto پیئرنگ مکمل نہیں کر سکا۔ کنکشن چیک کریں اور نئے Connect لنک سے دوبارہ کوشش کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto 未能完成配对。请检查网络连接，然后使用新的 Connect 链接重试。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sotto 無法完成配對。請檢查網路連線，然後使用新的 Connect 連結再試一次。"
           }
         }
       }
@@ -133994,6 +136298,390 @@
         }
       }
     },
+    "The Connect relay can’t find this computer. Nothing changed. Check that the computer is on and scan a new Connect link." : {
+      "comment" : "The computer is absent from the Connect relay while pairing.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم يعثر مرحّل Connect على هذا الكمبيوتر. لم يتغير شيء. تأكد من أن الكمبيوتر قيد التشغيل وامسح رابط Connect جديدًا."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect রিলে এই কম্পিউটারটি খুঁজে পাচ্ছে না। কিছুই বদলায়নি। কম্পিউটার চালু আছে কি না দেখে নতুন Connect লিঙ্ক স্ক্যান করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Přenosový server Connect tento počítač nemůže najít. Nic se nezměnilo. Ověřte, že je počítač zapnutý, a naskenujte nový odkaz Connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relæet kan ikke finde denne computer. Intet er ændret. Tjek, at computeren er tændt, og scan et nyt Connect-link."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Connect-Relay findet diesen Computer nicht. Es wurde nichts geändert. Prüfe, ob der Computer eingeschaltet ist, und scanne einen neuen Connect-Link."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ο αναμεταδότης Connect δεν βρίσκει αυτόν τον υπολογιστή. Δεν άλλαξε τίποτα. Ελέγξτε αν ο υπολογιστής είναι σε λειτουργία και σαρώστε έναν νέο σύνδεσμο Connect."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Connect relay can’t find this computer. Nothing changed. Check that the computer is on and scan a new Connect link."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect no encuentra este ordenador. No se ha cambiado nada. Comprueba que el ordenador esté encendido y escanea otro enlace de Connect."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect no encuentra esta computadora. No se cambió nada. Comprueba que la computadora esté encendida y escanea otro enlace de Connect."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect no encuentra esta computadora. No se cambió nada. Comprueba que la computadora esté encendida y escanea otro enlace de Connect."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-välityspalvelin ei löydä tätä tietokonetta. Mitään ei muutettu. Tarkista, että tietokone on päällä, ja skannaa uusi Connect-linkki."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le relais Connect ne trouve pas cet ordinateur. Rien n’a changé. Vérifiez que l’ordinateur est allumé et scannez un nouveau lien Connect."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिले को यह कंप्यूटर नहीं मिल रहा है। कुछ नहीं बदला। जाँचें कि कंप्यूटर चालू है, फिर नया Connect लिंक स्कैन करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A Connect-közvetítőszerver nem találja ezt a számítógépet. Semmi sem változott. Ellenőrizd, hogy a számítógép be van-e kapcsolva, és olvass be egy új Connect-hivatkozást."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il relay Connect non trova questo computer. Non è cambiato nulla. Verifica che il computer sia acceso e scansiona un nuovo link Connect."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect リレーがこのコンピュータを見つけられません。変更はありません。コンピュータの電源が入っていることを確認し、新しい Connect リンクをスキャンしてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिलेला हा कॉम्प्युटर सापडत नाही. काहीही बदललेले नाही. कॉम्प्युटर चालू आहे का ते तपासा आणि नवीन Connect लिंक स्कॅन करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-reléet finner ikke denne datamaskinen. Ingenting er endret. Sjekk at datamaskinen er på, og skann en ny Connect-lenke."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De Connect-relay kan deze computer niet vinden. Er is niets gewijzigd. Controleer of de computer aanstaat en scan een nieuwe Connect-link."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serwer pośredniczący Connect nie może znaleźć tego komputera. Nic się nie zmieniło. Sprawdź, czy komputer jest włączony, i zeskanuj nowe łącze Connect."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O retransmissor do Connect não encontrou este computador. Nada mudou. Verifique se o computador está ligado e escaneie um novo link do Connect."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O retransmissor do Connect não encontra este computador. Nada foi alterado. Verifique se o computador está ligado e leia uma nova ligação do Connect."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Releul Connect nu găsește acest computer. Nu s-a schimbat nimic. Verifică dacă e pornit computerul și scanează un link Connect nou."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-reläet hittar inte den här datorn. Inget har ändrats. Kontrollera att datorn är på och skanna en ny Connect-länk."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ரிலேவால் இந்தக் கணினியைக் கண்டறிய முடியவில்லை. எதுவும் மாறவில்லை. கணினி இயங்குகிறதா எனப் பார்த்து புதிய Connect இணைப்பை ஸ்கேன் செய்யவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect రిలేకు ఈ కంప్యూటర్ కనిపించడం లేదు. ఏమీ మారలేదు. కంప్యూటర్ ఆన్‌లో ఉందో లేదో చూసి, కొత్త Connect లింక్‌ను స్కాన్ చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect aktarıcısı bu bilgisayarı bulamıyor. Hiçbir şey değişmedi. Bilgisayarın açık olup olmadığını kontrol edin ve yeni bir Connect bağlantısı tarayın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ретранслятор Connect не може знайти цей комп’ютер. Нічого не змінилося. Перевірте, чи ввімкнено комп’ютер, і відскануйте нове посилання Connect."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ریلے کو یہ کمپیوٹر نہیں مل رہا۔ کچھ نہیں بدلا۔ دیکھیں کہ کمپیوٹر آن ہے اور نیا Connect لنک اسکین کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中继服务器找不到这台电脑。未做任何更改。请确认电脑已开机，然后扫描新的 Connect 链接。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中繼伺服器找不到這部電腦。未做任何更改。請確認電腦已開機，然後掃描新的 Connect 連結。"
+          }
+        }
+      }
+    },
+    "The Connect relay passes along sealed data it cannot read." : {
+      "comment" : "Privacy explanation below the Connect relay address.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ينقل مرحّل Connect بيانات مشفّرة لا يمكنه قراءتها."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect রিলে এনক্রিপ্ট করা ডেটা পাঠিয়ে দেয়। এটি সেই ডেটা পড়তে পারে না।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Přenosový server Connect předává zašifrovaná data, která nemůže číst."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-relæet videresender krypterede data, som det ikke kan læse."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Connect-Relay leitet verschlüsselte Daten weiter, die es nicht lesen kann."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ο αναμεταδότης Connect μεταφέρει κρυπτογραφημένα δεδομένα που δεν μπορεί να διαβάσει."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The Connect relay passes along sealed data it cannot read."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect transmite datos cifrados que no puede leer."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect transmite datos cifrados que no puede leer."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El servidor de retransmisión de Connect transmite datos cifrados que no puede leer."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-välityspalvelin välittää salattuja tietoja, joita se ei voi lukea."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le relais Connect transmet des données chiffrées qu’il ne peut pas lire."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिले एन्क्रिप्ट किया हुआ डेटा आगे भेजता है। वह इसे पढ़ नहीं सकता।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A Connect-közvetítőszerver titkosított adatokat továbbít, amelyeket nem tud elolvasni."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il relay Connect inoltra dati cifrati che non può leggere."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect リレーは暗号化されたデータを転送します。内容は読み取れません。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect रिले एन्क्रिप्ट केलेला डेटा पुढे पाठवतो. तो हा डेटा वाचू शकत नाही."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-reléet videresender krypterte data som det ikke kan lese."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De Connect-relay stuurt versleutelde gegevens door die hij zelf niet kan lezen."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Serwer pośredniczący Connect przekazuje zaszyfrowane dane i nie może ich odczytać."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O retransmissor do Connect encaminha dados criptografados que ele não consegue ler."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O retransmissor do Connect encaminha dados cifrados que não consegue ler."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Releul Connect transmite date criptate pe care nu le poate citi."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-reläet vidarebefordrar krypterade data som det inte kan läsa."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ரிலே மறைகுறியாக்கப்பட்ட தரவை அனுப்புகிறது. அந்தத் தரவை அதனால் படிக்க முடியாது."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect రిలే ఎన్‌క్రిప్ట్ చేసిన డేటాను పంపిస్తుంది. ఆ డేటాను అది చదవలేదు."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect aktarıcısı şifrelenmiş verileri iletir ancak okuyamaz."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ретранслятор Connect передає зашифровані дані, які не може прочитати."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect ریلے خفیہ کردہ ڈیٹا آگے بھیجتا ہے۔ وہ اسے پڑھ نہیں سکتا۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中继服务器只负责转发加密数据，无法读取其中的内容。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect 中繼伺服器只負責轉送加密資料，無法讀取其中的內容。"
+          }
+        }
+      }
+    },
     "The Meshy account has no credits left" : {
       "comment" : "Why a 3D model was not made.",
       "extractionState" : "manual",
@@ -135333,6 +138021,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "上一段對話在 %@ 上的 Watcher 歷史記錄中。"
+          }
+        }
+      }
+    },
+    "The link works once, for five minutes." : {
+      "comment" : "Below the camera. A Connect link allows a single attempt.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "يمكن استخدام الرابط مرة واحدة خلال خمس دقائق."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "লিঙ্কটি পাঁচ মিনিটের মধ্যে একবারই কাজ করে।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Odkaz platí pět minut a dá se použít jen jednou."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linket gælder i fem minutter og virker kun én gang."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Link ist fünf Minuten gültig und funktioniert nur einmal."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ο σύνδεσμος ισχύει για πέντε λεπτά και λειτουργεί μόνο μία φορά."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The link works once, for five minutes."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El enlace se puede usar una sola vez en un plazo de cinco minutos."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El enlace se puede usar una sola vez en un plazo de cinco minutos."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El enlace se puede usar una sola vez en un plazo de cinco minutos."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linkki on voimassa viisi minuuttia ja toimii vain kerran."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le lien est valable cinq minutes et ne sert qu’une fois."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "लिंक पाँच मिनट के अंदर सिर्फ़ एक बार काम करता है।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A hivatkozás öt percig érvényes, és csak egyszer használható."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Il link vale cinque minuti e si può usare una sola volta."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "リンクは 5 分間有効で、使えるのは 1 回だけです。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ही लिंक पाच मिनिटांत एकदाच वापरता येते."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lenken er gyldig i fem minutter og virker bare én gang."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De link is vijf minuten geldig en werkt maar één keer."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Łącze działa tylko raz i jest ważne przez pięć minut."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O link vale por cinco minutos e só pode ser usado uma vez."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A ligação é válida durante cinco minutos e só pode ser usada uma vez."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Linkul e valabil cinci minute și poate fi folosit o singură dată."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Länken gäller i fem minuter och fungerar bara en gång."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இணைப்பை ஐந்து நிமிடங்களுக்குள் ஒருமுறை மட்டுமே பயன்படுத்தலாம்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "లింక్‌ను ఐదు నిమిషాల్లో ఒక్కసారే ఉపయోగించవచ్చు."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bağlantı beş dakika geçerlidir ve yalnızca bir kez kullanılabilir."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Посилання діє п’ять хвилин, і ним можна скористатися лише раз."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لنک پانچ منٹ کے اندر صرف ایک بار کام کرتا ہے۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "链接在五分钟内有效，只能使用一次。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "連結在五分鐘內有效，只能使用一次。"
           }
         }
       }
@@ -139935,6 +142815,198 @@
         }
       }
     },
+    "This Connect link may have expired or been used. Nothing changed. Make a new link on the computer and scan it again." : {
+      "comment" : "The computer refused a one-use Connect link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ربما انتهت صلاحية رابط Connect هذا أو استُخدم من قبل. لم يتغير شيء. أنشئ رابطًا جديدًا على الكمبيوتر وامسحه."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই Connect লিঙ্কটির মেয়াদ শেষ হয়ে থাকতে পারে বা এটি আগেই ব্যবহার করা হয়েছে। কিছুই বদলায়নি। কম্পিউটারে নতুন লিঙ্ক তৈরি করে সেটি স্ক্যান করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Platnost odkazu Connect možná vypršela nebo ho už někdo použil. Nic se nezměnilo. Vytvořte na počítači nový odkaz a naskenujte ho."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-linket kan være udløbet eller allerede brugt. Intet er ændret. Opret et nyt link på computeren, og scan det."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Connect-Link ist möglicherweise abgelaufen oder wurde schon verwendet. Es wurde nichts geändert. Erstelle auf dem Computer einen neuen Link und scanne ihn."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ο σύνδεσμος Connect μπορεί να έχει λήξει ή να έχει ήδη χρησιμοποιηθεί. Δεν άλλαξε τίποτα. Δημιουργήστε νέο σύνδεσμο στον υπολογιστή και σαρώστε τον."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This Connect link may have expired or been used. Nothing changed. Make a new link on the computer and scan it again."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es posible que este enlace de Connect haya caducado o ya se haya usado. No se ha cambiado nada. Crea otro enlace en el ordenador y escanéalo."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es posible que este enlace de Connect haya vencido o ya se haya usado. No se cambió nada. Crea otro enlace en la computadora y escanéalo."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Es posible que este enlace de Connect haya vencido o ya se haya usado. No se cambió nada. Crea otro enlace en la computadora y escanéalo."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-linkki on voinut vanhentua tai se on jo käytetty. Mitään ei muutettu. Luo tietokoneella uusi linkki ja skannaa se."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce lien Connect a peut-être expiré ou déjà été utilisé. Rien n’a changé. Créez un nouveau lien sur l’ordinateur et scannez-le."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "हो सकता है कि इस Connect लिंक की समय सीमा खत्म हो गई हो या इसका इस्तेमाल हो चुका हो। कुछ नहीं बदला। कंप्यूटर पर नया लिंक बनाएँ और उसे स्कैन करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Lehet, hogy a Connect-hivatkozás lejárt, vagy már felhasználták. Semmi sem változott. Hozz létre új hivatkozást a számítógépen, és olvasd be."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo link Connect potrebbe essere scaduto o già utilizzato. Non è cambiato nulla. Crea un nuovo link sul computer e scansionalo."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この Connect リンクは期限切れか、使用済みの可能性があります。変更はありません。コンピュータで新しいリンクを作成し、もう一度スキャンしてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "या Connect लिंकची मुदत संपली असेल किंवा ती आधीच वापरली असेल. काहीही बदललेले नाही. कॉम्प्युटरवर नवीन लिंक तयार करून ती स्कॅन करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-lenken kan ha utløpt eller allerede vært brukt. Ingenting er endret. Lag en ny lenke på datamaskinen og skann den."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deze Connect-link is mogelijk verlopen of al gebruikt. Er is niets gewijzigd. Maak een nieuwe link op de computer en scan die."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To łącze Connect mogło wygasnąć lub zostać już użyte. Nic się nie zmieniło. Utwórz nowe łącze na komputerze i zeskanuj je."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este link do Connect pode ter expirado ou já ter sido usado. Nada mudou. Crie um novo link no computador e escaneie-o."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta ligação do Connect pode ter expirado ou já ter sido usada. Nada foi alterado. Crie uma nova ligação no computador e leia o respetivo código."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este posibil ca acest link Connect să fi expirat sau să fi fost deja folosit. Nu s-a schimbat nimic. Creează un link nou pe computer și scanează-l."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Connect-länken kan ha gått ut eller redan använts. Inget har ändrats. Skapa en ny länk på datorn och skanna den."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்த Connect இணைப்பு காலாவதியாகியிருக்கலாம் அல்லது ஏற்கெனவே பயன்படுத்தப்பட்டிருக்கலாம். எதுவும் மாறவில்லை. கணினியில் புதிய இணைப்பை உருவாக்கி அதை ஸ்கேன் செய்யவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ Connect లింక్ గడువు ముగిసి ఉండవచ్చు లేదా దీన్ని ఇప్పటికే ఉపయోగించి ఉండవచ్చు. ఏమీ మారలేదు. కంప్యూటర్‌లో కొత్త లింక్‌ను సృష్టించి స్కాన్ చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu Connect bağlantısının süresi dolmuş veya bağlantı kullanılmış olabilir. Hiçbir şey değişmedi. Bilgisayarda yeni bir bağlantı oluşturup tarayın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Можливо, термін дії посилання Connect минув або ним уже скористалися. Нічого не змінилося. Створіть нове посилання на комп’ютері й відскануйте його."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ممکن ہے اس Connect لنک کی میعاد ختم ہو گئی ہو یا یہ پہلے ہی استعمال ہو چکا ہو۔ کچھ نہیں بدلا۔ کمپیوٹر پر نیا لنک بنائیں اور اسے اسکین کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 Connect 链接可能已过期或已被使用。未做任何更改。请在电脑上生成新链接并重新扫描。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "此 Connect 連結可能已過期或已被使用。未做任何更改。請在電腦上產生新連結並重新掃描。"
+          }
+        }
+      }
+    },
     "This Watcher is new, so there is nothing to hand over yet." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -142614,6 +145686,390 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "此 iPhone 將不再顯示它的對話。如果無法連線到 %@，也請在那裡移除此 iPhone：在「設定 › 主機與手機」中；如果是沒有螢幕的電腦，請在你的主要電腦上的「設定 › 主機與手機」中，使用其所在列的「手機」。"
+          }
+        }
+      }
+    },
+    "This iPhone will read its threads, reply, and answer questions and permissions." : {
+      "comment" : "What pairing with the computer allows this iPhone to do.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ستتمكن من قراءة محادثات الكمبيوتر والرد على الرسائل والأسئلة وطلبات الإذن من هذا الـ iPhone."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই iPhone থেকে আপনি কম্পিউটারের থ্রেড পড়তে, রিপ্লাই দিতে এবং প্রশ্ন ও অনুমতির অনুরোধের উত্তর দিতে পারবেন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na tomto iPhonu budete moct číst vlákna z počítače, odpovídat na zprávy a otázky a vyřizovat žádosti o oprávnění."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Med denne iPhone kan du læse computerens tråde, skrive svar og besvare spørgsmål og anmodninger om tilladelse."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mit diesem iPhone kannst du die Threads des Computers lesen, darin antworten und auf Fragen und Berechtigungsanfragen reagieren."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Από αυτό το iPhone θα μπορείτε να διαβάζετε τα νήματα του υπολογιστή και να απαντάτε σε μηνύματα, ερωτήσεις και αιτήματα άδειας."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This iPhone will read its threads, reply, and answer questions and permissions."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este iPhone podrá leer los hilos del ordenador, enviar respuestas y responder a preguntas y solicitudes de permiso."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este iPhone podrá leer los hilos de la computadora, enviar respuestas y responder preguntas y solicitudes de permiso."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este iPhone podrá leer los hilos de la computadora, enviar respuestas y responder preguntas y solicitudes de permiso."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tällä iPhonella voit lukea tietokoneen ketjuja, kirjoittaa vastauksia sekä vastata kysymyksiin ja lupapyyntöihin."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cet iPhone pourra lire les fils de l’ordinateur, y répondre et répondre aux questions et aux demandes d’autorisation."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इस iPhone से आप कंप्यूटर के थ्रेड पढ़ सकेंगे, रिप्लाई कर सकेंगे और सवालों व अनुमति के अनुरोधों का जवाब दे सकेंगे।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ezen az iPhone-on elolvashatod a számítógépen futó szálakat, válaszolhatsz az üzenetekre és kérdésekre, és dönthetsz az engedélykérésekről."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Con questo iPhone potrai leggere i thread del computer, inviare risposte e rispondere a domande e richieste di autorizzazione."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "この iPhone でコンピュータのスレッドを読んで返信したり、質問や許可のリクエストに答えたりできます。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "या iPhone वरून तुम्ही कॉम्प्युटरवरील थ्रेड वाचू शकाल, रिप्लाय देऊ शकाल आणि प्रश्नांना व परवानगीच्या विनंत्यांना उत्तर देऊ शकाल."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Med denne iPhonen kan du lese trådene på datamaskinen, skrive svar og svare på spørsmål og forespørsler om tillatelse."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Met deze iPhone kun je de threads van de computer lezen, erin reageren en vragen en toestemmingsverzoeken beantwoorden."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Na tym iPhonie będzie można czytać wątki z komputera, odpisywać oraz odpowiadać na pytania i prośby o uprawnienia."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Com este iPhone, você poderá ler as conversas do computador, enviar respostas e responder a perguntas e pedidos de permissão."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Com este iPhone, poderá ler as conversas do computador, enviar respostas e responder a perguntas e pedidos de autorização."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De pe acest iPhone vei putea citi firele de pe computer și răspunde la mesaje, întrebări și cereri de permisiune."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Med denna iPhone kan du läsa datorns trådar, skriva svar och besvara frågor och förfrågningar om behörighet."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்த iPhone மூலம் கணினியில் உள்ள த்ரெட்களைப் படிக்கலாம், மறுமொழி அனுப்பலாம், கேள்விகளுக்கும் அனுமதிக் கோரிக்கைகளுக்கும் பதிலளிக்கலாம்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ iPhone నుంచి మీరు కంప్యూటర్‌లోని థ్రెడ్‌లను చదవవచ్చు, ప్రత్యుత్తరం ఇవ్వవచ్చు, ప్రశ్నలకు, అనుమతి అభ్యర్థనలకు సమాధానం ఇవ్వవచ్చు."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu iPhone’dan bilgisayardaki sohbetleri okuyabilir, mesajları, soruları ve izin isteklerini yanıtlayabilirsiniz."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "На цьому iPhone ви зможете читати треди з комп’ютера, відповідати на повідомлення й запитання та розглядати запити на дозвіл."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اس iPhone سے آپ کمپیوٹر کے تھریڈز پڑھ سکیں گے، ریپلائی کر سکیں گے اور سوالوں اور اجازت کی درخواستوں کا جواب دے سکیں گے۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你可以在这台 iPhone 上阅读电脑中的会话、回复消息、回答问题和处理权限请求。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "你可以在這部 iPhone 上閱讀電腦中的對話、回覆訊息、回答問題和處理權限要求。"
+          }
+        }
+      }
+    },
+    "This isn’t a valid Connect link. Nothing changed. Open Pair a phone on the computer and scan the new code." : {
+      "comment" : "A QR code or a link opened in Sotto could not be read as a Connect link.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "رابط Connect هذا غير صالح. لم يتغير شيء. افتح «إقران هاتف» على الكمبيوتر وامسح الرمز الجديد."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এটি বৈধ Connect লিঙ্ক নয়। কিছুই বদলায়নি। কম্পিউটারে “ফোন পেয়ার করুন” খুলে নতুন কোডটি স্ক্যান করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tento odkaz Connect není platný. Nic se nezměnilo. Na počítači zvolte Spárovat telefon a naskenujte nový kód."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det er ikke et gyldigt Connect-link. Intet er ændret. Åbn ”Par en telefon” på computeren, og scan den nye kode."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das ist kein gültiger Connect-Link. Es wurde nichts geändert. Öffne „Telefon koppeln“ auf dem Computer und scanne den neuen Code."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ο σύνδεσμος Connect δεν είναι έγκυρος. Δεν άλλαξε τίποτα. Ανοίξτε τη «Σύζευξη τηλεφώνου» στον υπολογιστή και σαρώστε τον νέο κωδικό."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This isn’t a valid Connect link. Nothing changed. Open Pair a phone on the computer and scan the new code."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este enlace de Connect no es válido. No se ha cambiado nada. Abre «Enlazar un teléfono» en el ordenador y escanea el nuevo código."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este enlace de Connect no es válido. No se cambió nada. Abre “Enlazar un teléfono” en la computadora y escanea el nuevo código."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este enlace de Connect no es válido. No se cambió nada. Abre “Enlazar un teléfono” en la computadora y escanea el nuevo código."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tämä ei ole kelvollinen Connect-linkki. Mitään ei muutettu. Valitse tietokoneella ”Muodosta pari puhelimen kanssa” ja skannaa uusi koodi."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ce lien Connect n’est pas valide. Rien n’a changé. Ouvrez « Jumeler un téléphone » sur l’ordinateur et scannez le nouveau code."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "यह मान्य Connect लिंक नहीं है। कुछ नहीं बदला। कंप्यूटर पर “फ़ोन पेयर करें” खोलें और नया कोड स्कैन करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ez nem érvényes Connect-hivatkozás. Semmi sem változott. A számítógépen válaszd a Telefon párosítása lehetőséget, és olvasd be az új kódot."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo link Connect non è valido. Non è cambiato nulla. Apri “Abbina un telefono” sul computer e scansiona il nuovo codice."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "有効な Connect リンクではありません。変更はありません。コンピュータで「スマートフォンをペアリング」を開き、新しいコードをスキャンしてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ही वैध Connect लिंक नाही. काहीही बदललेले नाही. कॉम्प्युटरवर “फोन पेअर करा” उघडा आणि नवीन कोड स्कॅन करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dette er ikke en gyldig Connect-lenke. Ingenting er endret. Åpne «Sammenkoble en telefon» på datamaskinen og skann den nye koden."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dit is geen geldige Connect-link. Er is niets gewijzigd. Open ‘Koppel een telefoon’ op de computer en scan de nieuwe code."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "To nie jest prawidłowe łącze Connect. Nic się nie zmieniło. Na komputerze wybierz „Sparuj telefon” i zeskanuj nowy kod."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este link do Connect não é válido. Nada mudou. Abra “Parear um celular” no computador e escaneie o novo código."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta ligação do Connect não é válida. Nada foi alterado. Abra «Emparelhar um telemóvel» no computador e leia o novo código."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acest link Connect nu este valid. Nu s-a schimbat nimic. Pe computer, deschide „Asociază un telefon” și scanează noul cod."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Det här är ingen giltig Connect-länk. Inget har ändrats. Öppna ”Parkoppla en telefon” på datorn och skanna den nya koden."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இது சரியான Connect இணைப்பு அல்ல. எதுவும் மாறவில்லை. கணினியில் “ஃபோனை ஜோடி சேர்” என்பதைத் திறந்து புதிய குறியீட்டை ஸ்கேன் செய்யவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఇది సరైన Connect లింక్ కాదు. ఏమీ మారలేదు. కంప్యూటర్‌లో “ఫోన్‌ను జత చేయండి” తెరిచి కొత్త కోడ్‌ను స్కాన్ చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu, geçerli bir Connect bağlantısı değil. Hiçbir şey değişmedi. Bilgisayarda “Telefon eşle”yi açın ve yeni kodu tarayın."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Це недійсне посилання Connect. Нічого не змінилося. На комп’ютері виберіть «Створити пару з телефоном» і відскануйте новий код."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "یہ Connect لنک درست نہیں ہے۔ کچھ نہیں بدلا۔ کمپیوٹر پر ”فون پیئر کریں“ کھولیں اور نیا کوڈ اسکین کریں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这不是有效的 Connect 链接。未做任何更改。请在电脑上打开“配对手机”，然后扫描新的二维码。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這不是有效的 Connect 連結。未做任何更改。請在電腦上打開「配對手機」，然後掃描新的 QR 碼。"
           }
         }
       }
@@ -149507,6 +152963,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "在這部 iPhone 上，把你說的話轉成文字填入此框"
+          }
+        }
+      }
+    },
+    "Type a machine name" : {
+      "comment" : "Choose the existing Tailscale pairing steps instead of scanning a code.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "كتابة اسم الكمبيوتر"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "মেশিনের নাম টাইপ করুন"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zadat název počítače"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skriv et computernavn"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Computernamen eingeben"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Εισαγωγή ονόματος υπολογιστή"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Type a machine name"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escribir el nombre del ordenador"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escribir el nombre de la computadora"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escribir el nombre de la computadora"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kirjoita tietokoneen nimi"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Saisir le nom d’un ordinateur"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "मशीन का नाम टाइप करें"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Gépnév beírása"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Digita il nome del computer"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンピュータ名を入力"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "मशीनचे नाव टाइप करा"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skriv inn et maskinnavn"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Typ een computernaam"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wpisz nazwę komputera"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Digitar o nome do computador"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escrever o nome do computador"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Introdu numele computerului"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skriv ett datornamn"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "கணினியின் பெயரைத் தட்டச்சு செய்"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "మెషీన్ పేరు టైప్ చేయండి"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bilgisayar adını yaz"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ввести ім’я комп’ютера"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "مشین کا نام ٹائپ کریں"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "输入电脑名称"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "輸入電腦名稱"
           }
         }
       }
@@ -172117,6 +175765,198 @@
         }
       }
     },
+    "from anywhere" : {
+      "comment" : "Value beside Reached on the pairing confirmation.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "من أي مكان"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "যেকোনো জায়গা থেকে"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "odkudkoli"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fra hvor som helst"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "von überall"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "από οπουδήποτε"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "from anywhere"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "desde cualquier lugar"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "desde cualquier lugar"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "desde cualquier lugar"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "mistä tahansa"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "depuis n’importe où"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कहीं से भी"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bárhonnan"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "da qualsiasi luogo"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "どこからでも"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कुठूनही"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "fra hvor som helst"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "vanaf elke locatie"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "z dowolnego miejsca"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "de qualquer lugar"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "a partir de qualquer lugar"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "de oriunde"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "var du än är"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "எங்கிருந்தும்"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఎక్కడి నుంచైనా"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "her yerden"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "звідусіль"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "کہیں سے بھی"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任何地方"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任何地方"
+          }
+        }
+      }
+    },
     "iOS isn’t letting Sotto show alerts, so they’re off. To allow them, open Settings › Notifications › Sotto on this iPhone." : {
       "extractionState" : "manual",
       "localizations" : {
@@ -175375,6 +179215,198 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "%1$@，%3$@ 上的 %2$@"
+          }
+        }
+      }
+    },
+    "when it answers" : {
+      "comment" : "Value beside Also on your tailnet. The computer must answer on that network.",
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "عندما يستجيب الكمبيوتر"
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "কম্পিউটার সাড়া দিলে"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "když počítač odpoví"
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "når computeren svarer"
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "wenn der Computer antwortet"
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "όταν απαντά ο υπολογιστής"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "when it answers"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cuando el ordenador responda"
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cuando la computadora responda"
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "cuando la computadora responda"
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "kun tietokone vastaa"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "quand l’ordinateur répond"
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "जब कंप्यूटर जवाब दे"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ha a számítógép válaszol"
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "quando il computer risponde"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンピュータが応答したとき"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "कॉम्प्युटरने प्रतिसाद दिल्यावर"
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "når datamaskinen svarer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "als de computer reageert"
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "gdy komputer odpowiada"
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "quando o computador responder"
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "quando o computador responder"
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "când răspunde computerul"
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "när datorn svarar"
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "கணினி பதிலளிக்கும்போது"
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "కంప్యూటర్ స్పందించినప్పుడు"
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "bilgisayar yanıt verdiğinde"
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "коли комп’ютер відповідає"
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "جب کمپیوٹر جواب دے"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "电脑响应时"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "電腦回應時"
           }
         }
       }

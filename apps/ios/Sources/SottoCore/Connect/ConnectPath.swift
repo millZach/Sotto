@@ -16,6 +16,11 @@ public struct ConnectPairing: Codable, Equatable, Sendable {
         self.phoneKey = phoneKey
     }
 
+    /// A new link can give the same computer a different Connect relay.
+    public func matches(_ link: ConnectLink) -> Bool {
+        relayID == link.relayID && handshakeKey == link.handshakeKey
+    }
+
     func socketURL() throws -> URL {
         guard ConnectLink.isRelayOrigin(relayAddress), relayID.count == ConnectLink.relayIDLength,
               phoneKey.count == NoiseLimits.keyLength, ConnectKeys.isUsableX25519PublicKey(handshakeKey),
