@@ -145,6 +145,39 @@ it('pairs and grants answers over Connect, then keeps the phone working over the
   }
 })
 
+it('moves Connect to a new relay and keeps one attachment after switching off and on', async () => {
+  await access.close()
+  const directory = join(root, 'desktop')
+  const keys = desktopConnectKeyStore(await testCredentials(directory, { mode: 'xor' }))
+  const first = await fakeConnectRelay()
+  const second = await fakeConnectRelay('https://second.example')
+  const current = { ...settings, phoneAccess: false, connectEnabled: true, connectRelayAddress: first.relayAddress }
+  const read = () => current
+  const webSocket = (url: string) => (new URL(url).hostname === 'second.example' ? second : first).webSocket(url)
+  access = new PhoneAccess({
+    directory, service: host.service, tailscale, settings: read, openExternal: async () => undefined,
+    connect: { keys, settings: read, webSocket },
+  })
+  const attachments = () => [access.connect?.status.state, first.connections, second.connections]
+  try {
+    await access.start()
+    await expect.poll(attachments).toEqual(['attached', 1, 0])
+    current.connectRelayAddress = second.relayAddress
+    access.settingsChanged()
+    await expect.poll(attachments).toEqual(['attached', 0, 1])
+    current.connectEnabled = false
+    access.settingsChanged()
+    await expect.poll(attachments).toEqual(['off', 0, 0])
+    current.connectEnabled = true
+    access.settingsChanged()
+    await expect.poll(attachments).toEqual(['attached', 0, 1])
+  } finally {
+    await access.close()
+    await first.close()
+    await second.close()
+  }
+})
+
 it('gives a phone paired with Can answer off its answers at the next start, and writes nothing for one already answering', async () => {
   const policy = new PolicyStore(memory)
   const off = await pairPhone('Off phone'), on = await pairPhone('On phone')

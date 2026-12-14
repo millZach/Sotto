@@ -1,13 +1,12 @@
 import type { AppSettings } from '../../shared/settings'
 import { startConnectListener } from '../connect/connectListener'
 import type { ConnectKeyStore } from '../connect/keyStore'
-import { INVALID_RELAY_ADDRESS } from '../connect/keys'
 import { relayOrigin } from '../connect/relayAddress'
 import type { ConnectRelayStatus } from '../connect/relayClient'
 
 type ListenerOptions = Parameters<typeof startConnectListener>[0]
-type PhoneHost = Omit<ListenerOptions, 'key' | 'relayAddress' | 'onStatus' | 'webSocket' | 'phonesAdmitted'>
-type Status = ConnectRelayStatus | { state: 'off' } | { state: 'failed'; message: string }
+type PhoneListenerHooks = Omit<ListenerOptions, 'key' | 'relayAddress' | 'onStatus' | 'webSocket' | 'phonesAdmitted'>
+type DesktopConnectStatus = ConnectRelayStatus | { state: 'off' } | { state: 'failed'; reason: 'invalid-address' | 'start-failed' }
 
 export interface DesktopConnectOptions {
   readonly keys: ConnectKeyStore
@@ -20,11 +19,15 @@ export class DesktopConnect {
   private address: string | undefined
   private queue = Promise.resolve()
   private active: Awaited<ReturnType<typeof startConnectListener>> | undefined
-  private current: Status = { state: 'off' }
+  private current: DesktopConnectStatus = { state: 'off' }
 
-  constructor(private readonly options: DesktopConnectOptions, private readonly host: PhoneHost) {}
+  constructor(
+    private readonly options: DesktopConnectOptions,
+    private readonly phoneListenerHooks: PhoneListenerHooks,
+    private readonly log?: (event: 'connect-listener-start-failed') => void,
+  ) {}
 
-  get status(): Status { return this.current }
+  get status(): DesktopConnectStatus { return this.current }
   get listener() { return this.active }
 
   settingsChanged(): void {
@@ -49,15 +52,18 @@ export class DesktopConnect {
       if (address !== this.address) return
       const origin = relayOrigin(address)
       if (!origin) {
-        this.current = { state: 'failed', message: INVALID_RELAY_ADDRESS }
+        this.current = { state: 'failed', reason: 'invalid-address' }
         return
       }
       this.active = await startConnectListener({
-        ...this.host, key, relayAddress: origin,
+        ...this.phoneListenerHooks, key, relayAddress: origin,
         ...(this.options.webSocket ? { webSocket: this.options.webSocket } : {}),
         phonesAdmitted: () => this.address === address,
         onStatus: status => { this.current = status },
       })
-    }).catch(() => { this.current = { state: 'failed', message: 'Sotto could not start the Connect listener.' } })
+    }).catch(() => {
+      this.current = { state: 'failed', reason: 'start-failed' }
+      this.log?.('connect-listener-start-failed')
+    })
   }
 }

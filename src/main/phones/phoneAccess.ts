@@ -47,6 +47,7 @@ export { phonesCompressed } from './phoneCompression'
 
 /** What phone access logs: stable event names only, never a name, a code or an address. */
 export type PhoneAccessEvent =
+  | 'connect-listener-start-failed'
   | 'phone-access-on' | 'phone-access-failed' | 'phone-access-start-failed' | 'phone-access-close-failed'
   | 'phone-access-record-unreadable' | 'phone-access-record-write-failed' | 'phone-access-pairing-unreadable'
   | 'phone-access-phones-unreadable' | 'phone-access-phones-write-failed'
@@ -178,11 +179,11 @@ export class PhoneAccess {
     this.pairingReady = options.pairing !== undefined
     if (options.connect && options.service) {
       this.connect = new DesktopConnect(options.connect, {
-        ...this.phoneHost(),
+        ...this.phoneListenerHooks(),
         ...(options.listener?.sottoVersion ? { sottoVersion: options.listener.sottoVersion } : {}),
         onPaired: id => this.phonePaired(id),
-        onRevoked: id => { this.revokeAnswers(id); this.listener?.dropRevoked(); this.publish() },
-      })
+        onRevoked: id => this.phoneRevoked(id),
+      }, options.log)
     }
     if (options.pairing) this.phoneStore = new AtomicJsonStore(join(options.directory, 'phone-clients.json'), parsePhoneClients, () => [])
     this.store = new AtomicJsonStore(join(options.directory, 'phone-access.json'), recordSchema.parse, () => { this.recordUncertain = true; return { port: null, mapped: true } })
@@ -613,7 +614,7 @@ export class PhoneAccess {
     await reservation?.close().catch(() => this.options.log?.('phone-access-listener-close-failed'))
   }
 
-  private phoneHost() {
+  private phoneListenerHooks() {
     return {
       service: this.options.service!, pairing: this.pairing,
       name: () => this.computerName(),
@@ -629,6 +630,13 @@ export class PhoneAccess {
     this.publish()
   }
 
+  private phoneRevoked(clientId: string): void {
+    this.revokeAnswers(clientId)
+    // Connect has already dropped its own revoked peers before calling us.
+    this.listener?.dropRevoked()
+    this.publish()
+  }
+
   private async listen(): Promise<Listener> {
     const start = this.options.startServer ?? startSocketServer
     const { desktops, ...listener } = this.options.listener ?? {}
@@ -637,8 +645,7 @@ export class PhoneAccess {
       // A phone that offers `permessage-deflate` is sent compressed messages, as a desktop is (ADR-0025, November 10 amendment).
       compressPhones: listener.compressPhones !== false,
       ...(desktops ? { tailnet: { desktops, phonesAdmitted: () => this.phonesWanted() } } : {}),
-      ...this.phoneHost(), admin: false,
-      ...(this.connect ? { onRevoked: (id: string) => { this.revokeAnswers(id); this.connect?.listener?.dropRevoked() } } : {}),
+      ...this.phoneListenerHooks(), admin: false,
       // Its own key: on a headless host the listener with the administrative routes observes threads over the same service.
       observationKey: 'tailnet-observations',
       onPaired: (clientId: string) => { this.cancelCode(); this.phonePaired(clientId) },
