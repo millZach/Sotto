@@ -124,7 +124,7 @@ public actor ConnectChannel {
     static func pair(_ link: ConnectLink, keys: ConnectPairing, socket: any ConnectSocket) async throws -> SavedComputer {
         let channel = try await open(keys, link: link, socket: socket)
         let pairing: Pairing
-        do { pairing = try await channel.call(.pair, ["code": link.code, "name": "iPhone"]) }
+        do { pairing = try await channel.call(.pair, ["code": link.code, "name": Pairing.clientName]) }
         catch { throw admissionFailure(socket) }
         try pairing.validate()
         let health: Health = try await channel.call(.health, [:])

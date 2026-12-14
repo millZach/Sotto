@@ -102,6 +102,7 @@ public struct HostEndpoint: Equatable, Sendable {
 }
 
 public struct Pairing: Codable, Equatable, Sendable {
+    public static let clientName = "iPhone"
     public let v: Int; public let hostId: String; public let clientId: String; public let token: String
     public func validate() throws {
         guard v == 1 else { throw ClientError.invalidProtocol }

@@ -35333,6 +35333,7 @@
       }
     },
     "Back" : {
+      "comment" : "VoiceOver label for the arrow back to the two ways to add a computer.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -37246,6 +37247,7 @@
       }
     },
     "Cancel adding a computer" : {
+      "comment" : "VoiceOver label for Cancel on the Add computer sheet.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -83478,194 +83480,194 @@
         }
       }
     },
-    "On the computer: Settings › Hosts & phones › Pair a phone. For a server, run sotto-host connect there." : {
-      "comment" : "Where to find the QR code. Keep the terminal command sotto-host connect unchanged.",
+    "On the computer: Settings › Hosts & phones › Pair a phone. On a computer without a screen, run sotto-host connect." : {
+      "comment" : "Where to find the QR code on a computer with or without a screen. Keep the command sotto-host connect unchanged.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "على الكمبيوتر، اختر الإعدادات › المضيفون والهواتف › إقران هاتف. إذا كان خادمًا، فشغّل عليه الأمر ⁦sotto-host connect⁩."
+            "value" : "على الكمبيوتر، اختر الإعدادات › المضيفون والهواتف › إقران هاتف. على كمبيوتر بلا شاشة، شغّل الأمر ⁦sotto-host connect⁩."
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "কম্পিউটারে: সেটিংস › হোস্ট ও ফোন › ফোন পেয়ার করুন। সার্ভার হলে তাতে sotto-host connect চালান।"
+            "value" : "কম্পিউটারে: সেটিংস › হোস্ট ও ফোন › ফোন পেয়ার করুন। স্ক্রিন ছাড়া কম্পিউটারে sotto-host connect চালান।"
           }
         },
         "cs" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Na počítači zvolte Nastavení › Hostitelé a telefony › Spárovat telefon. Na serveru spusťte příkaz sotto-host connect."
+            "value" : "Na počítači zvolte Nastavení › Hostitelé a telefony › Spárovat telefon. Na počítači bez obrazovky spusťte příkaz sotto-host connect."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Åbn Indstillinger › Værter og telefoner › Par en telefon på computeren. Hvis det er en server, skal du køre kommandoen sotto-host connect på den."
+            "value" : "Åbn Indstillinger › Værter og telefoner › Par en telefon på computeren. På en computer uden skærm skal du køre kommandoen sotto-host connect."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Öffne auf dem Computer Einstellungen › Hosts & Telefone › Telefon koppeln. Auf einem Server führst du den Befehl sotto-host connect aus."
+            "value" : "Öffne auf dem Computer Einstellungen › Hosts & Telefone › Telefon koppeln. Führe auf einem Computer ohne Bildschirm den Befehl sotto-host connect aus."
           }
         },
         "el" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Στον υπολογιστή, επιλέξτε Ρυθμίσεις › Κεντρικοί υπολογιστές και τηλέφωνα › Σύζευξη τηλεφώνου. Αν πρόκειται για διακομιστή, εκτελέστε εκεί την εντολή sotto-host connect."
+            "value" : "Στον υπολογιστή, επιλέξτε Ρυθμίσεις › Κεντρικοί υπολογιστές και τηλέφωνα › Σύζευξη τηλεφώνου. Σε υπολογιστή χωρίς οθόνη, εκτελέστε την εντολή sotto-host connect."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On the computer: Settings › Hosts & phones › Pair a phone. For a server, run sotto-host connect there."
+            "value" : "On the computer: Settings › Hosts & phones › Pair a phone. On a computer without a screen, run sotto-host connect."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En el ordenador, ve a Ajustes › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta allí el comando sotto-host connect."
+            "value" : "En el ordenador, ve a Ajustes › Hosts y teléfonos › Enlazar un teléfono. En un ordenador sin pantalla, ejecuta el comando sotto-host connect."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta ahí el comando sotto-host connect."
+            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. En una computadora sin pantalla, ejecuta el comando sotto-host connect."
           }
         },
         "es-MX" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. Si es un servidor, ejecuta ahí el comando sotto-host connect."
+            "value" : "En la computadora, ve a Configuración › Hosts y teléfonos › Enlazar un teléfono. En una computadora sin pantalla, ejecuta el comando sotto-host connect."
           }
         },
         "fi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Valitse tietokoneella Asetukset › Isännät ja puhelimet › Muodosta pari puhelimen kanssa. Jos kyseessä on palvelin, suorita siinä komento sotto-host connect."
+            "value" : "Valitse tietokoneella Asetukset › Isännät ja puhelimet › Muodosta pari puhelimen kanssa. Jos tietokoneessa ei ole näyttöä, suorita siinä komento sotto-host connect."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sur l’ordinateur, ouvrez Réglages › Hôtes et téléphones › Jumeler un téléphone. S’il s’agit d’un serveur, exécutez-y la commande sotto-host connect."
+            "value" : "Sur l’ordinateur, ouvrez Réglages › Hôtes et téléphones › Jumeler un téléphone. Sur un ordinateur sans écran, exécutez la commande sotto-host connect."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "कंप्यूटर पर: सेटिंग्ज़ › होस्ट और फ़ोन › फ़ोन पेयर करें। सर्वर के लिए, उस पर sotto-host connect चलाएँ।"
+            "value" : "कंप्यूटर पर: सेटिंग्ज़ › होस्ट और फ़ोन › फ़ोन पेयर करें। बिना स्क्रीन वाले कंप्यूटर पर sotto-host connect कमांड चलाएँ।"
           }
         },
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "A számítógépen válaszd a Beállítások › Gazdagépek és telefonok › Telefon párosítása menüpontot. Szerveren futtasd a sotto-host connect parancsot."
+            "value" : "A számítógépen válaszd a Beállítások › Gazdagépek és telefonok › Telefon párosítása menüpontot. Képernyő nélküli számítógépen futtasd a sotto-host connect parancsot."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Sul computer, vai in Impostazioni › Host e telefoni › Abbina un telefono. Se è un server, esegui lì il comando sotto-host connect."
+            "value" : "Sul computer, vai in Impostazioni › Host e telefoni › Abbina un telefono. Su un computer senza schermo, esegui il comando sotto-host connect."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "コンピュータで「設定 › ホストとスマートフォン › スマートフォンをペアリング」を開きます。サーバーの場合は、そのサーバーで sotto-host connect を実行してください。"
+            "value" : "コンピュータで「設定 › ホストとスマートフォン › スマートフォンをペアリング」を開きます。画面のないコンピュータでは、sotto-host connect を実行してください。"
           }
         },
         "mr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "कॉम्प्युटरवर: सेटिंग्ज › होस्ट आणि फोन › फोन पेअर करा. सर्व्हर असल्यास त्यावर sotto-host connect चालवा."
+            "value" : "कॉम्प्युटरवर: सेटिंग्ज › होस्ट आणि फोन › फोन पेअर करा. स्क्रीन नसलेल्या कॉम्प्युटरवर sotto-host connect ही कमांड चालवा."
           }
         },
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Åpne Innstillinger › Verter og telefoner › Sammenkoble en telefon på datamaskinen. Hvis det er en server, kjører du kommandoen sotto-host connect der."
+            "value" : "Åpne Innstillinger › Verter og telefoner › Sammenkoble en telefon på datamaskinen. På en datamaskin uten skjerm kjører du kommandoen sotto-host connect."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Open op de computer Instellingen › Hosts en telefoons › Koppel een telefoon. Voer op een server de opdracht sotto-host connect uit."
+            "value" : "Open op de computer Instellingen › Hosts en telefoons › Koppel een telefoon. Voer op een computer zonder scherm de opdracht sotto-host connect uit."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Na komputerze wybierz Ustawienia › Hosty i telefony › Sparuj telefon. Na serwerze uruchom polecenie sotto-host connect."
+            "value" : "Na komputerze wybierz Ustawienia › Hosty i telefony › Sparuj telefon. Na komputerze bez ekranu uruchom polecenie sotto-host connect."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No computador, acesse Configurações › Hosts e celulares › Parear um celular. Se for um servidor, execute nele o comando sotto-host connect."
+            "value" : "No computador, acesse Configurações › Hosts e celulares › Parear um celular. Em um computador sem tela, execute o comando sotto-host connect."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "No computador, abra Definições › Anfitriões e telemóveis › Emparelhar um telemóvel. Se for um servidor, execute nele o comando sotto-host connect."
+            "value" : "No computador, abra Definições › Anfitriões e telemóveis › Emparelhar um telemóvel. Num computador sem ecrã, execute o comando sotto-host connect."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Pe computer, deschide Configurări › Gazde și telefoane › Asociază un telefon. Pentru un server, rulează acolo comanda sotto-host connect."
+            "value" : "Pe computer, deschide Configurări › Gazde și telefoane › Asociază un telefon. Pe un computer fără ecran, rulează comanda sotto-host connect."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Öppna Inställningar › Värdar och telefoner › Parkoppla en telefon på datorn. Om det är en server kör du kommandot sotto-host connect där."
+            "value" : "Öppna Inställningar › Värdar och telefoner › Parkoppla en telefon på datorn. På en dator utan skärm kör du kommandot sotto-host connect."
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "கணினியில்: அமைப்புகள் › ஹோஸ்ட்கள் & ஃபோன்கள் › ஃபோனை ஜோடி சேர். சேவையகம் என்றால் அதில் sotto-host connect ஐ இயக்கவும்."
+            "value" : "கணினியில்: அமைப்புகள் › ஹோஸ்ட்கள் & ஃபோன்கள் › ஃபோனை ஜோடி சேர். திரை இல்லாத கணினியில் sotto-host connect கட்டளையை இயக்கவும்."
           }
         },
         "te" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "కంప్యూటర్‌లో: సెట్టింగ్‌లు › హోస్ట్‌లు & ఫోన్‌లు › ఫోన్‌ను జత చేయండి. సర్వర్ అయితే అందులో sotto-host connect అమలు చేయండి."
+            "value" : "కంప్యూటర్‌లో: సెట్టింగ్‌లు › హోస్ట్‌లు & ఫోన్‌లు › ఫోన్‌ను జత చేయండి. స్క్రీన్ లేని కంప్యూటర్‌లో sotto-host connect ఆదేశాన్ని అమలు చేయండి."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bilgisayarda Ayarlar › Ana makineler ve telefonlar › Telefon eşle’yi seçin. Sunucuda ise sotto-host connect komutunu çalıştırın."
+            "value" : "Bilgisayarda Ayarlar › Ana makineler ve telefonlar › Telefon eşle’yi seçin. Ekranı olmayan bir bilgisayarda sotto-host connect komutunu çalıştırın."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "На комп’ютері виберіть «Параметри › Хости й телефони › Створити пару з телефоном». Якщо це сервер, виконайте на ньому команду sotto-host connect."
+            "value" : "На комп’ютері виберіть «Параметри › Хости й телефони › Створити пару з телефоном». На комп’ютері без екрана виконайте команду sotto-host connect."
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "کمپیوٹر پر: سیٹنگز › ہوسٹس اور فونز › فون پیئر کریں۔ سرور کے لیے اس پر sotto-host connect چلائیں۔"
+            "value" : "کمپیوٹر پر: سیٹنگز › ہوسٹس اور فونز › فون پیئر کریں۔ بغیر اسکرین والے کمپیوٹر پر ⁦sotto-host connect⁩ کمانڈ چلائیں۔"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在电脑上打开“设置 › 主机与手机 › 配对手机”。如果是服务器，请在上面运行 sotto-host connect。"
+            "value" : "在电脑上打开“设置 › 主机与手机 › 配对手机”。在没有屏幕的电脑上运行 sotto-host connect。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "在電腦上打開「設定 › 主機與手機 › 配對手機」。如果是伺服器，請在上面執行 sotto-host connect。"
+            "value" : "在電腦上打開「設定 › 主機與手機 › 配對手機」。在沒有螢幕的電腦上執行 sotto-host connect。"
           }
         }
       }

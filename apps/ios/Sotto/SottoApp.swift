@@ -213,7 +213,7 @@ private enum FixtureResetChannel {
             }
             .onOpenURL { url in
                 if url.scheme == ShareInbox.openURL.scheme { model.takeShares() }
-                else if url.scheme == "sotto" { model.readConnectLink(url.absoluteString) }
+                else if url.scheme == ConnectLink.scheme { model.readConnectLink(url.absoluteString) }
             }
             .modifier(PhoneDisplayPreferences())
             // In Arabic and Urdu the window keeps its English layout; only paragraph text runs right to left,

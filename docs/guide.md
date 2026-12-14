@@ -817,7 +817,7 @@ Sotto compresses what it sends a phone whose app offers it, as the iPhone's does
 
 ### Sotto Connect in Owl
 
-The desktop and a [headless host](#phones-on-a-host) can both show a Connect link. Until Sotto’s Connect relay goes live, use your own Connect relay or [pair on your tailnet](#iphone-app).
+The desktop and a [headless host](#phones-on-a-host) can both show a Connect link. Until Sotto's Connect relay goes live, use your own Connect relay or [pair on your tailnet](#iphone-app).
 
 1. In **Settings › Hosts & phones**, make sure **Run the local host** is on. Under **Phones**, turn on **Reach this computer from anywhere** on the **From anywhere** card. The card says whether this computer has reached the Connect relay.
 2. To use your own Connect relay, choose **Use my own** beside **Relay address**, enter its `https://` address and press **Save**. If you change the address, scan a new Connect link on each iPhone and tap **Pair**. The iPhone checks the computer's saved key at the new address and keeps its existing pairing. Pushed alerts will still go through Sotto's Connect relay, sealed to the phone.

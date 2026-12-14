@@ -2160,8 +2160,8 @@ struct WatcherPageWatch: Equatable {
     /// Hands a sent reply's photos to whatever draws the thread, so it has them before their message arrives.
     var photosSent: (([DraftPhoto], ThreadRef) -> Void)?
     private let receiptSleep: @Sendable (UInt64) async throws -> Void
-    enum AddStep { case choose, scan, name, confirm(ConnectLink) }
-    @Published var addStep = AddStep.choose
+    enum AddStep { case choose, scan, machineName, confirm(ConnectLink) }
+    @Published private(set) var addStep = AddStep.choose
     /// The computer step 1 of adding found, waiting for its code in step 2.
     @Published private(set) var found: FoundHost?
     /// Whether the Add computer sheet is over the tabs.
@@ -4313,23 +4313,25 @@ struct WatcherPageWatch: Equatable {
 
     // MARK: Adding a computer
 
-    func startAdding() { addStep = .choose; changeComputer(); adding = true }
+    func showAddStep(_ step: AddStep, feedback: String? = nil) {
+        addStep = step; found = nil; pairFeedback = feedback
+    }
+    func startAdding() { showAddStep(.choose); adding = true }
     /// The sheet closed. A code already spent still finishes pairing; anything else is dropped.
-    func closeAdding() { adding = false; pairGeneration = UUID(); working = false; addStep = .choose; changeComputer() }
+    func closeAdding() { adding = false; pairGeneration = UUID(); working = false; showAddStep(.choose) }
 
     /// Both entry points stop at confirmation. A new pairing spends the link at the first handshake.
     func readConnectLink(_ text: String) {
         guard !working else { return }
         if !computers.isEmpty { adding = true }
-        changeComputer()
         do {
             let link = try ConnectLink(reading: text)
-            addStep = .confirm(link)
+            showAddStep(.confirm(link))
             // The link has no name. Only a saved computer with the same key can be named before Pair.
             if let known = pairedComputer(for: link), known.connect?.relayAddress == link.relayAddress {
                 pairFeedback = alreadyPaired(known)
             }
-        } catch { addStep = .choose; pairFeedback = Self.invalidLink }
+        } catch { showAddStep(.choose, feedback: Self.invalidLink) }
     }
     private static let invalidLink = String(localized: "This isn’t a valid Connect link. Nothing changed. Open Pair a phone on the computer and scan the new code.", comment: "A QR code or a link opened in Sotto could not be read as a Connect link.")
 
@@ -4362,7 +4364,6 @@ struct WatcherPageWatch: Equatable {
             found = FoundHost(endpoint: hit.endpoint, health: hit.found)
         } catch { if current == pairGeneration { pairFeedback = error.localizedDescription } }
     }
-    func changeComputer() { found = nil; pairFeedback = nil }
     /// Step 2: spend the code on the computer step 1 found.
     func pair(code typed: String) async {
         guard let found else { return }
@@ -4444,7 +4445,7 @@ struct WatcherPageWatch: Equatable {
             live[computer.hostID] = Live()
             // Sheet state belongs to whichever Add computer is open now; a pairing that finishes after
             // Cancel is saved but leaves a newer sheet alone.
-            if current == pairGeneration { addStep = .choose; found = nil; working = false; adding = false }
+            if current == pairGeneration { showAddStep(.choose); working = false; adding = false }
             await connect(computer.hostID)
         } catch {
             guard current == pairGeneration else { return }

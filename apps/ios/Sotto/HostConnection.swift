@@ -96,7 +96,7 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     /// Pairs only with the host `health` found: a different host answering at the same address is refused.
     func pair(endpoint: HostEndpoint, expectedHostID: String, code: String) async throws -> Pairing {
         let pairing = try await post(endpoint: endpoint, route: "/v1/pair",
-                                     body: .object(["v": .number(1), "code": .string(code), "name": .string("iPhone")]),
+                                     body: .object(["v": .number(1), "code": .string(code), "name": .string(Pairing.clientName)]),
                                      as: Pairing.self)
         try pairing.validate()
         guard pairing.hostId == expectedHostID else { throw ClientError.invalidIdentity }

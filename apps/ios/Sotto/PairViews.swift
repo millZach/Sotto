@@ -12,7 +12,7 @@ struct PairFlow: View {
             case .choose:
                 if model.adding { HStack { cancel; Spacer() }.padding(.horizontal) }
                 chooser
-            case .name:
+            case .machineName:
                 HStack { back; Spacer(); if model.adding { cancel } }.padding(.horizontal)
                 if let found = model.found { CodeStep(found: found) } else { NameStep() }
             case .scan:
@@ -26,19 +26,20 @@ struct PairFlow: View {
         .interactiveDismissDisabled(model.working)
     }
     private var cancel: some View {
-        Button("Cancel") { model.adding = false }.frame(minHeight: 44).accessibilityLabel("Cancel adding a computer")
+        Button("Cancel") { model.adding = false }.frame(minHeight: 44)
+            .accessibilityLabel(String(localized: "Cancel adding a computer", comment: "VoiceOver label for Cancel on the Add computer sheet."))
     }
     private var back: some View {
         Button {
-            model.changeComputer()
-            model.addStep = .choose
+            model.showAddStep(.choose)
         } label: {
             Image(systemName: "chevron.left").frame(width: 44, height: 44)
-        }.accessibilityLabel("Back").disabled(model.working)
+        }.accessibilityLabel(String(localized: "Back", comment: "VoiceOver label for the arrow back to the two ways to add a computer."))
+            .disabled(model.working)
     }
     private var chooser: some View {
         ScrollView {
-            VStack(spacing: 10) {
+            VStack(spacing: Space.s2) {
                 Text("Add computer").font(.figtree(28, .title, .bold)).accessibilityAddTraits(.isHeader)
                 Text(String(localized: "Pair this iPhone with Sotto on a computer.", comment: "Introduction to the two ways to add a computer."))
                     .foregroundStyle(Palette.muted).multilineTextAlignment(.center).paragraphDirection()
@@ -53,12 +54,11 @@ struct PairFlow: View {
     }
     private func choice(_ icon: String, _ title: String, _ detail: String, scan: Bool) -> some View {
         Button {
-            model.pairFeedback = nil
-            model.addStep = scan ? .scan : .name
+            model.showAddStep(scan ? .scan : .machineName)
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: Space.s3) {
                 Image(systemName: icon).font(.title2).foregroundStyle(Palette.accent)
-                    .frame(width: 44, height: 44).background(Palette.raised, in: RoundedRectangle(cornerRadius: 12))
+                    .frame(width: 44, height: 44).background(Palette.raised, in: RoundedRectangle(cornerRadius: Radius.sm))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Space.s1) {
                     Text(title).font(.sotto(.body, .semibold))
@@ -66,8 +66,8 @@ struct PairFlow: View {
                 }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             }
             .padding(Space.s4).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(scan ? Palette.accent.opacity(0.6) : Palette.border))
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: Radius.md))
+            .overlay(RoundedRectangle(cornerRadius: Radius.md).strokeBorder(scan ? Palette.accent.opacity(0.6) : Palette.border))
         }.buttonStyle(.plain).disabled(!model.storageReady)
     }
 }
@@ -87,7 +87,7 @@ private struct ScanCode<Back: View>: View {
             }
             Text(String(localized: "Scan the Connect link", comment: "Heading over the camera while looking for the QR code."))
                 .font(.figtree(24, .title2, .bold)).accessibilityAddTraits(.isHeader)
-            Text(String(localized: "On the computer: Settings › Hosts & phones › Pair a phone. For a server, run sotto-host connect there.", comment: "Where to find the QR code. Keep the terminal command sotto-host connect unchanged."))
+            Text(String(localized: "On the computer: Settings › Hosts & phones › Pair a phone. On a computer without a screen, run sotto-host connect.", comment: "Where to find the QR code on a computer with or without a screen. Keep the command sotto-host connect unchanged."))
                 .font(.subheadline).paragraphDirection()
             RoundedRectangle(cornerRadius: 24).strokeBorder(.white, lineWidth: 3)
                 .background(RoundedRectangle(cornerRadius: 24).blendMode(.destinationOut))
@@ -118,8 +118,7 @@ private struct ScanCode<Back: View>: View {
         }
     }
     private func unavailable() {
-        model.addStep = .choose
-        model.pairFeedback = String(localized: "Sotto can’t use the camera. Allow camera access in Settings or open the Connect link on this iPhone.", comment: "The camera is unavailable for scanning a Connect link.")
+        model.showAddStep(.choose, feedback: String(localized: "Sotto can’t use the camera. Allow camera access in Settings or open the Connect link on this iPhone.", comment: "The camera is unavailable for scanning a Connect link."))
     }
 }
 
@@ -159,7 +158,7 @@ private struct ConfirmLink: View {
     var body: some View {
         VStack(spacing: Space.s4) {
             ScrollView {
-                VStack(spacing: 18) {
+                VStack(spacing: Space.s4) {
                     Image(systemName: "laptopcomputer").font(.largeTitle).foregroundStyle(Palette.accent)
                         .frame(width: 72, height: 72).background(Palette.raised, in: RoundedRectangle(cornerRadius: Radius.lg))
                         .accessibilityHidden(true)
@@ -174,7 +173,7 @@ private struct ConfirmLink: View {
                              String(localized: "from anywhere", comment: "Value beside Reached on the pairing confirmation."))
                         Divider()
                         fact(String(localized: "Connect relay", comment: "Label for the server address in the Connect link."),
-                             String(link.relayAddress.dropFirst("https://".count)), mono: true)
+                             link.relayDisplayHost, mono: true)
                         Divider()
                         fact(String(localized: "Also on your tailnet", comment: "Additional way to reach the computer on the user’s Tailscale network."),
                              String(localized: "when it answers", comment: "Value beside Also on your tailnet. The computer must answer on that network."))
@@ -319,7 +318,7 @@ private struct FoundLine: View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle").foregroundStyle(Palette.accent).accessibilityHidden(true)
             Text("Found Sotto at \(found.endpoint.address)").lineLimit(1).truncationMode(.middle)
-            Button("Change") { model.changeComputer() }.frame(minHeight: 44).disabled(model.working)
+            Button("Change") { model.showAddStep(.machineName) }.frame(minHeight: 44).disabled(model.working)
                 .accessibilityLabel("Change computer")
         }.font(.subheadline).foregroundStyle(Palette.muted)
     }
