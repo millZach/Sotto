@@ -18,7 +18,10 @@ export default {
     // Cloudflare sets this on every request it serves; a run without it shares one address.
     const address = request.headers.get('CF-Connecting-IP') ?? 'unknown'
     if (request.method === 'POST' && (pathname === '/v1/push/grant' || pathname === '/v1/push')) {
-      return push(request, env, address, pathname === '/v1/push/grant' ? 'background' : 'alert')
+      const response = await push(request, env, address, pathname === '/v1/push/grant' ? 'grant' : 'alert')
+      if (response.status === 429 || response.status === 413) logEvent('connect-limit')
+      else logEvent(response.ok ? 'connect-push-sent' : 'connect-push-failed')
+      return response
     }
     const match = PATH.exec(pathname)
     if (!match || !readRelayId(match[1])) return new Response(null, { status: 404 })

@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers'
-import { LIMITS, addToMinute, type MinuteCount } from './wire'
+import { LIMITS, addToMinute, type MinuteCount, type PushKind } from './wire'
 import type { Env } from './env'
 
 /** A refusal an address limit gives, or null when the attach may go on. */
@@ -66,10 +66,10 @@ export class AddressLimits extends DurableObject<Env> {
  */
 export class RelayBudget extends DurableObject<Env> {
   // Pushes also come from computers on other relays, with no socket here. Check both rolling limits and reserve
-  // the APNs payload's bytes together. Only the aggregate day goes to storage.
+  // the request and APNs payload's bytes together. Only the aggregate day goes to storage.
   private readonly pushes = new Map<string, number[]>()
 
-  takePush(relayId: string, address: string, bytes: number): 'over-budget' | 'too-many-pushes' | null {
+  takePush(kind: PushKind, relayId: string, address: string, bytes: number): 'over-budget' | 'too-many-pushes' | null {
     if (this.spent() + bytes > this.budget()) return 'over-budget'
     const now = Date.now()
     const since = now - 60_000
@@ -78,13 +78,17 @@ export class RelayBudget extends DurableObject<Env> {
       if (times[times.length - 1] > since) break
       this.pushes.delete(key)
     }
-    const ip = `ip:${address}`
-    const relayTimes = (this.pushes.get(relayId) ?? []).filter(at => at > since)
+    // Anyone can request a grant. Those requests must never spend a computer's allowance for signed alerts.
+    const relay = `${kind}:${relayId}`
+    const ip = `${kind}:ip:${address}`
+    const relayLimit = kind === 'grant' ? LIMITS.relayGrantsPerMinute : LIMITS.relayPushesPerMinute
+    const addressLimit = kind === 'grant' ? LIMITS.addressGrantsPerMinute : LIMITS.addressPushesPerMinute
+    const relayTimes = (this.pushes.get(relay) ?? []).filter(at => at > since)
     const addressTimes = (this.pushes.get(ip) ?? []).filter(at => at > since)
-    if (relayTimes.length >= LIMITS.relayPushesPerMinute || addressTimes.length >= LIMITS.addressPushesPerMinute) return 'too-many-pushes'
-    this.pushes.delete(relayId)
+    if (relayTimes.length >= relayLimit || addressTimes.length >= addressLimit) return 'too-many-pushes'
+    this.pushes.delete(relay)
     this.pushes.delete(ip)
-    this.pushes.set(relayId, [...relayTimes, now])
+    this.pushes.set(relay, [...relayTimes, now])
     this.pushes.set(ip, [...addressTimes, now])
     this.spend(bytes)
     return null

@@ -8,6 +8,7 @@ export const CHALLENGE_LENGTH = 32
 const SIGNING_KEY_LENGTH = 32
 const SIGNATURE_LENGTH = 64
 export const PROOF_LENGTH = SIGNING_KEY_LENGTH + SIGNATURE_LENGTH
+export type PushKind = 'grant' | 'alert'
 
 /** One Noise message, the largest record either end may send. */
 export const MAX_RECORD = 65_535
@@ -22,6 +23,12 @@ export const LIMITS = {
   addressBytesPerMinute: 128 * MiB,
   relayPushesPerMinute: 30,
   addressPushesPerMinute: 60,
+  relayGrantsPerMinute: 3,
+  addressGrantsPerMinute: 12,
+  grantSeconds: 30 * 24 * 60 * 60,
+  maxPushRequestBytes: 8 * 1024,
+  maxPushTokenBytes: 256,
+  maxApnsBytes: 4096,
   /** A phone the computer has not admitted by then is closed, so nobody can sit on a relay ID. */
   admitWithinMs: 10_000,
   /** A computer that has not signed the challenge by then is closed. */

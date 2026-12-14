@@ -1,6 +1,6 @@
 # Sotto Connect relay
 
-The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decisions 3 and 8, is a Cloudflare Worker. It joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. Sotto's relay also sends push grants and sealed alerts through Apple. These are slices 5 and 16 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
+The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decisions 3 and 8, is a Cloudflare Worker. It joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. Sotto's relay also sends push grants and pushed alerts through Apple. These are slices 5 and 16 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
 
 It has its own `package.json`, outside the app's dependencies. Its tests run inside workerd, Cloudflare's runtime:
 
@@ -44,7 +44,9 @@ Both requests go to Sotto's relay, even for a computer with its own relay. Send 
 - **Phone → `POST /v1/push/grant`** with `token`, `relayId` and `requestId` (16 fresh random bytes). The phone uses the request ID to match the background push to its pending request without naming the computer to Apple. Apple gets `aps` with only `content-available: 1`, plus `requestId` and `grant` outside it. The grant is `<expiry>.<MAC>`. Expiry is decimal Unix seconds 30 days ahead. The MAC is HMAC-SHA-256 over `sotto-connect grant v1\n<token>\n<relayId>\n<expiry>`. The relay keeps no copy and never returns it over HTTP.
 - **Computer → `POST /v1/push`** with `token`, `relayId`, `grant`, `sealed` and `proof`. The proof is the 32-byte Ed25519 public signing key followed by its 64-byte signature over `sotto-connect push v1\n<token>\n<relayId>\n<grant>\n<sealed>`. The relay checks the key against the relay ID, the signature, the MAC and the expiry. Apple gets only `sealed` (nonce, ciphertext and tag) and `aps` with `mutable-content: 1` and the alert body “A thread on your computer needs a look.” The computer folds identical alerts for one thread within a minute before sealing them (slice 17). The relay never sees a thread ID.
 
-Both count toward **30 pushes per relay ID and 60 per IP address in the last minute**. Before each attempt `RelayBudget` reserves the Apple payload's bytes against the same UTC day's budget as the sockets. Minute counts live in memory and can lapse on eviction. No token, grant or alert goes to storage or a log.
+In the last minute, the relay allows **30 pushed alerts per relay ID and 60 per IP address**. Anyone can ask for a grant, so grant requests count separately at **3 per relay ID and 12 per IP address**. Minute counts live in memory and can lapse on eviction.
+
+Before each attempt through Apple, `RelayBudget` charges the request body and the Apple payload to the same UTC day's budget as the sockets. Requests the relay refuses cost no bytes. The only push events logged are `connect-push-sent`, `connect-push-failed` and `connect-limit`. No token, grant or alert goes to storage or a log.
 
 Apple's acceptance gives an empty `204`. A refusal gives only its name. A `400` means `malformed`, `403` means `not-proven`, `410` means `token-gone` (stop using it), and `413` means `push-too-large` (Apple's payload exceeds 4,096 bytes). A `429` names `too-many-pushes` or `over-budget`, `502` says `push-failed` and `503` says `relay-off` or `push-off`.
 

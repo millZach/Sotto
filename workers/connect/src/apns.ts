@@ -1,41 +1,38 @@
-import type { Env } from './env'
-import { base64url } from './wire'
+import type { PushConfig } from './env'
+import { base64url, type PushKind } from './wire'
 
 const TOPIC = 'com.millzach.sotto.ios'
 const REFRESH_AFTER_SECONDS = 50 * 60
 const utf8 = new TextEncoder()
 
-// Apple asks for the same provider token for 20 to 60 minutes. Share it only within these bindings, never
-// across key changes. No device token, grant or payload goes into the cache.
-const providers = new WeakMap<Env, { issued: number; jwt: string }>()
-
-async function providerToken(env: Env): Promise<string> {
+// Apple asks for the same provider token for 20 to 60 minutes.
+async function providerToken(config: PushConfig): Promise<string> {
   const issued = Math.floor(Date.now() / 1000)
-  const cached = providers.get(env)
+  const cached = config.provider
   if (cached && issued - cached.issued < REFRESH_AFTER_SECONDS) return cached.jwt
 
-  const pem = env.APNS_AUTH_KEY!.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '')
+  const pem = config.authKey.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '')
   const pkcs8 = Uint8Array.from(atob(pem), character => character.charCodeAt(0))
   const key = await crypto.subtle.importKey('pkcs8', pkcs8, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign'])
-  const header = base64url(utf8.encode(JSON.stringify({ alg: 'ES256', kid: env.APNS_KEY_ID })))
-  const claims = base64url(utf8.encode(JSON.stringify({ iss: env.APNS_TEAM_ID, iat: issued })))
+  const header = base64url(utf8.encode(JSON.stringify({ alg: 'ES256', kid: config.keyId })))
+  const claims = base64url(utf8.encode(JSON.stringify({ iss: config.teamId, iat: issued })))
   const message = `${header}.${claims}`
   const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, utf8.encode(message))
   const jwt = `${message}.${base64url(new Uint8Array(signature))}`
-  providers.set(env, { issued, jwt })
+  config.provider = { issued, jwt }
   return jwt
 }
 
-export async function sendToApple(env: Env, token: string, type: 'background' | 'alert', body: string): Promise<Response> {
+export async function sendToApple(config: PushConfig, token: string, kind: PushKind, body: string): Promise<Response> {
   const response = await fetch(`https://api.push.apple.com/3/device/${token}`, {
     method: 'POST',
     redirect: 'manual',
     headers: {
-      authorization: `bearer ${await providerToken(env)}`,
+      authorization: `bearer ${await providerToken(config)}`,
       'content-type': 'application/json',
       'apns-topic': TOPIC,
-      'apns-push-type': type,
-      'apns-priority': type === 'background' ? '5' : '10',
+      'apns-push-type': kind === 'grant' ? 'background' : 'alert',
+      'apns-priority': kind === 'grant' ? '5' : '10',
     },
     body,
   })

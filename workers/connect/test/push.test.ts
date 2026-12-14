@@ -1,3 +1,4 @@
+import { runInDurableObject } from 'cloudflare:test'
 import { env } from 'cloudflare:workers'
 import { afterEach, expect, it, vi } from 'vitest'
 import { BUDGET_NAME } from '../src/env'
@@ -15,7 +16,7 @@ afterEach(() => {
 })
 
 /** A throwaway .p8 and a fake Apple endpoint. The Worker itself has no host override. */
-async function relay() {
+async function relay(appleStatus = 200, reason?: string) {
   const apple = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']) as CryptoKeyPair
   const der = await crypto.subtle.exportKey('pkcs8', apple.privateKey) as ArrayBuffer
   const bindings = {
@@ -28,7 +29,7 @@ async function relay() {
   const received: Request[] = []
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     received.push(new Request(url, init))
-    return new Response(null, { status: 200 })
+    return new Response(reason ? JSON.stringify({ reason }) : null, { status: appleStatus })
   })
   const address = freshAddress()
   const post = (path: string, body: object, ip = address) => {
@@ -42,16 +43,17 @@ async function relay() {
   return { apple, bindings, received, post, computer, phone }
 }
 
-async function signed(key: ComputerKey, token: string, grant: string, relayId = key.relayId) {
-  const sealed = random(100)
+async function signed(key: ComputerKey, token: string, grant: string, relayId = key.relayId, sealed = random(100)) {
   const message = ['sotto-connect push v1', token, relayId, grant, sealed].join('\n')
   const signature = await crypto.subtle.sign('Ed25519', key.keys.privateKey, utf8.encode(message))
   const proof = base64url(Uint8Array.from([...key.publicKey, ...new Uint8Array(signature)]))
   return { token, relayId, grant, sealed, proof }
 }
 
-it('delivers the 30-day grant only in a silent push, then sends the fixed line and the signed sealed alert', async () => {
+it('delivers the 30-day grant only in a silent push, then sends the fixed line with the pushed alert', async () => {
   const { apple, bindings, received, post, computer, phone } = await relay()
+  const spent = () => runInDurableObject(env.BUDGET.getByName(BUDGET_NAME), (_instance, state) => state.storage.kv.get<number>('spent') ?? 0)
+  const before = await spent()
   const now = Math.floor(Date.now() / 1000)
   const response = await post('/v1/push/grant', phone)
   expect(response.status).toBe(204)
@@ -81,6 +83,8 @@ it('delivers the 30-day grant only in a silent push, then sends the fixed line a
   expect(Object.keys(alert).sort()).toEqual(['aps', 'sealed'])
   expect(alert.sealed === push.sealed).toBe(true)
   expect(alert.aps).toEqual({ alert: { body: 'A thread on your computer needs a look.' }, 'mutable-content': 1 })
+  const bytes = [phone, background, push, alert].reduce((sum, body) => sum + utf8.encode(JSON.stringify(body)).byteLength, 0)
+  expect(await spent() - before).toBe(bytes)
 
   const auth = received[0].headers.get('authorization')!
   expect(auth.startsWith('bearer ') && auth === received[1].headers.get('authorization')).toBe(true)
@@ -110,21 +114,59 @@ it('refuses a different phone, relay ID, signing key, changed alert or expired g
   expect(received).toHaveLength(1)
 })
 
-it('counts grants and alerts together at 30 per relay ID, 60 per address and within the shared day', async () => {
+it.each([[410, 'Unregistered'], [400, 'BadDeviceToken']] as const)('maps Apple %i %s to token-gone', async (status, reason) => {
+  const { post, phone } = await relay(status, reason)
+  const response = await post('/v1/push/grant', phone)
+  expect(response.status).toBe(410)
+  expect(await response.text()).toBe('token-gone')
+})
+
+it('maps another Apple failure to push-failed', async () => {
+  const { post, phone } = await relay(503, 'ServiceUnavailable')
+  const response = await post('/v1/push/grant', phone)
+  expect(response.status).toBe(502)
+  expect(await response.text()).toBe('push-failed')
+})
+
+it('answers push-off when a secret is missing', async () => {
+  const { post, phone, bindings, received } = await relay()
+  Reflect.deleteProperty(bindings, 'APNS_AUTH_KEY')
+  const response = await post('/v1/push/grant', phone)
+  expect(response.status).toBe(503)
+  expect(await response.text()).toBe('push-off')
+  expect(received).toHaveLength(0)
+})
+
+it('refuses an oversized Apple payload with push-too-large', async () => {
   const { post, received, computer, phone } = await relay()
   await post('/v1/push/grant', phone)
   const { grant } = await received[0].json<{ grant: string }>()
-  for (let index = 1; index < 30; index++) {
-    expect((await post('/v1/push', await signed(computer, phone.token, grant))).status).toBe(204)
+  const response = await post('/v1/push', await signed(computer, phone.token, grant, computer.relayId, random(4096)))
+  expect(response.status).toBe(413)
+  expect(await response.text()).toBe('push-too-large')
+  expect(received).toHaveLength(1)
+})
+
+it('keeps the 3 and 12 grant limits separate from the 30 and 60 pushed alert limits within the shared day', async () => {
+  const { post, received, computer, phone } = await relay()
+  const alerts = []
+  for (const key of [computer, await makeComputerKey(), await makeComputerKey(), await makeComputerKey()]) {
+    for (let index = 0; index < 3; index++) {
+      expect((await post('/v1/push/grant', { ...phone, relayId: key.relayId })).status).toBe(204)
+    }
+    const { grant } = await received.at(-1)!.json<{ grant: string }>()
+    alerts.push(await signed(key, phone.token, grant))
   }
   expect((await post('/v1/push/grant', phone, freshAddress())).status).toBe(429)
-  const second = { ...phone, relayId: random(16) }
-  for (let index = 0; index < 30; index++) expect((await post('/v1/push/grant', second)).status).toBe(204)
-  const third = { ...phone, relayId: random(16) }
-  expect((await post('/v1/push/grant', third)).status).toBe(429)
+  expect((await post('/v1/push/grant', { ...phone, relayId: random(16) })).status).toBe(429)
+  for (const alert of alerts.slice(0, 2)) {
+    for (let index = 0; index < 30; index++) expect((await post('/v1/push', alert)).status).toBe(204)
+  }
+  expect((await post('/v1/push', alerts[0], freshAddress())).status).toBe(429)
+  expect((await post('/v1/push', alerts[2])).status).toBe(429)
   const budget = env.BUDGET.getByName(BUDGET_NAME)
   // The pushes have already spent some of the day, so adding the nominal allowance takes it over.
   expect(await budget.spend(Number(env.DAILY_BYTE_BUDGET))).toBe(true)
-  expect(await (await post('/v1/push/grant', third, freshAddress())).text()).toBe('over-budget')
-  expect(received).toHaveLength(60)
+  expect(await (await post('/v1/push', alerts[2], freshAddress())).text()).toBe('over-budget')
+  expect(received).toHaveLength(72)
 })

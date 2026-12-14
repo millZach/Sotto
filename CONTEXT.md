@@ -1197,7 +1197,7 @@ On Linux the title areas stay, with no minimise, maximise or close buttons and n
 
 **Alert key.** Decided in ADR-0224, not built yet. The key an iPhone makes for one computer, which that computer seals the phone's **pushed alerts** with, so only that phone can read them and only as that computer's. Distinct from Apple's push signing key, which Sotto's **Connect relay** holds to send through Apple.
 
-**Push grant.** The relay's signed permission for one computer to push alerts to one iPhone (ADR-0224). It is sent to the phone's own push token as a background push, so only that phone can get it and pass it to the computer, and it lasts 30 days. The relay keeps no copy. Only the relay's part is built.
+**Push grant.** Decided in ADR-0224, built on the relay only. The relay's signed permission for one computer to push alerts to one iPhone. It is sent to the phone's own push token as a background push, so only that phone can get it and pass it to the computer, and it lasts 30 days. The relay keeps no copy.
 
 **Wrapped up.** A thread whose finish is the whole job's (ADR-0117): it is **Finished unread**, and nothing is babysat, no delegated thread is working or waiting on the user, no monitoring task or background work runs (a sub-agent that is working, or **last seen working** after a restart, holds it back as background work does), no request waits and nothing is on its way to send (a paused or failed message does not hold it back), still so after a 3 second settle delay, 15 seconds for a thread that delegated work. A failed or stopped turn is never wrapped up. The desktop's Finished alert fires once for each finish that is wrapped up. Avoid: "finished" on its own, which **Finished unread** means; "done", "complete".
 
