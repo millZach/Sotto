@@ -11,9 +11,8 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  * where flag 0x01 says the record ends its message and 0x02 says its body is raw deflate. A message longer than one
  * record is cut across several records of its stream, in order, and joined on arrival; every record but a message's
  * last carries a full body. Records of different streams may interleave, with at most two whole messages' worth of
- * bodies half read at once. Stream 0 carries the HTTP-shaped calls; each socket is its own stream. Every stream's
- * message is capped here at a host protocol frame; whatever reads stream 0's calls caps them tighter, as the host
- * listener caps a request body at 8192 bytes. Any error ends the connection.
+ * bodies half read at once. Stream 0 carries the HTTP-shaped calls; each socket is its own stream. A message is
+ * capped at a host protocol frame, and stream 0's calls at the host listener's 8192 bytes. Any error ends the connection.
  *
  * Each record's body is deflated on its own, with nothing shared between records, and only when that makes it
  * smaller. A record carrying a pairing token or a session is never deflated, so how well a secret compresses never
@@ -24,6 +23,7 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  */
 
 export const CONTROL_STREAM = 0
+const MAX_CONTROL_CALL = 8 * 1024
 export const MAX_STREAM = 0xffff_ffff
 /** The largest message a stream carries, the same as a host protocol frame. */
 export const MAX_RECORD_MESSAGE = HOST_MAX_FRAME_BYTES
@@ -151,6 +151,7 @@ export class RecordReader {
 
     const arriving = this.partial.get(stream) ?? { parts: [], length: 0, deflated: false }
     const length = arriving.length + body.length
+    if (stream === CONTROL_STREAM && this.from === 'phone' && length > MAX_CONTROL_CALL) throw new RecordError('A stream 0 call is at most 8 KiB.')
     if (length > MAX_RECORD_MESSAGE) throw new RecordError(TOO_LONG)
     if (this.buffered + body.length > MAX_RECORD_MESSAGE * 2) throw new RecordError('Too many messages are half read at once.')
     arriving.parts.push(body)

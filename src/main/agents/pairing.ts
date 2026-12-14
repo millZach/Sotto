@@ -28,6 +28,8 @@ export const pairedClientSchema = z.object({
   name: z.string().min(1).max(256),
   pairedAt: z.iso.datetime(),
   tokenHash: z.string().min(1).max(512),
+  /** The phone's X25519 public key, in base64url, when it paired by Connect link (ADR-0224). */
+  connectPublicKey: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
 }).strict()
 export type PairedClient = z.infer<typeof pairedClientSchema>
 
@@ -85,7 +87,7 @@ export class PairedClients {
   private loaded = false
   private mutations: Promise<unknown> = Promise.resolve()
   private readonly filePath: string
-  private readonly codes = new Map<string, { expiresAt: number }>()
+  private readonly codes = new Map<string, { expiresAt: number; connectOnly: boolean }>()
   private readonly now: () => number
   private readonly createId: () => string
   private readonly codeLifetimeMs: number
@@ -114,7 +116,7 @@ export class PairedClients {
   list(): readonly PairedClient[] { return this.file.clients.map(client => ({ ...client, name: deviceName(client.name) })) }
 
   /** A short-lived, single-use code for the user to read to the machine being paired. */
-  issuePairingCode(): PairingCode {
+  issuePairingCode(kind: 'ordinary' | 'connect' = 'ordinary'): PairingCode {
     this.requireLoaded()
     const at = this.now()
     for (const [code, entry] of this.codes) if (entry.expiresAt <= at) this.codes.delete(code)
@@ -122,7 +124,7 @@ export class PairedClients {
     let code = randomCode()
     while (this.codes.has(code)) code = randomCode()
     const expiresAt = at + this.codeLifetimeMs
-    this.codes.set(code, { expiresAt })
+    this.codes.set(code, { expiresAt, connectOnly: kind === 'connect' })
     return { code, expiresAt: new Date(expiresAt).toISOString() }
   }
 
@@ -133,9 +135,12 @@ export class PairedClients {
    * Spends a code and pairs the client behind it. The token is returned once and kept only as a hash,
    * so a copy of `paired-clients.json` does not let anyone speak as a paired client.
    */
-  async redeem(code: string, name: string): Promise<{ clientId: string; token: string }> {
+  async redeem(code: string, name: string, connectPublicKey?: string): Promise<{ clientId: string; token: string }> {
     this.requireLoaded()
     const entry = this.codes.get(code)
+    // Only the Connect handshake can redeem a link's code, and only with that phone's key.
+    // Refuse a mismatch before spending the code. An attempt that never named the link leaves it untouched.
+    if (entry && entry.connectOnly !== (connectPublicKey !== undefined)) throw new Error(PAIRING_CODE_REJECTED)
     // Spend the code whatever happens next: one read is all a code is worth.
     this.codes.delete(code)
     if (entry === undefined || entry.expiresAt <= this.now()) throw new Error(PAIRING_CODE_REJECTED)
@@ -144,12 +149,18 @@ export class PairedClients {
     const client = pairedClientSchema.parse({
       clientId, name: deviceName(name),
       pairedAt: new Date(this.now()).toISOString(), tokenHash: hash(this.file.secret, `token:${token}`),
+      ...(connectPublicKey !== undefined ? { connectPublicKey } : {}),
     })
     await this.mutate(async () => {
       if (this.file.clients.length >= 1000) throw new Error('Remove a paired device before adding another.')
       await this.write({ ...this.file, clients: [...this.file.clients, client] })
     })
     return { clientId, token }
+  }
+
+  /** At the handshake, check the phone's key. Once it presents a token, check the same client's key. */
+  hasConnectKey(key: string, clientId?: string): boolean {
+    return this.loaded && this.file.clients.some(client => client.connectPublicKey === key && (clientId === undefined || client.clientId === clientId))
   }
 
   /** The client this token belongs to, or nothing. Never says which of the two it failed on. */

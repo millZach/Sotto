@@ -1,0 +1,13 @@
+{
+  "about": "Sotto Connect pairing, message 1 (ADR-0224 decision 5). All bytes are hex. The phone uses the IKpsk2 test keys from noise-vectors.json and the computer and link use the first example in link-vectors.json. The prefix is the Noise prologue. The payload is empty.",
+  "protocol": "Noise_IKpsk2_25519_ChaChaPoly_SHA256",
+  "phone_static": "e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1",
+  "phone_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+  "computer_static": "ce030c12f479ecafdbd44eded3e31f49837bda26279d6358fdf2152bffa7c7b5",
+  "computer_public": "b4edd2811738fc93c4439e32b72fcd527e2fdcee196aca37f5dc55ec9a8b6d75",
+  "link_id": "127431f4327987773712bcbea6bae100",
+  "secret": "52677ed48d61f392cb2b9782efab6d3851edf9bcb3a51517bfc4e9be43a60ac9",
+  "prefix": "02127431f4327987773712bcbea6bae100",
+  "message_1": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f2b77f2d56ee0c38556a793831a150fb33761cb2701a473f0b798c864018e3c8bdbdb2b55fb269a2c6b8787effcfc841b75fb28cbecfa44ca2a1c2d9dd93485b",
+  "frame": "02127431f4327987773712bcbea6bae100ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c7944f2b77f2d56ee0c38556a793831a150fb33761cb2701a473f0b798c864018e3c8bdbdb2b55fb269a2c6b8787effcfc841b75fb28cbecfa44ca2a1c2d9dd93485b"
+}
