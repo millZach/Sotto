@@ -51,14 +51,28 @@
       "part": "version"
     },
     {
+      "why": "another version and an unknown part",
+      "text": "sotto://connect#v=2&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR&expires=123",
+      "part": "version",
+      "reason": "otherVersion"
+    },
+    {
       "why": "no relay address",
       "text": "sotto://connect#v=1&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
-      "part": "relay address"
+      "part": "relay address",
+      "reason": "missing"
     },
     {
       "why": "an http relay address",
       "text": "sotto://connect#v=1&relay=http%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
-      "part": "relay address"
+      "part": "relay address",
+      "reason": "notAnHTTPSAddress"
+    },
+    {
+      "why": "an invalid Punycode label in the relay address",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fxn--zz.example&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay address",
+      "reason": "notAnHTTPSAddress"
     },
     {
       "why": "a relay address with a path",
@@ -71,9 +85,16 @@
       "part": "relay address"
     },
     {
+      "why": "an upper-case host in the relay address",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2FRelay.example&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
+      "part": "relay address",
+      "reason": "damaged"
+    },
+    {
       "why": "a relay address not percent-encoded",
       "text": "sotto://connect#v=1&relay=https://connect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
-      "part": "relay address"
+      "part": "relay address",
+      "reason": "damaged"
     },
     {
       "why": "no relay ID",
@@ -93,7 +114,8 @@
     {
       "why": "a Connect key no handshake can use",
       "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=K7MN2PQR",
-      "part": "Connect key"
+      "part": "Connect key",
+      "reason": "cannotBeUsed"
     },
     {
       "why": "a Connect key with its top bit set",
@@ -149,6 +171,12 @@
       "why": "a pairing code in lower case",
       "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=k7mn2pqr",
       "part": "pairing code"
+    },
+    {
+      "why": "an empty pairing code",
+      "text": "sotto://connect#v=1&relay=https%3A%2F%2Fconnect.saysotto.com&id=XR2xRDzwbwbPuzyr3tHyIA&key=tO3SgRc4_JPEQ54yty_NUn4v3O4Zaso39dxV7JqLbXU&link=EnQx9DJ5h3c3Ery-prrhAA&secret=Umd-1I1h85LLK5eC76ttOFHt-byzpRUXv8TpvkOmCsk&code=",
+      "part": "pairing code",
+      "reason": "empty"
     }
   ]
 }

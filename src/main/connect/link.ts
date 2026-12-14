@@ -79,9 +79,18 @@ export function writeConnectLink(link: ConnectLink): string {
 export function readConnectLink(text: string): ConnectLink {
   const trimmed = text.trim()
   if (!trimmed.startsWith(CONNECT_LINK_PREFIX)) throw new ConnectLinkError('link', 'This is not a Sotto Connect link. Copy the link again from the computer, or make a new one there.')
+  const pairs = trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')
+  const required = (name: Parameter, found: string | undefined): string => {
+    if (found === undefined) throw new ConnectLinkError(PARTS[name], `This Connect link has no ${PARTS[name]}. ${NEW_LINK}`)
+    if (found === '') throw new ConnectLinkError(PARTS[name], `This Connect link's ${PARTS[name]} is empty. ${NEW_LINK}`)
+    return found
+  }
+  // Another version may use different parts or put them in a different order.
+  const version = pairs.find(pair => pair === 'v' || pair.startsWith('v='))
+  if (required('v', version?.slice(2)) !== VERSION) throw new ConnectLinkError('version', 'This Connect link is for another version of Sotto. Update Sotto on this phone and on the computer.')
+
   const values = new Map<Parameter, string>()
   let last = -1
-  const pairs = trimmed.slice(CONNECT_LINK_PREFIX.length).split('&')
   for (const [index, pair] of pairs.entries()) {
     const equals = pair.indexOf('=')
     const name = equals < 0 ? pair : pair.slice(0, equals)
@@ -98,13 +107,8 @@ export function readConnectLink(text: string): ConnectLink {
     last = place
     values.set(name, equals < 0 ? '' : pair.slice(equals + 1))
   }
-  const value = (name: Parameter): string => {
-    const found = values.get(name)
-    if (!found) throw new ConnectLinkError(PARTS[name], `This Connect link has no ${PARTS[name]}. ${NEW_LINK}`)
-    return found
-  }
+  const value = (name: Parameter): string => required(name, values.get(name))
 
-  if (value('v') !== VERSION) throw new ConnectLinkError('version', 'This Connect link is for another version of Sotto. Update Sotto on this phone and on the computer.')
   const encodedRelay = value('relay')
   let decoded: string | null = null
   try { decoded = decodeURIComponent(encodedRelay) } catch { /* refused below */ }
