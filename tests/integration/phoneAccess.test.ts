@@ -6,13 +6,19 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { startHeadlessHost } from '../../src/host'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
+import { desktopConnectKeyStore } from '../../src/main/connect/keyStore'
+import { readConnectLink } from '../../src/main/connect/link'
+import { x25519KeyPair } from '../../src/main/connect/noise'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
 import { PolicyStore } from '../../src/main/memory/policies'
 import { MemoryStore } from '../../src/main/memory/store'
 import { PhoneAccess, type PhoneAccessTailscale } from '../../src/main/phones/phoneAccess'
 import { serveTarget } from '../../src/main/phones/tailscale'
 import { DEFLATE_RESPONSE } from '../../src/host/socketFrames'
+import { hostPairingSchema } from '../../src/shared/hostProtocol'
+import { fakeConnectRelay, openPhone } from '../fixtures/fakeConnectRelay'
 import { rawPeer } from '../fixtures/rawHostPeer'
+import { testCredentials } from '../fixtures/testCredentials'
 
 /**
  * The desktop's phone listener over a real host service and the real socket server: what a phone sees
@@ -87,6 +93,56 @@ it('lets a phone answer from its pairing, which writes the policy record', async
   const { client, paired } = await pairPhone()
   expect(new PolicyStore(memory).list({ scope: `client:${paired.clientId}` })).toEqual([expect.objectContaining({ action: 'remote-answer', resource: paired.clientId, source: 'user', effect: 'allow' })])
   expect((await client.connect()).capabilities.mayAnswer).toBe(true)
+})
+
+it('pairs and grants answers over Connect, then keeps the phone working over the tailnet with Connect off', async () => {
+  await access.close()
+  const directory = join(root, 'desktop')
+  const credentials = await testCredentials(directory, { mode: 'xor' })
+  const relay = await fakeConnectRelay()
+  const policy = new PolicyStore(memory)
+  const current = { ...settings, phoneAccess: false, connectEnabled: false, connectRelayAddress: '' }
+  const read = () => current
+  access = new PhoneAccess({
+    directory, service: host.service, tailscale, settings: read, policy, openExternal: async () => undefined,
+    connect: { keys: desktopConnectKeyStore(credentials), settings: read, webSocket: relay.webSocket },
+  })
+  try {
+    await access.start()
+    expect(credentials.has('connect-key')).toBe(false)
+    current.connectEnabled = true
+    access.settingsChanged()
+    await access.settled()
+    expect(credentials.has('connect-key')).toBe(true)
+    expect(access.connect?.status.state).toBe('failed')
+    expect(relay.disconnected).toBe(true)
+
+    current.connectRelayAddress = relay.relayAddress
+    access.settingsChanged()
+    await expect.poll(() => access.connect?.status.state).toBe('attached')
+    expect(access.get().phase).toBe('off')
+    const link = readConnectLink(access.connect!.listener!.mintLink().link)
+    const phone = await openPhone(relay, 1, x25519KeyPair(), link.handshakeKey, link)
+    const { clientId, token, hostId } = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'Phone' })).toString('utf8')))
+    phone.close()
+    const answers = () => policy.list({ scope: `client:${clientId}` }).filter(record => record.action === 'remote-answer')
+    expect(answers()).toEqual([expect.objectContaining({ effect: 'allow', source: 'user' })])
+
+    current.connectEnabled = false
+    current.phoneAccess = true
+    access.settingsChanged()
+    await access.settled()
+    await expect.poll(() => relay.disconnected).toBe(true)
+    expect(credentials.has('connect-key')).toBe(true)
+    const client = new SocketHostService({ url: await url(), token, expectedHostId: hostId })
+    clients.push(client)
+    expect((await client.connect()).capabilities.mayAnswer).toBe(true)
+    await access.command({ type: 'remove', clientId })
+    expect(answers()).toEqual([])
+  } finally {
+    await access.close()
+    await relay.close()
+  }
 })
 
 it('gives a phone paired with Can answer off its answers at the next start, and writes nothing for one already answering', async () => {

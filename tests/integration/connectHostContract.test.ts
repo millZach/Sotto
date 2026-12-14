@@ -8,56 +8,16 @@ import { SocketFrames } from '../../src/host/socketFrames'
 import { desktopWindowClient } from '../../src/main/agents/hostService'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
 import { startConnectListener } from '../../src/main/connect/connectListener'
-import { CONNECT_PATTERN } from '../../src/main/connect/connectSession'
 import { makeConnectKey } from '../../src/main/connect/keys'
-import { readConnectLink, type ConnectLink } from '../../src/main/connect/link'
-import { Handshake, x25519KeyPair, type X25519KeyPair } from '../../src/main/connect/noise'
-import { RecordReader, RecordWriter, type ControlCall } from '../../src/main/connect/records'
+import { readConnectLink } from '../../src/main/connect/link'
+import { x25519KeyPair } from '../../src/main/connect/noise'
 import { publicProviderEntityId } from '../../src/shared/agents'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
 import type { HostServiceFixture } from '../fixtures/adapterFixture'
 import { codexFixture, codexFixtureSkips } from '../fixtures/codexFixture'
 import { startFixtureHeadlessHost } from '../fixtures/desktopHostStack'
-import { fakeConnectRelay, GUID } from '../fixtures/fakeConnectRelay'
+import { fakeConnectRelay, GUID, openPhone } from '../fixtures/fakeConnectRelay'
 import { describeHostServiceContract } from './hostServiceContract'
-
-type Relay = Awaited<ReturnType<typeof fakeConnectRelay>>
-
-/** The phone end of one relay connection. Only pairing gets the link ID and secret. */
-async function openPhone(relay: Relay, connection: number, key: X25519KeyPair, computer: Buffer, link?: ConnectLink) {
-  const prologue = link ? Buffer.concat([Buffer.of(CONNECT_PATTERN.IKpsk2), link.linkId]) : Buffer.of(CONNECT_PATTERN.IK)
-  const handshake = new Handshake({
-    pattern: link ? 'IKpsk2' : 'IK', initiator: true, staticPrivateKey: key.privateKey, remoteStaticKey: computer,
-    prologue, ...(link ? { psk: link.secret } : {}),
-  })
-  const incoming = new EventEmitter()
-  relay.openPhone(connection, record => incoming.emit('record', record))
-  const second = once(incoming, 'record')
-  relay.phoneRecord(connection, Buffer.concat([prologue, handshake.writeMessage()]))
-  handshake.readMessage((await second)[0])
-  const transport = handshake.split()
-  const reader = new RecordReader(transport.receive, 'computer')
-  const writer = new RecordWriter(transport.send, 'phone')
-  incoming.on('record', (record: Buffer) => {
-    const message = reader.read(record)
-    if (message) incoming.emit(String(message.stream), message.message)
-  })
-  function send(stream: number, text: string, call?: ControlCall) {
-    for (const record of writer.write(stream, Buffer.from(text), call)) relay.phoneRecord(connection, record)
-  }
-  return {
-    async call(call: ControlCall, fields: Record<string, string> = {}): Promise<Buffer> {
-      const answer = once(incoming, '0')
-      send(0, JSON.stringify({ call, ...fields }), call)
-      return (await answer)[0]
-    },
-    socket(stream: number, receive: (message: Buffer) => void) {
-      incoming.on(String(stream), receive)
-      return (text: string) => send(stream, text)
-    },
-    close() { relay.phoneClosed(connection); reader.finish() },
-  }
-}
 
 /** Give the existing contract client its HTTP and WebSocket interface on the phone side of the relay. */
 async function phoneEndpoint(phone: Awaited<ReturnType<typeof openPhone>>) {

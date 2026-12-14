@@ -1,7 +1,12 @@
 import { createHash, createPublicKey, randomBytes, verify } from 'node:crypto'
+import { EventEmitter, once } from 'node:events'
 import { createServer } from 'node:http'
 import type { Duplex } from 'node:stream'
+import { CONNECT_PATTERN } from '../../src/main/connect/connectSession'
 import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
+import type { ConnectLink } from '../../src/main/connect/link'
+import { Handshake, type X25519KeyPair } from '../../src/main/connect/noise'
+import { RecordReader, RecordWriter, type ControlCall } from '../../src/main/connect/records'
 import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
 
 const ORIGIN = 'https://relay.example'
@@ -128,5 +133,43 @@ export async function fakeConnectRelay() {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>(resolve => server.close(() => resolve()))
     },
+  }
+}
+
+type Relay = Awaited<ReturnType<typeof fakeConnectRelay>>
+
+/** The phone end of one relay connection. Only pairing gets the link ID and secret. */
+export async function openPhone(relay: Relay, connection: number, key: X25519KeyPair, computer: Buffer, link?: ConnectLink) {
+  const prologue = link ? Buffer.concat([Buffer.of(CONNECT_PATTERN.IKpsk2), link.linkId]) : Buffer.of(CONNECT_PATTERN.IK)
+  const handshake = new Handshake({
+    pattern: link ? 'IKpsk2' : 'IK', initiator: true, staticPrivateKey: key.privateKey, remoteStaticKey: computer,
+    prologue, ...(link ? { psk: link.secret } : {}),
+  })
+  const incoming = new EventEmitter()
+  relay.openPhone(connection, record => incoming.emit('record', record))
+  const second = once(incoming, 'record')
+  relay.phoneRecord(connection, Buffer.concat([prologue, handshake.writeMessage()]))
+  handshake.readMessage((await second)[0])
+  const transport = handshake.split()
+  const reader = new RecordReader(transport.receive, 'computer')
+  const writer = new RecordWriter(transport.send, 'phone')
+  incoming.on('record', (record: Buffer) => {
+    const message = reader.read(record)
+    if (message) incoming.emit(String(message.stream), message.message)
+  })
+  function send(stream: number, text: string, call?: ControlCall) {
+    for (const record of writer.write(stream, Buffer.from(text), call)) relay.phoneRecord(connection, record)
+  }
+  return {
+    async call(call: ControlCall, fields: Record<string, string> = {}): Promise<Buffer> {
+      const answer = once(incoming, '0')
+      send(0, JSON.stringify({ call, ...fields }), call)
+      return (await answer)[0]
+    },
+    socket(stream: number, receive: (message: Buffer) => void) {
+      incoming.on(String(stream), receive)
+      return (text: string) => send(stream, text)
+    },
+    close() { relay.phoneClosed(connection); reader.finish() },
   }
 }

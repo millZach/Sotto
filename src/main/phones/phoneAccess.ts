@@ -8,6 +8,7 @@ import type { ClientIdentity, HostService } from '../agents/hostService'
 import { PairedClients } from '../agents/pairing'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { PHONE_ACCESS_SERVE_PORTS, type PhoneAccessServePort, type PhonesCommand, type PhonesState, type ServeCheck, type TailscaleCheck } from '../../shared/phones'
+import { DesktopConnect, type DesktopConnectOptions } from './desktopConnect'
 import { servePortOwner, TailscaleAccessDenied, type ServeConfig, type ServeResult, type TailscaleStatus } from './tailscale'
 
 /**
@@ -78,6 +79,8 @@ export interface PhoneAccessOptions {
    * the headless host gives: a desktop's settings file naming it never raises the desktop's own phone listener.
    */
   readonly settings: () => { readonly phoneAccess: boolean; readonly phoneAccessName: string; readonly tailnetConnections?: boolean | undefined }
+  /** Only the desktop with the sotto-connect Owl answer on supplies this. */
+  readonly connect?: DesktopConnectOptions
   readonly policy?: PhoneAccessPolicy | undefined
   readonly openExternal: (url: string) => Promise<void>
   readonly hostname?: () => string
@@ -138,6 +141,7 @@ const ANSWERS_NOTE = 'The user paired this phone with a code from the Phones pag
 const WAITING = { status: 'waiting' } as const
 
 export class PhoneAccess {
+  readonly connect?: DesktopConnect
   private readonly pairing: PairedClients
   private readonly store: AtomicJsonStore<PhoneAccessRecord>
   private record: PhoneAccessRecord = { port: null, mapped: false }
@@ -172,6 +176,14 @@ export class PhoneAccess {
   constructor(private readonly options: PhoneAccessOptions) {
     this.pairing = options.pairing ?? new PairedClients(options.directory)
     this.pairingReady = options.pairing !== undefined
+    if (options.connect && options.service) {
+      this.connect = new DesktopConnect(options.connect, {
+        ...this.phoneHost(),
+        ...(options.listener?.sottoVersion ? { sottoVersion: options.listener.sottoVersion } : {}),
+        onPaired: id => this.phonePaired(id),
+        onRevoked: id => { this.revokeAnswers(id); this.listener?.dropRevoked(); this.publish() },
+      })
+    }
     if (options.pairing) this.phoneStore = new AtomicJsonStore(join(options.directory, 'phone-clients.json'), parsePhoneClients, () => [])
     this.store = new AtomicJsonStore(join(options.directory, 'phone-access.json'), recordSchema.parse, () => { this.recordUncertain = true; return { port: null, mapped: true } })
   }
@@ -197,7 +209,7 @@ export class PhoneAccess {
     }
     this.answerPairedPhones()
     this.settingsChanged()
-    await this.queue
+    await this.settled()
   }
 
   /** The paired clients that are phones (see `phoneIds`). */
@@ -227,6 +239,10 @@ export class PhoneAccess {
     try { policy.ensureRemoteAnswers(clientId, ANSWERS_NOTE) } catch { this.options.log?.('phone-access-policy-grant-failed') }
   }
 
+  private revokeAnswers(clientId: string): void {
+    try { this.options.policy?.setRemoteAnswers(clientId, false, ANSWERS_NOTE) } catch { this.options.log?.('phone-access-policy-revoke-failed') }
+  }
+
   private async rememberPhones(): Promise<void> {
     if (!this.phoneStore || !this.phoneIds) return
     try { await this.phoneStore.write([...this.phoneIds]) } catch { this.options.log?.('phone-access-phones-write-failed') }
@@ -234,6 +250,7 @@ export class PhoneAccess {
 
   /** Called when any setting changed: turns phone access on or off to match, and republishes the name. */
   settingsChanged(): void {
+    if (this.pairingReady && !this.closed) this.connect?.settingsChanged()
     if (!this.phonesWanted()) {
       this.cancelCode()
       // The listener stays up for desktops; the phones on it go now.
@@ -264,6 +281,7 @@ export class PhoneAccess {
     const settings = this.options.settings()
     const defaultName = this.defaultName()
     const connected = new Set(!this.listenerStopped && this.listenerWanted() ? this.listener?.connectedClients() ?? [] : [])
+    for (const id of this.connect?.listener?.connectedClients() ?? []) connected.add(id)
     const phones = this.pairingReady ? this.paired().map(client => ({
       clientId: client.clientId, name: client.name, pairedAt: client.pairedAt, connected: connected.has(client.clientId),
       canAnswer: this.options.policy?.mayGrant({ clientId: client.clientId, user: '', transport: 'socket' }).allowed ?? false,
@@ -302,8 +320,9 @@ export class PhoneAccess {
         await this.pairing.revoke(command.clientId)
         if (this.phoneIds?.delete(command.clientId)) await this.rememberPhones()
         // A record naming a client that no longer exists grants nothing, but it is tidier gone.
-        try { this.options.policy?.setRemoteAnswers(command.clientId, false, ANSWERS_NOTE) } catch { this.options.log?.('phone-access-policy-revoke-failed') }
+        this.revokeAnswers(command.clientId)
         this.listener?.dropRevoked()
+        this.connect?.listener?.dropRevoked()
         break
       case 'open-serve-setup': {
         const url = this.serveSetupUrl()
@@ -326,10 +345,11 @@ export class PhoneAccess {
    * On quit: ends phone access and makes a bounded cleanup attempt; the next start finishes it.
    */
   async close(): Promise<void> {
-    if (this.closed) return this.queue
+    if (this.closed) return this.settled()
     this.closed = true
     this.cancelCode()
     this.clearRetry()
+    if (this.connect) await this.connect.close()
     await this.reservePort()
     this.enqueue(() => this.turnOff())
     const limit = this.options.quitTimeoutMs ?? 8000
@@ -372,7 +392,9 @@ export class PhoneAccess {
   }
 
   /** Waits for the changes in progress, so an answer can say how Serve came out. */
-  settled(): Promise<void> { return this.queue }
+  settled(): Promise<void> {
+    return this.connect ? Promise.all([this.queue, this.connect.settled()]).then(() => undefined) : this.queue
+  }
 
   /**
    * The loopback port the listener serves question pages on while it runs, for Sotto's browser to open a page's file
@@ -591,6 +613,22 @@ export class PhoneAccess {
     await reservation?.close().catch(() => this.options.log?.('phone-access-listener-close-failed'))
   }
 
+  private phoneHost() {
+    return {
+      service: this.options.service!, pairing: this.pairing,
+      name: () => this.computerName(),
+      mayAnswer: (client: ClientIdentity) => this.options.policy?.mayGrant(client).allowed ?? false,
+      onPeersChanged: () => this.publish(),
+    }
+  }
+
+  private phonePaired(clientId: string): void {
+    // Grant before the phone's first hello, whether it paired by code or by Connect link.
+    if (this.options.policy) this.grantAnswers(this.options.policy, clientId)
+    if (this.phoneIds) { this.phoneIds.add(clientId); void this.rememberPhones() }
+    this.publish()
+  }
+
   private async listen(): Promise<Listener> {
     const start = this.options.startServer ?? startSocketServer
     const { desktops, ...listener } = this.options.listener ?? {}
@@ -599,19 +637,11 @@ export class PhoneAccess {
       // A phone that offers `permessage-deflate` is sent compressed messages, as a desktop is (ADR-0025, November 10 amendment).
       compressPhones: listener.compressPhones !== false,
       ...(desktops ? { tailnet: { desktops, phonesAdmitted: () => this.phonesWanted() } } : {}),
-      service: this.options.service!, pairing: this.pairing, admin: false,
+      ...this.phoneHost(), admin: false,
+      ...(this.connect ? { onRevoked: (id: string) => { this.revokeAnswers(id); this.connect?.listener?.dropRevoked() } } : {}),
       // Its own key: on a headless host the listener with the administrative routes observes threads over the same service.
       observationKey: 'tailnet-observations',
-      name: () => this.computerName(),
-      mayAnswer: (client: ClientIdentity) => this.options.policy?.mayGrant(client).allowed ?? false,
-      onPaired: (clientId: string) => {
-        // In the same turn the pairing answer is written in, so the hello the phone opens with already says it may answer.
-        if (this.options.policy) this.grantAnswers(this.options.policy, clientId)
-        this.cancelCode()
-        if (this.phoneIds) { this.phoneIds.add(clientId); void this.rememberPhones() }
-        this.publish()
-      },
-      onPeersChanged: () => this.publish(),
+      onPaired: (clientId: string) => { this.cancelCode(); this.phonePaired(clientId) },
     }
     // The remembered port first, so the Serve setting a crash left behind still reads as Sotto's; any free port otherwise.
     if (this.record.port !== null) {
