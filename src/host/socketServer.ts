@@ -168,7 +168,9 @@ function sentDigest(detail: AgentThreadDetail): string {
 }
 /** Per-thread detail revision state held for a peer, kept together so disconnects/failures clear all three atomically. */
 interface HeldThreadDetail { revision: number; clientRevision: number; summaries?: Map<string, string> }
-interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: SocketFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, HeldThreadDetail>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
+/** One host protocol stream, carried by a WebSocket or by Connect records. */
+export type PeerFrames = Pick<SocketFrames, 'send' | 'sendText' | 'close' | 'isClosed' | 'onClose' | 'backlogged' | 'drained' | 'lastClose' | 'setClientLiveness'>
+interface Peer { owlets?: boolean | undefined; browserWatches?: Map<string, { ticket: number; stop?: () => void }> | undefined; unknownProviders: HeldProviders; unknownKey: string; hostUpdate: boolean; delegationViews: boolean; coordinationViews: boolean; checkQueueViews?: boolean; runsElsewhere?: boolean; meshySpending?: boolean; meshySpendingAsked?: boolean; elevenLabsSpending?: boolean; elevenLabsSpendingAsked?: boolean; meshyModels?: boolean; meshyModelsAsked?: boolean; meshyPhone?: boolean; elevenLabsSounds?: boolean; elevenLabsSoundsAsked?: boolean; nextPrompts?: { wanted: boolean } | undefined; delegationRelay?: RelayDesktop | undefined; tellWatcher?: TellWatcherDesktop | undefined; delegationRemote?: RemoteDesktop | undefined; coordinationRelay?: CoordinationRelayDesktop | undefined; retiredTerminals: boolean; gone: AbortController; usageHistory: boolean; usageMuseOpenCode: boolean; usageAntigravity: boolean; watcherPhone: boolean; watcherPhoneStop: boolean; watcherPhoneManage: boolean; watcherPhoneSteer: boolean; watcherPhoneMachines: boolean; watcherPhoneMachinesRead: boolean; watcherPhoneComposer: boolean; watcherPhoneParts: boolean; watcherPhoneReceiptDeltas: boolean; watcherReads: boolean; desktop: boolean; frames: PeerFrames; client: ClientIdentity; session: string; observed: Set<string>; shown: boolean; held: Map<string, HeldThreadDetail>; readHeld: boolean; readAhead: Map<string, ReadAhead>; opening: Set<string>; sentAhead: WeakSet<AgentThreadDetail>; inFlight: number; window: number; count: number; pageWindow: number; pages: number; preview: boolean; ready: boolean; afterSeq: number; selectedThreadId: string | null; selectedProjectId: string | null; editingThreadId: string | null; deltas: boolean; messageAliases: boolean; clientUpdates: boolean; clientUpdateNotListed: boolean; activitySummaries: boolean; activityBodies: boolean; catalogRevisions: boolean; catalogSent: number | null; lastPushedShell: HostWireShell | null; answerReceipts: boolean; answerWatches: Map<string, HostAnswerTarget>
   /** The thread records this connection's shell pushes last carried, for a client that accepted `changed-thread-records` (#996). */
   threadRecords?: ThreadRecordsBroadcast | undefined
   /**
@@ -414,6 +416,8 @@ export interface SocketServerOptions {
    * desktop's own phone listener offers no desktop-only feature and stops whenever phone access is off.
    */
   tailnet?: TailnetAdmission
+  /** A phone-only listener reached through the relay's port, with no local HTTP listener. */
+  connect?: { port: number; phonesAdmitted(): boolean }
   /**
    * A phone that offers `permessage-deflate` is answered and sent compressed messages as a desktop is (ADR-0025, November
    * 10 amendment). Every phone listener turns it on (`PhoneAccess`), the desktop's and a headless host's tailnet listener,
@@ -800,10 +804,10 @@ export async function startSocketServer(options: SocketServerOptions) {
     watcherRevisions.set(peer, projection.revision)
     watcherWritten.set(peer, { revision: projection.revision, record, progress: projection.progress ?? [] })
   }
-  const { tailnet } = options
-  const isDesktop = (clientId: string): boolean => !tailnet || tailnet.desktops.has(clientId)
+  const { tailnet, connect } = options
+  const isDesktop = (clientId: string): boolean => !connect && (!tailnet || tailnet.desktops.has(clientId))
   /** A client the listener serves now: any desktop, and a phone only while phones are admitted. */
-  const admits = (clientId: string): boolean => isDesktop(clientId) || (tailnet?.phonesAdmitted() ?? true)
+  const admits = (clientId: string): boolean => isDesktop(clientId) || ((connect ?? tailnet)?.phonesAdmitted() ?? true)
   /**
    * Whether a client that offers `permessage-deflate` is sent compressed messages: a desktop, on a listener that tells
    * desktops apart or is reached only through SSH (ADR-0025, October 18 amendment); and any client, a phone among them, on
@@ -2286,8 +2290,8 @@ export async function startSocketServer(options: SocketServerOptions) {
       case 'hello': {
         await options.watcherDesktops?.refresh()
         // Whether this client is a desktop is read afresh: the launch script may have recorded it since the socket opened.
-        if (tailnet) {
-          await tailnet.desktops.refresh().catch(() => undefined)
+        if (tailnet || connect) {
+          await tailnet?.desktops.refresh().catch(() => undefined)
           peer.desktop = isDesktop(peer.client.clientId)
           if (!admits(peer.client.clientId)) throw new Refusal('forbidden', phonesOffMessage())
         }
@@ -3218,17 +3222,22 @@ export async function startSocketServer(options: SocketServerOptions) {
   })
   server.headersTimeout = 5000; server.requestTimeout = 10000; server.keepAliveTimeout = 1000
   const refuse = (stream: Duplex, status: string): void => { stream.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\n\r\n') }
+  const full = (): boolean => closing || peers.size >= 32
   /** Opens a socket the upgrade was checked for: the session is valid and the listener admits its client. */
   const open = (stream: Duplex, head: Buffer, session: string, clientId: string, key: string, offered: boolean): void => {
-    if (closing || peers.size >= 32) { refuse(stream, '503 Service Unavailable'); return }
+    if (full()) { refuse(stream, '503 Service Unavailable'); return }
     const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
     const deflate = offered && compresses(clientId)
     stream.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n' + (deflate ? 'Sec-WebSocket-Extensions: ' + DEFLATE_RESPONSE + '\r\n' : '') + '\r\n')
-    const frames = new SocketFrames(stream, false, text => onMessage(peer, text), { deflate })
+    const frames = new SocketFrames(stream, false, text => receive(text), { deflate })
+    const receive = registerPeer(frames, session, clientId)
+    frames.startHeartbeat()
+    frames.feed(head)
+  }
+  const registerPeer = (frames: PeerFrames, session: string, clientId: string) => {
     const initialUnknown = providersUnknownTo(undefined)
     const peer: Peer = { unknownProviders: initialUnknown, unknownKey: [...initialUnknown].sort().join(','), hostUpdate: false, delegationViews: false, coordinationViews: false, retiredTerminals: false, gone: new AbortController(), usageHistory: false, usageMuseOpenCode: false, usageAntigravity: false, watcherPhone: false, watcherPhoneStop: false, watcherPhoneManage: false, watcherPhoneSteer: false, watcherPhoneMachines: false, watcherPhoneMachinesRead: false, watcherPhoneComposer: false, watcherPhoneParts: false, watcherPhoneReceiptDeltas: false, watcherReads: false, desktop: isDesktop(clientId), frames, client: identity(clientId), session, observed: new Set(), shown: true, held: new Map(), readHeld: false, readAhead: new Map(), opening: new Set(), sentAhead: new WeakSet<AgentThreadDetail>(), inFlight: 0, window: Date.now(), count: 0, pageWindow: 0, pages: 0, preview: false, ready: false, afterSeq: Number.MAX_SAFE_INTEGER, selectedThreadId: null, selectedProjectId: null, editingThreadId: null, messageAliases: false, deltas: false, clientUpdates: false, clientUpdateNotListed: false, activitySummaries: false, activityBodies: false, catalogRevisions: false, catalogSent: null, lastPushedShell: null, answerReceipts: false, answerWatches: new Map(), threadRecords: undefined }
     peers.add(peer)
-    frames.startHeartbeat()
     frames.onClose(() => {
       const info = frames.lastClose
       const inFlight = peer.inFlight, count = peer.count
@@ -3236,8 +3245,8 @@ export async function startSocketServer(options: SocketServerOptions) {
       if (info) { try { options.onDisconnect?.({ side: 'host', route: tailnet ? 'tailnet' : 'loopback', peerKind: isPhonePeer(peer) ? 'phone' : 'desktop', inFlight, count, ...info }) } catch { /* A listener's failure is its own. */ } }
       if (!closing) { track(observe().catch(() => undefined)); options.onPeersChanged?.() }
     })
-    frames.feed(head)
     options.onPeersChanged?.()
+    return (text: string) => onMessage(peer, text)
   }
   server.on('upgrade', (request, stream: Duplex, head: Buffer) => {
     stream.on('error', () => stream.destroy())
@@ -3252,9 +3261,9 @@ export async function startSocketServer(options: SocketServerOptions) {
     // A desktop the launch script recorded since this listener last read the record is let in; anyone else is not.
     void tailnet.desktops.refresh().catch(() => undefined).then(() => { if (admits(clientId)) open(stream, head, session, clientId, key, offered); else refuse(stream, '403 Forbidden') })
   })
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(options.port ?? 0, '127.0.0.1', () => { server.removeListener('error', reject); resolve() }) })
+  if (!connect) await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(options.port ?? 0, '127.0.0.1', () => { server.removeListener('error', reject); resolve() }) })
   server.on('error', () => { console.error('host_listener_error') })
-  const address = server.address()
+  const address = connect ?? server.address()
   if (!address || typeof address === 'string') throw new Error('The host listener did not receive a loopback port.')
   // The descriptor is also the body of /v1/health: a client reads the host's Sotto version and features
   // there before it opens a session, so it never has to find out what the host supports by trying it.
@@ -3287,6 +3296,11 @@ export async function startSocketServer(options: SocketServerOptions) {
   }
   return {
     descriptor, adminToken,
+    openConnectStream(frames: PeerFrames, session: string) {
+      const clientId = pairing.verifySession(session)
+      if (!connect || !clientId || !admits(clientId) || full()) return null
+      return registerPeer(frames, session, clientId)
+    },
     /** Ends the host protocol while reserving its loopback port for pending cleanup. */
     stopServing,
     /** How many paired clients hold an open socket: the host's measure of a window being in front. */
@@ -3302,7 +3316,7 @@ export async function startSocketServer(options: SocketServerOptions) {
     dropRevoked: dropRefused,
     close: async (): Promise<void> => {
       stopServing(); options.phoneSends?.flush()
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+      if (!connect) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
       await Promise.allSettled([...operations]); await pairing.settled()
     },
   }

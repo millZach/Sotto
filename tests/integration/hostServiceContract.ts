@@ -5,7 +5,7 @@ import type { AdapterContractSkips, AdapterSessionOptions, HostServiceFixture, R
 import { skipUnsupportedFixture, withFixtureSkip } from '../fixtures/contractSkip'
 import { hostMachineReportSchema } from '../../src/shared/hostFacts'
 
-export function describeHostServiceContract(name: string, factory: (session?: AdapterSessionOptions) => Promise<HostServiceFixture>, skips: AdapterContractSkips): void {
+export function describeHostServiceContract(name: string, factory: (session?: AdapterSessionOptions) => Promise<HostServiceFixture>, skips: AdapterContractSkips, role: 'desktop' | 'phone' = 'desktop'): void {
   describe(name + ' host service contract', () => {
     let f: HostServiceFixture
     let threadId: string
@@ -75,8 +75,9 @@ export function describeHostServiceContract(name: string, factory: (session?: Ad
       expect(f.service.threadDetail(threadId)!.messages.filter(message => message.text.includes('First reply'))).toHaveLength(1)
     })
 
-    it('reports its machine’s host facts and running threads, and reads the count again after a change (#1031)', async () => {
-      expect(f.service.supportsHostFacts).toBe(true)
+    it(role === 'phone' ? 'keeps host facts off a phone' : 'reports its machine’s host facts and running threads, and reads the count again after a change (#1031)', async () => {
+      expect(f.service.supportsHostFacts).toBe(role === 'desktop')
+      if (role === 'phone') return
       const family = ({ win32: 'windows', darwin: 'macos', linux: 'linux' } as Record<string, string>)[process.platform] ?? null
       const idle = hostMachineReportSchema.parse(await f.service.hostFacts!())
       expect(idle.facts.os.family).toBe(family)
