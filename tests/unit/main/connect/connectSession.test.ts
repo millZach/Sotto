@@ -11,7 +11,7 @@ import { CONNECT_PATTERN, connectSessions, readConnectFirstMessage } from '../..
 import { connectPublicKey, makeConnectKey } from '../../../../src/main/connect/keys'
 import { LINK_ID_LENGTH, readConnectLink, type ConnectLink } from '../../../../src/main/connect/link'
 import { Handshake, NoiseError, x25519KeyPair, x25519PublicKey } from '../../../../src/main/connect/noise'
-import { RecordReader, RecordWriter } from '../../../../src/main/connect/records'
+import { RecordError, RecordReader, RecordWriter } from '../../../../src/main/connect/records'
 import type { HostPairing, HostSession } from '../../../../src/shared/hostProtocol'
 import { fixedEphemeral } from '../../../fixtures/connect/fixedEphemeral'
 
@@ -79,9 +79,12 @@ it('pairs by Connect link and keeps the phone key with the token hash', async ()
 it('never reaches pair with the wrong secret or a different computer key', async () => {
   const { pairing, mint, start } = await fixture()
   const redeem = vi.spyOn(pairing, 'redeem')
-  const wrongSecret = start({ ...mint(), secret: randomBytes(32) })
+  const link = mint()
+  const wrongSecret = start({ ...link, secret: randomBytes(32) })
   await expect(wrongSecret.finish()).rejects.toThrow(NoiseError)
-  wrongSecret.connection.close()
+  // The phone cannot open message 2. Send garbage in place of its first sealed record.
+  await expect(wrongSecret.connection.receive(randomBytes(32))).rejects.toThrow(RecordError)
+  await expect(start(link).finish()).rejects.toThrow('link is not available')
   const wrongComputer = start({ ...mint(), handshakeKey: x25519KeyPair().publicKey })
   await expect(wrongComputer.finish()).rejects.toThrow(NoiseError)
   expect(redeem.mock.calls.length).toBe(0)

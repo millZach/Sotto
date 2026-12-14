@@ -192,7 +192,7 @@ export function connectSessions(computer: Computer) {
       if (closed) return
       closed = true
       if (link) spend(link)
-      reader?.finish()
+      try { reader?.finish() } catch { /* A partial message cannot be recovered here. Keep the original error. */ }
     }
 
     return { receive, sendFrame, close }

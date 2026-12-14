@@ -139,6 +139,7 @@ export class PairedClients {
     this.requireLoaded()
     const entry = this.codes.get(code)
     // Only the Connect handshake can redeem a link's code, and only with that phone's key.
+    // Refuse a mismatch before spending the code. An attempt that never named the link leaves it untouched.
     if (entry && entry.connectOnly !== (connectPublicKey !== undefined)) throw new Error(PAIRING_CODE_REJECTED)
     // Spend the code whatever happens next: one read is all a code is worth.
     this.codes.delete(code)
