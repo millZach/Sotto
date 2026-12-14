@@ -108,8 +108,8 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
             guard health.hostId == pairing.hostId else { throw ClientError.invalidIdentity }
         }
     }
-    func revoke(endpoint saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing? = nil) async throws {
-        let endpoint = try await path(saved, pairing: pairing, fallback: fallback)
+    func revoke(endpoint saved: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws {
+        let endpoint = try await path(saved, pairing: pairing, fallback: connectPath)
         if let keys = endpoint.connect {
             let task = try ConnectChannel.socket(for: endpoint, in: network)
             defer { task.cancel(with: .goingAway, reason: nil) }
@@ -118,10 +118,10 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         let result = try await post(endpoint: endpoint, route: "/v1/revoke", token: pairing.token, as: RevokeResponse.self)
         guard result.v == 1, result.revoked == true else { throw ClientError.invalidProtocol }
     }
-    func connect(endpoint saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing? = nil) async throws -> Received<Hello> {
+    func connect(endpoint saved: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws -> Received<Hello> {
         disconnect()
         let current = generation
-        let endpoint = try await path(saved, pairing: pairing, fallback: fallback)
+        let endpoint = try await path(saved, pairing: pairing, fallback: connectPath)
         guard current == generation else { throw CancellationError() }
         reached = endpoint
         let task: URLSessionWebSocketTask

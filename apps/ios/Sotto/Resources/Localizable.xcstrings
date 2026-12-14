@@ -172693,6 +172693,7 @@
       }
     },
     "on your tailnet" : {
+      "comment" : "Below a computer’s name when this iPhone reaches it over the user’s Tailscale network.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
@@ -174420,6 +174421,7 @@
       }
     },
     "through Sotto Connect" : {
+      "comment" : "Below a computer’s name when this iPhone reaches it through Sotto Connect.",
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {

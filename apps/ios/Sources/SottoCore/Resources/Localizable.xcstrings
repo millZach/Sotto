@@ -45018,197 +45018,6 @@
         }
       }
     },
-    "Its key has changed. Pair again with a new Connect link." : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "ar" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "تغيّر مفتاح هذا الكمبيوتر. أعد الإقران باستخدام رابط Connect جديد."
-          }
-        },
-        "bn" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "এই কম্পিউটারের কী বদলেছে। নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
-          }
-        },
-        "cs" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Klíč počítače se změnil. Spárujte ho znovu pomocí nového odkazu Connect."
-          }
-        },
-        "da" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Computerens nøgle er ændret. Dan par igen med et nyt Connect-link."
-          }
-        },
-        "de" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Der Schlüssel des Computers hat sich geändert. Kopple ihn erneut mit einem neuen Connect-Link."
-          }
-        },
-        "el" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Το κλειδί του υπολογιστή άλλαξε. Κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
-          }
-        },
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Its key has changed. Pair again with a new Connect link."
-          }
-        },
-        "es" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La clave del ordenador ha cambiado. Vuelve a enlazarlo con un nuevo enlace de Connect."
-          }
-        },
-        "es-419" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La clave de la computadora cambió. Vuelve a vincularla con un nuevo enlace de Connect."
-          }
-        },
-        "es-MX" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La clave de la computadora cambió. Vuelve a vincularla con un nuevo enlace de Connect."
-          }
-        },
-        "fi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Tietokoneen avain on muuttunut. Tee pariliitos uudelleen uudella Connect-linkillä."
-          }
-        },
-        "fr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La clé de cet ordinateur a changé. Jumelez-le à nouveau avec un nouveau lien Connect."
-          }
-        },
-        "hi" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "इस कंप्यूटर की कुंजी बदल गई है। नए Connect लिंक से फिर से पेयर करें।"
-          }
-        },
-        "hu" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Megváltozott a számítógép kulcsa. Párosítsd újra egy új Connect-hivatkozással."
-          }
-        },
-        "it" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "La chiave del computer è cambiata. Abbinalo di nuovo con un nuovo link Connect."
-          }
-        },
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "このコンピュータのキーが変わりました。新しい Connect リンクでもう一度ペアリングしてください。"
-          }
-        },
-        "mr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "या संगणकाची की बदलली आहे. नवीन Connect लिंक वापरून पुन्हा पेअर करा."
-          }
-        },
-        "nb" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Nøkkelen til datamaskinen er endret. Sammenkoble på nytt med en ny Connect-lenke."
-          }
-        },
-        "nl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "De sleutel van deze computer is gewijzigd. Koppel de computer opnieuw met een nieuwe Connect-link."
-          }
-        },
-        "pl" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Klucz komputera się zmienił. Sparuj go ponownie za pomocą nowego łącza Connect."
-          }
-        },
-        "pt-BR" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A chave do computador mudou. Emparelhe de novo com um novo link do Connect."
-          }
-        },
-        "pt-PT" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "A chave do computador mudou. Volte a emparelhá-lo com uma nova ligação do Connect."
-          }
-        },
-        "ro" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Cheia computerului s-a schimbat. Asociază-l din nou cu un link Connect nou."
-          }
-        },
-        "sv" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Datorns nyckel har ändrats. Parkoppla igen med en ny Connect-länk."
-          }
-        },
-        "ta" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "இந்தக் கணினியின் சாவி மாறிவிட்டது. புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
-          }
-        },
-        "te" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "ఈ కంప్యూటర్ కీ మారింది. కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
-          }
-        },
-        "tr" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Bu bilgisayarın anahtarı değişti. Yeni bir Connect bağlantısıyla tekrar eşleyin."
-          }
-        },
-        "uk" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Ключ комп’ютера змінився. Знову створіть пару за новим посиланням Connect."
-          }
-        },
-        "ur" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "اس کمپیوٹر کی کلید بدل گئی ہے۔ نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "这台电脑的密钥已更改。请使用新的 Connect 链接重新配对。"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "這部電腦的金鑰已變更。請使用新的 Connect 連結重新配對。"
-          }
-        }
-      }
-    },
     "Just finished" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -60813,193 +60622,384 @@
         }
       }
     },
-    "This computer isn’t on the saved relay. If the relay address changed, pair again with a new Connect link." : {
+    "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link." : {
       "extractionState" : "manual",
       "localizations" : {
         "ar" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "هذا الكمبيوتر غير متصل بالمرحل المحفوظ. إذا تغيّر عنوان المرحل، فأعد الإقران باستخدام رابط Connect جديد."
+            "value" : "هذا الكمبيوتر غير متصل بمرحّل Connect المحفوظ. إذا غيّرت عنوان المرحّل، فأعد الإقران باستخدام رابط Connect جديد."
           }
         },
         "bn" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "এই কম্পিউটারটি সংরক্ষিত রিলেতে নেই। রিলের ঠিকানা বদলে থাকলে নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
+            "value" : "এই কম্পিউটারটি সংরক্ষিত Connect রিলেতে নেই। আপনি রিলের ঠিকানা বদলে থাকলে নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
           }
         },
         "cs" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tento počítač není připojený k uloženému přenosovému serveru. Pokud se adresa serveru změnila, spárujte ho znovu pomocí nového odkazu Connect."
+            "value" : "Tento počítač není připojený k uloženému přenosovému serveru Connect. Pokud jste změnili adresu serveru, spárujte počítač znovu pomocí nového odkazu Connect."
           }
         },
         "da" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Computeren er ikke tilsluttet det gemte relæ. Hvis relæets adresse er ændret, skal du danne par igen med et nyt Connect-link."
+            "value" : "Computeren er ikke tilsluttet det gemte Connect-relæ. Hvis du har ændret relæets adresse, skal du danne par igen med et nyt Connect-link."
           }
         },
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Dieser Computer ist nicht mit dem gespeicherten Relay verbunden. Wenn sich die Relay-Adresse geändert hat, kopple ihn erneut mit einem neuen Connect-Link."
+            "value" : "Dieser Computer ist nicht mit dem gespeicherten Connect-Relay verbunden. Wenn du die Relay-Adresse geändert hast, kopple ihn erneut mit einem neuen Connect-Link."
           }
         },
         "el" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Αυτός ο υπολογιστής δεν είναι συνδεδεμένος στον αποθηκευμένο αναμεταδότη. Αν άλλαξε η διεύθυνσή του, κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
+            "value" : "Αυτός ο υπολογιστής δεν είναι συνδεδεμένος στον αποθηκευμένο αναμεταδότη Connect. Αν αλλάξατε τη διεύθυνση του αναμεταδότη, κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This computer isn’t on the saved relay. If the relay address changed, pair again with a new Connect link."
+            "value" : "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este ordenador no está conectado al servidor de retransmisión guardado. Si ha cambiado la dirección del servidor, vuelve a enlazarlo con un nuevo enlace de Connect."
+            "value" : "Este ordenador no está conectado al servidor de retransmisión de Connect guardado. Si has cambiado la dirección del servidor, vuelve a enlazarlo con un nuevo enlace de Connect."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta computadora no está conectada al servidor de retransmisión guardado. Si cambió la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
+            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
           }
         },
         "es-MX" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Esta computadora no está conectada al servidor de retransmisión guardado. Si cambió la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
+            "value" : "Esta computadora no está conectada al servidor de retransmisión de Connect guardado. Si cambiaste la dirección del servidor, vuelve a vincularla con un nuevo enlace de Connect."
           }
         },
         "fi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Tämä tietokone ei ole yhteydessä tallennettuun välityspalvelimeen. Jos palvelimen osoite muuttui, tee pariliitos uudelleen uudella Connect-linkillä."
+            "value" : "Tämä tietokone ei ole yhteydessä tallennettuun Connect-välityspalvelimeen. Jos muutit palvelimen osoitetta, tee pariliitos uudelleen uudella Connect-linkillä."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Cet ordinateur n’est pas connecté au relais enregistré. Si l’adresse du relais a changé, jumelez-le à nouveau avec un nouveau lien Connect."
+            "value" : "Cet ordinateur n’est pas connecté au relais Connect enregistré. Si vous avez changé l’adresse du relais, jumelez-le à nouveau avec un nouveau lien Connect."
           }
         },
         "hi" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "यह कंप्यूटर सहेजे गए रिले से जुड़ा नहीं है। अगर रिले का पता बदल गया है, तो नए Connect लिंक से फिर से पेयर करें।"
+            "value" : "यह कंप्यूटर सहेजे गए Connect रिले से जुड़ा नहीं है। अगर आपने रिले का पता बदला है, तो नए Connect लिंक से फिर से पेयर करें।"
           }
         },
         "hu" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ez a számítógép nem kapcsolódik a mentett közvetítőszerverhez. Ha a szerver címe megváltozott, párosítsd újra egy új Connect-hivatkozással."
+            "value" : "Ez a számítógép nem kapcsolódik a mentett Connect-közvetítőszerverhez. Ha módosítottad a szerver címét, párosítsd újra egy új Connect-hivatkozással."
           }
         },
         "it" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Questo computer non è connesso al relay salvato. Se l’indirizzo del relay è cambiato, abbinalo di nuovo con un nuovo link Connect."
+            "value" : "Questo computer non è connesso al relay Connect salvato. Se hai cambiato l’indirizzo del relay, abbinalo di nuovo con un nuovo link Connect."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "このコンピュータは保存済みのリレーに接続していません。リレーのアドレスが変わった場合は、新しい Connect リンクでもう一度ペアリングしてください。"
+            "value" : "このコンピュータは保存済みの Connect リレーに接続していません。リレーのアドレスを変更した場合は、新しい Connect リンクでもう一度ペアリングしてください。"
           }
         },
         "mr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "हा संगणक सेव्ह केलेल्या रिलेशी जोडलेला नाही. रिलेचा पत्ता बदलला असल्यास नवीन Connect लिंक वापरून पुन्हा पेअर करा."
+            "value" : "हा संगणक सेव्ह केलेल्या Connect रिलेशी जोडलेला नाही. तुम्ही रिलेचा पत्ता बदलला असल्यास नवीन Connect लिंक वापरून पुन्हा पेअर करा."
           }
         },
         "nb" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Denne datamaskinen er ikke koblet til det lagrede reléet. Hvis adressen til reléet er endret, må du sammenkoble på nytt med en ny Connect-lenke."
+            "value" : "Denne datamaskinen er ikke koblet til det lagrede Connect-reléet. Hvis du har endret adressen til reléet, må du sammenkoble på nytt med en ny Connect-lenke."
           }
         },
         "nl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deze computer is niet verbonden met de opgeslagen relay. Als het adres van de relay is gewijzigd, koppel je de computer opnieuw met een nieuwe Connect-link."
+            "value" : "Deze computer is niet verbonden met de opgeslagen Connect-relay. Als je het adres van de relay hebt gewijzigd, koppel je de computer opnieuw met een nieuwe Connect-link."
           }
         },
         "pl" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Ten komputer nie jest połączony z zapisanym serwerem pośredniczącym. Jeśli adres serwera się zmienił, sparuj komputer ponownie za pomocą nowego łącza Connect."
+            "value" : "Ten komputer nie jest połączony z zapisanym serwerem pośredniczącym Connect. Jeśli zmieniono adres serwera, sparuj komputer ponownie za pomocą nowego łącza Connect."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este computador não está conectado ao retransmissor salvo. Se o endereço do retransmissor mudou, emparelhe de novo com um novo link do Connect."
+            "value" : "Este computador não está conectado ao retransmissor do Connect salvo. Se você mudou o endereço do retransmissor, emparelhe de novo com um novo link do Connect."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Este computador não está ligado ao retransmissor guardado. Se o endereço do retransmissor mudou, volte a emparelhar o computador com uma nova ligação do Connect."
+            "value" : "Este computador não está ligado ao retransmissor do Connect guardado. Se alterou o endereço do retransmissor, volte a emparelhar o computador com uma nova ligação do Connect."
           }
         },
         "ro" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Acest computer nu este conectat la releul salvat. Dacă adresa releului s-a schimbat, asociază-l din nou cu un link Connect nou."
+            "value" : "Acest computer nu este conectat la releul Connect salvat. Dacă ai schimbat adresa releului, asociază-l din nou cu un link Connect nou."
           }
         },
         "sv" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Den här datorn är inte ansluten till det sparade reläet. Om reläets adress har ändrats behöver du parkoppla igen med en ny Connect-länk."
+            "value" : "Den här datorn är inte ansluten till det sparade Connect-reläet. Om du ändrade reläets adress behöver du parkoppla igen med en ny Connect-länk."
           }
         },
         "ta" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "இந்தக் கணினி சேமித்த ரிலேவுடன் இணைக்கப்படவில்லை. ரிலே முகவரி மாறியிருந்தால், புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
+            "value" : "இந்தக் கணினி சேமித்த Connect ரிலேவுடன் இணைக்கப்படவில்லை. ரிலே முகவரியை மாற்றியிருந்தால், புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
           }
         },
         "te" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "ఈ కంప్యూటర్ సేవ్ చేసిన రిలేకు కనెక్ట్ కాలేదు. రిలే చిరునామా మారితే, కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
+            "value" : "ఈ కంప్యూటర్ సేవ్ చేసిన Connect రిలేకు కనెక్ట్ కాలేదు. మీరు రిలే చిరునామాను మార్చితే, కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
           }
         },
         "tr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Bu bilgisayar kayıtlı aktarıcıya bağlı değil. Aktarıcının adresi değiştiyse yeni bir Connect bağlantısıyla tekrar eşleyin."
+            "value" : "Bu bilgisayar kayıtlı Connect aktarıcısına bağlı değil. Aktarıcının adresini değiştirdiyseniz yeni bir Connect bağlantısıyla tekrar eşleyin."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Цей комп’ютер не під’єднано до збереженого ретранслятора. Якщо адреса ретранслятора змінилася, знову створіть пару за новим посиланням Connect."
+            "value" : "Цей комп’ютер не під’єднано до збереженого ретранслятора Connect. Якщо ви змінили адресу ретранслятора, знову створіть пару за новим посиланням Connect."
           }
         },
         "ur" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "یہ کمپیوٹر محفوظ کردہ ریلے سے منسلک نہیں ہے۔ اگر ریلے کا پتہ بدل گیا ہے تو نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
+            "value" : "یہ کمپیوٹر محفوظ کردہ Connect ریلے سے منسلک نہیں ہے۔ اگر آپ نے ریلے کا پتہ بدلا ہے تو نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "这台电脑未连接到已保存的中继服务器。如果中继地址已更改，请使用新的 Connect 链接重新配对。"
+            "value" : "这台电脑未连接到已保存的 Connect 中继服务器。如果你更改了中继地址，请使用新的 Connect 链接重新配对。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "這部電腦未連接至已儲存的中繼伺服器。如果中繼位址已變更，請使用新的 Connect 連結重新配對。"
+            "value" : "這部電腦未連接至已儲存的 Connect 中繼伺服器。如果你更改了中繼位址，請使用新的 Connect 連結重新配對。"
+          }
+        }
+      }
+    },
+    "This computer no longer accepts this iPhone. Nothing on the computer was lost. Pair again with a new Connect link." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "لم يعد هذا الكمبيوتر يقبل هذا الـ iPhone. لم يُفقد أي شيء على الكمبيوتر. أعد الإقران باستخدام رابط Connect جديد."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই কম্পিউটারটি আর এই iPhone গ্রহণ করছে না। কম্পিউটারে কিছুই হারায়নি। নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tento počítač už tento iPhone nepřijímá. V počítači se nic neztratilo. Spárujte ho znovu pomocí nového odkazu Connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denne computer accepterer ikke længere denne iPhone. Intet på computeren er gået tabt. Dan par igen med et nyt Connect-link."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dieser Computer akzeptiert dieses iPhone nicht mehr. Auf dem Computer ist nichts verloren gegangen. Kopple ihn erneut mit einem neuen Connect-Link."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Αυτός ο υπολογιστής δεν δέχεται πλέον αυτό το iPhone. Δεν χάθηκε τίποτα στον υπολογιστή. Κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This computer no longer accepts this iPhone. Nothing on the computer was lost. Pair again with a new Connect link."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este ordenador ya no acepta este iPhone. No se ha perdido nada en el ordenador. Vuelve a enlazarlo con un nuevo enlace de Connect."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta computadora ya no acepta este iPhone. No se perdió nada en la computadora. Vuelve a vincularla con un nuevo enlace de Connect."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esta computadora ya no acepta este iPhone. No se perdió nada en la computadora. Vuelve a vincularla con un nuevo enlace de Connect."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tämä tietokone ei enää hyväksy tätä iPhonea. Tietokoneelta ei kadonnut mitään. Tee pariliitos uudelleen uudella Connect-linkillä."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cet ordinateur n’accepte plus cet iPhone. Rien n’a été perdu sur l’ordinateur. Jumelez-le à nouveau avec un nouveau lien Connect."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "यह कंप्यूटर अब इस iPhone को स्वीकार नहीं करता। कंप्यूटर पर कुछ भी नहीं खोया है। नए Connect लिंक से फिर से पेयर करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ez a számítógép már nem fogadja el ezt az iPhone-t. Semmi sem veszett el a számítógépen. Párosítsd újra egy új Connect-hivatkozással."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Questo computer non accetta più questo iPhone. Non è andato perso nulla sul computer. Abbinalo di nuovo con un nuovo link Connect."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このコンピュータはこの iPhone からの接続を受け付けなくなりました。コンピュータ上のデータは失われていません。新しい Connect リンクでもう一度ペアリングしてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "हा संगणक आता हा iPhone स्वीकारत नाही. संगणकावरील काहीही गमावलेले नाही. नवीन Connect लिंक वापरून पुन्हा पेअर करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Denne datamaskinen godtar ikke lenger denne iPhonen. Ingenting på datamaskinen har gått tapt. Sammenkoble på nytt med en ny Connect-lenke."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deze computer accepteert deze iPhone niet meer. Er is niets op de computer verloren gegaan. Koppel de computer opnieuw met een nieuwe Connect-link."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ten komputer nie akceptuje już tego iPhone’a. Nic nie zostało utracone na komputerze. Sparuj go ponownie za pomocą nowego łącza Connect."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este computador não aceita mais este iPhone. Nada foi perdido no computador. Emparelhe de novo com um novo link do Connect."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Este computador já não aceita este iPhone. Não se perdeu nada no computador. Volte a emparelhá-lo com uma nova ligação do Connect."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Acest computer nu mai acceptă acest iPhone. Nu s-a pierdut nimic pe computer. Asociază-l din nou cu un link Connect nou."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Den här datorn godkänner inte längre denna iPhone. Inget på datorn har gått förlorat. Parkoppla igen med en ny Connect-länk."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்தக் கணினி இந்த iPhone-ஐ இனி ஏற்காது. கணினியில் எதுவும் இழக்கப்படவில்லை. புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ కంప్యూటర్ ఇకపై ఈ iPhoneని అంగీకరించదు. కంప్యూటర్‌లో ఏదీ కోల్పోలేదు. కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu bilgisayar artık bu iPhone’u kabul etmiyor. Bilgisayarda hiçbir şey kaybolmadı. Yeni bir Connect bağlantısıyla tekrar eşleyin."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Цей комп’ютер більше не приймає підключення з цього iPhone. На комп’ютері нічого не втрачено. Знову створіть пару за новим посиланням Connect."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "یہ کمپیوٹر اب اس iPhone کو قبول نہیں کرتا۔ کمپیوٹر پر کچھ بھی ضائع نہیں ہوا۔ نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台电脑不再接受这部 iPhone 的连接。电脑上的内容没有丢失。请使用新的 Connect 链接重新配对。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這部電腦不再接受這部 iPhone 的連線。電腦上的內容沒有遺失。請使用新的 Connect 連結重新配對。"
           }
         }
       }
@@ -61191,6 +61191,197 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "這部電腦使用不同的連線格式。連線前請先更新 Sotto。"
+          }
+        }
+      }
+    },
+    "This computer’s key has changed. Nothing on the computer was lost. Pair again with a new Connect link." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ar" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "تغيّر مفتاح هذا الكمبيوتر. لم يُفقد أي شيء على الكمبيوتر. أعد الإقران باستخدام رابط Connect جديد."
+          }
+        },
+        "bn" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "এই কম্পিউটারের কী বদলেছে। কম্পিউটারে কিছুই হারায়নি। নতুন Connect লিঙ্ক দিয়ে আবার পেয়ার করুন।"
+          }
+        },
+        "cs" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klíč počítače se změnil. V počítači se nic neztratilo. Spárujte ho znovu pomocí nového odkazu Connect."
+          }
+        },
+        "da" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Computerens nøgle er ændret. Intet på computeren er gået tabt. Dan par igen med et nyt Connect-link."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Der Schlüssel des Computers hat sich geändert. Auf dem Computer ist nichts verloren gegangen. Kopple ihn erneut mit einem neuen Connect-Link."
+          }
+        },
+        "el" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Το κλειδί του υπολογιστή άλλαξε. Δεν χάθηκε τίποτα στον υπολογιστή. Κάντε ξανά ζευγοποίηση με νέο σύνδεσμο Connect."
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "This computer’s key has changed. Nothing on the computer was lost. Pair again with a new Connect link."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clave del ordenador ha cambiado. No se ha perdido nada en el ordenador. Vuelve a enlazarlo con un nuevo enlace de Connect."
+          }
+        },
+        "es-419" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clave de la computadora cambió. No se perdió nada en la computadora. Vuelve a vincularla con un nuevo enlace de Connect."
+          }
+        },
+        "es-MX" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clave de la computadora cambió. No se perdió nada en la computadora. Vuelve a vincularla con un nuevo enlace de Connect."
+          }
+        },
+        "fi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tietokoneen avain on muuttunut. Tietokoneelta ei kadonnut mitään. Tee pariliitos uudelleen uudella Connect-linkillä."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La clé de cet ordinateur a changé. Rien n’a été perdu sur l’ordinateur. Jumelez-le à nouveau avec un nouveau lien Connect."
+          }
+        },
+        "hi" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "इस कंप्यूटर की कुंजी बदल गई है। कंप्यूटर पर कुछ भी नहीं खोया है। नए Connect लिंक से फिर से पेयर करें।"
+          }
+        },
+        "hu" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Megváltozott a számítógép kulcsa. Semmi sem veszett el a számítógépen. Párosítsd újra egy új Connect-hivatkozással."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La chiave del computer è cambiata. Non è andato perso nulla sul computer. Abbinalo di nuovo con un nuovo link Connect."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このコンピュータのキーが変わりました。コンピュータ上のデータは失われていません。新しい Connect リンクでもう一度ペアリングしてください。"
+          }
+        },
+        "mr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "या संगणकाची की बदलली आहे. संगणकावरील काहीही गमावलेले नाही. नवीन Connect लिंक वापरून पुन्हा पेअर करा."
+          }
+        },
+        "nb" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nøkkelen til datamaskinen er endret. Ingenting på datamaskinen har gått tapt. Sammenkoble på nytt med en ny Connect-lenke."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De sleutel van deze computer is gewijzigd. Er is niets op de computer verloren gegaan. Koppel de computer opnieuw met een nieuwe Connect-link."
+          }
+        },
+        "pl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Klucz komputera się zmienił. Nic nie zostało utracone na komputerze. Sparuj go ponownie za pomocą nowego łącza Connect."
+          }
+        },
+        "pt-BR" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A chave do computador mudou. Nada foi perdido no computador. Emparelhe de novo com um novo link do Connect."
+          }
+        },
+        "pt-PT" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A chave do computador mudou. Não se perdeu nada no computador. Volte a emparelhá-lo com uma nova ligação do Connect."
+          }
+        },
+        "ro" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cheia computerului s-a schimbat. Nu s-a pierdut nimic pe computer. Asociază-l din nou cu un link Connect nou."
+          }
+        },
+        "sv" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Datorns nyckel har ändrats. Inget på datorn har gått förlorat. Parkoppla igen med en ny Connect-länk."
+          }
+        },
+        "ta" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "இந்தக் கணினியின் சாவி மாறிவிட்டது. கணினியில் எதுவும் இழக்கப்படவில்லை. புதிய Connect இணைப்பைப் பயன்படுத்தி மீண்டும் இணை சேர்க்கவும்."
+          }
+        },
+        "te" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ఈ కంప్యూటర్ కీ మారింది. కంప్యూటర్‌లో ఏదీ కోల్పోలేదు. కొత్త Connect లింక్‌తో మళ్లీ జత చేయండి."
+          }
+        },
+        "tr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bu bilgisayarın anahtarı değişti. Bilgisayarda hiçbir şey kaybolmadı. Yeni bir Connect bağlantısıyla tekrar eşleyin."
+          }
+        },
+        "uk" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ключ комп’ютера змінився. На комп’ютері нічого не втрачено. Знову створіть пару за новим посиланням Connect."
+          }
+        },
+        "ur" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "اس کمپیوٹر کی کلید بدل گئی ہے۔ کمپیوٹر پر کچھ بھی ضائع نہیں ہوا۔ نئے Connect لنک سے دوبارہ جوڑا بنائیں۔"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这台电脑的密钥已更改。电脑上的内容没有丢失。请使用新的 Connect 链接重新配对。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "這部電腦的金鑰已變更。電腦上的內容沒有遺失。請使用新的 Connect 連結重新配對。"
           }
         }
       }

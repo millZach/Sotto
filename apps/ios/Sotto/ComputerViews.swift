@@ -139,8 +139,7 @@ private struct ComputerCard: View {
         Text("Try again").font(.sotto(.small, .semibold)).foregroundStyle(Palette.accentText).lineLimit(1).fixedSize()
     }
 
-    /// The name with one line under it, and the computer's state at the trailing edge. At the largest text sizes the
-    /// state goes under the name instead, so the name keeps the width.
+    /// The connected path goes under the name. Other states sit at the trailing edge unless the text is large.
     @ViewBuilder private var header: some View {
         if stateUnderName {
             HStack(alignment: .top, spacing: Space.s3) {
@@ -197,7 +196,9 @@ private struct ComputerCard: View {
         }
     }
     private var pathWords: String {
-        model.throughConnect(hostID) ? String(localized: "through Sotto Connect") : String(localized: "on your tailnet")
+        model.throughConnect(hostID)
+            ? String(localized: "through Sotto Connect", comment: "Below a computer’s name when this iPhone reaches it through Sotto Connect.")
+            : String(localized: "on your tailnet", comment: "Below a computer’s name when this iPhone reaches it over the user’s Tailscale network.")
     }
     private var detail: some View {
         Text(verbatim: line).font(.sotto(.small)).foregroundStyle(Palette.muted)

@@ -164,10 +164,10 @@ final class ConnectTests: XCTestCase {
         XCTAssertEqual(endpoint.connect, saved.connect)
     }
 
-    func testUnprovedKeyAndAbsentComputerGetNoSessionCall() async throws {
+    func testUnprovedKeyRefusedPhoneAndAbsentComputerGetNoSessionCall() async throws {
         let link = try ConnectLink(reading: fixture("link-vectors.json", as: LinkVectors.self).links[0].text)
         // A reply that cannot authenticate, the listener closing on message 1, and the Worker's no-computer.
-        for (code, reason, problem) in [(0, "", ConnectProblem.keyChanged), (4007, "", .keyChanged),
+        for (code, reason, problem) in [(0, "", ConnectProblem.keyChanged), (4007, "", .refused),
                                         (4005, "", .missingComputer), (1003, "no-computer", .missingComputer)] {
             let socket = RefusedSocket(code, reason)
             do {

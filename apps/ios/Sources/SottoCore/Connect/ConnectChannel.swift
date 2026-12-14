@@ -1,14 +1,14 @@
 import Foundation
 
-/// The two problems that ask for a new link on the computer's row. An absent computer can
-/// also just be offline. The relay cannot tell us whether its address changed.
+/// An absent computer can also just be offline. The Connect relay cannot tell us whether its address changed.
 public enum ConnectProblem: Error, LocalizedError, Equatable, Sendable {
-    case keyChanged, missingComputer
+    case keyChanged, refused, missingComputer
 
     public var errorDescription: String? {
         switch self {
-        case .keyChanged: return String(localized: "Its key has changed. Pair again with a new Connect link.", bundle: .module)
-        case .missingComputer: return String(localized: "This computer isn’t on the saved relay. If the relay address changed, pair again with a new Connect link.", bundle: .module)
+        case .keyChanged: return String(localized: "This computer’s key has changed. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
+        case .refused: return String(localized: "This computer no longer accepts this iPhone. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
+        case .missingComputer: return String(localized: "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link.", bundle: .module)
         }
     }
 }
@@ -37,6 +37,15 @@ extension URLSessionWebSocketTask: ConnectSocket {
 /// One relay connection owns one Noise transport. Stream 0 finishes its calls before the
 /// app starts its single host socket on stream 1. A reconnect always starts a new handshake.
 public actor ConnectChannel {
+    /// CLOSE and LIMITS.admitWithinMs in workers/connect/src/wire.ts (ADR-0224, decision 3).
+    private enum RelayClose: Int {
+        case tooManyAttaches = 4001, overBudget = 4003, relayFull = 4004, noComputer = 4005
+        case closedByComputer = 4007, tooMuchData = 4009, computerGone = 4014
+    }
+    private static let admissionTimeout: Duration = .seconds(10)
+    /// Stream 0 before compression (ADR-0224, decision 5).
+    private static let maxControlCallBytes = 8 * 1024
+
     private let socket: any ConnectSocket
     private let reader: RecordReader
     private let writer: RecordWriter
@@ -65,21 +74,19 @@ public actor ConnectChannel {
         return (handshake, prefix + (try handshake.writeMessage()))
     }
 
-    private static func open(_ keys: ConnectPairing, link: ConnectLink? = nil, socket: any ConnectSocket) async throws -> ConnectChannel {
-        let (handshake, first) = try firstMessage(keys, link: link)
+    private static func open(_ keys: ConnectPairing, socket: any ConnectSocket) async throws -> ConnectChannel {
+        let (handshake, first) = try firstMessage(keys, link: nil)
         let reply: Data
         do {
             try await socket.sendRecord(first)
             reply = try await socket.receiveRecord()
         } catch {
-            // A computer with another key cannot open message 1. The listener then closes
-            // instead of sending message 2. During pairing, an expired link also closes it.
-            switch socket.relayClose {
-            case (4005, _), (4014, _), (_, "no-computer"), (_, "computer-gone"): throw ConnectProblem.missingComputer
-            case (4007, _), (_, "closed-by-computer"):
-                if link == nil { throw ConnectProblem.keyChanged }
-                throw ClientError.disconnected
-            case (4001, _), (4003, _), (4004, _), (4009, _),
+            // A close alone cannot prove a key change. The computer also closes on a forgotten phone.
+            let close = socket.relayClose
+            switch (RelayClose(rawValue: close.code), close.reason) {
+            case (.noComputer, _), (.computerGone, _), (_, "no-computer"), (_, "computer-gone"): throw ConnectProblem.missingComputer
+            case (.closedByComputer, _), (_, "closed-by-computer"): throw ConnectProblem.refused
+            case (.tooManyAttaches, _), (.overBudget, _), (.relayFull, _), (.tooMuchData, _),
                  (_, "too-many-attaches"), (_, "over-budget"), (_, "relay-full"), (_, "too-much-data"): throw ClientError.rateLimited
             default: throw ClientError.disconnected
             }
@@ -87,39 +94,24 @@ public actor ConnectChannel {
         do {
             // Only the pinned computer can open message 1 and authenticate message 2.
             _ = try handshake.readMessage(reply)
-            return try ConnectChannel(socket: socket, transport: handshake.split())
-        } catch { throw ConnectProblem.keyChanged }
+        } catch NoiseError.didNotOpen { throw ConnectProblem.keyChanged }
+        catch { throw ClientError.invalidProtocol }
+        return try ConnectChannel(socket: socket, transport: handshake.split())
     }
 
     /// A WebSocket receive has no HTTP request deadline. Bound the initial exchange even
     /// if the connection goes silent before the Worker's admission deadline reaches us.
-    private static func deadline(_ task: URLSessionWebSocketTask) -> Task<Void, Never> {
-        Task {
-            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+    private static func withDeadline<T>(_ task: URLSessionWebSocketTask, _ work: () async throws -> T) async throws -> T {
+        let timeout = Task {
+            do { try await Task.sleep(for: admissionTimeout) } catch { return }
             task.cancel(with: .goingAway, reason: nil)
         }
-    }
-
-    /// Link redemption is the first sealed call. Only the resulting pairing and lasting keys go to the Keychain.
-    public static func pair(_ link: ConnectLink, in network: URLSession) async throws -> SavedComputer {
-        let keys = ConnectPairing(link: link)
-        let task = try socket(for: HostEndpoint(connect: keys), in: network)
-        let timeout = deadline(task)
-        defer { timeout.cancel(); task.cancel(with: .goingAway, reason: nil) }
-        let channel = try await open(keys, link: link, socket: task)
-        let pairing: Pairing = try await channel.call(.pair, ["code": link.code, "name": "iPhone"])
-        try pairing.validate()
-        let health: Health = try await channel.call(.health, [:])
-        try health.validate()
-        guard pairing.hostId == health.hostId else { throw ClientError.invalidIdentity }
-        let address = health.tailnetAddress.flatMap { try? HostEndpoint($0).url.absoluteString }
-        return SavedComputer(address: address, pairing: pairing, reportedName: health.computerName, connect: keys)
+        defer { timeout.cancel() }
+        return try await work()
     }
 
     public static func connect(_ keys: ConnectPairing, pairing: Pairing, task: URLSessionWebSocketTask) async throws -> (ConnectChannel, HostSession) {
-        let timeout = deadline(task)
-        defer { timeout.cancel() }
-        return try await connect(keys, pairing: pairing, socket: task)
+        try await withDeadline(task) { try await connect(keys, pairing: pairing, socket: task) }
     }
 
     static func connect(_ keys: ConnectPairing, pairing: Pairing, socket: any ConnectSocket) async throws -> (ConnectChannel, HostSession) {
@@ -130,11 +122,11 @@ public actor ConnectChannel {
     }
 
     public static func revoke(_ keys: ConnectPairing, pairing: Pairing, task: URLSessionWebSocketTask) async throws {
-        let timeout = deadline(task)
-        defer { timeout.cancel() }
-        let channel = try await open(keys, socket: task)
         struct Answer: Decodable { let v: Int; let hostId: String; let revoked: Bool }
-        let answer: Answer = try await channel.call(.revoke, ["token": pairing.token])
+        let answer: Answer = try await withDeadline(task) {
+            let channel = try await open(keys, socket: task)
+            return try await channel.call(.revoke, ["token": pairing.token])
+        }
         guard answer.v == 1, answer.hostId == pairing.hostId, answer.revoked else { throw ClientError.invalidProtocol }
     }
 
@@ -142,7 +134,7 @@ public actor ConnectChannel {
         var request = fields
         request["call"] = call.rawValue
         let data = try JSONEncoder().encode(request)
-        guard data.count <= 8192 else { throw ClientError.invalidRequest }
+        guard data.count <= Self.maxControlCallBytes else { throw ClientError.invalidRequest }
         try await send(data, stream: 0, call: call)
         let answer = try await receive(stream: 0)
         guard !answer.deflated || call == .health else { throw RecordError.compressedSession }

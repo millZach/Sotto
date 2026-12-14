@@ -4185,7 +4185,7 @@ struct WatcherPageWatch: Equatable {
         let proof = watcherDrafts[hostID]?.endedSends ?? [:]
         do {
             guard let endpoint = saved.endpoint else { throw ClientError.invalidHost }
-            let greeting = try await connection(hostID).connect(endpoint: endpoint, pairing: saved.pairing, fallback: saved.connect)
+            let greeting = try await connection(hostID).connect(endpoint: endpoint, pairing: saved.pairing, connectPath: saved.connect)
             guard generations[hostID] == current else { return }
             // The thread open here, as this iPhone last held it. One settled while the last connection lasted stayed
             // in that list but is left out of the new one, and it stays open as one read from the shelf does.
@@ -4210,7 +4210,7 @@ struct WatcherPageWatch: Equatable {
             guard generations[hostID] == current else { return }
             connections[hostID]?.disconnect()
             if let problem = error as? ConnectProblem {
-                connectionEnded(hostID, problem: problem.localizedDescription, retrying: false, connectProblem: problem)
+                connectionEnded(hostID, problem: problem.localizedDescription, retrying: problem == .missingComputer, connectProblem: problem)
                 return
             }
             var retrying = true
@@ -4402,7 +4402,7 @@ struct WatcherPageWatch: Equatable {
         defer { removing = nil }
         var outcome = Revocation.confirmed
         if let endpoint = saved.endpoint {
-            do { try await connection(hostID).revoke(endpoint: endpoint, pairing: saved.pairing, fallback: saved.connect) }
+            do { try await connection(hostID).revoke(endpoint: endpoint, pairing: saved.pairing, connectPath: saved.connect) }
             catch is URLError { outcome = .unreachable }
             catch ClientError.hostUnreachable(_) { outcome = .unreachable }
             catch { outcome = .unconfirmed }
