@@ -1881,8 +1881,8 @@ msgid "Can't be started"
 msgstr "Can't be started"
 
 #: src/renderer/src/features/settings/ConnectCard.tsx
-msgid "Can’t reach the Connect relay at {host}. Sotto will try again in a minute or less."
-msgstr "Can’t reach the Connect relay at {host}. Sotto will try again in a minute or less."
+msgid "Can’t reach the Connect relay at {host}. Phones use your tailnet until it answers. Sotto will try again in a minute or less."
+msgstr "Can’t reach the Connect relay at {host}. Phones use your tailnet until it answers. Sotto will try again in a minute or less."
 
 #: src/renderer/src/features/settings/DevicePicker.tsx
 msgid "Can't use now"
@@ -5271,9 +5271,9 @@ msgstr "now {installed}"
 #. A switch that is off.
 #. Keep this project's main up to date: off
 #. The Git fetch interval: never fetch
-#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/GitSettings.tsx
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/phoneParts.tsx
 #: src/renderer/src/features/settings/ProjectThreadDefaults.tsx
 msgid "Off"
 msgstr "Off"
@@ -5351,8 +5351,8 @@ msgstr "Omarchy setup"
 #. A switch that is on.
 #. A switch that is on.
 #. Keep this project's main up to date: on
-#: src/renderer/src/features/settings/ConnectCard.tsx
 #: src/renderer/src/features/settings/HostsSettings.tsx
+#: src/renderer/src/features/settings/phoneParts.tsx
 #: src/renderer/src/features/settings/ProjectThreadDefaults.tsx
 msgid "On"
 msgstr "On"
@@ -7523,8 +7523,20 @@ msgid "Sotto couldn’t ask its gh who is signed in."
 msgstr "Sotto couldn’t ask its gh who is signed in."
 
 #: src/renderer/src/features/settings/PairPhoneDialog.tsx
-msgid "Sotto couldn’t change the pairing. Check the connection above and try again."
-msgstr "Sotto couldn’t change the pairing. Check the connection above and try again."
+msgid "Sotto couldn’t cancel the Connect link. Make a new link to replace it or wait five minutes for it to expire."
+msgstr "Sotto couldn’t cancel the Connect link. Make a new link to replace it or wait five minutes for it to expire."
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t cancel the pairing code. Make a new code to replace it or wait five minutes for it to expire."
+msgstr "Sotto couldn’t cancel the pairing code. Make a new code to replace it or wait five minutes for it to expire."
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t make a Connect link. Nothing was paired. Check the relay status above and try again."
+msgstr "Sotto couldn’t make a Connect link. Nothing was paired. Check the relay status above and try again."
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again."
+msgstr "Sotto couldn’t make a pairing code. Nothing was paired. Check Let phones connect and try again."
 
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Sotto couldn’t open its listener for phones on this computer. Nothing was changed. Press Try again, or restart Sotto."
@@ -9289,13 +9301,13 @@ msgstr "Turn off every mod"
 msgid "Turn off if you use another dictation app. Sotto stops listening for the hotkey and unloads the speech model."
 msgstr "Turn off if you use another dictation app. Sotto stops listening for the hotkey and unloads the speech model."
 
-#: src/renderer/src/features/settings/PairPhoneDialog.tsx
-msgid "Turn on a way in first."
-msgstr "Turn on a way in first."
-
 #: src/renderer/src/features/settings/PhonesSettings.tsx
 msgid "Turn on Let phones connect first."
 msgstr "Turn on Let phones connect first."
+
+#: src/renderer/src/features/settings/PairPhoneDialog.tsx
+msgid "Turn on one of the switches above first."
+msgstr "Turn on one of the switches above first."
 
 #: src/renderer/src/features/settings/HostPhonesDialog.tsx
 #: src/renderer/src/features/settings/PhonesSettings.tsx
