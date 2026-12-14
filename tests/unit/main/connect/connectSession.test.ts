@@ -128,6 +128,34 @@ it('forgets both the phone key and its token on Remove', async () => {
   expect(pairing.hasConnectKey(phone.publicKey.toString('base64url'))).toBe(false)
 })
 
+it('only lets a live session set its own push registration and keeps its counter across a restart and renewal', async () => {
+  const { directory, pair, start, pairing } = await fixture()
+  const { clientId, token } = await pair()
+  const push = {
+    token: randomBytes(32).toString('hex'), grant: `${Math.floor(Date.now() / 1000) + 3600}.${randomBytes(32).toString('base64url')}`,
+    alertKey: randomBytes(32).toString('base64url'), needsYou: true, finished: false, failed: false,
+  }
+  const request = Buffer.from(JSON.stringify({ call: 'push', push }))
+  const early = await start().finish()
+  await expect(early.connection.receive(early.writer.write(0, request, 'push')[0]!)).rejects.toThrow('session')
+  const { writer, connection, reply } = await start().finish()
+  await connection.receive(writer.write(0, Buffer.from(JSON.stringify({ call: 'session', token })), 'session')[0]!)
+  reply()
+  await connection.receive(writer.write(0, request, 'push')[0]!)
+  expect(reply()).toMatchObject({ enabled: true })
+  expect(pairing.list()[0]).not.toHaveProperty('push')
+  expect(await pairing.nextPushCounter(clientId, pairing.pushClients()[0]!.push)).toBe(1)
+  const saved = new PairedClients(directory)
+  await saved.load()
+  const stored = saved.pushClients()[0]!
+  expect(stored.clientId).toBe(clientId)
+  expect(stored.push.token === push.token && stored.push.grant === push.grant && stored.push.alertKey === push.alertKey).toBe(true)
+  await saved.setPush(clientId, push)
+  expect(await saved.nextPushCounter(clientId, push)).toBe(2)
+  await saved.revoke(clientId)
+  expect(saved.pushClients().length).toBe(0)
+})
+
 it('refuses a deflated pair call', async () => {
   const { mint, start } = await fixture()
   const link = mint()

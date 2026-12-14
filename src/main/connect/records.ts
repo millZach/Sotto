@@ -17,7 +17,7 @@ import { NOISE_MAX_PLAINTEXT, type Receiver, type Sender } from './noise'
  * Each record's body is deflated on its own, with nothing shared between records, and only when that makes it
  * smaller. A record carrying a pairing token or a session is never deflated, so how well a secret compresses never
  * shows in its length; the relay still sees every record's length, as ADR-0224 says. Never deflated: `pair`,
- * `session` and `revoke` on stream 0, which carry the pairing code, a token or a session, and every phone's record
+ * `session`, `revoke` and `push` on stream 0, which carry a code, token, session or alert key, and every phone's record
  * on a socket stream, since each request there names its session.
  * Send any message carrying a secret beside text a peer chose with `{ deflate: false }`.
  */
@@ -39,7 +39,7 @@ export const MAX_RECORD_BODY = NOISE_MAX_PLAINTEXT - HEADER_LENGTH
 /** Which end wrote a record: the phone starts each connection, the computer answers. */
 export type ConnectEnd = 'phone' | 'computer'
 /** The calls stream 0 carries. */
-export type ControlCall = 'health' | 'pair' | 'session' | 'revoke'
+export type ControlCall = 'health' | 'pair' | 'session' | 'revoke' | 'push'
 
 export class RecordError extends Error {
   constructor(message: string) {
@@ -95,7 +95,7 @@ export interface StreamMessage {
   message: Buffer
   /**
    * Whether any of its records came deflated. On stream 0 only the call says whether that was allowed, so whatever
-   * reads the call refuses a deflated `pair`, `session` or `revoke` (see `mayDeflate`).
+   * reads the call refuses a deflated `pair`, `session`, `revoke` or `push` (see `mayDeflate`).
    */
   deflated: boolean
 }

@@ -161,7 +161,7 @@ export async function openPhone(relay: Relay, connection: number, key: X25519Key
     for (const record of writer.write(stream, Buffer.from(text), call)) relay.phoneRecord(connection, record)
   }
   return {
-    async call(call: ControlCall, fields: Record<string, string> = {}): Promise<Buffer> {
+    async call(call: ControlCall, fields: Record<string, unknown> = {}): Promise<Buffer> {
       const answer = once(incoming, '0')
       send(0, JSON.stringify({ call, ...fields }), call)
       return (await answer)[0]
