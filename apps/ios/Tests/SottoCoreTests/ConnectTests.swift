@@ -113,21 +113,58 @@ final class ConnectTests: XCTestCase {
         } catch { XCTAssertEqual(error as? ClientError, .invalidIdentity) }
     }
 
-    /// Answer the session on stream 0, then echo one socket frame. The host uses a single
-    /// pair of ciphers for both, so either resetting the nonces or swapping streams fails.
+    func testRedeemConnectLinkBeforeReadingTheComputersNameAndTailnetAddress() async throws {
+        let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
+        let link = try ConnectLink(reading: vectors.links[0].text)
+        let keys = ConnectPairing(link: link)
+        let socket = ComputerSocket(key: hex(vectors.key.handshakePrivate), pairing: pairing, link: link,
+                                    tailnetAddress: "https://studio.example.ts.net:8443")
+        let saved = try await ConnectChannel.pair(link, keys: keys, socket: socket)
+        try saved.validate()
+        XCTAssertTrue(saved.pairing == pairing && saved.connect == keys)
+        XCTAssertEqual(saved.name, "Studio")
+        XCTAssertEqual(saved.address, "https://studio.example.ts.net:8443")
+    }
+
+    func testNewRelayUsesTheSavedPairingAndOnlyChangesTheAddress() async throws {
+        let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
+        let old = ConnectPairing(link: try ConnectLink(reading: vectors.links[0].text))
+        let link = try ConnectLink(reading: vectors.links[1].text)
+        let saved = SavedComputer(address: nil, pairing: pairing, localName: "Studio", connect: old)
+        let socket = ComputerSocket(key: hex(vectors.key.handshakePrivate), pairing: pairing)
+        var verified = false
+        let updated = try await saved.updatingRelay(from: link) { keys, pairing in
+            XCTAssertEqual(try keys.socketURL().host, "sotto-connect.example.workers.dev")
+            _ = try await ConnectChannel.connect(keys, pairing: pairing, socket: socket)
+            verified = true
+        }
+        XCTAssertTrue(verified)
+        XCTAssertTrue(updated.pairing == saved.pairing && updated.connect?.phoneKey == old.phoneKey)
+        XCTAssertEqual(updated.connect?.relayAddress, link.relayAddress)
+        XCTAssertEqual(updated.name, saved.name)
+    }
+
+    /// Answer pairing or a returning phone's session on stream 0. The host uses a single
+    /// pair of ciphers throughout, so either resetting the nonces or swapping streams fails.
     private actor ComputerSocket: ConnectSocket {
         let relayClose = (code: 0, reason: "")
         let key: Data, pairing: Pairing
+        let tailnetAddress: String?
+        var link: ConnectLink?
         var reader: RecordReader?
         var writer: RecordWriter?
         var replies: [Data] = []
-        init(key: Data, pairing: Pairing) { self.key = key; self.pairing = pairing }
+        init(key: Data, pairing: Pairing, link: ConnectLink? = nil, tailnetAddress: String? = nil) {
+            self.key = key; self.pairing = pairing; self.link = link; self.tailnetAddress = tailnetAddress
+        }
 
         func sendRecord(_ data: Data) throws {
             guard let reader, let writer else {
-                let handshake = try NoiseHandshake(pattern: .ik, initiator: false, prologue: Data([1]), staticPrivateKey: key)
-                XCTAssertEqual(data.first, 1)
-                _ = try handshake.readMessage(data.dropFirst())
+                let prefix = link.map { Data([2]) + $0.linkID } ?? Data([1])
+                let handshake = try NoiseHandshake(pattern: link == nil ? .ik : .ikpsk2, initiator: false,
+                                                   prologue: prefix, staticPrivateKey: key, psk: link?.secret)
+                XCTAssertTrue(data.starts(with: prefix))
+                _ = try handshake.readMessage(data.dropFirst(prefix.count))
                 replies = [try handshake.writeMessage()]
                 let transport = try handshake.split()
                 self.reader = RecordReader(receive: transport.receive, from: .phone)
@@ -137,7 +174,20 @@ final class ConnectTests: XCTestCase {
             let message = try XCTUnwrap(reader.read(data))
             if message.stream == 0 {
                 XCTAssertFalse(message.deflated)
-                XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: message.message), ["call": "session", "token": pairing.token])
+                let request = try JSONDecoder().decode([String: String].self, from: message.message)
+                if let link {
+                    XCTAssertTrue(request == ["call": "pair", "code": link.code, "name": "iPhone"])
+                    self.link = nil
+                    replies = try writer.write(stream: 0, message: JSONEncoder().encode(pairing), call: .pair)
+                    return
+                }
+                if request == ["call": "health"] {
+                    var health: [String: Any] = ["v": 1, "hostId": pairing.hostId, "status": "ready", "name": "Studio"]
+                    health["tailnetAddress"] = tailnetAddress
+                    replies = try writer.write(stream: 0, message: JSONSerialization.data(withJSONObject: health), call: .health)
+                    return
+                }
+                XCTAssertTrue(request == ["call": "session", "token": pairing.token])
                 let answer = #"{"v":1,"hostId":"\#(pairing.hostId)","clientId":"phone","session":"live","expiresAt":"later"}"#
                 replies = try writer.write(stream: 0, message: Data(answer.utf8), call: .session)
             } else {
@@ -152,8 +202,12 @@ final class ConnectTests: XCTestCase {
     }
 
     func testConnectOnlyPairingKeepsNoLinkSecretAndNeedsNoTailnet() async throws {
-        let link = try ConnectLink(reading: fixture("link-vectors.json", as: LinkVectors.self).links[0].text)
-        let saved = SavedComputer(address: nil, pairing: pairing, connect: ConnectPairing(link: link))
+        let vectors = try fixture("link-vectors.json", as: LinkVectors.self)
+        let link = try ConnectLink(reading: vectors.links[0].text)
+        let socket = ComputerSocket(key: hex(vectors.key.handshakePrivate), pairing: pairing, link: link)
+        let saved = try await ConnectChannel.pair(link, keys: ConnectPairing(link: link), socket: socket)
+        XCTAssertNil(saved.address)
+        XCTAssertTrue(saved.connect?.matches(link) == true)
         let data = try JSONEncoder().encode(saved)
         let stored = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["connect"] as? [String: Any])
         XCTAssertEqual(Set(stored.keys), ["relayAddress", "relayID", "handshakeKey", "phoneKey"])

@@ -156,6 +156,8 @@ struct HostRefusal: Error, LocalizedError {
     func close() { disconnect() }
     func health(endpoint: HostEndpoint) async throws -> Health { guard let health = Self.foundHealth else { throw ClientError.disconnected }; return health }
     func pair(endpoint: HostEndpoint, expectedHostID: String, code: String) async throws -> Pairing { Self.pairCalls += 1; guard let pairing = Self.freshPairing else { throw ClientError.disconnected }; return pairing }
+    func pair(link: ConnectLink) async throws -> SavedComputer { throw ClientError.disconnected }
+    func verifyRelay(_ keys: ConnectPairing, pairing: Pairing) async throws { throw ClientError.disconnected }
     func revoke(endpoint: HostEndpoint, pairing: Pairing, connectPath: ConnectPairing? = nil) async throws {
         Self.revoked.append(pairing.clientId)
         if let failure = Self.revokeFailure { throw failure }

@@ -16,12 +16,27 @@ public struct ConnectPairing: Codable, Equatable, Sendable {
         self.phoneKey = phoneKey
     }
 
+    /// A new link can give the same computer a different Connect relay.
+    public func matches(_ link: ConnectLink) -> Bool {
+        relayID == link.relayID && handshakeKey == link.handshakeKey
+    }
+
     func socketURL() throws -> URL {
         guard ConnectLink.isRelayOrigin(relayAddress), relayID.count == ConnectLink.relayIDLength,
               phoneKey.count == NoiseLimits.keyLength, ConnectKeys.isUsableX25519PublicKey(handshakeKey),
               let url = URL(string: "wss:" + relayAddress.dropFirst("https:".count) + "/v1/relay/" + ConnectLink.base64URLText(relayID) + "/phone")
         else { throw ClientError.invalidHost }
         return url
+    }
+}
+
+extension SavedComputer {
+    /// Only the address changes. Prove the saved pairing there before replacing its Keychain item.
+    public func updatingRelay(from link: ConnectLink, verify: (ConnectPairing, Pairing) async throws -> Void) async throws -> SavedComputer {
+        guard let connect, connect.matches(link) else { throw ClientError.invalidIdentity }
+        let moved = ConnectPairing(link: link, phoneKey: connect.phoneKey)
+        try await verify(moved, pairing)
+        return SavedComputer(address: address, pairing: pairing, reportedName: reportedName, localName: localName, connect: moved)
     }
 }
 

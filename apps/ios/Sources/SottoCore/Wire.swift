@@ -102,6 +102,7 @@ public struct HostEndpoint: Equatable, Sendable {
 }
 
 public struct Pairing: Codable, Equatable, Sendable {
+    public static let clientName = "iPhone"
     public let v: Int; public let hostId: String; public let clientId: String; public let token: String
     public func validate() throws {
         guard v == 1 else { throw ClientError.invalidProtocol }
@@ -120,6 +121,7 @@ public struct HostSession: Decodable, Sendable {
 public struct Health: Decodable, Equatable, Sendable {
     public let v: Int; public let status: String; public let hostId: String
     public let sottoVersion: String?; public let features: [String]?; public let name: String?
+    public let tailnetAddress: String?
     /// The name to show for the computer, when it gave one that reads as a name.
     public var computerName: String? { ComputerName.cleaned(name) }
     public func validate() throws {

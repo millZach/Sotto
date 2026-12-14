@@ -8,7 +8,8 @@ public enum ConnectProblem: Error, LocalizedError, Equatable, Sendable {
         switch self {
         case .keyChanged: return String(localized: "This computer’s key has changed. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
         case .refused: return String(localized: "This computer no longer accepts this iPhone. Nothing on the computer was lost. Pair again with a new Connect link.", bundle: .module)
-        case .missingComputer: return String(localized: "This computer isn’t on the saved Connect relay. If you changed the Relay address, pair again with a new Connect link.", bundle: .module)
+        case .missingComputer: return String(localized: "This computer isn’t on the saved Connect relay. If you changed the Relay address, scan a new Connect link and tap Pair.", bundle: .module,
+                                             comment: "Shown when a computer is missing from its Connect relay. Pair checks the new address and keeps the existing pairing.")
         }
     }
 }
@@ -74,23 +75,25 @@ public actor ConnectChannel {
         return (handshake, prefix + (try handshake.writeMessage()))
     }
 
-    private static func open(_ keys: ConnectPairing, socket: any ConnectSocket) async throws -> ConnectChannel {
-        let (handshake, first) = try firstMessage(keys, link: nil)
+    /// The computer can close during the handshake or while checking the sealed pairing code.
+    private static func admissionFailure(_ socket: any ConnectSocket) -> Error {
+        let close = socket.relayClose
+        switch (RelayClose(rawValue: close.code), close.reason) {
+        case (.noComputer, _), (.computerGone, _), (_, "no-computer"), (_, "computer-gone"): return ConnectProblem.missingComputer
+        case (.closedByComputer, _), (_, "closed-by-computer"): return ConnectProblem.refused
+        case (.tooManyAttaches, _), (.overBudget, _), (.relayFull, _), (.tooMuchData, _),
+             (_, "too-many-attaches"), (_, "over-budget"), (_, "relay-full"), (_, "too-much-data"): return ClientError.rateLimited
+        default: return ClientError.disconnected
+        }
+    }
+
+    private static func open(_ keys: ConnectPairing, link: ConnectLink? = nil, socket: any ConnectSocket) async throws -> ConnectChannel {
+        let (handshake, first) = try firstMessage(keys, link: link)
         let reply: Data
         do {
             try await socket.sendRecord(first)
             reply = try await socket.receiveRecord()
-        } catch {
-            // A close alone cannot prove a key change. The computer also closes on a forgotten phone.
-            let close = socket.relayClose
-            switch (RelayClose(rawValue: close.code), close.reason) {
-            case (.noComputer, _), (.computerGone, _), (_, "no-computer"), (_, "computer-gone"): throw ConnectProblem.missingComputer
-            case (.closedByComputer, _), (_, "closed-by-computer"): throw ConnectProblem.refused
-            case (.tooManyAttaches, _), (.overBudget, _), (.relayFull, _), (.tooMuchData, _),
-                 (_, "too-many-attaches"), (_, "over-budget"), (_, "relay-full"), (_, "too-much-data"): throw ClientError.rateLimited
-            default: throw ClientError.disconnected
-            }
-        }
+        } catch { throw admissionFailure(socket) }
         do {
             // Only the pinned computer can open message 1 and authenticate message 2.
             _ = try handshake.readMessage(reply)
@@ -108,6 +111,27 @@ public actor ConnectChannel {
         }
         defer { timeout.cancel() }
         return try await work()
+    }
+
+    /// Only Pair spends the link. The computer requires pair as the first sealed call, before health.
+    public static func pair(_ link: ConnectLink, in network: URLSession) async throws -> SavedComputer {
+        let keys = ConnectPairing(link: link)
+        let task = try socket(for: HostEndpoint(connect: keys), in: network)
+        defer { task.cancel(with: .goingAway, reason: nil) }
+        return try await withDeadline(task) { try await pair(link, keys: keys, socket: task) }
+    }
+
+    static func pair(_ link: ConnectLink, keys: ConnectPairing, socket: any ConnectSocket) async throws -> SavedComputer {
+        let channel = try await open(keys, link: link, socket: socket)
+        let pairing: Pairing
+        do { pairing = try await channel.call(.pair, ["code": link.code, "name": Pairing.clientName]) }
+        catch { throw admissionFailure(socket) }
+        try pairing.validate()
+        let health: Health = try await channel.call(.health, [:])
+        try health.validate()
+        guard pairing.hostId == health.hostId else { throw ClientError.invalidIdentity }
+        let address = health.tailnetAddress.flatMap { try? HostEndpoint($0).url.absoluteString }
+        return SavedComputer(address: address, pairing: pairing, reportedName: health.computerName, connect: keys)
     }
 
     public static func connect(_ keys: ConnectPairing, pairing: Pairing, task: URLSessionWebSocketTask) async throws -> (ConnectChannel, HostSession) {

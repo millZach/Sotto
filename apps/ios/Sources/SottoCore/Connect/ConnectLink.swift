@@ -10,6 +10,8 @@ import Foundation
 public struct ConnectLink: Equatable, Sendable {
     /// The relay's https origin, such as `https://connect.saysotto.com`.
     public let relayAddress: String
+    /// Show the host with its port, just as the validated link spells it.
+    public var relayDisplayHost: String { String(relayAddress.dropFirst(Self.relayPrefix.count)) }
     public let relayID: Data
     /// The public key of the handshake half of the computer's Connect key, which the phone pins.
     public let handshakeKey: Data
@@ -20,7 +22,9 @@ public struct ConnectLink: Equatable, Sendable {
     /// The pairing code the phone redeems with `pair` once the handshake has passed.
     public let code: String
 
-    public static let prefix = "sotto://connect#"
+    public static let scheme = "sotto"
+    public static let prefix = scheme + "://connect#"
+    private static let relayPrefix = "https://"
     static let version = "1"
     static let relayIDLength = 16
     static let linkIDLength = 16
@@ -185,8 +189,8 @@ extension ConnectLink {
     /// which some Node versions refuse. No link Sotto writes has such a label.
     static func isRelayOrigin(_ text: String) -> Bool {
         let scalars = text.unicodeScalars
-        guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix("https://") else { return false }
-        let rest = text.dropFirst("https://".count)
+        guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix(relayPrefix) else { return false }
+        let rest = text.dropFirst(relayPrefix.count)
         let port: Substring
         if rest.hasPrefix("[") {
             guard let close = rest.firstIndex(of: "]") else { return false }

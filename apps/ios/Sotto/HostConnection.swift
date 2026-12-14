@@ -96,11 +96,20 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     /// Pairs only with the host `health` found: a different host answering at the same address is refused.
     func pair(endpoint: HostEndpoint, expectedHostID: String, code: String) async throws -> Pairing {
         let pairing = try await post(endpoint: endpoint, route: "/v1/pair",
-                                     body: .object(["v": .number(1), "code": .string(code), "name": .string("iPhone")]),
+                                     body: .object(["v": .number(1), "code": .string(code), "name": .string(Pairing.clientName)]),
                                      as: Pairing.self)
         try pairing.validate()
         guard pairing.hostId == expectedHostID else { throw ClientError.invalidIdentity }
         return pairing
+    }
+    func pair(link: ConnectLink) async throws -> SavedComputer {
+        try await ConnectChannel.pair(link, in: network)
+    }
+    /// Go straight to the new Connect relay. A reply on the tailnet cannot verify its address.
+    func verifyRelay(_ keys: ConnectPairing, pairing: Pairing) async throws {
+        let task = try ConnectChannel.socket(for: HostEndpoint(connect: keys), in: network)
+        defer { task.cancel(with: .goingAway, reason: nil) }
+        _ = try await ConnectChannel.connect(keys, pairing: pairing, task: task)
     }
     private func path(_ saved: HostEndpoint, pairing: Pairing, fallback: ConnectPairing?) async throws -> HostEndpoint {
         try await HostFinder.path(to: preferredEndpoint(for: saved), fallback: fallback) { candidate in

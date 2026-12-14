@@ -211,8 +211,10 @@ private enum FixtureResetChannel {
                 if value == .active { model.takeShares() }
                 if value == .background { files.background() }
             }
-            // Share to Sotto opens the app with this when it has left something in the inbox (ADR-0157).
-            .onOpenURL { url in if url.scheme == ShareInbox.openURL.scheme { model.takeShares() } }
+            .onOpenURL { url in
+                if url.scheme == ShareInbox.openURL.scheme { model.takeShares() }
+                else if url.scheme == ConnectLink.scheme { model.readConnectLink(url.absoluteString) }
+            }
             .modifier(PhoneDisplayPreferences())
             // In Arabic and Urdu the window keeps its English layout; only paragraph text runs right to left,
             // inside its own box (`paragraphDirection()`). Fonts follow the interface language, so Chinese and

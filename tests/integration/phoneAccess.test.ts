@@ -124,12 +124,17 @@ it('pairs and grants answers over Connect, then keeps the phone working over the
     const link = readConnectLink(access.connect!.listener!.mintLink().link)
     const phone = await openPhone(relay, 1, x25519KeyPair(), link.handshakeKey, link)
     const { clientId, token, hostId } = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'Phone' })).toString('utf8')))
+    const health = async () => JSON.parse((await phone.call('health')).toString('utf8'))
+    expect(await health()).not.toHaveProperty('tailnetAddress')
+    current.phoneAccess = true
+    access.settingsChanged()
+    await access.settled()
+    expect(await health()).toMatchObject({ tailnetAddress: 'https://studio.tail5728ca.ts.net:8443' })
     phone.close()
     const answers = () => policy.list({ scope: `client:${clientId}` }).filter(record => record.action === 'remote-answer')
     expect(answers()).toEqual([expect.objectContaining({ effect: 'allow', source: 'user' })])
 
     current.connectEnabled = false
-    current.phoneAccess = true
     access.settingsChanged()
     await access.settled()
     await expect.poll(() => relay.disconnected).toBe(true)

@@ -1,34 +1,201 @@
+import AVFoundation
 import SwiftUI
+import VisionKit
 import SottoCore
 
-/// Adding a computer in two steps: find it by its name on the tailnet, then enter the code it shows.
 /// Full screen until one computer is paired; after that, the Add computer sheet over Computers.
-/// Pairing admits this iPhone; whether it may answer permissions is decided on that computer.
 struct PairFlow: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        Group {
-            if let found = model.found { CodeStep(found: found) } else { NameStep() }
+        VStack(spacing: 0) {
+            switch model.addStep {
+            case .choose:
+                if model.adding { HStack { cancel; Spacer() }.padding(.horizontal) }
+                chooser
+            case .machineName:
+                HStack { back; Spacer(); if model.adding { cancel } }.padding(.horizontal)
+                if let found = model.found { CodeStep(found: found) } else { NameStep() }
+            case .scan:
+                ScanCode(back: back)
+            case .confirm(let link):
+                HStack { back; Spacer() }.padding(.horizontal)
+                ConfirmLink(link: link)
+            }
         }
         .pageGround()
+        .interactiveDismissDisabled(model.working)
+    }
+    private var cancel: some View {
+        Button("Cancel") { model.adding = false }.frame(minHeight: 44)
+            .accessibilityLabel(String(localized: "Cancel adding a computer", comment: "VoiceOver label for Cancel on the Add computer sheet."))
+    }
+    private var back: some View {
+        Button {
+            model.showAddStep(.choose)
+        } label: {
+            Image(systemName: "chevron.left").frame(width: 44, height: 44)
+        }.accessibilityLabel(String(localized: "Back", comment: "VoiceOver label for the arrow back to the two ways to add a computer."))
+            .disabled(model.working)
+    }
+    private var chooser: some View {
+        ScrollView {
+            VStack(spacing: Space.s2) {
+                Text("Add computer").font(.figtree(28, .title, .bold)).accessibilityAddTraits(.isHeader)
+                Text(String(localized: "Pair this iPhone with Sotto on a computer.", comment: "Introduction to the two ways to add a computer."))
+                    .foregroundStyle(Palette.muted).multilineTextAlignment(.center).paragraphDirection()
+                PairFeedback()
+                choice("qrcode.viewfinder", String(localized: "Scan code", comment: "Opens the camera to scan the QR code for a Connect link."),
+                       String(localized: "Reaches the computer from anywhere, through Sotto Connect. Show a Connect link on it: Settings › Hosts & phones › Pair a phone.", comment: "Below Scan code. The last three names are controls in the desktop app."), scan: true)
+                    .padding(.top, Space.s3)
+                choice("keyboard", String(localized: "Type a machine name", comment: "Choose the existing Tailscale pairing steps instead of scanning a code."),
+                       String(localized: "On your tailnet. Needs Tailscale on this iPhone and the computer.", comment: "Below Type a machine name. A tailnet is the user’s private Tailscale network."), scan: false)
+            }.padding(.horizontal, Space.s4).padding(.top, Space.s7).readingWidth()
+        }
+    }
+    private func choice(_ icon: String, _ title: String, _ detail: String, scan: Bool) -> some View {
+        Button {
+            model.showAddStep(scan ? .scan : .machineName)
+        } label: {
+            HStack(spacing: Space.s3) {
+                Image(systemName: icon).font(.title2).foregroundStyle(Palette.accent)
+                    .frame(width: 44, height: 44).background(Palette.raised, in: RoundedRectangle(cornerRadius: Radius.sm))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: Space.s1) {
+                    Text(title).font(.sotto(.body, .semibold))
+                    Text(detail).font(.sotto(.small)).foregroundStyle(Palette.muted).paragraphDirection()
+                }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(Space.s4).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: Radius.md))
+            .overlay(RoundedRectangle(cornerRadius: Radius.md).strokeBorder(scan ? Palette.accent.opacity(0.6) : Palette.border))
+        }.buttonStyle(.plain).disabled(!model.storageReady)
     }
 }
 
-/// Add computer, over the tabs. Cancel closes it; a code already spent still finishes pairing.
-struct AddComputerSheet: View {
+private struct ScanCode<Back: View>: View {
     @EnvironmentObject var model: AppModel
+    @State private var allowed = false
+    let back: Back
     var body: some View {
-        NavigationStack {
-            PairFlow()
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { model.adding = false }.accessibilityLabel("Cancel adding a computer")
-                    }
-                }
-                .toolbarBackground(Palette.canvas, for: .navigationBar)
-                .navigationBarTitleDisplayMode(.inline)
+        VStack(spacing: Space.s4) {
+            HStack {
+                back.tint(.white)
+                Spacer()
+                Text(String(localized: "Scan code", comment: "Opens the camera to scan the QR code for a Connect link.")).fontWeight(.semibold)
+                Spacer()
+                Color.clear.frame(width: 44, height: 44)
+            }
+            Text(String(localized: "Scan the Connect link", comment: "Heading over the camera while looking for the QR code."))
+                .font(.figtree(24, .title2, .bold)).accessibilityAddTraits(.isHeader)
+            Text(String(localized: "On the computer: Settings › Hosts & phones › Pair a phone. On a computer without a screen, run sotto-host connect.", comment: "Where to find the QR code on a computer with or without a screen. Keep the command sotto-host connect unchanged."))
+                .font(.subheadline).paragraphDirection()
+            RoundedRectangle(cornerRadius: Radius.lg).strokeBorder(.white, lineWidth: 3)
+                .background(RoundedRectangle(cornerRadius: Radius.lg).blendMode(.destinationOut))
+                .aspectRatio(1, contentMode: .fit).frame(maxWidth: 250, maxHeight: 250)
+                .frame(maxHeight: .infinity)
+            Text(String(localized: "The link works once, for five minutes.", comment: "Below the camera. A Connect link allows a single attempt."))
+                .font(.footnote).padding(.bottom, Space.s6)
         }
-        .interactiveDismissDisabled(model.working)
+        .multilineTextAlignment(.center).padding(.horizontal, Space.s4).foregroundStyle(.white)
+        .background(Color.black.opacity(0.56).ignoresSafeArea()).compositingGroup()
+        .background {
+            ZStack {
+                Color.black
+                if allowed {
+                    QRScanner { text in
+                        guard case .scan = model.addStep else { return }
+                        if let text { model.readConnectLink(text) } else { unavailable() }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }.ignoresSafeArea()
+        }
+        .task {
+            guard DataScannerViewController.isSupported else { unavailable(); return }
+            let granted = await AVCaptureDevice.requestAccess(for: .video)
+            guard !Task.isCancelled else { return }
+            if granted && DataScannerViewController.isAvailable { allowed = true } else { unavailable() }
+        }
+    }
+    private func unavailable() {
+        model.showAddStep(.choose, feedback: String(localized: "Sotto can’t use the camera. Allow camera access in Settings or open the Connect link on this iPhone.", comment: "The camera is unavailable for scanning a Connect link."))
+    }
+}
+
+/// Read just the first QR code. No image or link leaves the scanner except for local confirmation.
+private struct QRScanner: UIViewControllerRepresentable {
+    let finish: (String?) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+    func makeUIViewController(context: Context) -> DataScannerViewController {
+        let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
+                                                recognizesMultipleItems: false, isGuidanceEnabled: false, isHighlightingEnabled: false)
+        scanner.delegate = context.coordinator
+        do { try scanner.startScanning() } catch { Task { @MainActor in finish(nil) } }
+        return scanner
+    }
+    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
+    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
+        scanner.delegate = nil
+        scanner.stopScanning()
+    }
+    @MainActor final class Coordinator: DataScannerViewControllerDelegate {
+        let finish: (String?) -> Void
+        init(_ finish: @escaping (String?) -> Void) { self.finish = finish }
+        func dataScanner(_ scanner: DataScannerViewController, didAdd items: [RecognizedItem], allItems: [RecognizedItem]) {
+            guard case .barcode(let code)? = items.first else { return }
+            scanner.stopScanning()
+            finish(code.payloadStringValue ?? "")
+        }
+        func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+            finish(nil)
+        }
+    }
+}
+
+private struct ConfirmLink: View {
+    @EnvironmentObject var model: AppModel
+    let link: ConnectLink
+    var body: some View {
+        VStack(spacing: Space.s4) {
+            ScrollView {
+                VStack(spacing: Space.s4) {
+                    Image(systemName: "laptopcomputer").font(.largeTitle).foregroundStyle(Palette.accent)
+                        .frame(width: 72, height: 72).background(Palette.raised, in: RoundedRectangle(cornerRadius: Radius.lg))
+                        .accessibilityHidden(true)
+                    VStack(spacing: Space.s2) {
+                        Text(String(localized: "Pair with this computer?", comment: "Confirmation before using a Connect link from a computer whose name is not yet known."))
+                            .font(.figtree(26, .title, .bold)).accessibilityAddTraits(.isHeader)
+                        Text(String(localized: "This iPhone will read its threads, reply, and answer questions and permissions.", comment: "What pairing with the computer allows this iPhone to do."))
+                            .foregroundStyle(Palette.muted).paragraphDirection()
+                    }
+                    VStack(spacing: 0) {
+                        fact(String(localized: "Reached", comment: "How this iPhone can reach the computer, followed by “from anywhere”."),
+                             String(localized: "from anywhere", comment: "Value beside Reached on the pairing confirmation."))
+                        Divider()
+                        fact(String(localized: "Connect relay", comment: "Label for the server address in the Connect link."),
+                             link.relayDisplayHost, mono: true)
+                        Divider()
+                        fact(String(localized: "Also on your tailnet", comment: "Additional way to reach the computer on the user’s Tailscale network."),
+                             String(localized: "when it answers", comment: "Value beside Also on your tailnet. The computer must answer on that network."))
+                    }.sottoCard(.plain, radius: Radius.md)
+                    Text(String(localized: "The Connect relay passes along sealed data it cannot read.", comment: "Privacy explanation below the Connect relay address."))
+                        .font(.sotto(.small)).foregroundStyle(Palette.muted).paragraphDirection()
+                    PairFeedback()
+                }.multilineTextAlignment(.center).padding(.top, Space.s3)
+            }
+            Button(model.working ? String(localized: "Pairing…") : String(localized: "Pair")) {
+                Task { await model.pair(link: link) }
+            }.buttonStyle(ActionStyle(wide: true)).disabled(model.working || !model.storageReady || model.pairFeedback != nil)
+        }.padding(.horizontal, Space.s6).padding(.bottom, Space.s3).readingWidth()
+    }
+    private func fact(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        HStack(spacing: Space.s2) {
+            Text(label).foregroundStyle(Palette.muted).multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            Text(verbatim: value).font(mono ? .system(.footnote, design: .monospaced) : .subheadline)
+                .multilineTextAlignment(.trailing)
+        }.font(.subheadline).padding(.vertical, Space.s3).padding(.horizontal, Space.s4)
+            .accessibilityElement(children: .combine)
     }
 }
 
@@ -151,7 +318,7 @@ private struct FoundLine: View {
         HStack(spacing: 6) {
             Image(systemName: "checkmark.circle").foregroundStyle(Palette.accent).accessibilityHidden(true)
             Text("Found Sotto at \(found.endpoint.address)").lineLimit(1).truncationMode(.middle)
-            Button("Change") { model.changeComputer() }.frame(minHeight: 44).disabled(model.working)
+            Button("Change") { model.showAddStep(.machineName) }.frame(minHeight: 44).disabled(model.working)
                 .accessibilityLabel("Change computer")
         }.font(.subheadline).foregroundStyle(Palette.muted)
     }
