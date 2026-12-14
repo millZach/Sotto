@@ -6,31 +6,22 @@ import { relayOrigin, SOTTO_CONNECT_RELAY } from '../../../../shared/relayAddres
 import { CONNECT_RELAY_ADDRESS_MAX_LENGTH, type SettingsPatch } from '../../../../shared/settings'
 import { isCompositionKey } from '../../agents/composerKeys'
 import { Button } from '../../components/Button'
+import { PhoneSwitch } from './phoneParts'
 
-/** The same small On/Off switch as a computer in the list above. */
-export function PhoneSwitch({ label, setting, checked, disabled, onChange }: {
-  label: string; setting: string; checked: boolean; disabled: boolean; onChange: (on: boolean) => void
-}): ReactNode {
-  const { t } = useLingui()
-  return <span className="hosts-switch">
-    <span className="hosts-switch__state" aria-hidden="true">{checked ? t({ message: 'On', comment: 'A switch that is on.' }) : t({ message: 'Off', comment: 'A switch that is off.' })}</span>
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} data-setting={setting}
-      className="tt-toggle tt-focusable hosts-switch__control" disabled={disabled} onClick={() => onChange(!checked)}>
-      <span className="tt-toggle__track" aria-hidden="true"><span className="tt-toggle__thumb" /></span>
-    </button>
-  </span>
+function relayHost(address: string): string {
+  return address.replace(/^https:\/\//u, '')
 }
 
 function useRelayWords(status: DesktopConnectStatus, address: string): string {
   const { t } = useLingui()
-  const host = (address || SOTTO_CONNECT_RELAY).replace(/^https:\/\//u, '')
+  const host = relayHost(address || SOTTO_CONNECT_RELAY)
   switch (status.state) {
     case 'off': return t`Sotto Connect is off.`
     case 'connecting': return t`Connecting to the Connect relay at ${host}…`
     case 'attached': return address
       ? t`Connected to your relay. Nothing passes through it until a phone connects.`
       : t`Connected to Sotto’s relay. Nothing passes through it until a phone connects.`
-    case 'retrying': return t`Can’t reach the Connect relay at ${host}. Sotto will try again in a minute or less.`
+    case 'retrying': return t`Can’t reach the Connect relay at ${host}. Phones use your tailnet until it answers. Sotto will try again in a minute or less.`
     case 'failed': return status.reason === 'invalid-address'
       ? t`Sotto Connect couldn’t start. Enter the https:// address of your Connect relay or use Sotto’s relay.`
       : t`Sotto Connect couldn’t start. Your phones are still paired. Turn this off and back on to try again.`
@@ -75,7 +66,7 @@ function RelayAddress({ address, onSave }: { address: string; onSave: (address: 
   return <>
     {draft === null ? <div className="connect-address">
       <span>{t`Relay address`}</span>
-      <span>{!address && <>{t`Sotto’s relay`} </>}<span className="phones-mono">{address || new URL(SOTTO_CONNECT_RELAY).host}</span></span>
+      <span>{!address && <>{t`Sotto’s relay`} </>}<span className="phones-mono">{address || relayHost(SOTTO_CONNECT_RELAY)}</span></span>
       {address && <Button variant="ghost" onClick={() => void save(null)}>{t`Use Sotto’s relay`}</Button>}
       <Button ref={edit} variant="ghost" onClick={() => { setDraft(address || 'https://'); setError(null) }}>{address ? t`Change` : t`Use my own`}</Button>
     </div> : <>

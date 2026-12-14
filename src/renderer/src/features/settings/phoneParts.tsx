@@ -10,6 +10,20 @@ import { Button } from '../../components/Button'
 
 export type Step = 'ok' | 'failed' | 'waiting'
 
+/** The same small On/Off switch as a computer in the list above. */
+export function PhoneSwitch({ label, setting, checked, disabled, onChange }: {
+  label: string; setting: string; checked: boolean; disabled: boolean; onChange: (on: boolean) => void
+}): ReactNode {
+  const { t } = useLingui()
+  return <span className="hosts-switch">
+    <span className="hosts-switch__state" aria-hidden="true">{checked ? t({ message: 'On', comment: 'A switch that is on.' }) : t({ message: 'Off', comment: 'A switch that is off.' })}</span>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} data-setting={setting}
+      className="tt-toggle tt-focusable hosts-switch__control" disabled={disabled} onClick={() => onChange(!checked)}>
+      <span className="tt-toggle__track" aria-hidden="true"><span className="tt-toggle__thumb" /></span>
+    </button>
+  </span>
+}
+
 /**
  * Let phones connect, wherever its switch is shown (ADR-0200). Phones reach this computer over Tailscale, so a press
  * that would turn the switch on where Tailscale is not installed leaves it off and says so, rather than leaving it on

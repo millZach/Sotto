@@ -52,6 +52,7 @@ export class DesktopConnect {
     this.queue = this.queue.then(async () => {
       const previous = this.active
       this.active = undefined
+      previous?.cancelLink()
       await previous?.close()
       if (address !== this.address) return
       if (address === undefined) return this.report({ state: 'off' })
