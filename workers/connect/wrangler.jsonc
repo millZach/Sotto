@@ -13,8 +13,10 @@
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay", "AddressLimits", "RelayBudget"] }],
+  // On Sotto's relay only, set each secret with `wrangler secret put`:
+  // APNS_AUTH_KEY (.p8), APNS_KEY_ID, APNS_TEAM_ID and PUSH_GRANT_KEY. Own relays need none of them.
   "vars": {
-    // The kill switch: "true" refuses every attach with relay-off.
+    // The kill switch: "true" refuses every attach and push with relay-off.
     "RELAY_OFF": "false",
     // The whole relay's bytes a UTC day, both ways: 50 GiB until Zach sets his own.
     "DAILY_BYTE_BUDGET": "53687091200"
