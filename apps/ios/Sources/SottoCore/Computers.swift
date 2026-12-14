@@ -15,21 +15,32 @@ public enum ComputerName {
 /// A paired computer as this iPhone keeps it in the Keychain: where it answers, its pairing, and
 /// its names. Each computer is its own Keychain item, keyed by host ID.
 public struct SavedComputer: Codable, Equatable, Sendable {
-    public let address: String; public let pairing: Pairing
+    public let address: String?
+    public let pairing: Pairing
+    /// Absent on computers paired by typing a code. A Connect link can pair without a tailnet address.
+    public let connect: ConnectPairing?
     /// The name the computer gave in its health when it was added. Older hosts give none.
     public var reportedName: String?
     /// A name given on this iPhone. It wins over the others until it is cleared.
     public var localName: String?
-    public init(address: String, pairing: Pairing, reportedName: String? = nil, localName: String? = nil) {
-        self.address = address; self.pairing = pairing; self.reportedName = reportedName; self.localName = localName
+    public init(address: String?, pairing: Pairing, reportedName: String? = nil, localName: String? = nil, connect: ConnectPairing? = nil) {
+        self.address = address; self.pairing = pairing; self.reportedName = reportedName; self.localName = localName; self.connect = connect
     }
     public var hostID: String { pairing.hostId }
-    public var endpoint: HostEndpoint? { try? HostEndpoint(address) }
+    public var endpoint: HostEndpoint? {
+        if let address { return try? HostEndpoint(address) }
+        return try? connect.map { try HostEndpoint(connect: $0) }
+    }
     /// Its name on the tailnet, the first label of its address: `forge`.
-    public var machineName: String { endpoint?.machine ?? String(localized: "Computer", bundle: .module, comment: "Stands in for a computer's name when its address gives none") }
+    public var machineName: String { address.flatMap { try? HostEndpoint($0).machine } ?? String(localized: "Computer", bundle: .module, comment: "Stands in for a computer's name when its address gives none") }
     /// The name every list shows: the one given here, else the computer's own, else its tailnet name.
     public var name: String { ComputerName.cleaned(localName) ?? ComputerName.cleaned(reportedName) ?? machineName }
-    public func validate() throws { try pairing.validate(); _ = try HostEndpoint(address) }
+    public func validate() throws {
+        try pairing.validate()
+        guard address != nil || connect != nil else { throw ClientError.invalidHost }
+        if let address { _ = try HostEndpoint(address) }
+        if let connect { _ = try HostEndpoint(connect: connect) }
+    }
 }
 
 /// Where the computers live in the Keychain. The index lists host IDs in the order they were added;

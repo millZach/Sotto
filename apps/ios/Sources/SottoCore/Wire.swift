@@ -65,10 +65,15 @@ public enum ClientError: Error, LocalizedError, Equatable {
 /// A computer's private HTTPS origin on the tailnet: `https://<machine>.<tailnet>.ts.net`, on port 443,
 /// 8443 or 10000 only. Phone access serves its host through Tailscale Serve on 8443, or on 10000 when
 /// another app holds 8443, so 443 stays free for other apps; a host run by hand is usually on 443.
-/// Certificate validation is the platform's.
+/// A Connect endpoint instead opens only the relay's phone WebSocket. It never serves HTTP or question pages.
 public struct HostEndpoint: Equatable, Sendable {
     public static let ports: Set<Int> = [443, 8443, 10000]
     public let url: URL
+    public let connect: ConnectPairing?
+    public init(connect: ConnectPairing) throws {
+        url = try connect.socketURL()
+        self.connect = connect
+    }
     public init(_ input: String) throws {
         guard var c = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
               c.scheme?.lowercased() == "https", let host = c.host?.lowercased(),
@@ -80,6 +85,7 @@ public struct HostEndpoint: Equatable, Sendable {
         if c.port == 443 { c.port = nil }
         guard let url = c.url else { throw ClientError.invalidHost }
         self.url = url
+        connect = nil
     }
     /// The full name on the tailnet: `forge.tail5c2e.ts.net`.
     public var host: String { url.host ?? "" }
@@ -114,6 +120,7 @@ public struct HostSession: Decodable, Sendable {
 public struct Health: Decodable, Equatable, Sendable {
     public let v: Int; public let status: String; public let hostId: String
     public let sottoVersion: String?; public let features: [String]?; public let name: String?
+    public let tailnetAddress: String?
     /// The name to show for the computer, when it gave one that reads as a name.
     public var computerName: String? { ComputerName.cleaned(name) }
     public func validate() throws {
@@ -601,7 +608,7 @@ public struct RequestPage: Decodable, Equatable, Identifiable, Sendable {
     public var id: String { token }
     /// Where the page opens on the computer's own tailnet address, or nil when its token or start could not make one.
     public func url(on endpoint: HostEndpoint) -> URL? {
-        guard Self.isValidToken(token),
+        guard endpoint.connect == nil, Self.isValidToken(token),
               // The endpoint is an origin with no path, so the page's path follows it directly.
               let url = URL(string: "\(endpoint.url.absoluteString)/page/\(token)/\(start)"),
               url.host == endpoint.host, url.path.hasPrefix("/page/\(token)/") else { return nil }
