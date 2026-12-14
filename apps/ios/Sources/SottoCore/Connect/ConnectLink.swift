@@ -179,9 +179,9 @@ extension ConnectLink {
 
     /// Whether the desktop's `relayOrigin` would give back this text unchanged: an https origin that the URL standard
     /// (which Node follows) writes the same way it reads. The desktop writes only such origins, so a link whose relay
-    /// address is spelled any other way was not written by Sotto. We check that an `xn--` label decodes, but skip
-    /// the URL standard's full IDNA validity checks. Swift can accept a host Node refuses, such as `xn--a.example`.
-    /// No link Sotto writes has one.
+    /// address is spelled any other way was not written by Sotto. Both readers check that an `xn--` label decodes
+    /// as Punycode. Further IDNA checks depend on each platform's URL parser and can differ by version.
+    /// No link Sotto writes has a label that depends on that difference.
     static func isRelayOrigin(_ text: String) -> Bool {
         let scalars = text.unicodeScalars
         guard scalars.count <= maxRelayAddressLength, scalars.allSatisfy(\.isASCII), text.hasPrefix("https://") else { return false }
