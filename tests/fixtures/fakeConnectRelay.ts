@@ -5,9 +5,10 @@ import type { Duplex } from 'node:stream'
 import { CONNECT_PATTERN } from '../../src/main/connect/connectSession'
 import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
 import type { ConnectLink } from '../../src/main/connect/link'
-import { Handshake, type X25519KeyPair } from '../../src/main/connect/noise'
+import { Handshake, x25519KeyPair, type X25519KeyPair } from '../../src/main/connect/noise'
 import { RecordReader, RecordWriter, type ControlCall } from '../../src/main/connect/records'
 import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
+import { hostPairingSchema } from '../../src/shared/hostProtocol'
 
 export const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -137,6 +138,23 @@ export async function fakeConnectRelay(relayAddress = 'https://relay.example') {
 }
 
 type Relay = Awaited<ReturnType<typeof fakeConnectRelay>>
+
+export function pushRegistration() {
+  return {
+    token: randomBytes(32).toString('hex'), grant: `${Math.floor(Date.now() / 1000) + 3600}.${randomBytes(32).toString('base64url')}`,
+    alertKey: randomBytes(32).toString('base64url'), needsYou: true, finished: false, failed: false,
+  }
+}
+
+export async function registerPushPhone(relay: Relay, link: ConnectLink) {
+  const key = x25519KeyPair()
+  const phone = await openPhone(relay, 1, key, link.handshakeKey, link)
+  const paired = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'Phone' })).toString()))
+  await phone.call('session', { token: paired.token })
+  const push = pushRegistration()
+  await phone.call('push', { push })
+  return { push, phone, paired, key }
+}
 
 /** The phone end of one relay connection. Only pairing gets the link ID and secret. */
 export async function openPhone(relay: Relay, connection: number, key: X25519KeyPair, computer: Buffer, link?: ConnectLink) {

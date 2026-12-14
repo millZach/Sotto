@@ -10,7 +10,7 @@ type ConnectListenerOptions = Pick<ConnectRelayOptions, 'key' | 'relayAddress' |
     'name' | 'about' | 'sottoVersion' | 'receipts' | 'pullRequestConfirmations'> & {
     /** The owner admits phones while phone access or Sotto Connect is on. */
     phonesAdmitted(): boolean
-    onTailnet?(clientId: string): boolean
+    onTailnet(clientId: string): boolean
     logPush?(event: PushEvent): void
   }
 
@@ -29,7 +29,7 @@ export async function startConnectListener(options: ConnectListenerOptions) {
     name: () => host.name?.() || server.descriptor.hostId,
     connected(clientId) {
       for (const phone of phones.values()) if (phone.clientId === clientId) return true
-      return onTailnet?.(clientId) ?? false
+      return onTailnet(clientId)
     },
     ...(logPush ? { log: logPush } : {}),
   })

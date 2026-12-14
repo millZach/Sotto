@@ -115,18 +115,22 @@ export function attachMessage(relayAddress: string, relayId: Uint8Array, challen
   return Buffer.concat([ATTACH_CONTEXT, length, relay, relayId, challenge])
 }
 
+function proofOver(key: ConnectKey, message: (relayId: Buffer) => Buffer) {
+  const signing = signingKeyObject(key.signingPrivateKey)
+  const publicKey = signingPublicKeyOf(signing)
+  const relayId = relayIdOf(publicKey)
+  return { publicKey, relayId, signature: sign(null, message(relayId), signing) }
+}
+
 /** The computer's answer to a relay's challenge: an Ed25519 signature over `attachMessage`. */
 export function signAttach(key: ConnectKey, relayAddress: string, challenge: Uint8Array): Buffer {
-  const signing = signingKeyObject(key.signingPrivateKey)
-  return sign(null, attachMessage(relayAddress, relayIdOf(signingPublicKeyOf(signing)), challenge), signing)
+  return proofOver(key, id => attachMessage(relayAddress, id, challenge)).signature
 }
 
 /** The relay's /v1/push proof is the same public key and signature layout as an attach, over a different message. */
 export function signPush(key: ConnectKey, token: string, grant: string, sealed: string) {
-  const signing = signingKeyObject(key.signingPrivateKey)
-  const publicKey = signingPublicKeyOf(signing)
-  const relayId = relayIdOf(publicKey).toString('base64url')
-  const message = Buffer.from(`sotto-connect push v1\n${token}\n${relayId}\n${grant}\n${sealed}`)
-  const proof = Buffer.concat([publicKey, sign(null, message, signing)]).toString('base64url')
-  return { token, relayId, grant, sealed, proof }
+  const { publicKey, relayId, signature } = proofOver(key, id =>
+    Buffer.from(`sotto-connect push v1\n${token}\n${id.toString('base64url')}\n${grant}\n${sealed}`))
+  const proof = Buffer.concat([publicKey, signature]).toString('base64url')
+  return { token, relayId: relayId.toString('base64url'), grant, sealed, proof }
 }

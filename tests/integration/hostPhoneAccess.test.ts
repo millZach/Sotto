@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { createDecipheriv, createPublicKey, randomBytes, verify } from 'node:crypto'
+import { createDecipheriv, createPublicKey, verify } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
@@ -13,7 +13,7 @@ import { relayIdOf } from '../../src/main/connect/keys'
 import { readConnectLink } from '../../src/main/connect/link'
 import { x25519KeyPair } from '../../src/main/connect/noise'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
-import { fakeConnectRelay, openPhone } from '../fixtures/fakeConnectRelay'
+import { fakeConnectRelay, openPhone, pushRegistration, registerPushPhone } from '../fixtures/fakeConnectRelay'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
 import type { PhoneAccessTailscale } from '../../src/main/phones/phoneAccess'
 import { standInTailscale } from '../fixtures/standInTailscale'
@@ -83,13 +83,6 @@ async function unassignedPort(): Promise<number> {
   throw new Error('No loopback port under the ephemeral ranges was free.')
 }
 
-function registration() {
-  return {
-    token: randomBytes(32).toString('hex'), grant: `${Math.floor(Date.now() / 1000) + 3600}.${randomBytes(32).toString('base64url')}`,
-    alertKey: randomBytes(32).toString('base64url'), needsYou: true, finished: false, failed: false,
-  }
-}
-
 async function pairedPushPhone() {
   const relay = await fakeConnectRelay()
   hosts.push(relay)
@@ -99,13 +92,7 @@ async function pairedPushPhone() {
   const { connectLink } = await command({ type: 'connect-link', action: 'print' })
   await vi.waitFor(async () => expect((await read()).connectStatus?.state).toBe('attached'))
   const link = readConnectLink(connectLink!.link)
-  const key = x25519KeyPair()
-  const phone = await openPhone(relay, 1, key, link.handshakeKey, link)
-  const paired = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'Phone' })).toString()))
-  await phone.call('session', { token: paired.token })
-  const push = registration()
-  await phone.call('push', { push })
-  return { host, codex, push, phone, paired, link, relay, key }
+  return { host, codex, link, relay, ...await registerPushPhone(relay, link) }
 }
 
 it('folds identical questions for one minute, signs and seals each push and forgets a retired token', async ({ onTestFinished }) => {
@@ -185,7 +172,7 @@ it('prints a Connect link and QR from the host CLI, grants answers only on reque
     const phone = await openPhone(relay, connection, x25519KeyPair(), link.handshakeKey, link)
     const paired = hostPairingSchema.parse(JSON.parse((await phone.call('pair', { code: link.code, name: 'iPhone' })).toString()))
     await phone.call('session', { token: paired.token })
-    await phone.call('push', { push: registration() })
+    await phone.call('push', { push: pushRegistration() })
     phone.close()
     return paired
   }

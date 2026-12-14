@@ -32,6 +32,11 @@ export const pushRegistrationSchema = z.object({
 }).strict().refine(push => push.needsYou || push.finished || push.failed)
 export type PushRegistration = z.infer<typeof pushRegistrationSchema>
 
+/** Grants carry their expiry in Unix seconds. */
+export function grantExpiresAt(grant: string): number {
+  return Number(grant.slice(0, grant.indexOf('.'))) * 1000
+}
+
 export const pairedClientSchema = z.object({
   clientId: z.string().min(1).max(512),
   name: z.string().min(1).max(256),
@@ -131,9 +136,15 @@ export class PairedClients {
     }))
   }
 
+  hasPushes(): boolean { return this.file.clients.some(client => client.push) }
+
   /** Only the push sender needs these. Never include them in the list of paired devices. */
   pushClients() {
     return this.file.clients.flatMap(({ clientId, push }) => push ? [{ clientId, push }] : [])
+  }
+
+  private replaceClient(client: PairedClient, updated: PairedClient): Promise<void> {
+    return this.write({ ...this.file, clients: this.file.clients.map(row => row === client ? updated : row) })
   }
 
   setPush(clientId: string, push: PushRegistration | null, expected?: PushRegistration): Promise<void> {
@@ -144,13 +155,13 @@ export class PairedClients {
       const updated = { ...client }
       if (push) updated.push = push
       else delete updated.push
-      await this.write({ ...this.file, clients: this.file.clients.map(row => row === client ? updated : row) })
+      await this.replaceClient(client, updated)
     })
   }
 
   clearPushes(): Promise<void> {
     return this.mutate(async () => {
-      if (!this.file.clients.some(client => client.push)) return
+      if (!this.hasPushes()) return
       const clients = this.file.clients.map(client => {
         const updated = { ...client }
         delete updated.push
@@ -166,7 +177,7 @@ export class PairedClients {
       const client = this.file.clients.find(row => row.clientId === clientId)
       if (client?.push !== push) return undefined
       const pushCounter = (client.pushCounter ?? 0) + 1
-      await this.write({ ...this.file, clients: this.file.clients.map(row => row === client ? { ...row, pushCounter } : row) })
+      await this.replaceClient(client, { ...client, pushCounter })
       return pushCounter
     })
   }

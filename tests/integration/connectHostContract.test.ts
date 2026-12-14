@@ -58,7 +58,7 @@ async function fixture(native: Awaited<ReturnType<typeof codexFixture>>): Promis
   const listener = await startConnectListener({
     service: host.service, pairing: host.pairing, key: makeConnectKey(), relayAddress: relay.relayAddress,
     webSocket: relay.webSocket, onStatus: status => changes.emit(status.state),
-    phonesAdmitted: () => true, mayAnswer: client => allowed.has(client.clientId),
+    phonesAdmitted: () => true, onTailnet: () => false, mayAnswer: client => allowed.has(client.clientId),
   })
   await once(changes, 'attached')
   const link = readConnectLink(listener.mintLink().link)

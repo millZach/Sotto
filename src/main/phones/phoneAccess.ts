@@ -182,6 +182,8 @@ export class PhoneAccess {
     if (options.connect && options.service) {
       this.connect = new DesktopConnect(options.connect, {
         ...this.phoneListenerHooks(),
+        hasPushes: () => this.pairing.hasPushes(),
+        forgetPushes: () => this.pairing.clearPushes(),
         onTailnet: id => !this.listenerStopped && this.listener?.connectedClients().includes(id) === true,
         ...(options.log ? { logPush: options.log } : {}),
         about: options.listener?.about ?? (() => ({

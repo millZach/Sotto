@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { startHeadlessHost } from '../../src/host'
+import { desktopWindowClient } from '../../src/main/agents/hostService'
 import { SocketHostService } from '../../src/main/agents/socketHostService'
 import { desktopConnectKeyStore } from '../../src/main/connect/keyStore'
 import { readConnectLink } from '../../src/main/connect/link'
@@ -16,7 +17,7 @@ import { PhoneAccess, type PhoneAccessTailscale } from '../../src/main/phones/ph
 import { serveTarget } from '../../src/main/phones/tailscale'
 import { DEFLATE_RESPONSE } from '../../src/host/socketFrames'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
-import { fakeConnectRelay, openPhone } from '../fixtures/fakeConnectRelay'
+import { fakeConnectRelay, openPhone, registerPushPhone } from '../fixtures/fakeConnectRelay'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { testCredentials } from '../fixtures/testCredentials'
 
@@ -27,6 +28,7 @@ import { testCredentials } from '../fixtures/testCredentials'
  */
 let root: string
 let host: Awaited<ReturnType<typeof startHeadlessHost>>
+let codex: E2EAgentHost
 let memory: MemoryStore
 let access: PhoneAccess
 const clients: SocketHostService[] = []
@@ -39,8 +41,9 @@ const tailscale: PhoneAccessTailscale = {
 }
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'sotto-phone-listener-'))
+  codex = new E2EAgentHost()
   host = await startHeadlessHost({ dataDirectory: join(root, 'host'), reasoner: e2eAgentReasoner,
-    providers: { codex: new E2EAgentHost(), claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost() } })
+    providers: { codex, claude: new E2EAgentHost(), grok: new E2EAgentHost(), devin: new E2EAgentHost() } })
   memory = new MemoryStore(join(root, 'memory.sqlite')); memory.open()
   settings.phoneAccess = true
   access = new PhoneAccess({ directory: join(root, 'desktop'), service: host.service, tailscale, settings: () => settings, policy: new PolicyStore(memory), openExternal: async () => undefined })
@@ -148,6 +151,35 @@ it('pairs and grants answers over Connect, then keeps the phone working over the
     await access.close()
     await relay.close()
   }
+})
+
+it('pushes a desktop question to a registered phone after it disconnects from Connect', async ({ onTestFinished }) => {
+  await access.close()
+  const directory = join(root, 'desktop')
+  const relay = await fakeConnectRelay()
+  onTestFinished(() => relay.close())
+  const keys = desktopConnectKeyStore(await testCredentials(directory, { mode: 'xor' }))
+  const read = () => ({ ...settings, phoneAccess: false, connectEnabled: true, connectRelayAddress: relay.relayAddress })
+  access = new PhoneAccess({
+    directory, service: host.service, tailscale, settings: read, openExternal: async () => undefined,
+    connect: { keys, settings: read, webSocket: relay.webSocket },
+  })
+  await host.service.command({ type: 'connect', provider: 'codex' }, desktopWindowClient('push-test'))
+  await access.start()
+  await expect.poll(() => access.connect?.status.state).toBe('attached')
+  const link = readConnectLink(access.connect!.listener!.mintLink().link)
+  const { phone, key, push } = await registerPushPhone(relay, link)
+  phone.close()
+  // This handshake crosses the same relay socket after the close, without opening another session.
+  const next = await openPhone(relay, 2, key, link.handshakeKey)
+  next.close()
+  const post = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }))
+  onTestFinished(() => post.mockRestore())
+  codex.event({ type: 'question', threadId: 'workshop', text: 'Private question' })
+  await expect.poll(() => post.mock.calls.length).toBe(1)
+  const [url, init] = post.mock.calls[0]!
+  expect([url, init?.method]).toEqual(['https://connect.saysotto.com/v1/push', 'POST'])
+  expect(JSON.parse(String(init?.body)).token === push.token).toBe(true)
 })
 
 it('moves Connect to a new relay and keeps one attachment after switching off and on', async () => {
