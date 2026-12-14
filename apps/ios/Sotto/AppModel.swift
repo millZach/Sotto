@@ -4376,7 +4376,8 @@ struct WatcherPageWatch: Equatable {
 
     func pair(link: ConnectLink) async {
         guard case .confirm(let current) = addStep, current == link, pairFeedback == nil else { return }
-        if let saved = pairedComputer(for: link) {
+        let saved = pairedComputer(for: link)
+        if let saved {
             guard !working, storageReady, saved.connect?.relayAddress != link.relayAddress else { return }
             let generation = pairGeneration
             working = true
@@ -4388,13 +4389,18 @@ struct WatcherPageWatch: Equatable {
                 computers[index] = updated
                 closeAdding()
                 await connect(saved.hostID)
+                return
+            } catch ConnectProblem.refused {
+                // The computer forgot this phone. Verification left the link unused, so it can pair us afresh.
+                guard generation == pairGeneration else { return }
+                working = false
             } catch {
                 guard generation == pairGeneration else { return }
                 pairFeedback = error.localizedDescription; working = false
+                return
             }
-            return
         }
-        await pair {
+        await pair(replacing: saved) {
             do { return try await finder.pair(link: link) }
             catch ConnectProblem.refused {
                 throw ClientError.rejected(String(localized: "This Connect link may have expired or been used. Nothing changed. Make a new link on the computer and scan it again.", comment: "The computer refused a one-use Connect link."))
@@ -4409,7 +4415,7 @@ struct WatcherPageWatch: Equatable {
     }
 
     /// Check storage before spending either kind of code. Once spent, keep the pairing even after Cancel.
-    private func pair(_ redeem: () async throws -> SavedComputer) async {
+    private func pair(replacing saved: SavedComputer? = nil, _ redeem: () async throws -> SavedComputer) async {
         #if DEBUG && os(iOS)
         if isUIFixture { return }
         #endif
@@ -4417,21 +4423,31 @@ struct WatcherPageWatch: Equatable {
         let current = pairGeneration
         do {
             try keychain.checkWritable()
-            let computer = try await redeem()
+            var computer = try await redeem()
             // Markers from an earlier pairing with this computer must never attach to the new client.
             let markers = pending.filter { $0.hostID != computer.hostID }
+            var updated = computers
             var savedCredential = false
             do {
-                // A Connect link gives us the host ID only after redemption. Never overwrite a saved pairing.
-                if let existing = self.computer(computer.hostID) { throw ClientError.rejected(alreadyPaired(existing)) }
+                // Only the saved pairing refused at the new address may be replaced.
+                if let saved {
+                    guard computer.hostID == saved.hostID, let index = updated.firstIndex(of: saved) else { throw ClientError.invalidIdentity }
+                    computer.localName = saved.localName
+                    updated[index] = computer
+                } else {
+                    if let existing = self.computer(computer.hostID) { throw ClientError.rejected(alreadyPaired(existing)) }
+                    updated.append(computer)
+                }
                 try keychain.write(computer, account: ComputerStore.account(computer.hostID))
                 savedCredential = true
-                if let computerIndexAccount { try keychain.write(computers.map(\.hostID).filter { $0 != computer.hostID } + [computer.hostID], account: computerIndexAccount) }
+                if saved == nil, let computerIndexAccount { try keychain.write(updated.map(\.hostID), account: computerIndexAccount) }
                 try keychain.write(markers, account: ComputerStore.pendingAccount)
             } catch {
                 // Roll back before the network wait: Cancel can open another Add flow while
                 // revocation waits, and that flow may save a newer pairing for this computer.
-                if savedCredential {
+                if savedCredential, let saved {
+                    try? keychain.write(saved, account: ComputerStore.account(saved.hostID))
+                } else if savedCredential {
                     try? keychain.remove(account: ComputerStore.account(computer.hostID))
                     if let computerIndexAccount { try? keychain.write(computers.map(\.hostID), account: computerIndexAccount) }
                 }
@@ -4441,7 +4457,7 @@ struct WatcherPageWatch: Equatable {
                 throw error
             }
             pending = markers
-            computers = computers.filter { $0.hostID != computer.hostID } + [computer]
+            computers = updated
             live[computer.hostID] = Live()
             // Sheet state belongs to whichever Add computer is open now; a pairing that finishes after
             // Cancel is saved but leaves a newer sheet alone.
