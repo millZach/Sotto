@@ -18,7 +18,7 @@ import { hostPairingSchema } from '../../src/shared/hostProtocol'
 import type { HostServiceFixture } from '../fixtures/adapterFixture'
 import { codexFixture, codexFixtureSkips } from '../fixtures/codexFixture'
 import { startFixtureHeadlessHost } from '../fixtures/desktopHostStack'
-import { fakeConnectRelay } from '../fixtures/fakeConnectRelay'
+import { fakeConnectRelay, GUID } from '../fixtures/fakeConnectRelay'
 import { describeHostServiceContract } from './hostServiceContract'
 
 type Relay = Awaited<ReturnType<typeof fakeConnectRelay>>
@@ -68,7 +68,7 @@ async function phoneEndpoint(phone: Awaited<ReturnType<typeof openPhone>>) {
   })
   let frames: SocketFrames | undefined
   server.on('upgrade', (request, stream, head) => {
-    const accept = createHash('sha1').update(request.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    const accept = createHash('sha1').update(request.headers['sec-websocket-key'] + GUID).digest('base64')
     stream.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
     const send = phone.socket(1, message => frames?.sendText(message.toString('utf8')))
     frames = new SocketFrames(stream, false, send)

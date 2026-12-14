@@ -52,6 +52,7 @@ interface Computer {
 interface Phone {
   send(record: Buffer): void
   admit(): void
+  close?(): void
   onFrame(stream: number, text: string, session: HostSession): void
 }
 
@@ -156,6 +157,7 @@ export function connectSessions(computer: Computer) {
       if (call.call === 'revoke') {
         const revoked = await pairing.revoke(clientId)
         answer('revoke', { v: 1, hostId, revoked })
+        phone.close?.()
         computer.onRevoked?.(clientId)
         close()
         return

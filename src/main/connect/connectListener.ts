@@ -1,4 +1,4 @@
-import { startSocketServer, type PeerFrames, type SocketServerOptions } from '../../host/socketServer'
+import { startSocketServer, type PeerTransport, type SocketServerOptions } from '../../host/socketServer'
 import { connectSessions } from './connectSession'
 import { ConnectKeyError, INVALID_RELAY_ADDRESS } from './keys'
 import { relayOrigin } from './relayAddress'
@@ -41,12 +41,14 @@ export async function startConnectListener(options: ConnectListenerOptions) {
       const session = sessions.open({
         send: record => relay.send(connection, record),
         admit: () => relay.admit(connection),
+        close: () => relay.close(connection),
         onFrame(stream, text, auth) {
           let receive = streams.get(stream)
           if (!receive) {
-            const frames: PeerFrames = {
+            const frames: PeerTransport = {
               get isClosed() { return closed },
               onClose(listener) { ended.add(listener); return () => ended.delete(listener) },
+              // Closing any peer ends all streams. The phone must open a new relay connection.
               close: () => relay.close(connection),
               send(value) { return this.sendText(JSON.stringify(value)) },
               sendText(message) {

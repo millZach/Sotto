@@ -5,7 +5,7 @@ import { attachMessage, relayIdOf } from '../../src/main/connect/keys'
 import { FROM_COMPUTER, PROOF_LENGTH, TO_COMPUTER } from '../../src/main/connect/relayClient'
 
 const ORIGIN = 'https://relay.example'
-const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+export const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 // src/host/socketFrames.ts accepts text only. The relay carries unfragmented binary RFC 6455 frames.
 const FIN = 1 << 7
