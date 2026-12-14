@@ -84,4 +84,7 @@ it('keeps the old page outside Owl, then lets a keyboard user set a relay, copy 
   await user.click(pair)
   await user.click(await page.findByRole('button', { name: 'Close' }))
   expect(connectLink).toHaveBeenLastCalledWith('cancel')
+  connectLink.mockResolvedValueOnce(null)
+  await user.click(pair)
+  expect(await page.findByRole('group', { name: 'Pairing code' })).toHaveTextContent('K7MX3QPD')
 })

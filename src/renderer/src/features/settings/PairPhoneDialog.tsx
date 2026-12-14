@@ -50,8 +50,8 @@ export function PairPhone({ bridge, state, machine, connect, buttonRef }: {
     setFailure(null)
     setBusy(true)
     try {
-      const link = withLink ? await bridge.connectLink!('mint').catch(() => null) : null
-      if (withLink && !link) {
+      const link = withLink ? await bridge.connectLink!('mint').catch(() => undefined) : null
+      if (link === undefined || (link === null && !tailnet)) {
         setPairing(null)
         setFailure('make-link')
         return
