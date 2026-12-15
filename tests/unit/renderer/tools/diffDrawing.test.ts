@@ -27,6 +27,24 @@ describe('changedWords', () => {
   it('leaves a very long line alone rather than compare it', () => {
     expect(changedWords('a '.repeat(7_000), 'b '.repeat(7_000))).toBeNull()
   })
+
+  it('handles non-ASCII Unicode whitespace and accented/CJK letters identically in prose and code', () => {
+    const nbspBefore = 'café\u00a0résumé\u3000東京\u202funchanged'
+    const nbspAfter = 'café\u00a0naïve\u3000大阪\u202funchanged'
+    const words = changedWords(nbspBefore, nbspAfter, true)!
+    expect(marked(nbspBefore, words.before)).toEqual(['résumé\u3000東京'])
+    expect(marked(nbspAfter, words.after)).toEqual(['naïve\u3000大阪'])
+    const segments = wordSegments(nbspBefore, nbspAfter)!
+    expect(readOnce(nbspBefore, nbspAfter, segments)).toBe('café\u00a0[-résumé\u3000東京-]{+naïve\u3000大阪+}\u202funchanged')
+    expect(editWeight(nbspBefore, nbspAfter, segments)).toBe('edited')
+  })
+
+  it('keeps whitespace-only changes intact without trimming them away', () => {
+    const before = 'a\u00a0b', after = 'a   b'
+    const words = changedWords(before, after)!
+    expect(marked(before, words.before)).toEqual(['\u00a0'])
+    expect(marked(after, words.after)).toEqual(['   '])
+  })
 })
 
 /** A line read once as text: kept words plain, then [-went-]{+came+} at each change. */
@@ -199,6 +217,75 @@ describe('markdownPaint', () => {
 
   it('leaves plain words alone', () => {
     expect(markdownPaint('Just a sentence with a * star.')).toEqual({})
+  })
+
+  it('handles indented fences, tables, empty links, non-heading hashes, and Unicode leading spaces', () => {
+    expect(markdownPaint('   ```ts')).toEqual({ shape: 'fence', tokens: [{ start: 0, end: 8, className: 'diff-md-mark diff-md-kept' }] })
+    expect(markdownPaint('\u3000~~~')).toEqual({ shape: 'fence', tokens: [{ start: 0, end: 4, className: 'diff-md-mark diff-md-kept' }] })
+    expect(markdownPaint('  | a | b |  ')).toEqual({ shape: 'table' })
+    expect(markdownPaint('#**bold**').tokens?.map(t => t.className)).toEqual(['diff-md-mark', 'diff-md-strong', 'diff-md-mark'])
+    expect(markdownPaint('[](https://example.com)').tokens?.map(t => [t.start, t.end, t.className])).toEqual([
+      [0, 1, 'diff-md-mark'],
+      [1, 23, 'diff-md-mark'],
+    ])
+    expect(markdownPaint('\u3000- item').shape).toBe('list')
+  })
+})
+
+describe('paintedParts', () => {
+  it('cuts sorted non-overlapping tokens and marks without losing or splitting characters', () => {
+    const text = 'const value = 42'
+    expect(paintedParts(text, { tokens: [{ start: 0, end: 5, className: 'kw' }, { start: 14, end: 16, className: 'num' }] })).toEqual([
+      { text: 'const', className: 'kw', marked: false },
+      { text: ' value = ', className: undefined, marked: false },
+      { text: '42', className: 'num', marked: false },
+    ])
+    expect(paintedParts(text, {
+      tokens: [{ start: 0, end: 5, className: 'kw' }, { start: 6, end: 11, className: 'id' }],
+      marks: [{ start: 3, end: 8 }],
+    })).toEqual([
+      { text: 'con', className: 'kw', marked: false },
+      { text: 'st', className: 'kw', marked: true },
+      { text: ' ', className: undefined, marked: true },
+      { text: 'va', className: 'id', marked: true },
+      { text: 'lue', className: 'id', marked: false },
+      { text: ' = 42', className: undefined, marked: false },
+    ])
+  })
+
+  it('falls back cleanly for unsorted, overlapping, zero-length, and out-of-bounds ranges', () => {
+    const text = 'abcdef'
+    expect(paintedParts(text, {
+      tokens: [{ start: 3, end: 5, className: 'b' }, { start: 1, end: 3, className: 'a' }],
+      marks: [{ start: 2, end: 4 }],
+    })).toEqual([
+      { text: 'a', className: undefined, marked: false },
+      { text: 'b', className: 'a', marked: false },
+      { text: 'c', className: 'a', marked: true },
+      { text: 'd', className: 'b', marked: true },
+      { text: 'e', className: 'b', marked: false },
+      { text: 'f', className: undefined, marked: false },
+    ])
+    expect(paintedParts(text, {
+      tokens: [{ start: 0, end: 4, className: 'a' }, { start: 2, end: 6, className: 'b' }],
+    }).map(p => p.text).join('')).toBe(text)
+    expect(paintedParts(text, {
+      tokens: [{ start: 2, end: 2, className: 'empty' }],
+    })).toEqual([
+      { text: 'ab', className: undefined, marked: false },
+      { text: 'cdef', className: undefined, marked: false },
+    ])
+    expect(paintedParts(text, {
+      tokens: [{ start: 4, end: 20, className: 'clamp' }],
+    })).toEqual([
+      { text: 'abcd', className: undefined, marked: false },
+      { text: 'ef', className: 'clamp', marked: false },
+    ])
+    // NaN boundaries must reject the fast path and match the fallback Set path.
+    expect(paintedParts(text, { marks: [{ start: 0, end: Number.NaN }] })).toEqual([
+      { text: 'abcdef', className: undefined, marked: true },
+      { text: '', className: undefined, marked: true },
+    ])
   })
 })
 
