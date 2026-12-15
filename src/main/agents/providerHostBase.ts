@@ -1,6 +1,7 @@
 import type { AgentHostSnapshot, AgentThread } from '../../shared/agents'
 import type { AgentActivity, OwnServerTurn } from '../../shared/agentActivity'
 import type { AgentBackgroundWork } from '../../shared/agentMonitoring'
+import type { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { ActivitySubscribers, certifyActivityView, cloneActivitySnapshot } from './activitySnapshots'
 import { AdapterThreadChanges, restOf } from './adapterThreadChanges'
 import type { BrowserAgentTools } from './browserAgentServer'
@@ -127,6 +128,15 @@ export abstract class ProviderHostBase implements ProviderHost {
       ...(error !== undefined ? { error } : {}), ...(ownServer !== undefined ? { ownServer } : {}),
     })
     this.changed(id)
+  }
+
+  /** Removes a thread alias directly from disk when `forgetThread` runs before `connect()` loads the alias store (ADR-0140). */
+  protected async forgetUnloadedAlias<Alias>(store: AtomicJsonStore<Record<string, Alias>>, id: string): Promise<void> {
+    const current = await store.read()
+    if (!Object.hasOwn(current, id)) return
+    const next = { ...current }
+    delete next[id]
+    await store.write(next)
   }
 
   subscribe(listener: (snapshot: AgentHostSnapshot) => void): () => void {

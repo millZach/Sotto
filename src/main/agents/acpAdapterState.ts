@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { agentProjectSchema } from '../../shared/agents'
-import type { AtomicJsonStore } from '../storage/atomicJsonStore'
 
 /** SHA-256 hex digest of UTF-8 text, used to match sent prompts without storing message text. */
 export function sha256Digest(text: string): string {
@@ -295,13 +294,4 @@ export function activeAcpTurn<Origin extends AcpOriginLike>(replyPrefix: string,
 /** A turn already settled when first observed (external user input or live work without an active Sotto prompt). */
 export function settledAcpTurn<Origin = AcpOrigin>(replyPrefix: string, key: string): AcpLiveTurn<Origin> {
   return { places: new AcpTurnPlaces(replyPrefix, key), origin: undefined, taken: true, ended: true, wake: undefined }
-}
-
-/** Removes a thread alias directly from disk when `forgetThread` runs before `connect()` has loaded the alias store (ADR-0140). */
-export async function forgetUnloadedAcpAlias<Alias>(store: AtomicJsonStore<Record<string, Alias>>, id: string): Promise<void> {
-  const current = await store.read()
-  if (!(id in current)) return
-  const next = { ...current }
-  delete next[id]
-  await store.write(next)
 }

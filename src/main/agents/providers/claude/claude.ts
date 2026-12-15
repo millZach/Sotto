@@ -2563,13 +2563,7 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      await this.inAliasOrder(async () => {
-        const current = await this.aliasStore.read()
-        if (!(id in current)) return
-        const next = { ...current }
-        delete next[id]
-        await this.aliasStore.write(next)
-      })
+      await this.inAliasOrder(() => this.forgetUnloadedAlias(this.aliasStore, id))
       return
     }
     if (!this.aliases[id]) return
