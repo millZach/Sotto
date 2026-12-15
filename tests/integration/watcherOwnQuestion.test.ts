@@ -10,7 +10,7 @@ import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
 import { DesktopHostRouter } from '../../src/main/hosts/desktopHostRouter'
 import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
-import type { AgentCommand, AgentState, AgentThread } from '../../src/shared/agents'
+import type { AgentState, AgentThread } from '../../src/shared/agents'
 import { watcherQuestionRequestId, WATCHER_QUESTION_FIELD } from '../../src/shared/watcherQuestions'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
@@ -134,8 +134,7 @@ it('takes the window’s answer on this computer while Watcher works and another
   // forge holds no question of Watcher's, so its host refuses an answer to one as stale, as its socket server does.
   const forgeId = randomUUID(), forgeState = emptyDesktopState(forgeId)
   forgeState.host.connected = true; forgeState.connection = 'connected'
-  const forgeCommand = vi.fn(async (_command: AgentCommand): Promise<AgentState> => {
-    void _command
+  const forgeCommand = vi.fn(async (): Promise<AgentState> => {
     throw new HostConnectionError('This request has already changed or been answered. Refresh the thread before answering.', 'stale_request')
   })
   const router = new DesktopHostRouter(() => emptyDesktopState(f.control.hostId()), { watcherEnabled: true })

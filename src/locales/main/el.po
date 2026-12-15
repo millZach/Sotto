@@ -4259,7 +4259,7 @@ msgid "Watcher can search this account’s mail and read its messages, until you
 msgstr ""
 
 #: src/main/hosts/desktopHostRouter.ts
-msgid "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent."
+msgid "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent. Turn on Run the local host in Settings > Hosts & phones, restart Sotto and answer again."
 msgstr ""
 
 #: src/main/automation/taskRuns.ts

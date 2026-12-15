@@ -1294,23 +1294,26 @@ describe('settings on several computers (ADR-0074)', () => {
     expect(only.command).not.toHaveBeenCalled()
     alone.dispose()
   })
-  it('sends an answer on a card of Watcher’s own question to this computer whichever host is selected or named (#2228)', async () => {
+  it('sends an answer on a card of Watcher’s own question to this computer whichever host is selected (#2228)', async () => {
     const { router, local, remote } = twoComputers()
     const requestId = watcherQuestionRequestId(randomUUID())
     // The card sends Watcher's own thread ID, which names no host; forge was selected on December 15, 2026.
     await router.command({ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' }, desktopWindowClient())
-    // A host-keyed ID still goes to this computer, where Watcher keeps its questions, in this computer's own IDs.
-    await router.command({ type: 'answer', threadId: hostEntityKey(REMOTE, 'thread'), requestId, answer: '', skipped: true }, desktopWindowClient())
+    // An ID keyed to this computer goes there too, in this computer's own IDs.
+    await router.command({ type: 'answer', threadId: hostEntityKey(LOCAL, 'thread'), requestId, answer: '', skipped: true }, desktopWindowClient())
     expect(local.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' },
       { type: 'answer', threadId: 'thread', requestId, answer: '', skipped: true }])
-    // A card of a thread's own goes to the selected host, as before.
+    // A card that names forge, and a card of a thread's own, go to forge as before.
+    await router.command({ type: 'answer', threadId: hostEntityKey(REMOTE, 'thread'), requestId, answer: 'Yes' }, desktopWindowClient())
     await router.command({ type: 'answer', threadId: 'thread', requestId: 'native-request', answer: 'Yes' }, desktopWindowClient())
-    expect(remote.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'answer', threadId: 'thread', requestId: 'native-request', answer: 'Yes' }])
+    expect(remote.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'answer', threadId: 'thread', requestId, answer: 'Yes' },
+      { type: 'answer', threadId: 'thread', requestId: 'native-request', answer: 'Yes' }])
+    expect(local.command).toHaveBeenCalledTimes(2)
     router.dispose()
     const alone = new DesktopHostRouter(emptyDesktopState), only = fixture(REMOTE, 'remote')
     alone.add(only.connection); alone.select(REMOTE)
     await expect(alone.command({ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' }, desktopWindowClient()))
-      .rejects.toThrow('Watcher’s questions are kept on this computer')
+      .rejects.toThrow('Turn on Run the local host in Settings > Hosts & phones')
     expect(only.command).not.toHaveBeenCalled()
     alone.dispose()
   })

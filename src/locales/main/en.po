@@ -4260,8 +4260,8 @@ msgid "Watcher can search this account’s mail and read its messages, until you
 msgstr "Watcher can search this account’s mail and read its messages, until you stop it."
 
 #: src/main/hosts/desktopHostRouter.ts
-msgid "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent."
-msgstr "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent."
+msgid "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent. Turn on Run the local host in Settings > Hosts & phones, restart Sotto and answer again."
+msgstr "Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent. Turn on Run the local host in Settings > Hosts & phones, restart Sotto and answer again."
 
 #: src/main/automation/taskRuns.ts
 msgid "What it printed is not one JSON object of at most 16 KB."
