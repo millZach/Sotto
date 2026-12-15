@@ -9,7 +9,7 @@ import { WorkspaceHost } from '../../src/main/agents/workspace'
 import { createAgentRuntime } from '../../src/main/agents/runtime'
 import { RESUME_RECORD_MAX_AGE_MS } from '../../src/main/agents/restartResume'
 import { immutableModels, isImmutableModels } from '../../src/main/agents/activitySnapshots'
-import { modelsWithoutMuse } from '../../src/main/agents/museGate'
+import { modelsWithoutHeld } from '../../src/main/agents/heldProviderGate'
 import { ThreadStore } from '../../src/main/agents/threadStore'
 import { SubagentStore } from '../../src/main/agents/subagentStore'
 import { startHeadlessHost } from '../../src/host'
@@ -22,7 +22,7 @@ import { hostEntityKey } from '../../src/shared/clientIdentity'
 import { FakeProviderHost } from '../fixtures/fakeProviderHost'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
 import { testCredentials } from '../fixtures/testCredentials'
-import { heldProvidersOf } from '../../src/shared/heldProviders'
+import { heldProvidersOf, type HeldProviders } from '../../src/shared/heldProviders'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close() })
@@ -66,13 +66,14 @@ it('keeps enabled Watcher work available on a legacy host while Muse is disabled
   expect(result.error).toBeNull()
   expect(control.control.shell().activeThreadId).toBe('session-workshop')
 })
+const MUSE_HELD: HeldProviders = new Set(['muse'])
 it('keeps certified catalog sharing after hiding cached Muse and leaves ordinary catalogs whole', () => {
   const models = immutableModels(snapshot('synthetic').models)
-  const visible = modelsWithoutMuse(models)
+  const visible = modelsWithoutHeld(models, MUSE_HELD)
   expect(visible.map(model => model.providerId)).toEqual(['codex'])
   expect(isImmutableModels(visible)).toBe(true)
-  expect(modelsWithoutMuse(models)).toBe(visible)
-  expect(modelsWithoutMuse(visible)).toBe(visible)
+  expect(modelsWithoutHeld(models, MUSE_HELD)).toBe(visible)
+  expect(modelsWithoutHeld(visible, MUSE_HELD)).toBe(visible)
 })
 async function owlProfile(root: string) {
   const owl = new WorkspaceHost(new FakeProviderHost(snapshot(root)), root, { historyEnabled: () => true, watcherEnabled: true, heldProviders: heldProvidersOf({ muse: true }) })

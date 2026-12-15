@@ -5,7 +5,6 @@ import { findCli, type CliLookupOptions } from './cliLookup'
 
 /** Only these public release tracks are accepted by the maker's launchers (ADR-0079). */
 export type MuseChannel = 'muse-stable' | 'muse-canary'
-export const MUSE_INSTALL_GUIDE = 'https://dev.meta.ai/docs/muse-code/'
 const MUSE_VERSION = /^(\d+)\.(\d+)\.(\d+)-R(\d+)(?:\.(\d+))?$/u
 const SEMANTIC_VERSION = /^(\d+)\.(\d+)\.(\d+)$/u
 const RECORD_BYTES = 128

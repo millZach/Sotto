@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { SocketHostService } from '../../../src/main/agents/socketHostService'
 import { immutableModels, isImmutableModels } from '../../../src/main/agents/activitySnapshots'
-import { clientUpdateEnumerationUsesMuse, commandUsesMuse, modelsWithoutMuse } from '../../../src/main/agents/museGate'
+import { heldProviderOfClientUpdateEnumeration, heldProviderOfCommand, modelsWithoutHeld } from '../../../src/main/agents/heldProviderGate'
 import { desktopWindowClient } from '../../../src/main/agents/hostService'
 import { DesktopHostRouter, type DesktopHostConnection } from '../../../src/main/hosts/desktopHostRouter'
 import { emptyDesktopState } from '../../../src/main/hosts/inactiveLocalHost'
@@ -11,7 +11,9 @@ import type { HostRequest } from '../../../src/shared/hostProtocol'
 import { watcherHostControlSchema, watcherHostReadSchema, type WatcherHostControl, type WatcherHostRead, type WatcherHostProjection } from '../../../src/shared/watcherHost'
 import { watcherToolSchemas } from '../../../src/shared/watcher'
 import { centerHostId, centerTime, watcherRecordFixture, watcherToolFixtures } from '../../fixtures/watcher'
-import { heldProvidersOf } from '../../../src/shared/heldProviders'
+import { heldProvidersOf, type HeldProviders } from '../../../src/shared/heldProviders'
+
+const MUSE_HELD: HeldProviders = new Set(['muse'])
 
 const cleanup: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
@@ -194,10 +196,10 @@ it('omits a label-only Muse model from the Watcher snapshot without changing its
 it('preserves certified catalog sharing when hiding a label-only Muse model', () => {
   const catalog = immutableModels([{ id: 'raw-muse', provider: 'Muse', name: 'Muse', ready: true },
     { id: 'model', providerId: 'codex', provider: 'Codex', name: 'Ordinary', ready: true }])
-  const visible = modelsWithoutMuse(catalog)
+  const visible = modelsWithoutHeld(catalog, MUSE_HELD)
   expect(visible.map(item => item.id)).toEqual(['model'])
   expect(isImmutableModels(visible)).toBe(true)
-  expect(modelsWithoutMuse(catalog)).toBe(visible)
+  expect(modelsWithoutHeld(catalog, MUSE_HELD)).toBe(visible)
   expect(catalog.map(item => item.id)).toEqual(['raw-muse', 'model'])
 })
 it.each(['command', 'detail'] as const)('keeps an omitted known Muse thread behind the ordinary direct socket %s gate', async kind => {
@@ -276,9 +278,9 @@ for (const boundary of ['router', 'socket'] as const) {
   })
 }
 it('keeps the initial gate explicit-only while unknown raw wildcard enumeration refuses', () => {
-  expect(commandUsesMuse({ type: 'check-client-updates' })).toBe(false)
-  expect(clientUpdateEnumerationUsesMuse({ type: 'check-client-updates' })).toBe(true)
-  expect(clientUpdateEnumerationUsesMuse({ type: 'queue-client-updates', providers: ['codex'] })).toBe(false)
+  expect(heldProviderOfCommand({ type: 'check-client-updates' }, MUSE_HELD)).toBeUndefined()
+  expect(heldProviderOfClientUpdateEnumeration({ type: 'check-client-updates' }, MUSE_HELD)).toBe('muse')
+  expect(heldProviderOfClientUpdateEnumeration({ type: 'queue-client-updates', providers: ['codex'] }, MUSE_HELD)).toBeUndefined()
 })
 it('hides held Muse updates on every clientHosts entry and sends a named ordinary queue to its own machine', async () => {
   const localId = '22222222-2222-4222-8222-222222222222'
