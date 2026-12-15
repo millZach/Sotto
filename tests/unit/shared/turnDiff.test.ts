@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { turnPatch } from '../../../src/shared/turnDiff'
+import { shortestEdits, turnPatch } from '../../../src/shared/turnDiff'
 describe('a turn’s file as a unified patch', () => {
 
   it('writes added and deleted files with their counts and headers', () => {
@@ -29,5 +29,42 @@ describe('a turn’s file as a unified patch', () => {
     const hunk = (before: string, after: string) => turnPatch('f.txt', before, after, false, 0).patch.split('\n').find(line => line.startsWith('@@'))
     expect(hunk('a\nb\n', 'a\nx\nb\n')).toBe('@@ -1,0 +2 @@')
     expect(hunk('a\nx\nb\n', 'a\nb\n')).toBe('@@ -2 +1,0 @@')
+  })
+
+  it('grows Myers frontier and trace buffers cleanly across capacity boundaries and handles zero/negative limits', () => {
+    expect(shortestEdits(['a', 'b'], ['a', 'b'], -1)).toBeNull()
+    expect(shortestEdits(['a', 'b'], ['a', 'b'], 0)).toEqual([
+      { kind: 'same', old: 0, new: 0 },
+      { kind: 'same', old: 1, new: 1 },
+    ])
+    expect(shortestEdits(['a', 'b'], ['a', 'c'], 0)).toBeNull()
+
+    // 40 edits exceeds both INITIAL_V_CAP (32) and INITIAL_TRACE_CAP (256 ints).
+    const base = Array.from({ length: 120 }, (_, i) => `l${i}`)
+    const edited = base.slice()
+    for (let i = 0; i < 20; i++) edited[i * 5] = `changed${i}`
+    const edits = shortestEdits(base, edited, 100)!
+    expect(edits).not.toBeNull()
+    expect(edits.filter(e => e.kind !== 'same')).toHaveLength(40)
+    expect(shortestEdits(base, edited, 39)).toBeNull()
+  })
+
+  it('numbers fallback (>1000-edit) pure insertions and deletions accurately with and without context', () => {
+    const prefix = Array.from({ length: 5 }, (_, i) => `pre ${i}`)
+    const suffix = Array.from({ length: 5 }, (_, i) => `suf ${i}`)
+    const inserted = Array.from({ length: 1_050 }, (_, i) => `ins ${i}`)
+    const before = `${[...prefix, ...suffix].join('\n')}\n`
+    const after = `${[...prefix, ...inserted, ...suffix].join('\n')}\n`
+
+    const insertNoCtx = turnPatch('big.ts', before, after, false, 0)
+    expect(insertNoCtx).toMatchObject({ additions: 1_050, deletions: 0 })
+    expect(insertNoCtx.patch).toContain('@@ -5,0 +6,1050 @@')
+
+    const insertWithCtx = turnPatch('big.ts', before, after, false, 3)
+    expect(insertWithCtx.patch).toContain('@@ -3,6 +3,1056 @@')
+
+    const deleteNoCtx = turnPatch('big.ts', after, before, false, 0)
+    expect(deleteNoCtx).toMatchObject({ additions: 0, deletions: 1_050 })
+    expect(deleteNoCtx.patch).toContain('@@ -6,1050 +5,0 @@')
   })
 })
