@@ -8,6 +8,10 @@ import UIKit
     private static let fixture = ["--ui-fixture", "--reset-ui-preferences"]
 
     private static var needsPortraitSettle = false
+    /// Set by `verify-ui.sh` on the large simulator (`TEST_RUNNER_SOTTO_EXPECT_REDUCE_MOTION=1`) so the suite
+    /// proves `UIAccessibility.isReduceMotionEnabled` is actually active in UIKit at runtime.
+    private static let expectReduceMotion = ProcessInfo.processInfo.environment["SOTTO_EXPECT_REDUCE_MOTION"] == "1"
+    private static var verifiedReduceMotion = false
     /// Set whenever a journey rotates the simulator so teardown forces a clean cold launch for the next journey even
     /// after rotating back to portrait.
     private static var rotatedDuringTest = false
@@ -63,6 +67,11 @@ import UIKit
 
     override func setUpWithError() throws {
         continueAfterFailure = false
+        if Self.expectReduceMotion && !Self.verifiedReduceMotion {
+            XCTAssertTrue(UIAccessibility.isReduceMotionEnabled,
+                          "The large simulator must run with Reduce Motion enabled (this shard's reduced-motion coverage is invalid)")
+            Self.verifiedReduceMotion = true
+        }
         if Self.needsPortraitSettle || XCUIDevice.shared.orientation != .portrait {
             XCUIDevice.shared.orientation = .portrait
         }

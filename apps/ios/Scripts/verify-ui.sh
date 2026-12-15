@@ -86,14 +86,39 @@ while IFS="$(printf '\t')" read -r size device_type runtime; do
     xcrun simctl boot "$device_id"
     xcrun simctl bootstatus "$device_id" -b
     # Large-device screenshots also exercise the operating system's reduced-motion setting.
+    expect_reduce_motion=0
     if [ "$size" = large ]; then
-        xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES
-        # Relaunch the simulator so SpringBoard applies the accessibility preference.
-        xcrun simctl shutdown "$device_id"
-        xcrun simctl boot "$device_id"
-        xcrun simctl bootstatus "$device_id" -b
-        xcrun simctl ui "$device_id" content_size accessibility-large
-        xcrun simctl ui "$device_id" content_size > "$run_dir/large-content-size.txt"
+        expect_reduce_motion=1
+        xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES </dev/null
+        if ! xcrun simctl spawn "$device_id" defaults read com.apple.Accessibility ReduceMotionEnabled </dev/null > "$run_dir/large-reduce-motion.txt" \
+            || ! grep -Eq '^[[:space:]]*1[[:space:]]*$' "$run_dir/large-reduce-motion.txt"
+        then
+            echo "verify-ui.sh: Reduce Motion did not stick on the large simulator." >&2
+            exit 1
+        fi
+        # Restart only SpringBoard so it reloads the accessibility preference without a second full simulator boot;
+        # fall back to rebooting the simulator if kickstart fails.
+        if xcrun simctl spawn "$device_id" launchctl kickstart -k system/com.apple.SpringBoard </dev/null; then
+            # Wait for the old SpringBoard to exit and the restarted SpringBoard UI service to answer before setting
+            # content_size or status_bar overrides.
+            sleep 2
+            sb_wait=0
+            while [ "$sb_wait" -lt 15 ]; do
+                if xcrun simctl ui "$device_id" appearance </dev/null >/dev/null 2>&1; then
+                    break
+                fi
+                sleep 1
+                sb_wait=$((sb_wait + 1))
+            done
+            xcrun simctl bootstatus "$device_id" -b </dev/null
+        else
+            echo "verify-ui.sh: could not restart SpringBoard directly; falling back to rebooting the large simulator." >&2
+            xcrun simctl shutdown "$device_id" </dev/null
+            xcrun simctl boot "$device_id" </dev/null
+            xcrun simctl bootstatus "$device_id" -b </dev/null
+        fi
+        xcrun simctl ui "$device_id" content_size accessibility-large </dev/null
+        xcrun simctl ui "$device_id" content_size </dev/null > "$run_dir/large-content-size.txt"
         grep -qi 'accessibility-large' "$run_dir/large-content-size.txt"
     fi
     xcrun simctl status_bar "$device_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
@@ -115,9 +140,10 @@ while IFS="$(printf '\t')" read -r size device_type runtime; do
             set -- "$@" "$arg"
         fi
     done < "$test_args_file"
-    xcodebuild test-without-building -xctestrun "$xctestrun" \
+    TEST_RUNNER_SOTTO_EXPECT_REDUCE_MOTION="$expect_reduce_motion" \
+        xcodebuild test-without-building -xctestrun "$xctestrun" \
         -destination "platform=iOS Simulator,id=$device_id" \
-        -resultBundlePath "$result" -parallel-testing-enabled NO "$@" || status=$?
+        -resultBundlePath "$result" -parallel-testing-enabled NO "$@" </dev/null || status=$?
     if [ -d "$result" ]; then
         xcrun xcresulttool export attachments --path "$result" --output-path "$run_dir/$size-attachments"
         xcrun xcresulttool get test-results summary --path "$result" > "$run_dir/$size-summary.json"
