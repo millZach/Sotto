@@ -34,6 +34,7 @@ describe('an ElevenLabs key, checked before it is kept', () => {
   it('says a key ElevenLabs will not take is refused, one turned away for now is busy, and anything else could not be checked', async () => {
     const answers: [number | Error, SecretCheck][] = [
       [401, { ok: false, problem: 'refused' }],
+      [402, { ok: false, problem: 'unreachable' }],
       // A restricted key that may not read the account.
       [403, { ok: false, problem: 'refused' }],
       [429, { ok: false, problem: 'busy' }],
@@ -44,7 +45,15 @@ describe('an ElevenLabs key, checked before it is kept', () => {
     // A key with a line end in it is not one ElevenLabs issued, and is sent nowhere.
     const { fetcher, asked } = elevenLabs(200)
     expect(await checkElevenLabsKey(fetcher, 'sk_one\r\nX-Other: two')).toEqual({ ok: false, problem: 'refused' })
+    expect(await checkElevenLabsKey(fetcher, KEY, { base: 'not a url' })).toEqual({ ok: false, problem: 'unreachable' })
     expect(asked).toEqual([])
+    const aborted = new AbortController()
+    aborted.abort()
+    const abortCheck = await checkElevenLabsKey(async (_url, init) => {
+      if (init.signal.aborted) throw new Error('aborted')
+      return new Response('{}', { status: 200 })
+    }, KEY, { signal: aborted.signal })
+    expect(abortCheck).toEqual({ ok: false, problem: 'unreachable' })
   })
 })
 

@@ -36,6 +36,7 @@ describe('a Meshy key, checked before it is kept', () => {
       [401, { ok: false, problem: 'refused' }],
       // Meshy's free plan has no API access.
       [402, { ok: false, problem: 'refused' }],
+      [403, { ok: false, problem: 'refused' }],
       [429, { ok: false, problem: 'busy' }],
       [500, { ok: false, problem: 'unreachable' }],
       [new Error('made-up network failure'), { ok: false, problem: 'unreachable' }],
@@ -44,7 +45,15 @@ describe('a Meshy key, checked before it is kept', () => {
     // A key with a line end in it is not one Meshy issued, and is sent nowhere.
     const { fetcher, asked } = meshy(200)
     expect(await checkMeshyKey(fetcher, 'msy_one\r\nX-Other: two')).toEqual({ ok: false, problem: 'refused' })
+    expect(await checkMeshyKey(fetcher, KEY, { base: 'not a url' })).toEqual({ ok: false, problem: 'unreachable' })
     expect(asked).toEqual([])
+    const aborted = new AbortController()
+    aborted.abort()
+    const abortCheck = await checkMeshyKey(async (_url, init) => {
+      if (init.signal.aborted) throw new Error('aborted')
+      return new Response('{}', { status: 200 })
+    }, KEY, { signal: aborted.signal })
+    expect(abortCheck).toEqual({ ok: false, problem: 'unreachable' })
   })
 })
 
