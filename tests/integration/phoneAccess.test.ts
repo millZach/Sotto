@@ -17,6 +17,7 @@ import { PhoneAccess, type PhoneAccessTailscale } from '../../src/main/phones/ph
 import { serveTarget } from '../../src/main/phones/tailscale'
 import { DEFLATE_RESPONSE } from '../../src/host/socketFrames'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
+import { deferred } from '../fixtures/deferred'
 import { fakeConnectRelay, openPhone, registerPushPhone } from '../fixtures/fakeConnectRelay'
 import { rawPeer } from '../fixtures/rawHostPeer'
 import { testCredentials } from '../fixtures/testCredentials'
@@ -212,6 +213,72 @@ it('moves Connect to a new relay and keeps one attachment after switching off an
     await access.close()
     await first.close()
     await second.close()
+  }
+})
+
+it('does not attach twice when toggling Connect off and back on during key setup or resurrect Connect after close', async () => {
+  await access.close()
+  const directory = join(root, 'desktop-aba')
+  const baseKeys = desktopConnectKeyStore(await testCredentials(directory, { mode: 'xor' }))
+  const firstKeyEntered = deferred<void>()
+  const firstKeyRelease = deferred<void>()
+  let ensureCount = 0
+  const keys = {
+    read: () => baseKeys.read(),
+    ensure: async () => {
+      ensureCount++
+      const key = await baseKeys.ensure()
+      if (ensureCount === 1) {
+        firstKeyEntered.resolve()
+        await firstKeyRelease.promise
+      }
+      return key
+    },
+  }
+  const relay = await fakeConnectRelay()
+  const current = { ...settings, phoneAccess: false, connectEnabled: true, connectRelayAddress: relay.relayAddress }
+  const read = () => current
+  let socketsOpened = 0
+  const originalWebSocket = relay.webSocket
+  const counted = {
+    keys,
+    settings: read,
+    webSocket: (url: string) => { socketsOpened++; return originalWebSocket(url) },
+  }
+  access = new PhoneAccess({
+    directory, service: host.service, tailscale, settings: read, openExternal: async () => undefined,
+    connect: counted,
+  })
+  try {
+    const starting = access.start()
+    await firstKeyEntered.promise
+    // Toggle Connect OFF and immediately back ON to the same relay while the first key read is in flight.
+    current.connectEnabled = false
+    access.settingsChanged()
+    current.connectEnabled = true
+    access.settingsChanged()
+    firstKeyRelease.resolve()
+    await starting
+    await expect.poll(() => [access.connect?.status.state, relay.connections]).toEqual(['attached', 1])
+    expect(socketsOpened).toBe(1)
+
+    await access.close()
+    expect(access.connect?.status).toEqual({ state: 'off' })
+    expect(access.connect?.listener).toBeUndefined()
+    await expect.poll(() => relay.connections).toBe(0)
+
+    // A late settingsChanged after close (e.g. an overlapping admin settings update) must never reopen Connect.
+    current.connectEnabled = true
+    access.connect?.settingsChanged()
+    await access.connect?.settled()
+    expect(socketsOpened).toBe(1)
+    expect(relay.connections).toBe(0)
+    expect(access.connect?.listener).toBeUndefined()
+    expect(access.connect?.status).toEqual({ state: 'off' })
+  } finally {
+    firstKeyRelease.resolve()
+    await access.close()
+    await relay.close()
   }
 })
 
