@@ -67,38 +67,51 @@ function sameBounds(a: BrowserBounds | null, b: BrowserBounds | null): boolean {
   return a === b || (a !== null && b !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height)
 }
 
+export interface BrowserTaskRead {
+  readonly threadId: string
+  readonly link: number | 'local'
+}
+
 /**
  * Embedded pages per thread. Main owns every page and its native view; the renderer lists them, drives
  * navigation and tells main where the one visible page sits. Pages stay alive while hidden.
  */
 export class BrowserStore {
   private tasksSnapshot: readonly BrowserTask[] = []
-  private readonly taskThreads = new Set<string>()
+  /** The connection each thread's tasks were requested on. A replacement may have missed task changes. */
+  private readonly taskThreads = new Map<string, BrowserTaskRead>()
+  private readonly hostSnapshots = new WeakSet<BrowserTask>()
   /** Threads whose tasks are still to be read, oldest first, and whether a read is on its way. */
-  private readonly taskQueue: string[] = []
+  private readonly taskQueue: BrowserTaskRead[] = []
   private readingTasks = false
   taskSnapshot = (): readonly BrowserTask[] => this.tasksSnapshot
+  /** An existing page listed on focus is not a page the agent just opened. */
+  wasListedOnHost(task: BrowserTask): boolean { return this.hostSnapshots.has(task) }
   /**
-   * Subscribe before Tools opens, so background browser work can introduce itself in the player. The players watch
-   * every local thread, so their tasks are read one thread at a time: read all at once, they filled main's browser and
-   * Files limits and the pane's own list was refused as busy (#1788).
+   * Subscribe to all task changes before Tools opens. List every local thread, but only the panes and the pin
+   * on a paired host. Its link changes on reconnect, when we may have missed a task change. Read one thread at
+   * a time so the players leave room for the pane's own list in main's browser and Files limits (#1788).
    */
-  watchTasks(bridge: BrowserBridge | undefined, threadIds: readonly string[]): void {
+  watchTasks(bridge: BrowserBridge | undefined, threadIds: readonly string[], link: BrowserTaskRead['link'] = 'local'): void {
     if (!bridge) return
     this.listen(bridge)
     if (!bridge.tasks) return
     for (const threadId of threadIds) {
-      if (this.taskThreads.has(threadId)) continue
-      this.taskThreads.add(threadId)
-      this.taskQueue.push(threadId)
+      if (this.taskThreads.get(threadId)?.link === link) continue
+      const request = { threadId, link }
+      this.taskThreads.set(threadId, request)
+      this.taskQueue.push(request)
     }
     void this.readTasks(bridge)
   }
+  private superseded(request: BrowserTaskRead): boolean { return this.taskThreads.get(request.threadId) !== request }
   private async readTasks(bridge: BrowserBridge): Promise<void> {
     if (this.readingTasks) return
     this.readingTasks = true
     try {
-      for (let threadId = this.taskQueue.shift(); threadId !== undefined; threadId = this.taskQueue.shift()) {
+      for (let request = this.taskQueue.shift(); request; request = this.taskQueue.shift()) {
+        if (this.superseded(request)) continue
+        const { threadId, link } = request
         // A bridge that refuses another host's thread throws before the promise exists. That must not
         // skip the rest of the list or unmount the page, and the thread must not stay marked watched.
         let listed: Promise<ToolsResult<readonly BrowserTask[]>>
@@ -106,8 +119,12 @@ export class BrowserStore {
         const result = await listed
         // Another bridge took over meanwhile and queued its own threads; the answer was for the old one.
         if (this.subscribed !== bridge) return
+        if (this.superseded(request)) continue
         if (!result.ok) { this.taskThreads.delete(threadId); continue }
-        for (const task of result.value) this.receiveTask(task)
+        for (const task of result.value) {
+          if (link !== 'local') this.hostSnapshots.add(task)
+          this.receiveTask(task)
+        }
       }
     } finally {
       this.readingTasks = false

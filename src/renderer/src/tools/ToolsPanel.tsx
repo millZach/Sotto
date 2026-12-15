@@ -83,6 +83,7 @@ const COVERING_SURFACES: ReadonlySet<ToolSurfaceId> = new Set(['changes', 'pull-
 
 export interface ToolsPanelProps {
   readonly focusedThreadId: string | null
+  readonly paneThreadIds?: readonly string[] | undefined
   readonly state: AgentState
   /** Accepted for the shared tools slot; Files never sends agent commands or changes selection. */
   readonly command?: AgentConnection['command']
@@ -265,7 +266,7 @@ function useTransientStatus(): [string, (message: string) => void] {
  * The shared tools panel beside the thread panes. Agents follows the focused thread; the working-copy surfaces
  * follow the pin when set. The panel docks only while the panes keep a readable width; otherwise it overlays them.
  */
-export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, files: filesBridge, gitChanges, terminal, browser, subagents, antigravitySwarm, terminalView, store: storeOverride, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
+export function ToolsPanel({ focusedThreadId, paneThreadIds, state, command, onOpenBeside, files: filesBridge, gitChanges, terminal, browser, subagents, antigravitySwarm, terminalView, store: storeOverride, playerStore = browserPlayerStore, phoneStore = phonePlayerStore, cloudStore = cloudIphoneStore, cloudBridge = bridgeCloudIphone() }: ToolsPanelProps): ReactNode {
   const { t } = useLingui()
   const store = useToolsPanelStore(storeOverride)
   const chrome = useToolsPanelChrome(store)
@@ -459,7 +460,7 @@ export function ToolsPanel({ focusedThreadId, state, command, onOpenBeside, file
   const focusedBrowser = useThreadBrowser(store.browser, focusedThreadId)
 
   const player = <>
-    <BrowserPlayer state={state} focusedThreadId={focusedThreadId} bridge={browserBridge} store={store} autoShow={autoShowBrowser} playerStore={playerStore} />
+    <BrowserPlayer state={state} focusedThreadId={focusedThreadId} paneThreadIds={paneThreadIds} bridge={browserBridge} store={store} autoShow={autoShowBrowser} playerStore={playerStore} />
     <PhonePlayer state={state} focusedThreadId={focusedThreadId} bridge={browserBridge} store={store} autoShow={autoShowBrowser} phoneStore={phoneStore} cloudStore={cloudStore} cloudBridge={cloudBridge} />
   </>
   const overlay = chrome.expanded || coversThread || (measured !== null && measured - preferred < TOOLS_PANEL_MIN_PANE_WIDTH)

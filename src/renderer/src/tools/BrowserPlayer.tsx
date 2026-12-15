@@ -1,11 +1,12 @@
 import { focusedComposerField } from '../agents/promptSelection'
+import { useShared } from '../agents/stateSharing'
 import React, { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react'
 import { Globe, Minimize2, PanelRight, Pause, Play, X } from 'lucide-react'
 import { useLingui } from '@lingui/react/macro'
 import type { AgentState } from '../../../shared/agents'
 import { asksEveryTime, type BrowserBounds, type BrowserBridge, type BrowserPage, type BrowserTask } from '../../../shared/browser'
 import { useOwlFeature } from '../state/owlFeature'
-import { pageLabel, useThreadBrowser, useThreadBrowserTasks, type ThreadBrowser } from './browserStore'
+import { pageLabel, useThreadBrowser, useThreadBrowserTasks, type BrowserTaskRead, type ThreadBrowser } from './browserStore'
 import { useBrowserPageMount } from './useBrowserPageMount'
 import { useOverlayOpen } from './browserOverlay'
 import { HostPageView, threadHost, type ThreadHost } from './HostPageView'
@@ -69,6 +70,7 @@ export function playerHasPage(task: BrowserTask, browser: ThreadBrowser | undefi
 export interface BrowserPlayerProps {
   readonly state: AgentState
   readonly focusedThreadId: string | null
+  readonly paneThreadIds?: readonly string[] | undefined
   readonly bridge: BrowserBridge | undefined
   readonly store: ToolsPanelStore
   /** Whether a newly opened page opens the player on its own: **Show the browser when an agent opens a page**. */
@@ -82,15 +84,29 @@ export interface BrowserPlayerProps {
  * composer (#331); this shows only `focusedThreadId`'s own task. It steps aside, drawing and mounting nothing,
  * while Tools > Browser already shows the same thread's same page, the way the old preview did.
  */
-export function BrowserPlayer({ state, focusedThreadId, bridge, store, autoShow = true, playerStore = browserPlayerStore }: BrowserPlayerProps): ReactNode {
+export function BrowserPlayer({ state, focusedThreadId, paneThreadIds = [], bridge, store, autoShow = true, playerStore = browserPlayerStore }: BrowserPlayerProps): ReactNode {
   const { t } = useLingui()
   const chrome = useToolsPanelChrome(store)
   const quietBrowser = useOwlFeature('quiet-browser')
   const tasks = useThreadBrowserTasks(store.browser, focusedThreadId)
-  // A remote host's threads have tasks here to watch only where its browser reaches this computer (ADR-0198).
+  // The host pushes task changes for every thread (ADR-0198). Only the panes and the pin need an initial read:
+  // listing every remote thread, even one at a time, can spend the shared socket's 100 requests in a second.
   const hostedBrowser = useOwlFeature('paired-host-browser') && quietBrowser
-  const ids = state.host.threads.filter(thread => !thread.remoteHost || hostedBrowser && threadHost(state, thread.id)?.browser === true).map(thread => thread.id).join('\n')
-  useEffect(() => { store.browser.watchTasks(bridge, ids.split('\n').filter(Boolean)) }, [bridge, store, ids])
+  const visible = new Set([focusedThreadId, chrome.pinnedThreadId, ...paneThreadIds])
+  const localIds: string[] = [], hostReads: BrowserTaskRead[] = []
+  for (const thread of state.host.threads) {
+    if (!thread.remoteHost) localIds.push(thread.id)
+    else if (hostedBrowser && visible.has(thread.id)) {
+      const host = threadHost(state, thread.id)
+      if (host?.connected && host.browser) hostReads.push({ threadId: thread.id, link: host.link })
+    }
+  }
+  const localThreads = useShared(localIds)
+  const remoteThreads = useShared(hostReads)
+  useEffect(() => { store.browser.watchTasks(bridge, localThreads) }, [bridge, store, localThreads])
+  useEffect(() => {
+    for (const { threadId, link } of remoteThreads) store.browser.watchTasks(bridge, [threadId], link)
+  }, [bridge, store, remoteThreads])
 
   // The test iPhone's tasks float in the phone player instead (ADR-0045).
   const task = focusedThreadId === null || !state.host.threads.some(thread => thread.id === focusedThreadId) ? undefined : playerTask(tasks, focusedThreadId)

@@ -24,7 +24,8 @@ export function useBrowserOpensItself(enabled: boolean, focusedThreadId: string 
       if (!enabled || focusedThreadId === null || !chrome.open) return
       // The newest task is first; a test iPhone's task belongs to Tools > iPhone (ADR-0045).
       // A page the agent opened in the background stays there (ADR-0220).
-      const task = fresh.find(item => item.threadId === focusedThreadId && !item.device && !item.background && item.status === 'working')
+      const task = fresh.find(item => item.threadId === focusedThreadId && !item.device && !item.background
+        && item.status === 'working' && !store.browser.wasListedOnHost(item))
       if (!task || (chrome.pinnedThreadId ?? focusedThreadId) !== focusedThreadId) return
       if (panel.current?.contains(document.activeElement)) return
       store.setSurface('browser')
