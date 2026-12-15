@@ -12,9 +12,12 @@ import { URL } from 'node:url'
 // refuse by operation (the HTTP status the next such request is refused with, once, or `[status, times]` in a row, or
 // `[status, times, after]` once `after` have gone through),
 // holdCreateAnswer (a file in the root: a session made is answered, as it was made, once that file is there),
-// loseAnswer by operation (the next such request is done and its connection then cut, so its answer never arrives),
-// migrationMs, unavailable, printPassword, pageSize, eventStream: 'refuse' to answer the event stream with an error
-// before its first frame, heartbeatMs (how often the event streams carry a heartbeat comment, 15 seconds by default);
+// hold by operation (a file in the root: the next such request waits for that file before handling),
+// loseAnswer by operation (true: the next request is handled and its connection cut unanswered;
+// 'before': its connection is cut before handling so the handler never runs),
+// migrationMs (optional migration pause on a fresh data folder; 0 by default), unavailable, printPassword, pageSize,
+// eventStream: 'refuse' to answer the event stream with an error before its first frame,
+// heartbeatMs (how often the event streams carry a heartbeat comment, 15 seconds by default);
 // mcp and generate for the runtime MCP routes and the stateless generation route, below (a side call's words go to
 // side-calls.jsonl); integrations, sourceModels, oauth by `<integration>:<method>`, oauthExpiresMs and oauthUrl for the
 // sign-in routes),
@@ -137,7 +140,7 @@ if (!existsSync(database)) {
     process.exit(1)
   }
   closeSync(fd)
-  Atomics.wait(pause, 0, 0, startup.migrationMs ?? 300)
+  if (startup.migrationMs) Atomics.wait(pause, 0, 0, startup.migrationMs)
   writeFileSync(database, 'fixture database')
   rmSync(join(data, 'opencode', 'migrating'), { force: true })
 }
@@ -345,12 +348,18 @@ const routes = [
 const mcpServers = new Map()
 const pendingMcp = new Map()
 const mcpOf = directory => { if (!mcpServers.has(directory)) mcpServers.set(directory, new Map()); return mcpServers.get(directory) }
-/** One-shot file gate under `script.mcp[key]`: clears the key once read, then waits until that file exists in `root`. */
-function consumeMcpGate(key) {
-  const file = script().mcp?.[key]
+/** Resolves once `file` exists in `root`, polling with an unreffed timer so clean exits never wait on it. */
+const waitForFile = file => new Promise(resolve => {
+  const check = () => { if (existsSync(path(file))) resolve(); else setTimeout(check, 20).unref?.() }
+  check()
+})
+/** One-shot file gate under `script[section][key]`: clears the key once read, then waits until that file exists in `root`. */
+const consumeGate = (section, key) => {
+  const current = script()
+  const file = current[section]?.[key]
   if (!file) return undefined
-  writeFileSync(path('script.json'), JSON.stringify({ ...script(), mcp: { ...script().mcp, [key]: undefined } }))
-  return new Promise(resolve => { const check = () => { if (existsSync(path(file))) resolve(); else setTimeout(check, 20) }; check() })
+  writeFileSync(path('script.json'), JSON.stringify({ ...current, [section]: { ...current[section], [key]: undefined } }))
+  return waitForFile(file)
 }
 /**
  * Connect a runtime MCP server as OpenCode does: an `initialize` to its URL with the headers it was given, so a server
@@ -370,12 +379,13 @@ async function connectMcp(config) {
 // OpenCode Zen's free models refuse the stateless generation route, as a 503 naming the model source (2.0.31).
 const ZEN_REFUSAL = { _tag: 'ServiceUnavailableError', message: 'OpenCode’s free tier can only be used from within OpenCode.', service: 'opencode' }
 const expected = `Basic ${Buffer.from(`opencode:${process.env.OPENCODE_PASSWORD ?? ''}`).toString('base64')}`
-/** An answer the script asks to lose once: the next request of this operation is done, and its connection cut unanswered. */
+/** An answer the script asks to lose once: `'before'` cuts the connection without handling; any other truthy value handles then cuts. */
 const lossOf = name => {
   const current = script()
-  if (!current.loseAnswer?.[name]) return false
+  const mode = current.loseAnswer?.[name]
+  if (!mode) return false
   writeFileSync(path('script.json'), JSON.stringify({ ...current, loseAnswer: { ...current.loseAnswer, [name]: false } }))
-  return true
+  return mode
 }
 const server = createServer((request, response) => {
   const url = new URL(request.url, 'http://fixture')
@@ -397,18 +407,23 @@ const server = createServer((request, response) => {
   request.on('end', () => {
     const body = raw ? JSON.parse(raw) : undefined
     const query = Object.fromEntries(url.searchParams)
+    const refused = refusalOf(name)
+    const loss = refused ? false : lossOf(name)
+    const gate = refused || loss === 'before' ? undefined : consumeGate('hold', name)
+    const delay = refused || loss === 'before' ? 0 : delayOf(name)
+    // Record after consuming one-shot script keys so a test polling requests.jsonl never races script.json writes.
     if (name === 'experimental.generate.text') {
       // A side call's words go to a file of their own: what the thread's provider session heard stays in requests.jsonl.
       appendFileSync(path('side-calls.jsonl'), JSON.stringify({ prompt: body?.prompt, model: body?.model ?? null, cwd: process.cwd(), process: process.pid }) + '\n')
       record({ method: name, params: { model: body?.model ?? null } })
     } else if (name.startsWith('experimental.mcp.')) record({ method: name, params: { server: decodeURIComponent(sessionId), ...(body ?? {}), query } })
     else record({ method: name, params: { ...(sessionId ? { sessionID: sessionId } : {}), ...(itemId ? { itemID: itemId } : {}), ...(body ?? {}), ...(Object.keys(query).length ? { query } : {}) } })
-    const refused = refusalOf(name)
     if (refused) { fail(refused, 'InvalidRequestError'); return }
-    lost = lossOf(name)
+    if (loss === 'before') { response.socket?.destroy(); return }
+    lost = Boolean(loss)
     const go = () => handle(name, sessionId, itemId, body, query, request, response, send, fail)
-    const delay = delayOf(name)
-    if (delay) setTimeout(go, delay); else go()
+    const run = () => { if (delay) setTimeout(go, delay); else go() }
+    if (gate) void gate.then(run); else run()
   })
 })
 function handle(name, sessionId, itemId, body, query, request, response, send, fail) {
@@ -438,7 +453,7 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
     const server = decodeURIComponent(sessionId)
     if (script().mcp?.refuse) { fail(400, 'InvalidRequestError'); return }
     // `script.mcp.hold` names a file in the root: the next add, and only that one, waits for it before it connects.
-    const gate = consumeMcpGate('hold')
+    const gate = consumeGate('mcp', 'hold')
     // `script.mcp.pendingPolls`: the add is answered at once and each added server stays pending for that many
     // `mcp.list` reads before connecting, deterministically exercising the pending-poll loop without a fixed sleep.
     const pendingPolls = script().mcp?.pendingPolls
@@ -472,7 +487,7 @@ function handle(name, sessionId, itemId, body, query, request, response, send, f
       servers.delete(server); send(204)
     }
     // `script.mcp.holdRemove` names a file in the root: the next remove, and only that one, waits for it before answering.
-    const gate = consumeMcpGate('holdRemove')
+    const gate = consumeGate('mcp', 'holdRemove')
     if (gate) { void gate.then(finishRemove); return }
     finishRemove(); return
   }

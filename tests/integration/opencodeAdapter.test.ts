@@ -147,12 +147,12 @@ it('finds the provider session a creation made when its answer was lost, and mak
   try {
     await f.host.connect()
     await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Project', path: f.root })
-    await f.script({ delay: { 'session.create': 4000 } })
+    await f.script({ loseAnswer: { 'session.create': true } })
     const id = randomUUID()
     await expect(f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, modelId: f.modelId, title: 'Lost answer' }))
       .resolves.toEqual({ accepted: false, uncertain: true })
     // OpenCode chooses the provider session's ID, so Sotto finds it by the mark it left in the session's metadata.
-    // The fake answers a second after the adapter gave up; the next read waits for the session it made to be there.
+    // The fake created the session and cut the connection unanswered; the next read finds it via session.list.
     await expect.poll(async () => (await f.nativeSessions()).filter(session => session.title === 'Lost answer').length, { timeout: 10_000 }).toBe(1)
     await f.host.refreshThread!(id)
     expect((await thread(f, id)).status).toBe('idle')
@@ -178,16 +178,15 @@ it('changes the model and effort on the live session without starting another', 
 })
 
 it.each(['an update', 'a sign-in'] as const)('lets a settings change finish on its server when %s lands meanwhile, then moves the idle thread on', { timeout: 60_000 }, async change => {
-  // The model switch is held under a longer request deadline, so the change is still in the middle of its command when
-  // the client or the sign-ins change: checking a new client starts a server of its own, which takes a moment. Everything
-  // is scripted before the change starts, so no server reads the script while it is being written.
+  // The model switch is held behind a file gate under a longer request deadline, so the change stays in flight while the
+  // client or the sign-ins change (checking a new client starts a server of its own) and releases as soon as that lands.
   const { f, id } = await open(await opencodeFixture(undefined, 15_000))
   try {
     await f.host.refreshThread!(id)
     await expect.poll(async () => f.holder(id)).toBeDefined()
     const first = await f.holder(id)
     // The newer client is on disk before the change starts; the thread's server, already running, is still the old one.
-    await f.script({ delay: { 'session.switchModel': 6_000 }, ...(change === 'an update' ? { version: '2.0.40' } : {}) })
+    await f.script({ hold: { 'session.switchModel': 'release-switch' }, ...(change === 'an update' ? { version: '2.0.40' } : {}) })
     let done = false
     const changing = f.host.execute({ type: 'configure-thread', commandId: randomUUID(), threadId: id, reasoningEffort: 'high' }).finally(() => { done = true })
     await expect.poll(async () => (await f.driver.requests()).filter(record => record.method === 'session.switchModel').length).toBe(1)
@@ -195,6 +194,7 @@ it.each(['an update', 'a sign-in'] as const)('lets a settings change finish on i
     else expect((await f.host.signIn.signInWithKey({ sourceId: 'anthropic', key: 'sk-fixture-made-up-key-3c9a' })).status).toBe('ok')
     // The change was still in the middle of its command when its server became outdated, and that server was left to it.
     expect(done).toBe(false)
+    await writeFile(join(f.root, 'release-switch'), '')
     const result = await changing
     expect(result.accepted).toBe(true)
     expect(result.snapshot?.threads.find(candidate => candidate.id === id)?.reasoningEffort).toBe('high')
@@ -512,13 +512,14 @@ it('makes one provider session when a thread is read while its creation is still
   try {
     await f.host.connect()
     await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Project', path: f.root })
-    await f.script({ delay: { 'session.create': 1000 } })
+    await f.script({ hold: { 'session.create': 'release-create' } })
     const id = randomUUID()
     const creating = f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, modelId: f.modelId, title: 'In flight' })
     await expect.poll(async () => (await f.driver.requests()).some(record => record.method === 'session.create')).toBe(true)
     // Sotto's store opens the thread while OpenCode is still making its provider session.
     f.host.observeThreads?.([id])
     const reading = f.host.refreshThread!(id)
+    await writeFile(join(f.root, 'release-create'), '')
     await expect(creating).resolves.toEqual({ accepted: true })
     await reading
     expect((await thread(f, id)).status).toBe('idle')
@@ -532,13 +533,13 @@ it('makes no second provider session when a thread is read at once after its cre
   try {
     await f.host.connect()
     await f.host.execute({ type: 'create-project', commandId: randomUUID(), projectId: f.projectId, title: 'Project', path: f.root })
-    await f.script({ delay: { 'session.create': 4000 } })
+    await f.script({ loseAnswer: { 'session.create': 'before' } })
     const id = randomUUID()
     await expect(f.host.execute({ type: 'create-thread', commandId: randomUUID(), threadId: id, projectId: f.projectId, modelId: f.modelId, title: 'Lost then read' }))
       .resolves.toEqual({ accepted: false, uncertain: true })
     const took = ((await f.driver.requests()).find(record => record.method === 'session.create') as { process?: number } | undefined)?.process
     expect(took).toBeTypeOf('number')
-    // Read at once: the server that took the creation may still be making the session its lost answer was for.
+    // Read at once: the server that took the creation did not finish before the answer was lost, so it is stopped before a fresh server creates the session.
     await f.host.refreshThread!(id)
     expect((await thread(f, id)).status).toBe('idle')
     // That server has gone, so it cannot finish a second session later, and the thread has one.
@@ -706,7 +707,8 @@ it('names as signed in only the model sources whose models it offers', async () 
 })
 
 it('retires a thread that was opening during an update once its opening completes and it is idle', { timeout: 60_000 }, async () => {
-  const { f, id } = await open()
+  // Generous request deadline so holding session.get across clientUpdated (which starts a probe server) never times out on slow runners.
+  const { f, id } = await open(await opencodeFixture(undefined, 15_000))
   try {
     await expect.poll(async () => f.holder(id)).toBeDefined()
     const first = await f.holder(id)
@@ -714,16 +716,18 @@ it('retires a thread that was opening during an update once its opening complete
     f.host.observeThreads?.([])
     f.host.disconnect(); await f.host.closed()
     await f.host.connect()
-    // Each read is held under the request deadline, so the opening lasts about four seconds.
-    await f.script({ delay: { 'session.get': 2_000, 'session.messages': 2_000 } })
+    // Hold the opening's reads behind file gates so the update lands deterministically while opening is in flight.
+    await f.script({ hold: { 'session.get': 'release-get', 'session.messages': 'release-messages' } })
     f.host.observeThreads?.([id])
     await expect.poll(async () => (await f.driver.requests()).filter(record => record.method === 'session.get').length, { timeout: 15_000 }).toBe(1)
-    // The newer client is installed with the history read still held.
-    await f.script({ version: '2.0.40', delay: { 'session.messages': 2_000 } })
+    // The newer client is installed while the opening's reads are still held.
+    await f.script({ version: '2.0.40', hold: { 'session.messages': 'release-messages' } })
     await f.host.clientUpdated!()
-    // The server the opening runs on holds the session once its held read is answered.
+    // Release session.get so the opening server records itself as holder, then release session.messages to finish opening.
+    await writeFile(join(f.root, 'release-get'), '')
     await expect.poll(async () => { const holder = await f.holder(id); return holder !== undefined && holder !== first }, { timeout: 15_000 }).toBe(true)
     const opening = await f.holder(id)
+    await writeFile(join(f.root, 'release-messages'), '')
     // The thread is idle once open, so its outdated server stops and the watched thread opens again on a fresh one.
     await expect.poll(async () => { const holder = await f.holder(id); return holder !== undefined && holder !== opening }, { timeout: 15_000 }).toBe(true)
     expect((await f.host.snapshot()).version).toContain('2.0.40')
