@@ -164,11 +164,11 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
   if (miseData) {
     // `latest` is mise's own link to the newest install. A tool keeps its command in `bin`, at the top of its
     // folder (an aqua download such as Claude Code), or in `node_modules/.bin` (an npm package such as Grok Build).
-    const install = (folder: string): string[] => [join(folder, 'bin'), folder, join(folder, 'node_modules', '.bin')]
-    const earlier: string[] = []
+    const commandFolders = (install: string): string[] => [join(install, 'bin'), install, join(install, 'node_modules', '.bin')]
+    const olderVersionFolders: string[] = []
     for (const tool of namedFirst(await list(join(miseData, 'installs')), name)) {
       const latest = join(miseData, 'installs', tool, 'latest')
-      folders.push(...install(latest))
+      folders.push(...commandFolders(latest))
       if (tool !== name) continue
       // A GitHub release unpacks into a folder of its own: forge's gh is `installs/gh/latest/gh_2.102.0_linux_amd64/bin/gh`,
       // which a host whose gh is a `mise x` wrapper reached nowhere else, so it linked no pull request (#2430's fix
@@ -178,9 +178,9 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
       // 12, 2026 an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, leaving `installs/codex/0.177.4`
       // empty and `latest` pointing at it. The command's own tool then falls back to its other versions, newest first,
       // after every tool's `latest`, so a whole `latest` of another of its tools (`npm-openai-codex`) still comes first.
-      for (const version of newestFirst(await list(join(miseData, 'installs', tool)))) if (version !== 'latest') earlier.push(...install(join(miseData, 'installs', tool, version)))
+      for (const version of newestFirst(await list(join(miseData, 'installs', tool)))) if (version !== 'latest') olderVersionFolders.push(...commandFolders(join(miseData, 'installs', tool, version)))
     }
-    folders.push(...earlier)
+    folders.push(...olderVersionFolders)
   }
   if (windows) return [...folders, ...await windowsNodeFolders(environment)]
   const asdf = absolute(environment.ASDF_DATA_DIR) ?? join(home, '.asdf')
