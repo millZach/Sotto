@@ -31,10 +31,15 @@ async function controlledHost() {
   /** Where each read of the event log started. */
   const cursors: number[] = []
   const real = fixture.host.service
+  // Wait for the fixture host's initial thread before freezing the shell and event log; otherwise background startup
+  // or host-facts refreshes can mutate `real.shell()` or `real.events()` between controlled publishes (#1404).
+  await expect.poll(() => real.shell().host.threads.length).toBeGreaterThan(0)
+  let currentShell = structuredClone(real.shell())
+  const baseEvents = structuredClone(real.events(0))
   const service: HostService = {
-    shell: () => { counters.reads++; return real.shell() }, state: () => real.state(), threadDetail: id => real.threadDetail(id),
+    shell: () => { counters.reads++; return currentShell }, state: () => real.state(), threadDetail: id => real.threadDetail(id),
     command: (command, identity) => real.command(command, identity),
-    events: (afterSeq, threadId, limit) => { if (!threadId) cursors.push(afterSeq); return [...real.events(afterSeq, threadId, limit), ...extra.filter(row => row.seq > afterSeq && (!threadId || row.threadId === threadId))].slice(0, limit) },
+    events: (afterSeq, threadId, limit) => { if (!threadId) cursors.push(afterSeq); return [...baseEvents, ...extra].filter(row => row.seq > afterSeq && (!threadId || row.threadId === threadId)).slice(0, limit) },
     subscribe: listener => { publish = listener; return () => undefined },
   }
   const listener = await startSocketServer({ service, pairing: fixture.host.pairing })
@@ -43,18 +48,20 @@ async function controlledHost() {
   const peer = await rawPeer(listener.descriptor.port, fixture.host.pairing.signSession(paired.clientId))
   raws.push(peer.frames)
   const shells = () => peer.messages.filter(message => message.event === 'shell') as { state: AgentState; eventPage: { events: StoredThreadEvent[]; latestSeq: number } }[]
-  /** Publishes the host's shell and waits until the listener has handled it. */
+  /** Publishes the controlled shell and waits until the listener has handled it. */
   const published = async (): Promise<void> => {
     const before = counters.reads
-    publish(real.shell())
+    publish(currentShell)
     await expect.poll(() => counters.reads).toBeGreaterThan(before)
   }
-  return { peer, shells, published, extra, real, cursors }
+  /** Refreshes the controlled shell after the test itself changes the fixture host. */
+  const refreshShell = (): void => { currentShell = structuredClone(real.shell()) }
+  return { peer, shells, published, extra, real, cursors, shell: () => currentShell, refreshShell }
 }
 
 describe('a shell the client already has', () => {
   it('is not pushed again, and a changed one is', async () => {
-    const { peer, shells, published, real } = await controlledHost()
+    const { peer, shells, published, real, shell, refreshShell } = await controlledHost()
     await peer.call('hello', { op: 'hello' })
     // The first push after hello goes whatever it repeats: hello's own shell is an answer, not a push.
     await published()
@@ -62,21 +69,24 @@ describe('a shell the client already has', () => {
     await published()
     await published()
     // Configuring the host directly changes the shell without an answer reaching this client.
-    await real.command({ type: 'configure', patch: { enabled: !real.shell().configuration.enabled } }, { clientId: 'test', user: '', transport: 'socket' })
+    const nextEnabled = !shell().configuration.enabled
+    await real.command({ type: 'configure', patch: { enabled: nextEnabled } }, { clientId: 'test', user: '', transport: 'socket' })
+    await expect.poll(() => real.shell().configuration.enabled).toBe(nextEnabled)
+    refreshShell()
     await published()
     await expect.poll(() => shells().length).toBe(2)
-    expect(shells()[1]!.state.configuration.enabled).toBe(real.shell().configuration.enabled)
+    expect(shells()[1]!.state.configuration.enabled).toBe(nextEnabled)
     expect(shells()[0]!.state.configuration.enabled).not.toBe(shells()[1]!.state.configuration.enabled)
     expect(peer.frames.isClosed).toBe(false)
   })
 
   it('is pushed again when it brings events, and its cursor moves past them only once', async () => {
-    const { peer, shells, published, extra, real } = await controlledHost()
+    const { peer, shells, published, extra, shell } = await controlledHost()
     // A client that reads the event stream says where it is in it; this one starts from the beginning.
     await peer.call('hello', { op: 'hello', afterSeq: 0 })
     await published()
     await expect.poll(() => shells().length).toBe(1)
-    const threadId = real.shell().host.threads[0]!.id, seq = shells()[0]!.eventPage.latestSeq + 1
+    const threadId = shell().host.threads[0]!.id, seq = shells()[0]!.eventPage.latestSeq + 1
     extra.push({ seq, threadId, event: { kind: 'messages-reset', at: '2026-10-18T00:00:00.000Z' } })
     await published()
     await expect.poll(() => shells().length).toBe(2)
@@ -90,12 +100,12 @@ describe('a shell the client already has', () => {
   })
 
   it('is not pushed for events the client is not shown, and its cursor moves past them', async () => {
-    const { peer, shells, published, extra, real, cursors } = await controlledHost()
+    const { peer, shells, published, extra, shell, cursors } = await controlledHost()
     // This client does not accept message aliases, so an alias is left out of every page it is sent.
     await peer.call('hello', { op: 'hello', afterSeq: 0 })
     await published()
     await expect.poll(() => shells().length).toBe(1)
-    const threadId = real.shell().host.threads[0]!.id, seq = shells()[0]!.eventPage.latestSeq + 1
+    const threadId = shell().host.threads[0]!.id, seq = shells()[0]!.eventPage.latestSeq + 1
     extra.push({ seq, threadId, event: { kind: 'message-aliased', at: '2026-10-18T00:00:00.000Z', messageId: 'a', canonicalId: 'b' } })
     await published()
     await published()
