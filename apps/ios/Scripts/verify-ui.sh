@@ -86,14 +86,20 @@ while IFS="$(printf '\t')" read -r size device_type runtime; do
     xcrun simctl boot "$device_id"
     xcrun simctl bootstatus "$device_id" -b
     # Large-device screenshots also exercise the operating system's reduced-motion setting.
+    expect_reduce_motion=0
     if [ "$size" = large ]; then
-        xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES
-        # Relaunch the simulator so SpringBoard applies the accessibility preference.
-        xcrun simctl shutdown "$device_id"
-        xcrun simctl boot "$device_id"
-        xcrun simctl bootstatus "$device_id" -b
-        xcrun simctl ui "$device_id" content_size accessibility-large
-        xcrun simctl ui "$device_id" content_size > "$run_dir/large-content-size.txt"
+        expect_reduce_motion=1
+        if ! xcrun simctl spawn "$device_id" defaults write com.apple.Accessibility ReduceMotionEnabled -bool YES </dev/null \
+            || ! xcrun simctl spawn "$device_id" defaults read com.apple.Accessibility ReduceMotionEnabled </dev/null > "$run_dir/large-reduce-motion.txt" \
+            || ! grep -Eq '^[[:space:]]*1[[:space:]]*$' "$run_dir/large-reduce-motion.txt"
+        then
+            echo "verify-ui.sh: Reduce Motion did not stick on the large simulator." >&2
+            exit 1
+        fi
+        # Newly launched apps (Sotto and SottoUITests-Runner) read com.apple.Accessibility from cfprefsd without
+        # rebooting the simulator or killing SpringBoard; FocusJourneyTests proves both UIKit and SwiftUI see it.
+        xcrun simctl ui "$device_id" content_size accessibility-large </dev/null
+        xcrun simctl ui "$device_id" content_size </dev/null > "$run_dir/large-content-size.txt"
         grep -qi 'accessibility-large' "$run_dir/large-content-size.txt"
     fi
     xcrun simctl status_bar "$device_id" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
@@ -115,9 +121,10 @@ while IFS="$(printf '\t')" read -r size device_type runtime; do
             set -- "$@" "$arg"
         fi
     done < "$test_args_file"
-    xcodebuild test-without-building -xctestrun "$xctestrun" \
+    TEST_RUNNER_SOTTO_EXPECT_REDUCE_MOTION="$expect_reduce_motion" \
+        xcodebuild test-without-building -xctestrun "$xctestrun" \
         -destination "platform=iOS Simulator,id=$device_id" \
-        -resultBundlePath "$result" -parallel-testing-enabled NO "$@" || status=$?
+        -resultBundlePath "$result" -parallel-testing-enabled NO "$@" </dev/null || status=$?
     if [ -d "$result" ]; then
         xcrun xcresulttool export attachments --path "$result" --output-path "$run_dir/$size-attachments"
         xcrun xcresulttool get test-results summary --path "$result" > "$run_dir/$size-summary.json"

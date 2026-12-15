@@ -8,6 +8,12 @@ import UIKit
     private static let fixture = ["--ui-fixture", "--reset-ui-preferences"]
 
     private static var needsPortraitSettle = false
+    /// Set by `verify-ui.sh` on the large simulator (`TEST_RUNNER_SOTTO_EXPECT_REDUCE_MOTION=1`) so the suite
+    /// proves Reduce Motion is active in both the test runner (`UIAccessibility.isReduceMotionEnabled`) and Sotto's
+    /// own SwiftUI `@Environment(\.accessibilityReduceMotion)` (`ui-reduce-motion-on`).
+    private static let expectReduceMotion = ProcessInfo.processInfo.environment["SOTTO_EXPECT_REDUCE_MOTION"] == "1"
+    private static var verifiedRunnerReduceMotion = false
+    private static var verifiedAppReduceMotion = false
     /// Set whenever a journey rotates the simulator so teardown forces a clean cold launch for the next journey even
     /// after rotating back to portrait.
     private static var rotatedDuringTest = false
@@ -58,11 +64,19 @@ import UIKit
             print(String(format: "ui-fixture-reset summary: hits=%d ackHits=%d fallbacks=%d wait=%.1fs",
                          fixtureResetHits, fixtureResetAckHits, fixtureResetFallbacks, fixtureResetWaitSeconds))
         }
+        if expectReduceMotion {
+            print("ui-reduce-motion summary: runner=\(verifiedRunnerReduceMotion) app=\(verifiedAppReduceMotion)")
+        }
         super.tearDown()
     }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
+        if Self.expectReduceMotion && !Self.verifiedRunnerReduceMotion {
+            XCTAssertTrue(UIAccessibility.isReduceMotionEnabled,
+                          "The large simulator must run with Reduce Motion enabled (this shard's reduced-motion coverage is invalid)")
+            Self.verifiedRunnerReduceMotion = true
+        }
         if Self.needsPortraitSettle || XCUIDevice.shared.orientation != .portrait {
             XCUIDevice.shared.orientation = .portrait
         }
@@ -232,6 +246,13 @@ import UIKit
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 30), "Sotto must come to the foreground after launch")
         finishLaunch(opensOnThreads: opensOnThreads)
+        // ReduceMotionProbe mounts only in SottoApp's startedReusableFixture overlay, so verify it on the first
+        // reusable cold launch (tearDown prints `ui-reduce-motion summary:` so CI logs confirm both halves ran).
+        if Self.expectReduceMotion && !Self.verifiedAppReduceMotion && reusable {
+            XCTAssertTrue(byID("ui-reduce-motion-on").waitForPresence(timeout: 5),
+                          "Sotto must see Reduce Motion enabled in SwiftUI's environment on the large simulator")
+            Self.verifiedAppReduceMotion = true
+        }
         Self.fixtureResetFile = resetFile
         Self.reusableFixtureRunning = reusable && !Self.rotatedDuringTest
     }
