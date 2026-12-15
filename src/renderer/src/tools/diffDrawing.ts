@@ -262,60 +262,179 @@ export function hunkSection(heading: { readonly section: string; readonly cut?: 
 }
 
 const WORD = /[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu
-
+const WORD_NON_WS = /[\p{L}\p{N}_]+|[^\p{L}\p{N}_\s]/gu
 const WORDS_IN = /[\p{L}\p{N}_]+/gu
-const inkLength = (text: string): number => text.replace(/\s+/gu, '').length
+const HEADING_LINE = /^(#{1,6})\s+/u
+const LIST_LINE = /^\s*(?:([-*+])|\d+[.)])\s+(?:\[[ xX]\]\s+)?/u
+const QUOTE_LINE = /^(?:>\s?)+/u
+const TABLE_LINE = /^\s*\|.*\|\s*$/u
+
+/** Exact UTF-16 code-unit match for `/^\s$/u` across the full BMP (no astral code points match `\s`). */
+function isWhitespaceCode(code: number): boolean {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d)
+  if (code < 0xa0) return false
+  return code === 0x00a0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f
+    || code === 0x3000 || code === 0xfeff
+}
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isAsciiWord(code: number): boolean {
+  return isAsciiAlphaNum(code) || code === 95
+}
+
+/** Counts non-whitespace UTF-16 code units in `text[start..end)` without slicing or running a regex. */
+function inkLengthRange(text: string, start: number, end: number): number {
+  let count = 0
+  for (let i = start; i < end; i++) {
+    if (!isWhitespaceCode(text.charCodeAt(i))) count++
+  }
+  return count
+}
+
+const inkLength = (text: string): number => inkLengthRange(text, 0, text.length)
+
+/** Whether `text[start..end)` contains any Unicode letter or digit (`/[\p{L}\p{N}]/u`), fast-pathed for ASCII. */
+function hasAlphaNumRange(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 128) return /[\p{L}\p{N}]/u.test(text.slice(start, end))
+    if (isAsciiAlphaNum(code)) return true
+  }
+  return false
+}
+
+/** Whether `text[start..end)` contains at most two `/[\p{L}\p{N}_]+/gu` runs, fast-pathed for ASCII. */
+function atMostTwoWordsRange(text: string, start: number, end: number): boolean {
+  let words = 0
+  let inWord = false
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i)
+    if (code >= 128) return (text.slice(start, end).match(WORDS_IN)?.length ?? 0) <= 2
+    if (isAsciiWord(code)) {
+      if (!inWord) {
+        if (++words > 2) return false
+        inWord = true
+      }
+    } else {
+      inWord = false
+    }
+  }
+  return true
+}
+
+function tokenizeWords(text: string): string[] {
+  return text.match(WORD) ?? []
+}
+
+function tokenOffsets(tokens: readonly string[]): number[] {
+  const at = new Array<number>(tokens.length + 1)
+  at[0] = 0
+  let pos = 0
+  for (let i = 0; i < tokens.length; i++) {
+    pos += tokens[i]!.length
+    at[i + 1] = pos
+  }
+  return at
+}
+
+interface TokenizedDiff {
+  readonly a: readonly string[]
+  readonly b: readonly string[]
+  readonly atA: readonly number[]
+  readonly atB: readonly number[]
+  readonly start: number
+  readonly endA: number
+  readonly endB: number
+  readonly edits: ReturnType<typeof shortestEdits>
+  readonly inkA: number
+  readonly inkB: number
+}
+
+function tokenizeDiff(before: string, after: string): TokenizedDiff | null {
+  if (before === after || before.length > MAX_LINE_CHARS || after.length > MAX_LINE_CHARS) return null
+  const a = tokenizeWords(before), b = tokenizeWords(after)
+  let start = 0
+  while (start < a.length && start < b.length && a[start] === b[start]) start++
+  let endA = a.length, endB = b.length
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB-- }
+  const edits = shortestEdits(a.slice(start, endA), b.slice(start, endB), MAX_WORD_EDITS)
+  return {
+    a,
+    b,
+    atA: tokenOffsets(a),
+    atB: tokenOffsets(b),
+    start,
+    endA,
+    endB,
+    edits,
+    inkA: inkLength(before),
+    inkB: inkLength(after),
+  }
+}
 
 function joined(ranges: readonly TextRange[], text: string, prose: boolean): TextRange[] {
   const out: TextRange[] = []
-  for (const range of ranges) {
-    const last = out.at(-1)
-    const gap = last ? text.slice(last.end, range.start) : ''
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i]!
+    const last = out.length > 0 ? out[out.length - 1] : undefined
     // A space or a stray mark between two changes reads as one phrase, not two. In prose so does a word or two kept
     // between longer changes, or a rewritten sentence reads as confetti.
-    const phrase = last !== undefined && (range.start - last.end <= 2 && !/[\p{L}\p{N}]/u.test(gap)
-      || prose && (gap.match(WORDS_IN)?.length ?? 0) <= 2 && inkLength(gap) <= Math.max(inkLength(text.slice(last.start, last.end)), inkLength(text.slice(range.start, range.end))))
+    const phrase = last !== undefined && (
+      (range.start - last.end <= 2 && !hasAlphaNumRange(text, last.end, range.start))
+      || (prose
+        && atMostTwoWordsRange(text, last.end, range.start)
+        && inkLengthRange(text, last.end, range.start) <= Math.max(inkLengthRange(text, last.start, last.end), inkLengthRange(text, range.start, range.end)))
+    )
     if (phrase) out[out.length - 1] = { start: last.start, end: range.end }
     else out.push(range)
   }
-  return out.map(range => withoutEdgeSpace(range, text))
+  for (let i = 0; i < out.length; i++) out[i] = withoutEdgeSpace(out[i]!, text)
+  return out
 }
 
 /** A mark starts and ends on a word, so no wash hangs off the end of a wrapped line. A change that is only whitespace stays as it is: that is what changed. */
 function withoutEdgeSpace(range: TextRange, text: string): TextRange {
   let { start, end } = range
-  while (start < end && /\s/u.test(text[start]!)) start++
-  while (end > start && /\s/u.test(text[end - 1]!)) end--
+  while (start < end && isWhitespaceCode(text.charCodeAt(start))) start++
+  while (end > start && isWhitespaceCode(text.charCodeAt(end - 1))) end--
   return start === end ? range : { start, end }
 }
 
-const markedInk = (ranges: readonly TextRange[], text: string): number => ranges.reduce((sum, range) => sum + inkLength(text.slice(range.start, range.end)), 0)
+function markedInk(ranges: readonly TextRange[], text: string): number {
+  let sum = 0
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i]!
+    sum += inkLengthRange(text, range.start, range.end)
+  }
+  return sum
+}
 
-/** The words that differ between a line and what it became, on each side. Null when the line was rewritten rather than edited. */
-export function changedWords(before: string, after: string, prose = false): { readonly before: TextRange[]; readonly after: TextRange[] } | null {
-  if (before === after || before.length > MAX_LINE_CHARS || after.length > MAX_LINE_CHARS) return null
-  const a = before.match(WORD) ?? [], b = after.match(WORD) ?? []
-  let start = 0
-  while (start < a.length && start < b.length && a[start] === b[start]) start++
-  let endA = a.length, endB = b.length
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB-- }
-  const offsets = (tokens: readonly string[]): number[] => { const at = [0]; for (const token of tokens) at.push(at.at(-1)! + token.length); return at }
-  const atA = offsets(a), atB = offsets(b)
+function changedWordsFrom(before: string, after: string, prose: boolean, diff: TokenizedDiff): { readonly before: TextRange[]; readonly after: TextRange[] } | null {
+  const { atA, atB, start, endA, endB, edits, inkA, inkB } = diff
   const removed: TextRange[] = [], added: TextRange[] = []
-  const edits = shortestEdits(a.slice(start, endA), b.slice(start, endB), MAX_WORD_EDITS)
   if (edits) {
-    for (const edit of edits) {
+    for (let i = 0; i < edits.length; i++) {
+      const edit = edits[i]!
       if (edit.kind === 'remove') removed.push({ start: atA[start + edit.old]!, end: atA[start + edit.old + 1]! })
-      if (edit.kind === 'add') added.push({ start: atB[start + edit.new]!, end: atB[start + edit.new + 1]! })
+      else if (edit.kind === 'add') added.push({ start: atB[start + edit.new]!, end: atB[start + edit.new + 1]! })
     }
   } else {
     if (endA > start) removed.push({ start: atA[start]!, end: atA[endA]! })
     if (endB > start) added.push({ start: atB[start]!, end: atB[endB]! })
   }
   const marksA = joined(removed, before, prose), marksB = joined(added, after, prose)
-  const inkA = inkLength(before), inkB = inkLength(after)
   if (inkA > 0 && inkB > 0 && markedInk(marksA, before) / inkA > REWRITTEN_SHARE && markedInk(marksB, after) / inkB > REWRITTEN_SHARE) return null
   return { before: marksA, after: marksB }
+}
+
+/** The words that differ between a line and what it became, on each side. Null when the line was rewritten rather than edited. */
+export function changedWords(before: string, after: string, prose = false): { readonly before: TextRange[]; readonly after: TextRange[] } | null {
+  const diff = tokenizeDiff(before, after)
+  return diff ? changedWordsFrom(before, after, prose, diff) : null
 }
 
 /**
@@ -327,6 +446,80 @@ export type WordSegment =
   | { readonly kind: 'kept'; readonly after: TextRange }
   | { readonly kind: 'changed'; readonly before: TextRange; readonly after: TextRange }
 
+function wordSegmentsFrom(before: string, after: string, diff: TokenizedDiff): WordSegment[] | null {
+  const { a, atA, atB, start, endA, edits, inkA, inkB } = diff
+  if (!edits) return null
+  // Runs of kept tokens and of changes, by token index on each side.
+  interface Run { kept: boolean; a0: number; a1: number; b0: number; b1: number }
+  const runs: Run[] = []
+  const step = (kept: boolean, da: number, db: number): void => {
+    const last = runs.length > 0 ? runs[runs.length - 1] : undefined
+    if (last && last.kept === kept) { last.a1 += da; last.b1 += db; return }
+    const a0 = last?.a1 ?? 0, b0 = last?.b1 ?? 0
+    runs.push({ kept, a0, a1: a0 + da, b0, b1: b0 + db })
+  }
+  if (start > 0) step(true, start, start)
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i]!
+    step(edit.kind === 'same', edit.kind === 'add' ? 0 : 1, edit.kind === 'remove' ? 0 : 1)
+  }
+  if (endA < a.length) step(true, a.length - endA, a.length - endA)
+  // Between two changes, a space or a stray mark, or in prose a word or two kept between longer changes, reads as
+  // part of one phrase, as changedWords joins them: the kept words then show in both what went and what came.
+  const ink = (run: Run): number => Math.max(inkLengthRange(before, atA[run.a0]!, atA[run.a1]!), inkLengthRange(after, atB[run.b0]!, atB[run.b1]!))
+  const joinedRuns: Run[] = []
+  for (let index = 0; index < runs.length; index++) {
+    const run = runs[index]!, previous = joinedRuns.length > 0 ? joinedRuns[joinedRuns.length - 1] : undefined, next = runs[index + 1]
+    if (run.kept && previous && !previous.kept && next && !next.kept) {
+      const gapStart = atB[run.b0]!, gapEnd = atB[run.b1]!
+      const short = gapEnd - gapStart <= 2 && !hasAlphaNumRange(after, gapStart, gapEnd)
+      if (short || (atMostTwoWordsRange(after, gapStart, gapEnd) && inkLengthRange(after, gapStart, gapEnd) <= Math.max(ink(previous), ink(next)))) {
+        previous.a1 = next.a1; previous.b1 = next.b1
+        index++
+        continue
+      }
+    }
+    joinedRuns.push(run)
+  }
+  let changedA = 0, changedB = 0
+  const segments: WordSegment[] = []
+  const keep = (from: number, to: number): void => {
+    if (to <= from) return
+    const last = segments.length > 0 ? segments[segments.length - 1] : undefined
+    if (last?.kind === 'kept' && last.after.end === from) segments[segments.length - 1] = { kind: 'kept', after: { start: last.after.start, end: to } }
+    else segments.push({ kind: 'kept', after: { start: from, end: to } })
+  }
+  for (let i = 0; i < joinedRuns.length; i++) {
+    const run = joinedRuns[i]!
+    const remStart = atA[run.a0]!, remEnd = atA[run.a1]!, addStart = atB[run.b0]!, addEnd = atB[run.b1]!
+    if (run.kept) { keep(addStart, addEnd); continue }
+    // A change starts and ends on a word: space at its edges that both sides share, or that the side with nothing
+    // has no use for, reads as kept.
+    const minLen = Math.min(remEnd - remStart, addEnd - addStart)
+    let lead = 0
+    while (lead < minLen) {
+      const c = after.charCodeAt(addStart + lead)
+      if (before.charCodeAt(remStart + lead) !== c || !isWhitespaceCode(c)) break
+      lead++
+    }
+    let trail = 0
+    const maxTrail = minLen - lead
+    while (trail < maxTrail) {
+      const c = after.charCodeAt(addEnd - 1 - trail)
+      if (before.charCodeAt(remEnd - 1 - trail) !== c || !isWhitespaceCode(c)) break
+      trail++
+    }
+    keep(addStart, addStart + lead)
+    const change = { kind: 'changed' as const, before: { start: remStart + lead, end: remEnd - trail }, after: { start: addStart + lead, end: addEnd - trail } }
+    segments.push(change)
+    changedA += inkLengthRange(before, change.before.start, change.before.end)
+    changedB += inkLengthRange(after, change.after.start, change.after.end)
+    keep(addEnd - trail, addEnd)
+  }
+  if (inkA > 0 && inkB > 0 && changedA / inkA > REWRITTEN_SHARE && changedB / inkB > REWRITTEN_SHARE) return null
+  return segments
+}
+
 /**
  * A prose line and what it became as one line: what both keep once, and at each change the removed words then the
  * added ones. Every character of both lines is in it exactly once, in order. Null when the line was rewritten rather
@@ -334,72 +527,8 @@ export type WordSegment =
  * has its segments; isReworked says so.
  */
 export function wordSegments(before: string, after: string): WordSegment[] | null {
-  if (before === after || before.length > MAX_LINE_CHARS || after.length > MAX_LINE_CHARS) return null
-  const a = before.match(WORD) ?? [], b = after.match(WORD) ?? []
-  let start = 0
-  while (start < a.length && start < b.length && a[start] === b[start]) start++
-  let endA = a.length, endB = b.length
-  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB-- }
-  const edits = shortestEdits(a.slice(start, endA), b.slice(start, endB), MAX_WORD_EDITS)
-  if (!edits) return null
-  const offsets = (tokens: readonly string[]): number[] => { const at = [0]; for (const token of tokens) at.push(at.at(-1)! + token.length); return at }
-  const atA = offsets(a), atB = offsets(b)
-  // Runs of kept tokens and of changes, by token index on each side.
-  interface Run { kept: boolean; a0: number; a1: number; b0: number; b1: number }
-  const runs: Run[] = []
-  const step = (kept: boolean, da: number, db: number): void => {
-    const last = runs.at(-1)
-    if (last && last.kept === kept) { last.a1 += da; last.b1 += db; return }
-    const a0 = last?.a1 ?? 0, b0 = last?.b1 ?? 0
-    runs.push({ kept, a0, a1: a0 + da, b0, b1: b0 + db })
-  }
-  for (let index = 0; index < start; index++) step(true, 1, 1)
-  for (const edit of edits) step(edit.kind === 'same', edit.kind === 'add' ? 0 : 1, edit.kind === 'remove' ? 0 : 1)
-  for (let index = endA; index < a.length; index++) step(true, 1, 1)
-  // Between two changes, a space or a stray mark, or in prose a word or two kept between longer changes, reads as
-  // part of one phrase, as changedWords joins them: the kept words then show in both what went and what came.
-  const ink = (run: Run): number => Math.max(inkLength(before.slice(atA[run.a0], atA[run.a1])), inkLength(after.slice(atB[run.b0], atB[run.b1])))
-  const joinedRuns: Run[] = []
-  for (let index = 0; index < runs.length; index++) {
-    const run = runs[index]!, previous = joinedRuns.at(-1), next = runs[index + 1]
-    if (run.kept && previous && !previous.kept && next && !next.kept) {
-      const gap = after.slice(atB[run.b0], atB[run.b1])
-      const short = gap.length <= 2 && !/[\p{L}\p{N}]/u.test(gap)
-      if (short || (gap.match(WORDS_IN)?.length ?? 0) <= 2 && inkLength(gap) <= Math.max(ink(previous), ink(next))) {
-        previous.a1 = next.a1; previous.b1 = next.b1
-        index++
-        continue
-      }
-    }
-    joinedRuns.push({ ...run })
-  }
-  let changedA = 0, changedB = 0
-  const segments: WordSegment[] = []
-  const keep = (from: number, to: number): void => {
-    if (to <= from) return
-    const last = segments.at(-1)
-    if (last?.kind === 'kept' && last.after.end === from) segments[segments.length - 1] = { kind: 'kept', after: { start: last.after.start, end: to } }
-    else segments.push({ kind: 'kept', after: { start: from, end: to } })
-  }
-  for (const run of joinedRuns) {
-    const removed = { start: atA[run.a0]!, end: atA[run.a1]! }, added = { start: atB[run.b0]!, end: atB[run.b1]! }
-    if (run.kept) { keep(added.start, added.end); continue }
-    // A change starts and ends on a word: space at its edges that both sides share, or that the side with nothing
-    // has no use for, reads as kept.
-    let lead = 0
-    while (lead < Math.min(removed.end - removed.start, added.end - added.start) && before[removed.start + lead] === after[added.start + lead] && /\s/u.test(after[added.start + lead]!)) lead++
-    let trail = 0
-    while (trail < Math.min(removed.end - removed.start, added.end - added.start) - lead && before[removed.end - 1 - trail] === after[added.end - 1 - trail] && /\s/u.test(after[added.end - 1 - trail]!)) trail++
-    keep(added.start, added.start + lead)
-    const change = { kind: 'changed' as const, before: { start: removed.start + lead, end: removed.end - trail }, after: { start: added.start + lead, end: added.end - trail } }
-    segments.push(change)
-    changedA += inkLength(before.slice(change.before.start, change.before.end))
-    changedB += inkLength(after.slice(change.after.start, change.after.end))
-    keep(added.end - trail, added.end)
-  }
-  const inkA = inkLength(before), inkB = inkLength(after)
-  if (inkA > 0 && inkB > 0 && changedA / inkA > REWRITTEN_SHARE && changedB / inkB > REWRITTEN_SHARE) return null
-  return segments
+  const diff = tokenizeDiff(before, after)
+  return diff ? wordSegmentsFrom(before, after, diff) : null
 }
 
 /**
@@ -409,19 +538,21 @@ export function wordSegments(before: string, after: string): WordSegment[] | nul
  */
 export function editWeight(before: string, after: string, segments: readonly WordSegment[]): 'edited' | 'reworked' {
   let changes = 0, longest = 0
-  for (const segment of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!
     if (segment.kind !== 'changed') continue
     changes++
-    longest = Math.max(longest, inkLength(before.slice(segment.before.start, segment.before.end)), inkLength(after.slice(segment.after.start, segment.after.end)))
+    longest = Math.max(longest, inkLengthRange(before, segment.before.start, segment.before.end), inkLengthRange(after, segment.after.start, segment.after.end))
   }
   return changes <= LIGHT_EDIT_CHANGES && longest <= LIGHT_EDIT_RUN ? 'edited' : 'reworked'
 }
 
 function wordSet(text: string): ReadonlySet<string> {
   const words = new Set<string>()
-  for (const word of text.toLowerCase().match(WORD) ?? []) {
-    if (word.trim() === '') continue
-    words.add(word)
+  const matches = text.toLowerCase().match(WORD_NON_WS)
+  if (!matches) return words
+  for (let i = 0; i < matches.length; i++) {
+    words.add(matches[i]!)
     if (words.size >= 200) break
   }
   return words
@@ -430,7 +561,8 @@ function wordSet(text: string): ReadonlySet<string> {
 function likeness(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (a.size === 0 || b.size === 0) return 0
   let shared = 0
-  const [small, large] = a.size < b.size ? [a, b] : [b, a]
+  const small = a.size < b.size ? a : b
+  const large = a.size < b.size ? b : a
   for (const word of small) if (large.has(word)) shared++
   return 2 * shared / (a.size + b.size)
 }
@@ -508,52 +640,94 @@ export function readingOrder(lines: readonly DiffLine[], pairs: ReadonlyMap<numb
 
 const INLINE = /(\*\*|__)(?=\S)(.+?)(?<=\S)\1|(?<![\p{L}\p{N}*_])([*_])(?=\S)([^*_\n]+?)(?<=\S)\3(?![\p{L}\p{N}*_])|(`+)(.+?)\5|!?\[([^\]\n]*)\]\(([^)\n]*)\)/gu
 
+/** Index of the first non-whitespace UTF-16 code unit in `text`, or `text.length`. */
+function firstNonWhitespace(text: string): number {
+  let i = 0
+  while (i < text.length && isWhitespaceCode(text.charCodeAt(i))) i++
+  return i
+}
+
+/** Whether `text` opens or closes a Markdown fence (`/^\s*(?:```|~~~)/u`). */
+function isFenceLine(text: string, first = firstNonWhitespace(text)): boolean {
+  if (first + 2 >= text.length) return false
+  const c = text.charCodeAt(first)
+  return (c === 96 || c === 126) && text.charCodeAt(first + 1) === c && text.charCodeAt(first + 2) === c
+}
+
+/** Whether `text[from..)` contains any character that can start a match of `INLINE` (`*`, `_`, `` ` ``, `[`). */
+function hasInlineMarkHint(text: string, from: number): boolean {
+  for (let i = from; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 42 || c === 95 || c === 96 || c === 91) return true
+  }
+  return false
+}
+
 /**
  * The shape of a line of Markdown, its marks and what they dress. A document draws as its page: the marks go, and the
  * words they dress read bold, slanted, as code or as a link. Each mark carries the run it dresses (`of`), so a change
  * that goes through a mark without taking the whole run brings that line's marks back (LinePaint.source).
  */
 export function markdownPaint(text: string): Pick<LinePaint, 'shape' | 'tokens'> {
+  const len = text.length
+  const first = firstNonWhitespace(text)
+  const c0 = first < len ? text.charCodeAt(first) : -1
+  // A fence's backticks and a table's pipes are the page's own shape: they stay, faint.
+  if (isFenceLine(text, first)) return { shape: 'fence', tokens: [{ start: 0, end: len, className: 'diff-md-mark diff-md-kept' }] }
+  if (c0 === 124 /* '|' */ && TABLE_LINE.test(text)) return { shape: 'table' }
   const tokens: TextToken[] = []
-  const whole = { start: 0, end: text.length }
-  const marker = (start: number, end: number, of: TextRange, kind?: string): void => { if (end > start) tokens.push({ start, end, className: kind ? `diff-md-mark ${kind}` : 'diff-md-mark', of }) }
-  const dressed = (start: number, end: number, className: string): void => { if (end > start) tokens.push({ start, end, className }) }
   let shape: DocumentLine | undefined
   let from = 0
-  const heading = /^(#{1,6})\s+/u.exec(text)
-  const list = /^\s*(?:([-*+])|\d+[.)])\s+(?:\[[ xX]\]\s+)?/u.exec(text)
-  const quote = /^(?:>\s?)+/u.exec(text)
-  // A fence's backticks and a table's pipes are the page's own shape: they stay, faint.
-  if (/^\s*(?:```|~~~)/u.test(text)) return { shape: 'fence', tokens: [{ start: 0, end: text.length, className: 'diff-md-mark diff-md-kept' }] }
-  if (/^\s*\|.*\|\s*$/u.test(text)) return { shape: 'table' }
-  if (heading) {
-    shape = heading[1]!.length === 1 ? 'heading-1' : heading[1]!.length === 2 ? 'heading-2' : 'heading-3'
-    marker(0, heading[0].length, whole)
-    from = heading[0].length
-  } else if (quote) {
-    shape = 'quote'
-    marker(0, quote[0].length, whole)
-    from = quote[0].length
-  } else if (list) {
-    shape = 'list'
-    // A bullet is drawn as one, and a number stays, as a page shows them.
-    marker(0, list[0].length, whole, list[1] ? 'diff-md-bullet' : 'diff-md-number')
-    from = list[0].length
-  }
-  INLINE.lastIndex = from
-  for (let match = INLINE.exec(text); match; match = INLINE.exec(text)) {
-    const start = match.index, end = start + match[0].length, of = { start, end }
-    if (match[1]) { marker(start, start + 2, of); dressed(start + 2, end - 2, 'diff-md-strong'); marker(end - 2, end, of) }
-    else if (match[3]) { marker(start, start + 1, of); dressed(start + 1, end - 1, 'diff-md-em'); marker(end - 1, end, of) }
-    else if (match[5]) { const size = match[5].length; marker(start, start + size, of); dressed(start + size, end - size, 'diff-md-code'); marker(end - size, end, of) }
-    else {
-      const open = match[0].indexOf('[') + 1, label = match[7]!.length
-      marker(start, start + open, of)
-      dressed(start + open, start + open + label, 'diff-md-link')
-      marker(start + open + label, end, of)
+  if (first === 0 && c0 === 35 /* '#' */) {
+    const heading = HEADING_LINE.exec(text)
+    if (heading) {
+      shape = heading[1]!.length === 1 ? 'heading-1' : heading[1]!.length === 2 ? 'heading-2' : 'heading-3'
+      tokens.push({ start: 0, end: heading[0].length, className: 'diff-md-mark', of: { start: 0, end: len } })
+      from = heading[0].length
+    }
+  } else if (first === 0 && c0 === 62 /* '>' */) {
+    const quote = QUOTE_LINE.exec(text)
+    if (quote) {
+      shape = 'quote'
+      tokens.push({ start: 0, end: quote[0].length, className: 'diff-md-mark', of: { start: 0, end: len } })
+      from = quote[0].length
+    }
+  } else if (c0 === 45 /* '-' */ || c0 === 42 /* '*' */ || c0 === 43 /* '+' */ || (c0 >= 48 && c0 <= 57 /* '0'-'9' */)) {
+    const list = LIST_LINE.exec(text)
+    if (list) {
+      shape = 'list'
+      // A bullet is drawn as one, and a number stays, as a page shows them.
+      tokens.push({ start: 0, end: list[0].length, className: list[1] ? 'diff-md-mark diff-md-bullet' : 'diff-md-mark diff-md-number', of: { start: 0, end: len } })
+      from = list[0].length
     }
   }
-  return { ...(shape ? { shape } : {}), ...(tokens.length ? { tokens } : {}) }
+  if (hasInlineMarkHint(text, from)) {
+    INLINE.lastIndex = from
+    for (let match = INLINE.exec(text); match; match = INLINE.exec(text)) {
+      const start = match.index, end = start + match[0].length, of = { start, end }
+      if (match[1]) {
+        tokens.push({ start, end: start + 2, className: 'diff-md-mark', of })
+        if (end - 2 > start + 2) tokens.push({ start: start + 2, end: end - 2, className: 'diff-md-strong' })
+        tokens.push({ start: end - 2, end, className: 'diff-md-mark', of })
+      } else if (match[3]) {
+        tokens.push({ start, end: start + 1, className: 'diff-md-mark', of })
+        if (end - 1 > start + 1) tokens.push({ start: start + 1, end: end - 1, className: 'diff-md-em' })
+        tokens.push({ start: end - 1, end, className: 'diff-md-mark', of })
+      } else if (match[5]) {
+        const size = match[5].length
+        tokens.push({ start, end: start + size, className: 'diff-md-mark', of })
+        if (end - size > start + size) tokens.push({ start: start + size, end: end - size, className: 'diff-md-code' })
+        tokens.push({ start: end - size, end, className: 'diff-md-mark', of })
+      } else {
+        const open = match[0].indexOf('[') + 1, label = match[7]!.length
+        tokens.push({ start, end: start + open, className: 'diff-md-mark', of })
+        if (label > 0) tokens.push({ start: start + open, end: start + open + label, className: 'diff-md-link' })
+        tokens.push({ start: start + open + label, end, className: 'diff-md-mark', of })
+      }
+    }
+  }
+  if (shape) return tokens.length ? { shape, tokens } : { shape }
+  return tokens.length ? { tokens } : {}
 }
 
 /**
@@ -566,6 +740,23 @@ export function changeCutsMarks(tokens: readonly TextToken[] | undefined, change
   for (const token of tokens) {
     if (!token.of) continue
     for (const change of changes) {
+      if (change.start >= token.end || change.end <= token.start) continue
+      if (change.start > token.of.start || change.end < token.of.end) return true
+    }
+  }
+  return false
+}
+
+/** Same rule as `changeCutsMarks`, reading `before`/`after` ranges directly from `WordSegment[]` without intermediate arrays. */
+function segmentsCutMarks(tokens: readonly TextToken[] | undefined, segments: readonly WordSegment[], side: 'before' | 'after'): boolean {
+  if (!tokens?.length) return false
+  for (let ti = 0; ti < tokens.length; ti++) {
+    const token = tokens[ti]!
+    if (!token.of) continue
+    for (let si = 0; si < segments.length; si++) {
+      const segment = segments[si]!
+      if (segment.kind !== 'changed') continue
+      const change = side === 'before' ? segment.before : segment.after
       if (change.start >= token.end || change.end <= token.start) continue
       if (change.start > token.of.start || change.end < token.of.end) return true
     }
@@ -649,7 +840,7 @@ export function decorateDiff(lines: readonly DiffLine[], { reading, language, hi
     for (const line of lines) {
       if (line.kind === 'hunk') fenced = false
       if (line.kind !== 'add' && line.kind !== 'remove' && line.kind !== 'context') continue
-      const fence = /^\s*(?:```|~~~)/u.test(line.text)
+      const fence = isFenceLine(line.text)
       // Code inside a fence keeps its letters alone: it is not Markdown.
       if (fenced && !fence) { paint.set(line, { shape: 'fence' }); continue }
       if (fence && line.kind !== 'remove') fenced = !fenced
@@ -675,12 +866,13 @@ export function decorateDiff(lines: readonly DiffLine[], { reading, language, hi
       stacked(after, [{ start: 0, end: after.text.length }])
       continue
     }
-    const words = changedWords(before.text, after.text, document)
+    const diff = tokenizeDiff(before.text, after.text)
+    const words = diff ? changedWordsFrom(before.text, after.text, document, diff) : null
     if (words?.before.length) paint.set(before, { ...paint.get(before), marks: words.before })
     if (words?.after.length) paint.set(after, { ...paint.get(after), marks: words.after })
     if (!document) continue
-    const segments = words ? wordSegments(before.text, after.text) : null
-    if (!segments && Math.max(inkLength(before.text), inkLength(after.text)) > LONG_REWRITE) {
+    const segments = words && diff ? wordSegmentsFrom(before.text, after.text, diff) : null
+    if (!segments && Math.max(diff ? diff.inkA : inkLength(before.text), diff ? diff.inkB : inkLength(after.text)) > LONG_REWRITE) {
       // A long line rewritten whole reads as two paragraphs, as it was and as it is now, with no word marks on either,
       // rather than as one paragraph struck through above the other.
       inline.set(before, [{ kind: 'changed', before: { start: 0, end: before.text.length }, after: { start: 0, end: after.text.length } }])
@@ -688,9 +880,8 @@ export function decorateDiff(lines: readonly DiffLine[], { reading, language, hi
     } else if (segments) {
       inline.set(before, segments)
       if (editWeight(before.text, after.text, segments) === 'reworked') reworked.add(before)
-      const changed = segments.filter(segment => segment.kind === 'changed')
       // Read once, the pair is one line, so a cut on either side shows the marks of both.
-      if (changeCutsMarks(paint.get(before)?.tokens, changed.map(segment => segment.before)) || changeCutsMarks(paint.get(after)?.tokens, changed.map(segment => segment.after))) {
+      if (segmentsCutMarks(paint.get(before)?.tokens, segments, 'before') || segmentsCutMarks(paint.get(after)?.tokens, segments, 'after')) {
         paint.set(before, { ...paint.get(before), source: true })
         paint.set(after, { ...paint.get(after), source: true })
       }
@@ -716,12 +907,60 @@ export function paintWithin(paint: LinePaint | undefined, range: TextRange): Pic
 /** One stretch of a painted line: its text, its classes and whether its words changed. */
 export interface PaintedPart { readonly text: string; readonly className?: string | undefined; readonly marked: boolean }
 
+function isOrderedNonOverlapping(ranges: readonly TextRange[], max: number): boolean {
+  let prevEnd = 0
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i]!
+    // Negated comparisons also reject NaN boundaries so they fall back to the exact Set path.
+    if (!(range.start >= prevEnd) || !(range.end > range.start) || !(range.end <= max)) return false
+    prevEnd = range.end
+  }
+  return true
+}
+
 /** A line cut where its colours and its changed words begin and end. */
 export function paintedParts(text: string, { tokens = [], marks = [] }: Pick<LinePaint, 'tokens' | 'marks'>): PaintedPart[] {
   if (tokens.length === 0 && marks.length === 0) return [{ text, marked: false }]
-  const cuts = new Set<number>([0, text.length])
-  for (const range of tokens) { cuts.add(Math.min(range.start, text.length)); cuts.add(Math.min(range.end, text.length)) }
-  for (const range of marks) { cuts.add(Math.min(range.start, text.length)); cuts.add(Math.min(range.end, text.length)) }
+  const len = text.length
+  // Fast two-pointer sweep when tokens and marks are sorted, non-empty, and non-overlapping (all highlighter & diff outputs).
+  if (isOrderedNonOverlapping(tokens, len) && isOrderedNonOverlapping(marks, len)) {
+    const parts: PaintedPart[] = []
+    if (marks.length === 0) {
+      let pos = 0
+      for (let i = 0; i < tokens.length; i++) {
+        const tok = tokens[i]!
+        if (tok.start > pos) parts.push({ text: text.slice(pos, tok.start), className: undefined, marked: false })
+        parts.push({ text: text.slice(tok.start, tok.end), className: tok.className, marked: false })
+        pos = tok.end
+      }
+      if (pos < len) parts.push({ text: text.slice(pos, len), className: undefined, marked: false })
+      return parts
+    }
+    let pos = 0, ti = 0, mi = 0
+    while (pos < len) {
+      while (ti < tokens.length && tokens[ti]!.end <= pos) ti++
+      while (mi < marks.length && marks[mi]!.end <= pos) mi++
+      const tok = ti < tokens.length ? tokens[ti] : undefined
+      const mk = mi < marks.length ? marks[mi] : undefined
+      const inTok = tok !== undefined && tok.start <= pos
+      const inMk = mk !== undefined && mk.start <= pos
+      let next = len
+      if (tok !== undefined) {
+        const edge = inTok ? tok.end : tok.start
+        if (edge < next) next = edge
+      }
+      if (mk !== undefined) {
+        const edge = inMk ? mk.end : mk.start
+        if (edge < next) next = edge
+      }
+      parts.push({ text: text.slice(pos, next), className: inTok ? tok!.className : undefined, marked: inMk })
+      pos = next
+    }
+    return parts
+  }
+  const cuts = new Set<number>([0, len])
+  for (const range of tokens) { cuts.add(Math.min(range.start, len)); cuts.add(Math.min(range.end, len)) }
+  for (const range of marks) { cuts.add(Math.min(range.start, len)); cuts.add(Math.min(range.end, len)) }
   const points = [...cuts].sort((a, b) => a - b)
   const parts: PaintedPart[] = []
   let token = 0, mark = 0
