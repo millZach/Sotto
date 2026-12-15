@@ -64,8 +64,11 @@ it('lets a working thread finish on the old client and moves every thread to the
   // A turn the old client opens still names the old version; the provider keeps the one on disk.
   await f.action('working', { type: 'raw', frame: { type: 'system', subtype: 'init', session_id: await f.realId('working'), claude_code_version: '2.1.1' } })
   await f.driver.completeTurn('working', 'Here is the plan.')
-  await expect.poll(async () => (await thread(f, 'working')).messages.at(-1)?.text).toBe('Here is the plan.')
-  expect(await thread(f, 'working')).toMatchObject({ lastTurn: { status: 'completed' } })
+  // Streamed text arrives before the turn's result line, so wait for both the reply text and the completed turn (#2728).
+  await expect.poll(async () => {
+    const current = await thread(f, 'working')
+    return { text: current.messages.at(-1)?.text, status: current.lastTurn?.status }
+  }).toEqual({ text: 'Here is the plan.', status: 'completed' })
   expect((await f.host.snapshot()).version).toBe('2.1.2 (Claude Code)')
   // Once idle, the working thread's old CLI stops too, and its reply was never cut short.
   await expect.poll(() => f.sessions!.stopped('working')).toBe(true)
