@@ -51,6 +51,11 @@ export interface ActivityPlacement {
 }
 
 const EMPTY: ActivityPlacement = { after: new Map(), unshown: new Map(), before: new Map(), leading: [], trailing: [] }
+const EMPTY_PLACES: ReadonlyMap<string, { readonly reply?: string; readonly next?: string }> = new Map()
+
+function turnIdOfIndex(sorted: readonly AgentActivity[], turnIds: readonly string[] | null, index: number): string {
+  return turnIds !== null ? turnIds[index]! : sorted[index]!.turnId
+}
 
 /** The provider's turn lifecycle, as opposed to a status notice such as a retry. */
 export function isTurnRecord(record: AgentActivity): boolean {
@@ -106,70 +111,112 @@ export function placeActivities(
   historyLoading = false,
   earlierAvailable = false,
 ): ActivityPlacement {
-  const known = new Set(messages.map(message => message.id))
-  const named = namingUnshown(messages, known)
-  const visible = new Set(rendered.map(message => message.id))
-  if (!activities?.length) return named.size ? { ...EMPTY, unshown: new Map([...named].filter(id => visible.has(id)).map(id => [id, []])) } : EMPTY
   const order = new Map<string, number>()
   for (let index = 0; index < messages.length; index += 1) order.set(messages[index]!.id, index)
+  const named = namingUnshown(messages, order)
+  if (!activities?.length && named.size === 0) return EMPTY
+  const visible: ReadonlySet<string> | ReadonlyMap<string, number> = rendered === messages ? order : idSet(rendered)
+  if (!activities?.length) {
+    const unshown = new Map<string, ActivityGroup[]>()
+    for (const id of named) if (visible.has(id)) unshown.set(id, [])
+    return { ...EMPTY, unshown }
+  }
   const sorted = isSortedBySequence(activities) ? activities : [...activities].sort(bySequence)
+  const len = sorted.length
 
-  const anchors = new Map<AgentActivity, string | null>()
+  // Indexed array avoids ~12x per-activity Map<AgentActivity, ...> hashes across the placement passes.
+  const anchors = new Array<string | null>(len)
   const lastByTurn = new Map<string, string>()
-  for (const record of sorted) {
-    const own = record.afterMessageId !== undefined && known.has(record.afterMessageId) ? record.afterMessageId : undefined
-    const anchor = own ?? lastByTurn.get(record.turnId)
-    if (anchor !== undefined) { lastByTurn.set(record.turnId, anchor); anchors.set(record, anchor) }
+  let unresolvedCount = 0
+  for (let i = 0; i < len; i += 1) {
+    const record = sorted[i]!
+    const own = record.afterMessageId !== undefined && order.has(record.afterMessageId) ? record.afterMessageId : undefined
+    const prev = lastByTurn.get(record.turnId)
+    const anchor = own ?? prev
+    if (anchor !== undefined) {
+      if (anchor !== prev) lastByTurn.set(record.turnId, anchor)
+      anchors[i] = anchor
+      if (anchor === '') unresolvedCount += 1
+    } else {
+      anchors[i] = null
+      unresolvedCount += 1
+    }
   }
-  const nextByTurn = new Map<string, string>()
-  for (let index = sorted.length - 1; index >= 0; index -= 1) {
-    const record = sorted[index]!
-    const anchor = anchors.get(record)
-    if (anchor) nextByTurn.set(record.turnId, anchor)
-    else anchors.set(record, nextByTurn.get(record.turnId) ?? (known.has(record.turnId) ? record.turnId : null))
+  let unanchoredCount = 0
+  if (unresolvedCount > 0) {
+    const nextByTurn = new Map<string, string>()
+    for (let i = len - 1; i >= 0; i -= 1) {
+      const record = sorted[i]!
+      const anchor = anchors[i]
+      if (anchor) {
+        if (nextByTurn.get(record.turnId) !== anchor) nextByTurn.set(record.turnId, anchor)
+      } else {
+        const resolved = nextByTurn.get(record.turnId) ?? (order.has(record.turnId) ? record.turnId : null)
+        anchors[i] = resolved
+        if (resolved === null) unanchoredCount += 1
+      }
+    }
   }
-  const namedTurnIds = new Set<string>()
-  for (const message of messages) {
-    if (message.role !== 'user' && message.turnMessageId !== undefined) namedTurnIds.add(message.turnMessageId)
+
+  let turnIds: string[] | null = null
+  if (unanchoredCount > 0) {
+    const namedTurnIds = new Set<string>()
+    for (let i = 0; i < messages.length; i += 1) {
+      const message = messages[i]!
+      if (message.role !== 'user' && message.turnMessageId !== undefined) namedTurnIds.add(message.turnMessageId)
+    }
+    turnIds = resolveChildTurns(sorted, anchors, namedTurnIds)
   }
-  const turnIdOf = resolveChildTurns(sorted, anchors, namedTurnIds)
+
   // A visual an agent drew sits right after the message it was drawn under, which is also the message the work after
   // it names (ADR-0056). Work that started once the visual was drawn follows the visual rather than sitting above it.
-  const visualsAfter = new Map<string, AgentMessage[]>()
+  let visualsAfter: Map<string, { readonly id: string; readonly time: number }[]> | undefined
   for (let index = 0; index < messages.length; index += 1) {
     const message = messages[index]!
     if (!isVisualMessage(message)) continue
     let under = index - 1
     while (under >= 0 && isVisualMessage(messages[under]!)) under--
     if (under < 0) continue
-    appendToMapList(visualsAfter, messages[under]!.id, message)
+    visualsAfter ??= new Map()
+    appendToMapList(visualsAfter, messages[under]!.id, { id: message.id, time: Date.parse(message.createdAt) })
   }
-  if (visualsAfter.size) {
-    for (const record of sorted) {
-      const anchor = anchors.get(record)
+  if (visualsAfter !== undefined) {
+    for (let i = 0; i < len; i += 1) {
+      const anchor = anchors[i]
       const chain = anchor ? visualsAfter.get(anchor) : undefined
+      if (!chain) continue
+      const record = sorted[i]!
       const started = record.startedAt ? Date.parse(record.startedAt) : Number.NaN
-      if (!chain || !Number.isFinite(started)) continue
-      const after = chain.findLast(visual => Date.parse(visual.createdAt) <= started)
-      if (after) anchors.set(record, after.id)
+      if (!Number.isFinite(started)) continue
+      for (let j = chain.length - 1; j >= 0; j -= 1) {
+        if (chain[j]!.time <= started) { anchors[i] = chain[j]!.id; break }
+      }
     }
   }
 
-  // When each turn began, and the earliest beginning among the turns the messages give a place. With no
-  // placed turn there is nothing to be earlier than, so an unplaced turn still trails as the newest work.
-  const began = new Map<string, number>()
-  for (const record of sorted) {
-    const turnId = turnIdOf(record)
-    if (!began.has(turnId)) began.set(turnId, record.sequence)
-  }
-  let shownFrom: number | undefined
-  for (const record of sorted) if (anchors.get(record) !== null) shownFrom = Math.min(shownFrom ?? Number.POSITIVE_INFINITY, began.get(turnIdOf(record))!)
-
+  // Single pass builds `began`, `shownFrom`, `drafts`, `lifecycles`, and checks whether `unshownPlaces` can produce anything.
   interface Draft { key: string; turnId: string; anchorMessageId: string | null; records: AgentActivity[]; turn?: AgentActivity; first: number; boundary?: boolean }
+  const began = new Map<string, number>()
   const drafts = new Map<string, Draft>()
-  for (const record of sorted) {
-    const anchor = anchors.get(record) ?? null
-    const turnId = turnIdOf(record)
+  const lifecycles = new Map<string, AgentActivity['status']>()
+  let shownFrom: number | undefined
+  let hasUnanchored = false
+  let hasUnplacedFirstOwn = false
+  for (let i = 0; i < len; i += 1) {
+    const record = sorted[i]!
+    const anchor = anchors[i] ?? null
+    const turnId = turnIdOfIndex(sorted, turnIds, i)
+    let turnStart = began.get(turnId)
+    if (turnStart === undefined) {
+      turnStart = record.sequence
+      began.set(turnId, turnStart)
+      if (record.afterMessageId !== undefined && !order.has(record.afterMessageId) && !order.has(turnId)) hasUnplacedFirstOwn = true
+    }
+    if (anchor !== null) {
+      if (shownFrom === undefined || turnStart < shownFrom) shownFrom = turnStart
+    } else {
+      hasUnanchored = true
+    }
     // A compaction is a boundary in the conversation, so it keeps a place of its own instead of joining the work of a turn.
     const id = record.kind === 'compaction' ? `compaction ${record.id}` : `${turnId} ${anchor ?? ''}`
     let draft = drafts.get(id)
@@ -178,8 +225,12 @@ export function placeActivities(
         ...(record.kind === 'compaction' ? { boundary: true } : {}) }
       drafts.set(id, draft)
     }
-    if (isTurnRecord(record)) draft.turn ??= record
-    else draft.records.push(record)
+    if (isTurnRecord(record)) {
+      draft.turn ??= record
+      lifecycles.set(turnId, record.status)
+    } else {
+      draft.records.push(record)
+    }
   }
 
   // The lifecycle heads whichever of the turn's groups with work reads first in the transcript.
@@ -194,7 +245,9 @@ export function placeActivities(
     ;(reading.find(draft => draft.records.length && !draft.boundary) ?? reading.find(draft => !draft.boundary) ?? reading[0]!).turn = turn
   }
 
-  const places = historyLoading ? new Map<string, { readonly reply?: string; readonly next?: string }>() : unshownPlaces(messages, sorted, anchors, turnIdOf)
+  const places = historyLoading || (!hasUnanchored && !hasUnplacedFirstOwn)
+    ? EMPTY_PLACES
+    : unshownPlaces(messages, order, sorted, anchors, turnIds)
   const after = new Map<string, ActivityGroup[]>()
   const unshown = new Map<string, ActivityGroup[]>()
   const before = new Map<string, ActivityGroup[]>()
@@ -203,7 +256,8 @@ export function placeActivities(
   const put = (map: Map<string, ActivityGroup[]>, id: string, group: ActivityGroup): void => { if (visible.has(id)) appendToMapList(map, id, group) }
   // Work that leads the conversation is only in view while nothing sits above the first message.
   const leads = !historyLoading && !earlierAvailable && rendered[0] !== undefined && rendered[0].id === messages[0]?.id
-  for (const draft of [...drafts.values()].sort((a, b) => a.first - b.first)) {
+  // `drafts` is inserted in `sorted` sequence order, so `draft.first` is already monotonically non-decreasing.
+  for (const draft of drafts.values()) {
     if (!shouldShow(draft)) continue
     const group: ActivityGroup = { key: draft.key, turnId: draft.turnId, anchorMessageId: draft.anchorMessageId, records: draft.records, ...(draft.turn ? { turn: draft.turn } : {}) }
     const place = places.get(draft.turnId)
@@ -214,9 +268,20 @@ export function placeActivities(
     else if (!historyLoading) trailing.push(group)
   }
   // A reply opens its unshown turn even when none of the turn's work is shown, or the work is gone from the records.
-  for (const id of [...named, ...[...places.values()].flatMap(place => place.reply ?? [])]) if (visible.has(id) && !unshown.has(id)) unshown.set(id, [])
-  const newestStatus = newestTurnStatus(messages, sorted, anchors, named, places, turnIdOf)
+  for (const id of named) if (visible.has(id) && !unshown.has(id)) unshown.set(id, [])
+  if (places.size > 0) {
+    for (const place of places.values()) {
+      if (place.reply !== undefined && visible.has(place.reply) && !unshown.has(place.reply)) unshown.set(place.reply, [])
+    }
+  }
+  const newestStatus = newestTurnStatus(messages, sorted, anchors, named, places, turnIds, lifecycles)
   return { after, unshown, before, leading, trailing, ...newestStatus.ended ? { newestTurnEnded: true as const } : {}, ...newestStatus.cutShort ? { newestTurnCutShort: true as const } : {} }
+}
+
+function idSet(messages: readonly AgentMessage[]): Set<string> {
+  const set = new Set<string>()
+  for (let i = 0; i < messages.length; i += 1) set.add(messages[i]!.id)
+  return set
 }
 
 /**
@@ -230,119 +295,166 @@ export function placeActivities(
  *    earlier anchored turn in sequence order; when no earlier anchored turn exists, consecutive such turns coalesce
  *    under one turn ID so they never stack into separate rows. Non-Codex providers are left untouched.
  */
-function resolveChildTurns(sorted: readonly AgentActivity[], anchors: Map<AgentActivity, string | null>, namedTurnIds: ReadonlySet<string>): (record: AgentActivity) => string {
-  const turnOf = new Map<AgentActivity, string>()
-  const turnIdOf = (record: AgentActivity): string => turnOf.get(record) ?? record.turnId
-  const namedRawTurns = new Set<string>(namedTurnIds)
-  for (const record of sorted) {
-    if (record.afterMessageId !== undefined && namedTurnIds.has(record.afterMessageId)) namedRawTurns.add(record.turnId)
+function resolveChildTurns(sorted: readonly AgentActivity[], anchors: (string | null)[], namedTurnIds: ReadonlySet<string>): string[] | null {
+  const len = sorted.length
+  let turnIds: string[] | null = null
+  const turnIdAt = (i: number): string => turnIdOfIndex(sorted, turnIds, i)
+  const setTurnId = (i: number, value: string): void => {
+    if (turnIds === null) {
+      turnIds = new Array<string>(len)
+      for (let j = 0; j < len; j += 1) turnIds[j] = sorted[j]!.turnId
+    }
+    turnIds[i] = value
   }
+  const hasReassignedTurn = new Uint8Array(len)
+
+  const namedRawTurns = new Set<string>(namedTurnIds)
   const nativeAnchoredTurns = new Set<string>()
   const datedRawTurns = new Set<string>()
-  for (const record of sorted) {
-    if (anchors.get(record) !== null) nativeAnchoredTurns.add(record.turnId)
+  for (let i = 0; i < len; i += 1) {
+    const record = sorted[i]!
+    if (record.afterMessageId !== undefined && namedTurnIds.has(record.afterMessageId)) namedRawTurns.add(record.turnId)
+    if (anchors[i] !== null) nativeAnchoredTurns.add(record.turnId)
     if (record.startedAt !== undefined || record.completedAt !== undefined) datedRawTurns.add(record.turnId)
   }
-  const byId = new Map(sorted.map(record => [record.id, record]))
-  const ownerOf = (record: AgentActivity): AgentActivity | undefined => {
-    if (record.parentId) {
-      const parent = byId.get(record.parentId)
-      if (parent && parent !== record) return parent
-    }
-    if (record.kind === 'subagent' && !datedRawTurns.has(record.turnId) && record.agents?.length) {
-      for (const agent of record.agents) {
-        if (!agent.assignmentId || agent.assignmentId === record.id) continue
-        const spawn = byId.get(agent.assignmentId)
-        if (spawn) return spawn
-      }
-    }
-    return undefined
-  }
-  const resolved = new Set<AgentActivity>()
-  const resolveOwner = (record: AgentActivity, trail = new Set<string>()): void => {
-    if (resolved.has(record) || anchors.get(record) !== null || namedRawTurns.has(record.turnId)) return
-    const owner = ownerOf(record)
-    if (!owner || trail.has(owner.id)) return
-    trail.add(record.id)
-    resolveOwner(owner, trail)
-    resolved.add(record)
-    const inherited = anchors.get(owner) ?? null
-    if (inherited !== null) anchors.set(record, inherited)
-    turnOf.set(record, turnIdOf(owner))
-  }
-  for (const record of sorted) resolveOwner(record)
 
-  // Propagate resolved owner across unanchored subagent siblings of the same native child turn.
-  const byRawTurn = new Map<string, AgentActivity[]>()
-  for (const record of sorted) {
-    if (nativeAnchoredTurns.has(record.turnId) || namedRawTurns.has(record.turnId)) continue
-    let list = byRawTurn.get(record.turnId)
-    if (!list) { list = []; byRawTurn.set(record.turnId, list) }
-    list.push(record)
-  }
-  const resolvedRawTurns = new Map<string, AgentActivity>()
-  for (const [rawTurn, records] of byRawTurn) {
-    const firstResolved = records.find(record => turnOf.has(record))
-    if (!firstResolved) continue
-    resolvedRawTurns.set(rawTurn, firstResolved)
-    let latestResolved = firstResolved
-    for (const record of records) {
-      if (turnOf.has(record)) { latestResolved = record; continue }
-      if (anchors.get(record) !== null || record.kind !== 'subagent' || record.afterMessageId !== undefined || record.parentId !== undefined) continue
-      const inherited = anchors.get(latestResolved) ?? null
-      if (inherited !== null) anchors.set(record, inherited)
-      turnOf.set(record, turnIdOf(latestResolved))
+  let needsOwnerLookup = false
+  for (let i = 0; i < len; i += 1) {
+    if (anchors[i] !== null) continue
+    const record = sorted[i]!
+    if (namedRawTurns.has(record.turnId)) continue
+    if (record.parentId || (record.kind === 'subagent' && !datedRawTurns.has(record.turnId) && record.agents?.length)) {
+      needsOwnerLookup = true
+      break
     }
   }
-  if (resolvedRawTurns.size) {
-    for (const record of sorted) {
-      const target = turnOf.get(record)
-      const mapped = target ? resolvedRawTurns.get(target) : undefined
-      if (!mapped) continue
-      const inherited = anchors.get(mapped) ?? null
-      if (inherited !== null && anchors.get(record) === null) anchors.set(record, inherited)
-      turnOf.set(record, turnIdOf(mapped))
+
+  if (needsOwnerLookup) {
+    const byId = new Map<string, number>()
+    for (let i = 0; i < len; i += 1) byId.set(sorted[i]!.id, i)
+    const ownerIndexOf = (i: number): number => {
+      const record = sorted[i]!
+      if (record.parentId) {
+        const parent = byId.get(record.parentId)
+        if (parent !== undefined && parent !== i && sorted[parent] !== record) return parent
+      }
+      if (record.kind === 'subagent' && !datedRawTurns.has(record.turnId) && record.agents?.length) {
+        for (const agent of record.agents) {
+          if (!agent.assignmentId || agent.assignmentId === record.id) continue
+          const spawn = byId.get(agent.assignmentId)
+          if (spawn !== undefined) return spawn
+        }
+      }
+      return -1
+    }
+    const resolved = new Uint8Array(len)
+    const resolveOwner = (i: number, trail?: Set<string>): void => {
+      const record = sorted[i]!
+      if (resolved[i] || anchors[i] !== null || namedRawTurns.has(record.turnId)) return
+      const owner = ownerIndexOf(i)
+      if (owner < 0 || trail?.has(sorted[owner]!.id)) return
+      const nextTrail = trail ?? new Set<string>()
+      nextTrail.add(record.id)
+      resolveOwner(owner, nextTrail)
+      resolved[i] = 1
+      const inherited = anchors[owner] ?? null
+      if (inherited !== null) anchors[i] = inherited
+      setTurnId(i, turnIdAt(owner))
+      hasReassignedTurn[i] = 1
+    }
+    for (let i = 0; i < len; i += 1) resolveOwner(i)
+
+    // Propagate resolved owner across unanchored subagent siblings of the same native child turn.
+    if (turnIds !== null) {
+      const byRawTurn = new Map<string, number[]>()
+      for (let i = 0; i < len; i += 1) {
+        const rawTurn = sorted[i]!.turnId
+        if (nativeAnchoredTurns.has(rawTurn) || namedRawTurns.has(rawTurn)) continue
+        appendToMapList(byRawTurn, rawTurn, i)
+      }
+      const resolvedRawTurns = new Map<string, number>()
+      for (const [rawTurn, indices] of byRawTurn) {
+        let firstResolved = -1
+        for (let j = 0; j < indices.length; j += 1) {
+          if (hasReassignedTurn[indices[j]!]) { firstResolved = indices[j]!; break }
+        }
+        if (firstResolved < 0) continue
+        resolvedRawTurns.set(rawTurn, firstResolved)
+        let latestResolved = firstResolved
+        for (let j = 0; j < indices.length; j += 1) {
+          const idx = indices[j]!
+          if (hasReassignedTurn[idx]) { latestResolved = idx; continue }
+          const record = sorted[idx]!
+          if (anchors[idx] !== null || record.kind !== 'subagent' || record.afterMessageId !== undefined || record.parentId !== undefined) continue
+          const inherited = anchors[latestResolved] ?? null
+          if (inherited !== null) anchors[idx] = inherited
+          setTurnId(idx, turnIdAt(latestResolved))
+          hasReassignedTurn[idx] = 1
+        }
+      }
+      if (resolvedRawTurns.size > 0) {
+        for (let i = 0; i < len; i += 1) {
+          if (!hasReassignedTurn[i]) continue
+          const target = turnIdAt(i)
+          const mapped = target ? resolvedRawTurns.get(target) : undefined
+          if (mapped === undefined) continue
+          const inherited = anchors[mapped] ?? null
+          if (inherited !== null && anchors[i] === null) anchors[i] = inherited
+          setTurnId(i, turnIdAt(mapped))
+        }
+      }
     }
   }
 
   const anchoredTurns = new Set<string>()
-  for (const record of sorted) if (anchors.get(record) !== null) anchoredTurns.add(turnIdOf(record))
-  const unanchoredByTurn = new Map<string, AgentActivity[]>()
-  for (const record of sorted) {
-    const turnId = turnIdOf(record)
+  for (let i = 0; i < len; i += 1) if (anchors[i] !== null) anchoredTurns.add(turnIdAt(i))
+  const unanchoredByTurn = new Map<string, number[]>()
+  for (let i = 0; i < len; i += 1) {
+    const turnId = turnIdAt(i)
     if (anchoredTurns.has(turnId)) continue
-    let list = unanchoredByTurn.get(turnId)
-    if (!list) { list = []; unanchoredByTurn.set(turnId, list) }
-    list.push(record)
+    appendToMapList(unanchoredByTurn, turnId, i)
   }
-  let lastAnchored: AgentActivity | undefined
-  const precedingAnchored = new Map<AgentActivity, AgentActivity>()
-  for (const record of sorted) {
-    if (lastAnchored) precedingAnchored.set(record, lastAnchored)
-    if (anchors.get(record) !== null) lastAnchored = record
-  }
+  if (unanchoredByTurn.size === 0) return turnIds
+
+  let wasAnchored: Uint8Array | undefined
   let coalescedUnanchoredTurn: string | undefined
-  for (const [turnId, records] of unanchoredByTurn) {
+  for (const [turnId, indices] of unanchoredByTurn) {
     if (namedRawTurns.has(turnId)) continue
-    if (!records.every(record => record.kind === 'subagent' && (record.id.startsWith('codex-activity-') || record.id.startsWith('codex-child-state-'))
-      && record.afterMessageId === undefined && record.parentId === undefined
-      && record.startedAt === undefined && record.completedAt === undefined)) continue
-    const owner = precedingAnchored.get(records[0]!)
-    if (owner) {
-      const ownerAnchor = anchors.get(owner)!
-      const ownerTurn = turnIdOf(owner)
-      for (const record of records) {
-        anchors.set(record, ownerAnchor)
-        turnOf.set(record, ownerTurn)
+    let allCodexSubagent = true
+    for (let j = 0; j < indices.length; j += 1) {
+      const record = sorted[indices[j]!]!
+      if (!(record.kind === 'subagent' && (record.id.startsWith('codex-activity-') || record.id.startsWith('codex-child-state-'))
+        && record.afterMessageId === undefined && record.parentId === undefined
+        && record.startedAt === undefined && record.completedAt === undefined)) {
+        allCodexSubagent = false
+        break
+      }
+    }
+    if (!allCodexSubagent) continue
+    if (wasAnchored === undefined) {
+      wasAnchored = new Uint8Array(len)
+      for (let i = 0; i < len; i += 1) if (anchors[i] !== null) wasAnchored[i] = 1
+    }
+    let owner = -1
+    for (let j = indices[0]! - 1; j >= 0; j -= 1) {
+      if (wasAnchored[j]) { owner = j; break }
+    }
+    if (owner >= 0) {
+      const ownerAnchor = anchors[owner]!
+      const ownerTurn = turnIdAt(owner)
+      for (let j = 0; j < indices.length; j += 1) {
+        const idx = indices[j]!
+        anchors[idx] = ownerAnchor
+        setTurnId(idx, ownerTurn)
       }
     } else {
       coalescedUnanchoredTurn ??= turnId
       if (coalescedUnanchoredTurn !== turnId) {
-        for (const record of records) turnOf.set(record, coalescedUnanchoredTurn)
+        for (let j = 0; j < indices.length; j += 1) setTurnId(indices[j]!, coalescedUnanchoredTurn)
       }
     }
   }
-  return turnIdOf
+  return turnIds
 }
 
 /**
@@ -354,16 +466,41 @@ function resolveChildTurns(sorted: readonly AgentActivity[], anchors: Map<AgentA
  * its replies name as the start of their turn, stand for. Only lifecycle records count: work a provider leaves running
  * after its turn ended, such as a background agent or a plan, says nothing about which turn is going.
  */
-function newestTurnStatus(messages: readonly AgentMessage[], sorted: readonly AgentActivity[], anchors: ReadonlyMap<AgentActivity, string | null>,
-  named: ReadonlySet<string>, places: ReadonlyMap<string, { readonly reply?: string; readonly next?: string }>,
-  turnIdOf: (record: AgentActivity) => string): { readonly ended: boolean; readonly cutShort: boolean } {
-  const opens = new Set([...named, ...[...places.values()].flatMap(place => place.reply ?? [])])
-  const from = Math.max(0, messages.findLastIndex(message => message.role === 'user' || opens.has(message.id)))
-  const ids = new Set(messages.slice(from).flatMap(message => message.turnMessageId === undefined ? [message.id] : [message.id, message.turnMessageId]))
-  const own = new Set(ids)
-  for (const record of sorted) { const anchor = anchors.get(record); if (anchor && ids.has(anchor)) own.add(turnIdOf(record)) }
-  for (const [turnId, place] of places) if (place.reply !== undefined && ids.has(place.reply)) own.add(turnId)
-  const lifecycles = new Map(sorted.filter(isTurnRecord).map(record => [turnIdOf(record), record.status] as const))
+function newestTurnStatus(
+  messages: readonly AgentMessage[],
+  sorted: readonly AgentActivity[],
+  anchors: readonly (string | null)[],
+  named: ReadonlySet<string>,
+  places: ReadonlyMap<string, { readonly reply?: string; readonly next?: string }>,
+  turnIds: readonly string[] | null,
+  lifecycles: ReadonlyMap<string, AgentActivity['status']>,
+): { readonly ended: boolean; readonly cutShort: boolean } {
+  if (lifecycles.size === 0) return { ended: false, cutShort: false }
+  let opens: Set<string> | ReadonlySet<string> = named
+  if (places.size > 0) {
+    const merged = new Set<string>(named)
+    for (const place of places.values()) if (place.reply !== undefined) merged.add(place.reply)
+    opens = merged
+  }
+  let from = 0
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]!
+    if (message.role === 'user' || opens.has(message.id)) { from = i; break }
+  }
+  const ids = new Set<string>()
+  for (let i = from; i < messages.length; i += 1) {
+    const message = messages[i]!
+    ids.add(message.id)
+    if (message.turnMessageId !== undefined) ids.add(message.turnMessageId)
+  }
+  const own = new Set<string>(ids)
+  for (let i = 0; i < sorted.length; i += 1) {
+    const anchor = anchors[i]
+    if (anchor && ids.has(anchor)) own.add(turnIdOfIndex(sorted, turnIds, i))
+  }
+  if (places.size > 0) {
+    for (const [turnId, place] of places) if (place.reply !== undefined && ids.has(place.reply)) own.add(turnId)
+  }
   let ended = false, cut = false, going = false, another = false
   for (const [turnId, status] of lifecycles) {
     if (own.has(turnId)) {
@@ -379,15 +516,16 @@ function newestTurnStatus(messages: readonly AgentMessage[], sorted: readonly Ag
  * The first reply of each turn whose message the conversation leaves out, told by the turn the reply names (`turnMessageId`).
  * Replies before the first user message the window holds may name one above the window instead, so they are not read.
  */
-function namingUnshown(messages: readonly AgentMessage[], known: ReadonlySet<string>): ReadonlySet<string> {
+function namingUnshown(messages: readonly AgentMessage[], known: ReadonlyMap<string, number>): ReadonlySet<string> {
   const replies = new Set<string>()
-  const seen = new Set<string>()
   const first = messages.findIndex(item => item.role === 'user')
   if (first < 0) return replies
+  let seen: Set<string> | undefined
   for (let index = first + 1; index < messages.length; index += 1) {
     const message = messages[index]!
     const turn = message.role === 'user' ? undefined : message.turnMessageId
-    if (turn === undefined || known.has(turn) || seen.has(turn)) continue
+    if (turn === undefined || known.has(turn) || seen?.has(turn)) continue
+    seen ??= new Set()
     seen.add(turn)
     replies.add(message.id)
   }
@@ -409,33 +547,40 @@ const REPLY_SLACK_MS = 2_000
  * order they began, so each reply has one turn. A turn Sotto cannot date, or one that began before the first message the
  * window holds, has no place here; nor does a reply before the first user message, which may belong above the window.
  */
-function unshownPlaces(messages: readonly AgentMessage[], sorted: readonly AgentActivity[],
-  anchors: ReadonlyMap<AgentActivity, string | null>, turnIdOf: (record: AgentActivity) => string): ReadonlyMap<string, { readonly reply?: string; readonly next?: string }> {
+function unshownPlaces(
+  messages: readonly AgentMessage[],
+  index: ReadonlyMap<string, number>,
+  sorted: readonly AgentActivity[],
+  anchors: readonly (string | null)[],
+  turnIds: readonly string[] | null,
+): ReadonlyMap<string, { readonly reply?: string; readonly next?: string }> {
   const places = new Map<string, { reply?: string; next?: string }>()
-  const index = new Map(messages.map((message, at) => [message.id, at]))
   const firstUser = messages.findIndex(message => message.role === 'user')
-  interface Turn { readonly ids: Set<string>; start?: number; ended?: number; running: boolean; first?: AgentActivity; followed?: string; placed: boolean }
+  interface Turn { ids?: Set<string>; start?: number; ended?: number; running: boolean; first: AgentActivity; followed?: string; placed: boolean }
   const turns = new Map<string, Turn>()
-  for (const record of sorted) {
-    const turnId = turnIdOf(record)
-    const turn = turns.get(turnId) ?? { ids: new Set([turnId]), running: false, placed: false }
-    turns.set(turnId, turn)
-    turn.first ??= record
-    const anchor = anchors.get(record)
-    if (anchor !== null && anchor !== undefined) { turn.placed = true; turn.followed ??= anchor }
-    if (record.afterMessageId !== undefined) turn.ids.add(record.afterMessageId)
-    const start = startedAt(record)
-    if (Number.isFinite(start) && (turn.start === undefined || start < turn.start)) turn.start = start
-    const done = record.completedAt ? Date.parse(record.completedAt) : Number.NaN
-    if (Number.isFinite(done) && (turn.ended === undefined || done > turn.ended)) turn.ended = done
+  for (let i = 0; i < sorted.length; i += 1) {
+    const record = sorted[i]!
+    const turnId = turnIdOfIndex(sorted, turnIds, i)
+    let turn = turns.get(turnId)
+    if (turn === undefined) {
+      turn = { running: false, first: record, placed: false }
+      turns.set(turnId, turn)
+    }
+    const anchor = anchors[i] ?? null
+    if (anchor !== null) { turn.placed = true; turn.followed ??= anchor }
+    if (record.afterMessageId !== undefined) {
+      turn.ids ??= new Set([turnId])
+      turn.ids.add(record.afterMessageId)
+    }
     if (record.status === 'running') turn.running = true
   }
   const opensTurn = (message: AgentMessage | undefined): message is AgentMessage =>
     message !== undefined && message.role !== 'user' && firstUser >= 0 && index.get(message.id)! > firstUser
   const claimed = new Set<string>()
   const claim = (turnId: string, reply: AgentMessage): void => { claimed.add(reply.id); places.set(turnId, { reply: reply.id }) }
+  let needDates = false
   for (const [turnId, turn] of turns) {
-    const own = turn.first?.afterMessageId
+    const own = turn.first.afterMessageId
     // Placed, but begun from a message the conversation leaves out: the reply its records follow opens it.
     if (turn.placed) {
       const reply = own !== undefined && !index.has(own) && !index.has(turnId) && turn.followed !== undefined ? messages[index.get(turn.followed)!] : undefined
@@ -443,21 +588,43 @@ function unshownPlaces(messages: readonly AgentMessage[], sorted: readonly Agent
       continue
     }
     // A reply that names the turn it answers is the turn's, whatever the clocks say.
-    const named = messages.find(message => message.role !== 'user' && message.turnMessageId !== undefined && turn.ids.has(message.turnMessageId) && !claimed.has(message.id))
+    const named = messages.find(message => message.role !== 'user' && message.turnMessageId !== undefined
+      && (message.turnMessageId === turnId || turn.ids?.has(message.turnMessageId) === true) && !claimed.has(message.id))
     if (named) claim(turnId, named)
+    else needDates = true
+  }
+  if (!needDates) return places
+
+  // Defer Date.parse until at least one unplaced turn actually needs timestamp matching.
+  // `ended` is only read on unplaced non-running turns; `start` is needed across all turns to bound `next`.
+  for (let i = 0; i < sorted.length; i += 1) {
+    const record = sorted[i]!
+    const turnId = turnIdOfIndex(sorted, turnIds, i)
+    const turn = turns.get(turnId)!
+    const start = startedAt(record)
+    if (Number.isFinite(start) && (turn.start === undefined || start < turn.start)) turn.start = start
+    if (!turn.placed && !turn.running && !places.has(turnId) && record.completedAt) {
+      const done = Date.parse(record.completedAt)
+      if (Number.isFinite(done) && (turn.ended === undefined || done > turn.ended)) turn.ended = done
+    }
   }
   const opened = messages[0] ? Date.parse(messages[0].createdAt) : Number.NaN
-  const dated = [...turns].filter(([turnId, turn]) => !turn.placed && !places.has(turnId) && turn.start !== undefined && turn.start >= opened)
-    .sort(([, a], [, b]) => a.start! - b.start!)
+  const dated: [string, Turn][] = []
+  for (const entry of turns) {
+    const [turnId, turn] = entry
+    if (!turn.placed && !places.has(turnId) && turn.start !== undefined && turn.start >= opened) dated.push(entry)
+  }
+  dated.sort(([, a], [, b]) => a.start! - b.start!)
   if (dated.length > 0) {
-    const messageTimes = messages.map(message => Date.parse(message.createdAt))
+    const messageTimes = new Array<number>(messages.length)
+    for (let i = 0; i < messages.length; i += 1) messageTimes[i] = Date.parse(messages[i]!.createdAt)
     for (const [turnId, turn] of dated) {
       let next = Number.POSITIVE_INFINITY
       for (const [other, { start }] of turns) if (other !== turnId && start !== undefined && start > turn.start! && start < next) next = start
       const end = Math.min(next, !turn.running && turn.ended !== undefined ? turn.ended + REPLY_SLACK_MS : Number.POSITIVE_INFINITY)
       let firstIndex = -1
-      for (let index = 0; index < messages.length; index += 1) {
-        if (messageTimes[index]! >= turn.start!) { firstIndex = index; break }
+      for (let i = 0; i < messages.length; i += 1) {
+        if (messageTimes[i]! >= turn.start!) { firstIndex = i; break }
       }
       const first = firstIndex >= 0 ? messages[firstIndex] : undefined
       if (first && first.role !== 'user' && first.turnMessageId === undefined && messageTimes[firstIndex]! < end && !claimed.has(first.id)) claim(turnId, first)
@@ -465,9 +632,9 @@ function unshownPlaces(messages: readonly AgentMessage[], sorted: readonly Agent
     // A turn that wrote nothing goes before the next turn the transcript starts: a user's message or an unshown turn's reply.
     for (const [turnId, turn] of dated) {
       if (places.has(turnId)) continue
-      for (let index = 0; index < messages.length; index += 1) {
-        const message = messages[index]!
-        if ((message.role === 'user' || claimed.has(message.id)) && messageTimes[index]! >= turn.start!) {
+      for (let i = 0; i < messages.length; i += 1) {
+        const message = messages[i]!
+        if ((message.role === 'user' || claimed.has(message.id)) && messageTimes[i]! >= turn.start!) {
           places.set(turnId, { next: message.id })
           break
         }
