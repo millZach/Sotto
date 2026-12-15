@@ -51,6 +51,7 @@ import type { NextPromptEntry } from '../../shared/nextPrompt'
 import type { CheckQueueEntry, MachineChecks } from '../../shared/checkQueue'
 import { RemoteDelegationReads } from './remoteDelegations'
 import { RemoteCoordinationReads } from './remoteCoordination'
+import { isWatcherQuestionRequest } from '../../shared/watcherQuestions'
 import { HostConnectionError, HostRequestUnanswered, REMOTE_COMPOSE_UNSAVED } from '../agents/socketHostService'
 import { USAGE_HOSTS_MAX, usageClearQuerySchema, usageDashboardReadSchema, usageLocalClearResultSchema, usageLocalHostReadSchema, usageProviderIdSchema, usageQuerySchema, usageRefreshQuerySchema, type UsageClearQuery, type UsageClearResult, type UsageDashboardRead, type UsageHostRead, type UsageProviderId, type UsageQuery, type UsageRefreshQuery } from '../../shared/usageDashboard'
 
@@ -3280,6 +3281,14 @@ export class DesktopHostRouter {
     if (command.type === 'credential' && command.slot === 'antigravity') {
       const local = [...this.hosts.values()].find(entry => entry.connection.kind === 'local')?.connection
       if (!local) throw new Error(t`Antigravity’s key is kept on this computer, which is not running its own threads. Nothing was saved.`)
+      return { connection: local, command }
+    }
+    // Watcher's own questions are this computer's (#2228): its Watcher keeps them and its coordinator takes their answers.
+    // The card names Watcher's thread without a host, so the selected host would otherwise get the answer, and refuse it.
+    if (command.type === 'answer' && isWatcherQuestionRequest(command.requestId)) {
+      const local = [...this.hosts.values()].find(entry => entry.connection.kind === 'local')?.connection
+      if (!local) throw new Error(t`Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent.`)
+      this.refuseHeld(command, local)
       return { connection: local, command }
     }
     if (command.type === 'configure') {

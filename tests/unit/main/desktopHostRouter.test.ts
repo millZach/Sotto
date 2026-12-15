@@ -16,6 +16,7 @@ import { desktopPopupClient, desktopWindowClient } from '../../../src/main/agent
 import { BABYSITTING_RETIRED } from '../../../src/main/agents/babysitting'
 import { HostConnectionError, SocketHostService } from '../../../src/main/agents/socketHostService'
 import { hostEntityKey } from '../../../src/shared/clientIdentity'
+import { watcherQuestionRequestId } from '../../../src/shared/watcherQuestions'
 import { agentStateSchema, MAX_DELIVERED_DRAFTS, hostForThread, capabilitiesForThread, noProviderRefusal, SCREENSHOT_WRONG_TYPE, type AgentCommand, type AgentState, type AgentThreadDetailUpdate } from '../../../src/shared/agents'
 import { deferred } from '../../fixtures/deferred'
 import { heldProvidersOf } from '../../../src/shared/heldProviders'
@@ -1290,6 +1291,26 @@ describe('settings on several computers (ADR-0074)', () => {
     const alone = new DesktopHostRouter(emptyDesktopState), only = fixture(REMOTE, 'remote')
     alone.add(only.connection); alone.select(REMOTE)
     await expect(alone.command({ type: 'credential', slot: 'antigravity', value: 'AIza-synthetic' }, desktopWindowClient())).rejects.toThrow('Antigravity’s key is kept on this computer')
+    expect(only.command).not.toHaveBeenCalled()
+    alone.dispose()
+  })
+  it('sends an answer on a card of Watcher’s own question to this computer whichever host is selected or named (#2228)', async () => {
+    const { router, local, remote } = twoComputers()
+    const requestId = watcherQuestionRequestId(randomUUID())
+    // The card sends Watcher's own thread ID, which names no host; forge was selected on December 15, 2026.
+    await router.command({ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' }, desktopWindowClient())
+    // A host-keyed ID still goes to this computer, where Watcher keeps its questions, in this computer's own IDs.
+    await router.command({ type: 'answer', threadId: hostEntityKey(REMOTE, 'thread'), requestId, answer: '', skipped: true }, desktopWindowClient())
+    expect(local.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' },
+      { type: 'answer', threadId: 'thread', requestId, answer: '', skipped: true }])
+    // A card of a thread's own goes to the selected host, as before.
+    await router.command({ type: 'answer', threadId: 'thread', requestId: 'native-request', answer: 'Yes' }, desktopWindowClient())
+    expect(remote.command.mock.calls.map(([command]) => command)).toEqual([{ type: 'answer', threadId: 'thread', requestId: 'native-request', answer: 'Yes' }])
+    router.dispose()
+    const alone = new DesktopHostRouter(emptyDesktopState), only = fixture(REMOTE, 'remote')
+    alone.add(only.connection); alone.select(REMOTE)
+    await expect(alone.command({ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' }, desktopWindowClient()))
+      .rejects.toThrow('Watcher’s questions are kept on this computer')
     expect(only.command).not.toHaveBeenCalled()
     alone.dispose()
   })

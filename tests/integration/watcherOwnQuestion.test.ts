@@ -4,9 +4,13 @@
 // theirs, and a settle question's Settle it is their agreement to that one settle.
 import { randomUUID } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
+import { LocalHostService, desktopWindowClient } from '../../src/main/agents/hostService'
+import { HostConnectionError } from '../../src/main/agents/socketHostService'
 import { WatcherService } from '../../src/main/agents/watcher'
 import { WatcherToolServer } from '../../src/main/agents/watcherTools'
-import type { AgentThread } from '../../src/shared/agents'
+import { DesktopHostRouter } from '../../src/main/hosts/desktopHostRouter'
+import { emptyDesktopState } from '../../src/main/hosts/inactiveLocalHost'
+import type { AgentCommand, AgentState, AgentThread } from '../../src/shared/agents'
 import { watcherQuestionRequestId, WATCHER_QUESTION_FIELD } from '../../src/shared/watcherQuestions'
 import { workspaceFixture } from '../fixtures/workspaceFixture'
 import { agentControlFixture } from '../fixtures/agentControlFixture'
@@ -122,6 +126,45 @@ it('tells Watcher the user skipped with no answer, once, and the card gives way 
   // Nothing waits any more: neither a choice nor a second skip goes.
   expect((await f.answer(asked.questionId, 1, 'Run it again')).error).toContain('no longer waits on you')
   expect(f.service.state().questions![0]).toMatchObject({ state: 'skipped' })
+})
+
+it('takes the window’s answer on this computer while Watcher works and another host is selected, and tells Watcher once', async () => {
+  const f = await fixture()
+  // The window as main runs it: this computer's host, and forge, where the user last opened a thread (December 15, 2026).
+  // forge holds no question of Watcher's, so its host refuses an answer to one as stale, as its socket server does.
+  const forgeId = randomUUID(), forgeState = emptyDesktopState(forgeId)
+  forgeState.host.connected = true; forgeState.connection = 'connected'
+  const forgeCommand = vi.fn(async (_command: AgentCommand): Promise<AgentState> => {
+    void _command
+    throw new HostConnectionError('This request has already changed or been answered. Refresh the thread before answering.', 'stale_request')
+  })
+  const router = new DesktopHostRouter(() => emptyDesktopState(f.control.hostId()), { watcherEnabled: true })
+  router.add({ hostId: f.control.hostId()!, name: 'This computer', kind: 'local', service: new LocalHostService({ control: f.control }),
+    detail: id => f.control.threadDetail(id), preview: () => null })
+  router.add({ hostId: forgeId, name: 'forge', kind: 'remote', service: { shell: () => forgeState, subscribe: () => () => undefined, command: forgeCommand },
+    detail: async threadId => ({ threadId, revision: 1, messages: [] }), observe: async () => undefined, preview: () => null })
+  cleanups.push(async () => { router.dispose() })
+  router.select(forgeId)
+  // Watcher asks while it works on the user's request, and its turn is still running when the user answers.
+  await f.request()
+  const asked = await f.ask(RUN_AGAIN)
+  expect(f.native(f.watcherId).status).toBe('running')
+  // The card's press, as the window sends it: Watcher's own thread ID, which names no host.
+  const press = (option: number, words: string): Promise<AgentState> => router.command({ type: 'answer', threadId: f.watcherId,
+    requestId: watcherQuestionRequestId(asked.questionId), answer: words, questionAnswers: { [WATCHER_QUESTION_FIELD]: { optionIds: [`choice-${option}`] } } }, desktopWindowClient())
+  expect((await press(1, 'Run it again')).error).toBeNull()
+  expect(forgeCommand).not.toHaveBeenCalled()
+  expect(f.service.state().questions).toEqual([expect.objectContaining({ id: asked.questionId, state: 'answered', choice: 'Run it again' })])
+  // The answer waits for Watcher's turn to end and then reaches it as news, once.
+  await vi.waitFor(async () => {
+    if (f.native(f.watcherId).status === 'running') await f.endTurn(f.watcherId)
+    expect(f.notes().join('\n')).toContain('The user answered your question')
+  }, { timeout: 15_000 })
+  expect(f.notes().filter(note => note.includes(asked.questionId))).toHaveLength(1)
+  expect(f.notes().find(note => note.includes(asked.questionId))).toContain('"Run it again"')
+  // A second press is told the question no longer waits, by this computer, and still nothing goes to forge.
+  expect((await press(2, 'Leave it failed')).error).toContain('no longer waits on you')
+  expect(forgeCommand).not.toHaveBeenCalled()
 })
 
 it('takes only a choice the card offers', async () => {
