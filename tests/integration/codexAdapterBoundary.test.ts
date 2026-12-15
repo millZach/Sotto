@@ -131,6 +131,20 @@ describe('Codex App Server provider adapter', () => {
     await expect(f.host.execute({ type: 'send', commandId: 'retry', threadId: failed, messageId: 'retry-message', text: 'Carry on' })).resolves.toEqual({ accepted: true })
     expect((await f.host.snapshot()).connected).toBe(true)
   })
+  it('still fails a connect whose connection is ended while a thread in view opens', async () => {
+    const f = await fixture()
+    const { threadId } = await create(f)
+    const nativeId = await f.realId(threadId)
+    f.host.disconnect(); await f.adapter.closed()
+    await f.script({ delay: { method: 'thread/resume', ms: 1500 } })
+    f.host.observeThreads?.([threadId])
+    const connecting = f.host.connect()
+    await expect.poll(async () => (await f.driver.requests()).some(request => request.method === 'thread/resume' && request.params?.threadId === nativeId)).toBe(true)
+    f.host.disconnect()
+    // The open's own failure ends the connect, and the thread is not marked as failed after its connection ended.
+    await expect(connecting).rejects.toThrow('Codex disconnected before acknowledgement.')
+    expect(await f.host.snapshot()).toMatchObject({ connected: false, threads: [{ id: threadId, status: 'idle' }] })
+  })
   it('reads supported reasoning levels and preserves selected thread settings through real RPCs and restart', async () => {
     const f = await fixture()
     expect((await f.host.snapshot()).models[0]).toMatchObject({ reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low', supportsImages: true })

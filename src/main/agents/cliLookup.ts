@@ -164,9 +164,11 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
   if (miseData) {
     // `latest` is mise's own link to the newest install. A tool keeps its command in `bin`, at the top of its
     // folder (an aqua download such as Claude Code), or in `node_modules/.bin` (an npm package such as Grok Build).
+    const install = (folder: string): string[] => [join(folder, 'bin'), folder, join(folder, 'node_modules', '.bin')]
+    const earlier: string[] = []
     for (const tool of namedFirst(await list(join(miseData, 'installs')), name)) {
       const latest = join(miseData, 'installs', tool, 'latest')
-      folders.push(join(latest, 'bin'), latest, join(latest, 'node_modules', '.bin'))
+      folders.push(...install(latest))
       if (tool !== name) continue
       // A GitHub release unpacks into a folder of its own: forge's gh is `installs/gh/latest/gh_2.102.0_linux_amd64/bin/gh`,
       // which a host whose gh is a `mise x` wrapper reached nowhere else, so it linked no pull request (#2430's fix
@@ -174,13 +176,11 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
       for (const unpacked of await list(latest)) if (unpacked !== 'bin' && unpacked !== 'node_modules') folders.push(join(latest, unpacked, 'bin'), join(latest, unpacked))
       // mise moves `latest` to a version whose install never finished, and lists it as installed: on forge on December
       // 12, 2026 an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, leaving `installs/codex/0.177.4`
-      // empty and `latest` pointing at it. The command's own tool then falls back to its other versions, newest first.
-      for (const version of newestFirst(await list(join(miseData, 'installs', tool)))) {
-        if (version === 'latest') continue
-        const folder = join(miseData, 'installs', tool, version)
-        folders.push(join(folder, 'bin'), folder, join(folder, 'node_modules', '.bin'))
-      }
+      // empty and `latest` pointing at it. The command's own tool then falls back to its other versions, newest first,
+      // after every tool's `latest`, so a whole `latest` of another of its tools (`npm-openai-codex`) still comes first.
+      for (const version of newestFirst(await list(join(miseData, 'installs', tool)))) if (version !== 'latest') earlier.push(...install(join(miseData, 'installs', tool, version)))
     }
+    folders.push(...earlier)
   }
   if (windows) return [...folders, ...await windowsNodeFolders(environment)]
   const asdf = absolute(environment.ASDF_DATA_DIR) ?? join(home, '.asdf')

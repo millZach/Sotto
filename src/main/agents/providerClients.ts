@@ -380,6 +380,7 @@ async function miseVersionWithoutClient(executable: string, version: string, env
   if (!await stat(target).then(found => found.isDirectory(), () => false)) return false
   return access(join(target, ...inside), constants.F_OK).then(() => false, () => true)
 }
+
 /** The channel that owns an install, and for mise the tool it is installed as. */
 export interface ClientInstall {
   readonly channel: ClientChannel; readonly miseTool?: string; readonly muse?: MuseMakerInstall

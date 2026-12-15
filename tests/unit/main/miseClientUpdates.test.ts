@@ -128,7 +128,7 @@ describe('what an update of a mise install runs', () => {
   })
 
   it('installs again, by force, a version mise holds without its client, and leaves a version that is not there to a plain install', async () => {
-    // forge on December 15, 2026: mise lists the empty `installs/codex/0.177.4` an interrupted upgrade left as installed,
+    // forge on December 12, 2026: mise lists the empty `installs/codex/0.177.4` an interrupted upgrade left as installed,
     // and `mise install codex@0.177.4` answers "already installed" without changing it. Codex runs from 0.177.3.
     const { data, installs } = await miseData()
     await mkdir(join(installs, 'codex', '0.177.4'), { recursive: true })

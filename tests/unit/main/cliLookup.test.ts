@@ -180,7 +180,7 @@ describe('the CLI lookup', () => {
   })
 
   it('falls back to the newest whole mise version when `latest` points at an install that never finished, and still reads it as mise\'s', async () => {
-    // forge on December 15, 2026: an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, so mise moved
+    // forge on December 12, 2026: an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, so mise moved
     // `latest` to an empty `0.177.4`, and `~/.local/bin/codex` is a wrapper that runs Codex through mise.
     const data = join(home, '.local', 'share', 'mise'), codex = join(data, 'installs', 'codex')
     await mkdir(join(codex, '0.177.4'), { recursive: true })
@@ -193,6 +193,13 @@ describe('the CLI lookup', () => {
     const found = await find('codex', linux({ MISE_DATA_DIR: data }))
     expect(found).toBe(whole)
     expect(await detectClientInstall('codex', found, { MISE_DATA_DIR: data }, 'linux')).toEqual({ channel: 'mise', miseTool: 'codex' })
+    // A whole `latest` of another of mise's Codex tools still comes before an older version of this one.
+    resetCliLookup()
+    const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
+    const modules = join(data, 'installs', 'npm-openai-codex', 'latest', 'node_modules')
+    await file(join(modules, '.bin', 'codex'), '#!/usr/bin/env node\n')
+    const current = await native(join(modules, '@openai', 'codex', 'vendor', `${arch}-unknown-linux-musl`, 'bin', 'codex'))
+    expect(await find('codex', linux({ MISE_DATA_DIR: data }))).toBe(current)
   })
 
   it('finds the Codex OpenAI\'s standalone installer keeps, when neither PATH nor ~/.local/bin leads to it', async () => {
