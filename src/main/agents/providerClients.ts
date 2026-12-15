@@ -361,6 +361,25 @@ export async function miseToolOf(provider: ProviderId, executable: string, envir
   return undefined
 }
 
+/**
+ * Whether mise holds `version` of the tool `executable` came from as a folder without the client in it. mise lists such
+ * a version as installed, and a plain `mise install` leaves it as it is ("already installed"), so only a forced one
+ * replaces it. On forge on December 12, 2026 an hourly `mise upgrade` was stopped while downloading Codex 0.177.4 and
+ * left `installs/codex/0.177.4` empty, with `latest` pointing at it. The client is looked for where it sits in the
+ * version it runs from (`bin/codex`).
+ */
+async function miseVersionWithoutClient(executable: string, version: string, environment: NodeJS.ProcessEnv): Promise<boolean> {
+  const data = miseDataFolder(environment, homedir(), process.platform === 'win32')
+  if (!data) return false
+  const installs = join(data, 'installs')
+  const real = await realpath(executable).catch(() => executable)
+  if (!within(real, installs)) return false
+  const [tool, installed, ...inside] = relative(installs, real).split(sep)
+  if (!tool || !installed || !inside.length || installed === version) return false
+  const target = join(installs, tool, version)
+  if (!await stat(target).then(found => found.isDirectory(), () => false)) return false
+  return access(join(target, ...inside), constants.F_OK).then(() => false, () => true)
+}
 /** The channel that owns an install, and for mise the tool it is installed as. */
 export interface ClientInstall {
   readonly channel: ClientChannel; readonly miseTool?: string; readonly muse?: MuseMakerInstall
@@ -519,10 +538,11 @@ function miseTarget(miseTool: string, version: string | undefined): MiseTarget {
 }
 /**
  * The command to run on the machine by hand, a line each, or undefined when Sotto cannot name one. `version` is the
- * published version Sotto found, which a mise install asks for by name (see `updateActionFor`).
+ * published version Sotto found, which a mise install asks for by name (see `updateActionFor`), and `force` installs it
+ * again over a folder mise holds without the client (see `miseVersionWithoutClient`).
  */
 export function byHandFor(provider: ProviderId, install: ClientInstall, platform: NodeJS.Platform = process.platform,
-  releaseAgeFlag = false, version?: string): readonly string[] | undefined {
+  releaseAgeFlag = false, version?: string, force = false): readonly string[] | undefined {
   const packageName = CLIENT_PACKAGES[provider]
   switch (install.channel) {
     case 'npm': {
@@ -539,7 +559,7 @@ export function byHandFor(provider: ProviderId, install: ClientInstall, platform
     case 'mise': {
       if (!install.miseTool) return undefined
       const target = miseTarget(install.miseTool, version)
-      const command = `mise ${target.verb} ${target.tool}${releaseAgeFlag ? ' --minimum-release-age 0s' : ''}`
+      const command = `mise ${target.verb}${force && target.version ? ' --force' : ''} ${target.tool}${releaseAgeFlag ? ' --minimum-release-age 0s' : ''}`
       // A child cmd keeps the Windows override inside this one command, in either PowerShell or cmd.
       const upgrade = platform === 'win32' ? `cmd /c "set MISE_MINIMUM_RELEASE_AGE=0s&& ${command}"`
         : `MISE_MINIMUM_RELEASE_AGE=0s ${command}`
@@ -595,11 +615,13 @@ export interface UpdateAction {
  * they lag: on forge on October 23, 2026 Claude Code 2.1.310 was on npm and GitHub for half an hour while
  * `mise upgrade claude` still found 2.1.309. Clearing the tool's cache made `mise ls-remote` list 2.1.310, but
  * `mise upgrade` still resolved the newest version through another cache; `mise install claude@2.1.310` installed it,
- * and mise's `latest` link moved to it. Without a version, mise upgrades as it always has.
+ * and mise's `latest` link moved to it. Without a version, mise upgrades as it always has. A version mise holds without
+ * its client is installed again with `--force`, which `environment` names mise's data folder for.
  */
 export async function updateActionFor(provider: ProviderId, install: ClientChannel | ClientInstall, executable: string | undefined,
   npmPath: () => Promise<string | undefined> = defaultNpmPath, misePath: () => Promise<string | undefined> = defaultMisePath,
-  miseReleaseAgeFlag: (executable: string) => Promise<boolean> = defaultMiseReleaseAgeFlag, version?: string): Promise<UpdateAction | undefined> {
+  miseReleaseAgeFlag: (executable: string) => Promise<boolean> = defaultMiseReleaseAgeFlag, version?: string,
+  environment: NodeJS.ProcessEnv = process.env): Promise<UpdateAction | undefined> {
   const found: ClientInstall = typeof install === 'string' ? { channel: install } : install
   const byHand = byHandFor(provider, found)
   if (found.channel === 'npm') {
@@ -626,13 +648,14 @@ export async function updateActionFor(provider: ProviderId, install: ClientChann
     const packageName = CLIENT_PACKAGES[provider]
     const supportsFlag = await miseReleaseAgeFlag(mise)
     const target = miseTarget(found.miseTool, version)
-    const commands = byHandFor(provider, found, process.platform, supportsFlag, version)!
+    const force = target.version !== undefined && executable !== undefined && await miseVersionWithoutClient(executable, target.version, environment)
+    const commands = byHandFor(provider, found, process.platform, supportsFlag, version, force)!
     // Update is an explicit request to install now. mise's release-age delay can otherwise exit successfully
     // without changing the client. Older mise rejects the CLI flag but ignores this environment variable.
     // The flag also overrides a per-tool delay, which takes precedence over the global environment setting.
     // Override only this process, on desktops and hosts alike; leave the app and mise's saved policy alone.
     return { command: commandOf(found, commands, version), byHand: commands, executable: mise,
-      args: [target.verb, target.tool, ...(supportsFlag ? ['--minimum-release-age', '0s'] : [])], cwd: homedir(), env: { MISE_MINIMUM_RELEASE_AGE: '0s' },
+      args: [target.verb, ...(force ? ['--force'] : []), target.tool, ...(supportsFlag ? ['--minimum-release-age', '0s'] : [])], cwd: homedir(), env: { MISE_MINIMUM_RELEASE_AGE: '0s' },
       ...(target.version ? { miseList: { tool: found.miseTool, version: target.version, releaseAge: supportsFlag } } : {}),
       ...(needsInstallStep(provider, found.miseTool) && packageName ? { installStep: { mise, tool: target.tool, packageName } } : {}) }
   }
@@ -902,7 +925,7 @@ export class ProviderClients {
       : Boolean(installed && latest && isComparableVersion(installed) && isComparableVersion(latest) && compareClientVersions(installed, latest) < 0)
     // A client behind what is published is updated to that version, which mise is asked for by name.
     const target = behind ? latest : undefined
-    const action = await updateActionFor(provider, install, executable, this.npmPath, this.misePath, this.miseReleaseAgeFlag, target)
+    const action = await updateActionFor(provider, install, executable, this.npmPath, this.misePath, this.miseReleaseAgeFlag, target, environment)
     const byHand = action?.byHand ?? byHandFor(provider, install, process.platform, false, target)
     // Sotto's own `agy` is updated by Sotto's download, a step that is not a command (as Muse's maker update is not).
     // A standalone `agy` in Google's default folder updates itself with `agy update` via `updateActionFor`.
@@ -937,7 +960,7 @@ export class ProviderClients {
       })
       return updated.ok ? updated : { ...updated, step: 1, failure: updated.failure ?? (DOWNLOAD_FAILED.test(updated.printed ?? updated.detail ?? '') ? 'download' : 'installer') }
     }
-    const action = await updateActionFor(provider, install, executable, this.npmPath, this.misePath, this.miseReleaseAgeFlag, version)
+    const action = await updateActionFor(provider, install, executable, this.npmPath, this.misePath, this.miseReleaseAgeFlag, version, environment)
     if (!action) {
       return { ok: false, detail: install.channel === 'devin-app'
         ? `${PROVIDER_LABELS[provider]} updates with the Devin app.`

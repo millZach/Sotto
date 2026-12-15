@@ -179,6 +179,22 @@ describe('the CLI lookup', () => {
     expect(await find('codex', linux({ PATH: join(root, 'tools') }))).toBe(vendored)
   })
 
+  it('falls back to the newest whole mise version when `latest` points at an install that never finished, and still reads it as mise\'s', async () => {
+    // forge on December 15, 2026: an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, so mise moved
+    // `latest` to an empty `0.177.4`, and `~/.local/bin/codex` is a wrapper that runs Codex through mise.
+    const data = join(home, '.local', 'share', 'mise'), codex = join(data, 'installs', 'codex')
+    await mkdir(join(codex, '0.177.4'), { recursive: true })
+    await writeFile(join(codex, '.mise.backend.toml'), 'short = "codex"\nfull = "aqua:openai/codex"\nexplicit_backend = false\n')
+    if (process.platform === 'win32') await symlink(join(codex, '0.177.4'), join(codex, 'latest'), 'junction')
+    else await symlink('./0.177.4', join(codex, 'latest'))
+    await native(join(codex, '0.177.1', 'bin', 'codex'))
+    const whole = await native(join(codex, '0.177.3', 'bin', 'codex'))
+    await wrapper(join(home, '.local', 'bin', 'codex'), 'codex')
+    const found = await find('codex', linux({ MISE_DATA_DIR: data }))
+    expect(found).toBe(whole)
+    expect(await detectClientInstall('codex', found, { MISE_DATA_DIR: data }, 'linux')).toEqual({ channel: 'mise', miseTool: 'codex' })
+  })
+
   it('finds the Codex OpenAI\'s standalone installer keeps, when neither PATH nor ~/.local/bin leads to it', async () => {
     const release = await native(join(home, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex'))
     expect(await find('codex', linux())).toBe(release)

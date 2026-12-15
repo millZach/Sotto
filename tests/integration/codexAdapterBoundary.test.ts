@@ -114,6 +114,23 @@ describe('Codex App Server provider adapter', () => {
     const fresh = await create(f)
     expect((await f.adapter.refreshThread(fresh.threadId)).connected).toBe(true)
   })
+  it('connects with the other threads when one thread in view takes past the deadline to resume, and that thread opens on its next action', async () => {
+    // Codex 0.177 first moves a long legacy rollout to paginated history while resuming it, which took a 2.76 GB thread
+    // past the deadline and left every Codex thread disconnected.
+    const f = await fixture()
+    const slow = await create(f), quick = await create(f)
+    f.host.disconnect(); await f.adapter.closed()
+    // The two threads resume on app-servers of their own at once, so the slow one is the one whose resume waits.
+    await f.script({ delay: { method: 'thread/resume', ms: 3000 } })
+    f.host.observeThreads?.([slow.threadId, quick.threadId])
+    const connected = await f.host.connect()
+    expect(connected.connected).toBe(true)
+    const statuses = connected.threads.map(thread => thread.status).sort()
+    expect(statuses).toEqual(['error', 'idle'])
+    const failed = connected.threads.find(thread => thread.status === 'error')!.id
+    await expect(f.host.execute({ type: 'send', commandId: 'retry', threadId: failed, messageId: 'retry-message', text: 'Carry on' })).resolves.toEqual({ accepted: true })
+    expect((await f.host.snapshot()).connected).toBe(true)
+  })
   it('reads supported reasoning levels and preserves selected thread settings through real RPCs and restart', async () => {
     const f = await fixture()
     expect((await f.host.snapshot()).models[0]).toMatchObject({ reasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low', supportsImages: true })
