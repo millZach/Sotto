@@ -817,7 +817,7 @@ Sotto compresses what it sends a phone whose app offers it, as the iPhone's does
 
 ### Sotto Connect in Owl
 
-The desktop and a [headless host](#phones-on-a-host) can both show a Connect link. Until Sotto's Connect relay goes live, use your own Connect relay or [pair on your tailnet](#iphone-app).
+The desktop and a [headless host](#phones-on-a-host) can both show a Connect link. Until Sotto's Connect relay goes live, [run your own Connect relay](#run-your-own-connect-relay) or [pair on your tailnet](#iphone-app).
 
 1. In **Settings › Hosts & phones**, make sure **Run the local host** is on. Under **Phones**, turn on **Reach this computer from anywhere** on the **From anywhere** card. The card says whether this computer has reached the Connect relay.
 2. To use your own Connect relay, choose **Use my own** beside **Relay address**, enter its `https://` address and press **Save**. If you change the address, scan a new Connect link on each iPhone and tap **Pair**. Pushed alerts will still go through Sotto's Connect relay, sealed to the phone.
@@ -831,6 +831,18 @@ The link works for five minutes and one try. **Cancel link** withdraws it. If it
 In **Computers**, each connected row says **on your tailnet** or **through Sotto Connect**. The iPhone tries the saved tailnet address first, including when you return to Sotto or change networks. Without a tailnet address it uses Sotto Connect alone. If the computer's key has changed or the computer no longer accepts this iPhone, the iPhone sends no pairing token and asks you to pair again. If the saved Connect relay can't find the computer, check that it's on. If you changed the **Relay address**, scan a new Connect link and tap **Pair**. Leave the computer in **Computers**.
 
 Turning off **Let phones connect** stops access over your tailnet. Phones paired with a Connect link can still reach this computer through Sotto Connect. To stop phone access without unpairing your phones, turn off both switches.
+
+#### Run your own Connect relay
+
+You need a Cloudflare account, a copy of the Sotto repository and the Node.js version in `.node-version`. The relay uses your account's Workers allowance.
+
+1. Open a terminal in `workers/connect` and run `npm ci`.
+2. In your local copy of `wrangler.jsonc`, replace the whole `"routes"` line with `"workers_dev": true,`. This gives the relay an address under your account's `workers.dev` subdomain. Leave the secrets for pushed alerts and push grants unset.
+3. Run `npx wrangler login` and sign in to your Cloudflare account. Run `npx wrangler deploy` and copy the `https://` address it prints.
+4. In **Settings › Hosts & phones**, turn on **Reach this computer from anywhere**. Beside **Relay address**, choose **Use my own**, paste the address and press **Save**. For a [headless host](#phones-on-a-host), do this in that host's **Phones** dialog.
+5. Once the computer reaches your relay, press **Pair a phone**. On the iPhone, choose **Add computer › Scan code**, check the relay address and tap **Pair**. Make a new link for each iPhone.
+
+Your relay carries the connection. Pushed alerts and requests for push grants always go through Sotto's Connect relay. Until Sotto's relay is live, phones using your own relay receive no pushed alerts. Only your phone can read an alert's words.
 
 ### Apps on this computer
 

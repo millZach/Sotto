@@ -1,6 +1,6 @@
 # Sotto Connect relay
 
-The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decisions 3 and 8, is a Cloudflare Worker. It joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. Sotto's relay also sends push grants and pushed alerts through Apple. These are slices 5 and 16 of [the plan](../../docs/plans/2026-12-05-sotto-connect.md). Nothing here is deployed yet.
+The **Connect relay** of [ADR-0224](../../docs/adr/0224-sotto-connect-reaches-a-computer-through-a-relay-that-cannot-read-it.md), decisions 3 and 8, is a Cloudflare Worker. It joins one computer's WebSocket to its phones' WebSockets and forwards the sealed records between them. Sotto's relay also sends push grants and pushed alerts through Apple. To use your own Cloudflare account, follow [Run your own Connect relay](../../docs/guide.md#run-your-own-connect-relay).
 
 It has its own `package.json`, outside the app's dependencies. Its tests run inside workerd, Cloudflare's runtime:
 
@@ -50,7 +50,7 @@ Before each attempt through Apple, `RelayBudget` charges the request body and th
 
 Apple's acceptance gives an empty `204`. A refusal gives only its name. A `400` means `malformed`, `403` means `not-proven`, `410` means `token-gone` (stop using it), and `413` means `push-too-large` (Apple's payload exceeds 4,096 bytes). A `429` names `too-many-pushes` or `over-budget`, `502` says `push-failed` and `503` says `relay-off` or `push-off`.
 
-### Push secrets
+### Secrets for pushed alerts and push grants
 
 Only the operator of Sotto's relay sets these with `wrangler secret put` from this folder. Supply the values privately at the prompts. Leave them unset on an own relay. Its sockets work with pushes off.
 
@@ -87,17 +87,21 @@ Every socket refusal is a WebSocket close with a code and its name as the reason
 
 ## Socket limits and what is kept
 
-The numbers are ADR-0224's, to be tuned on the personal stage (`src/wire.ts`, `LIMITS`). A relay ID costs nothing to make, so sockets have limits per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
+The socket limits in `src/wire.ts` follow ADR-0224. We'll tune them once we have measurements from the live relay. A relay ID costs nothing to make, so sockets have limits per relay ID in its own object, per address in one `AddressLimits` object for each address, and for the whole relay in one `RelayBudget` object.
 
 - A relay ID's 64 MiB a minute is checked before each record is passed on. The address and whole-relay limits are counted in batches: a relay reports its bytes to its addresses every MiB and to the budget every 16 MiB, and once a minute while phones are connected, and closes what is over when the answer comes. So an address can pass its limit by up to a MiB from each relay ID it is on, and the relay its budget by up to 16 MiB from each busy relay ID, before the close. Checking those on every record would cost a call to another object for each one.
 - At each minute's report a relay with phones asks the budget even when it has nothing to add, so a quiet phone closes too once other relays have spent the day.
 - A relay's counts, its minute and the bytes it still owes its addresses and the budget, ride on its computer's socket, which keeps them through hibernation. A computer that attaches again takes them over, and one that comes back after leaving gets the minute it left with while the relay's object lives. One that leaves reports what it owed. A report that fails is owed again while a computer is attached. A relay that owes more than 16 addresses reports at once, so the socket's attachment stays small. An address's own minute lives in memory in its `AddressLimits` object, so an eviction there can only loosen that limit for a moment.
-- These limits are counted, not ledgered. A report that fails after its computer has gone is lost, and one whose answer is lost after it counted may count twice. An `AddressLimits` evicted with its holds forgotten lets an address attach up to 4 more relay IDs before the renewals come back, and those stay attached until they end: the renewals restore the count but close nothing. A renewal racing an attach, or a lost answer to a handoff, can free one place early until the next renewal. And a relay drops what it owes past 64 addresses after failed reports, so its socket's attachment stays small. A spike measuring cost can bear these; the real relay in slice 13 is where any of them would earn a ledger.
-- An address's hold on a relay ID lapses after an hour without a word from that relay, so a release lost to a failed call cannot lock an address out for longer. A relay with a computer attached wakes every 30 minutes to renew its holds with the number of connections it has from each address, without touching its hibernating socket. That puts back a hold an evicted `AddressLimits` forgot, so a waiting computer counts toward its address's 4 relay IDs for as long as it is attached. An attach whose handoff to its relay fails gives its hold back. Those two wake-ups an hour are all a waiting computer costs: nothing is sent on its socket. ADR-0224 records them under "Idle costs almost nothing", and the personal stage measures them.
+- These limits are counted, not ledgered. A report that fails after its computer has gone is lost, and one whose answer is lost after it counted may count twice. An `AddressLimits` evicted with its holds forgotten lets an address attach up to 4 more relay IDs before the renewals come back, and those stay attached until they end: the renewals restore the count but close nothing. A renewal racing an attach, or a lost answer to a handoff, can free one place early until the next renewal. And a relay drops what it owes past 64 addresses after failed reports, so its socket's attachment stays small.
+- An address's hold on a relay ID lapses after an hour without a word from that relay, so a release lost to a failed call cannot lock an address out for longer. A relay with a computer attached wakes every 30 minutes to renew its holds with the number of connections it has from each address, without touching its hibernating socket. That puts back a hold an evicted `AddressLimits` forgot, so a waiting computer counts toward its address's 4 relay IDs for as long as it is attached. An attach whose handoff to its relay fails gives its hold back. Those two wake-ups an hour are all a waiting computer costs: nothing is sent on its socket. ADR-0224 records them under "Idle costs almost nothing" in decision 3.
 - Only the day's byte count and the UTC day it counts are stored, in `RelayBudget`, so that an eviction cannot hand the day's budget back. The count is an aggregate of everyone's bytes; nothing keeps a relay ID, an address, a record or when anyone connected.
-- Every attach asks `RelayBudget` first. That is one object for the whole relay, fine for the spike's numbers and worth measuring on the stage.
+- Every attach checks the same `RelayBudget` object first so a new relay ID or address cannot start a fresh daily budget.
 - Logs carry event names only (`logEvent`), and none is stored: observability is off in `wrangler.jsonc`, since Cloudflare keeps each line with its request's URL, which names the relay ID. They are read live with `npx wrangler tail`.
 
-## The personal stage
+## Deploy and stop the relay
 
-Measuring the spike needs a Cloudflare account and an API token in Zach's hands: `npx wrangler deploy` from this folder puts it on that account's `workers.dev` address. Connect time against the tailnet's, cost per active hour and the logs' contents are measured there and written to `docs/perf/`. `connect.saysotto.com` and the deploy from CI come with slice 13.
+[Deploy Connect relay](../../docs/ci.md#when-each-job-runs) tests and deploys from `main` to the custom domain `connect.saysotto.com` on the `saysotto.com` zone. The first deploy waits for both Cloudflare secrets in GitHub. The [secrets for pushed alerts and push grants](#secrets-for-pushed-alerts-and-push-grants) live separately in the Worker. Without them, connections work and pushes are off.
+
+`DAILY_BYTE_BUDGET` in `wrangler.jsonc` is **20,000,000,000 bytes (20 GB) per UTC day** across the whole relay. It counts both directions, including push requests and Apple payloads. Socket reports arrive in batches as described above.
+
+To stop new connections and pushes, change `RELAY_OFF` in `wrangler.jsonc` to `"true"` and merge the change to `main`. Once deployed, the Worker refuses new attaches and pushes with `relay-off`. The switch does not close existing sockets. To resume, change it back to `"false"` and deploy the same way.

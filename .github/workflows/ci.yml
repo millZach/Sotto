@@ -62,8 +62,8 @@ jobs:
           ios_paths='^(apps/ios/|src/shared/hostProtocol\.ts$|tests/fixtures/connect/|\.github/workflows/ci\.yml$)'
           # The Core ML speech helper job reads only the Swift helper, its build script and this file.
           coreml_paths='^(native/coreml-asr/|scripts/build-coreml-asr\.mjs$|\.github/workflows/ci\.yml$)'
-          # The Connect relay job reads only the relay's own package, the Connect vectors its tests share and this file.
-          relay_paths='^(workers/connect/|tests/fixtures/connect/|\.github/workflows/ci\.yml$)'
+          # Check the relay when its package, shared vectors, CI or deploy workflow changes.
+          relay_paths='^(workers/connect/|tests/fixtures/connect/|\.github/workflows/(ci|connect-relay-deploy)\.yml$)'
           emit_areas() {
             printf 'host=%s\nios=%s\ncoreml=%s\npackage=%s\ndesktop=%s\ntests=%s\nrelay=%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$GITHUB_OUTPUT"
           }
