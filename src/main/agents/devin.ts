@@ -6,7 +6,7 @@ import { version as appVersion } from '../../../package.json'
 import { attachmentReferences, agentAttachmentReferenceSchema, type AgentHostSnapshot, type AgentMessage, type AgentProviderMode, type AgentRuntimeMode, type AgentThread } from '../../shared/agents'
 import { mergeAgentActivities } from '../../shared/agentActivity'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpProjectListSchema, asRecord as record, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
+import { acpProjectListSchema, asRecord as record, sha256Digest as digest } from './acpAdapterState'
 import { ProviderUnavailable } from './providerProblem'
 import { ProviderHostBase } from './providerHostBase'
 import type { AgentHostCommand, AgentHostResult, ThreadReadPurpose } from './host'
@@ -352,7 +352,7 @@ export class DevinAcpHost extends ProviderHostBase {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      await forgetUnloadedAcpAlias(this.aliasStore, id)
+      await this.forgetUnloadedAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return

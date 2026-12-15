@@ -1,7 +1,12 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import type { AgentHostSnapshot, AgentThread } from '../../../src/shared/agents'
 import type { AgentActivity, OwnServerTurn } from '../../../src/shared/agentActivity'
 import type { AgentBackgroundWork } from '../../../src/shared/agentMonitoring'
+import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
 import type { BrowserAgentTools } from '../../../src/main/agents/browserAgentServer'
 import type { AgentHostResult, ThreadHistorySource, ThreadHostEvent, ThreadLaunchProfiles } from '../../../src/main/agents/host'
 import { ProviderHostBase, type ProviderHostBaseOptions } from '../../../src/main/agents/providerHostBase'
@@ -146,11 +151,18 @@ class FakeProviderHost extends ProviderHostBase {
   recordTurn(id: string, provider: string, status: AgentActivity['status'], turnId?: string, error?: string, ownServer?: OwnServerTurn): void {
     this.markThreadTurn(id, provider, status, turnId, error, ownServer)
   }
+
+  dropUnloadedAlias<Alias>(store: AtomicJsonStore<Record<string, Alias>>, id: string): Promise<void> {
+    return this.forgetUnloadedAlias(store, id)
+  }
 }
 
 describe('ProviderHostBase', () => {
-  afterEach(() => {
+  const tempDirs: string[] = []
+
+  afterEach(async () => {
     vi.useRealTimers()
+    while (tempDirs.length) await rm(tempDirs.pop()!, { recursive: true, force: true })
   })
 
   it('publishes cloned full snapshots, event-summarized snapshots, activity snapshots, thread changes, and events', () => {
@@ -472,6 +484,30 @@ describe('ProviderHostBase', () => {
     const museRow = host.threadsMap().get('t-1')?.activities?.find(a => a.id === 'muse-turn-u-1')
     expect(museRow).toMatchObject({ status: 'failed', error: 'Turn stopped' })
     expect(museRow?.afterMessageId).toBeUndefined()
+
+    host.disconnect()
+  })
+
+  it('removes an unloaded alias from disk without rewriting for missing or prototype keys', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sotto-provider-base-alias-'))
+    tempDirs.push(dir)
+    const host = new FakeProviderHost()
+    const store = new AtomicJsonStore(
+      join(dir, 'aliases.json'),
+      parseEntries(z.object({ title: z.string() })),
+      () => ({}),
+    )
+    await store.write({ a: { title: 'keep' }, b: { title: 'drop' } })
+    const writeSpy = vi.spyOn(store, 'write')
+
+    await host.dropUnloadedAlias(store, 'missing')
+    await host.dropUnloadedAlias(store, 'toString')
+    expect(writeSpy).not.toHaveBeenCalled()
+    expect(await store.read()).toEqual({ a: { title: 'keep' }, b: { title: 'drop' } })
+
+    await host.dropUnloadedAlias(store, 'b')
+    expect(writeSpy).toHaveBeenCalledOnce()
+    expect(await store.read()).toEqual({ a: { title: 'keep' } })
 
     host.disconnect()
   })

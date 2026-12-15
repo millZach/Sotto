@@ -1,9 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { AtomicJsonStore, parseEntries } from '../../../src/main/storage/atomicJsonStore'
 import { AntigravityTurnPlaces } from '../../../src/main/agents/antigravity'
 import {
   ACP_ANSWERED_KEPT,
@@ -19,7 +15,6 @@ import {
   acpSessionIdSchema,
   activeAcpTurn,
   asRecord,
-  forgetUnloadedAcpAlias,
   settledAcpTurn,
   sha256Digest,
   type AcpOrigin,
@@ -36,14 +31,6 @@ const makeOrigin = (n: number, overrides: Partial<AcpOrigin> = {}): AcpOrigin =>
 })
 
 describe('acpAdapterState', () => {
-  const tempDirs: string[] = []
-
-  afterEach(async () => {
-    while (tempDirs.length) {
-      await rm(tempDirs.pop()!, { recursive: true, force: true })
-    }
-  })
-
   it('computes SHA-256 hex digests and narrows plain object records', () => {
     expect(sha256Digest('hello')).toBe('2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824')
     expect(asRecord({ a: 1 })).toEqual({ a: 1 })
@@ -307,22 +294,5 @@ describe('acpAdapterState', () => {
     const settled = settledAcpTurn('deepseek', 'u3')
     expect(settled).toMatchObject({ origin: undefined, taken: true, ended: true, wake: undefined })
     expect(settled.places.reply()).toEqual({ id: 'deepseek-reply-u3-0', opened: true })
-  })
-
-  it('removes an unloaded alias directly from disk without touching siblings', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'sotto-acp-state-'))
-    tempDirs.push(dir)
-    const store = new AtomicJsonStore(
-      join(dir, 'aliases.json'),
-      parseEntries(z.object({ title: z.string() })),
-      () => ({}),
-    )
-    await store.write({ a: { title: 'keep' }, b: { title: 'drop' } })
-
-    await forgetUnloadedAcpAlias(store, 'missing')
-    expect(await store.read()).toEqual({ a: { title: 'keep' }, b: { title: 'drop' } })
-
-    await forgetUnloadedAcpAlias(store, 'b')
-    expect(await store.read()).toEqual({ a: { title: 'keep' } })
   })
 })

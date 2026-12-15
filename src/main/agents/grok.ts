@@ -15,7 +15,7 @@ import { z } from 'zod'
 import { attachmentReferences, agentAttachmentReferenceSchema, type AgentHostSnapshot, type AgentThread, type AgentMessage, type AgentRuntimeMode, type ProviderId } from '../../shared/agents'
 import { orderReasoningEfforts } from '../../shared/reasoningEfforts'
 import { AtomicJsonStore, parseEntries } from '../storage/atomicJsonStore'
-import { acpProjectListSchema, forgetUnloadedAcpAlias, sha256Digest as digest } from './acpAdapterState'
+import { acpProjectListSchema, sha256Digest as digest } from './acpAdapterState'
 import type { AgentHostCommand, AgentHostResult, AgentSkillScope, WatcherLaunchProfile, ShortTextPrompt, ShortTextTarget, ThreadReadPurpose, ThreadSessionDraft, WorkerRoleSource } from './host'
 import { watcherMayWrite } from './host'
 import { subagentRoleInstructions } from '../../shared/workerRoles'
@@ -748,7 +748,7 @@ export class GrokAcpHost extends ProviderHostBase {
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      await forgetUnloadedAcpAlias(this.aliasStore, id)
+      await this.forgetUnloadedAlias(this.aliasStore, id)
       return
     }
     const alias = this.aliases[id]

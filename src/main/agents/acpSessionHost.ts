@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path'
 import type { AgentHostSnapshot, AgentModel, AgentRequest, AgentRuntimeMode, AgentThread } from '../../shared/agents'
 import type { OwnServerTurn } from '../../shared/agentActivity'
 import type { AtomicJsonStore } from '../storage/atomicJsonStore'
-import { forgetUnloadedAcpAlias, type AcpLiveTurn, type AcpOrigin } from './acpAdapterState'
+import type { AcpLiveTurn, AcpOrigin } from './acpAdapterState'
 import type {
   AgentHostCommand,
   AgentHostResult,
@@ -455,7 +455,7 @@ export abstract class AcpSessionHost<
   async forgetThread(id: string): Promise<void> {
     this.forgottenAliasIds.add(id)
     if (!this.aliasesLoaded) {
-      await forgetUnloadedAcpAlias(this.aliasStore, id)
+      await this.forgetUnloadedAlias(this.aliasStore, id)
       return
     }
     if (!this.aliases[id]) return
