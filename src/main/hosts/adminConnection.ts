@@ -29,7 +29,13 @@ export interface AdminConnectionOptions {
 }
 
 /** One open SSH connection, with the presses running on it now. */
-interface Open { readonly connection: SshHostConnection; uses: number; timer?: ReturnType<typeof setTimeout> | undefined }
+interface Open { readonly connection: SshHostConnection; uses: number; timer?: ReturnType<typeof setTimeout> | undefined; dropped?: boolean }
+
+/** Mutable flags for one sign-in attempt, shared by its callbacks and cancellation paths. */
+interface OpeningState { started: boolean; stopped: boolean }
+
+/** One sign-in under way, from waiting for an earlier close through opening the SSH connection. */
+interface Opening { readonly promise: Promise<Open>; readonly state: OpeningState }
 
 const CLOSED = msg`Sotto closed the connection to the host. Nothing was changed. Try again.`
 
@@ -41,9 +47,9 @@ const CLOSED = msg`Sotto closed the connection to the host. Nothing was changed.
  */
 export class AdminConnection {
   /** The sign-in under way, until it opens or fails. */
-  private opening: Promise<Open> | undefined
-  /** The sign-in the user stopped, whose press fails with `SignInStopped`. */
-  private stopped: Promise<Open> | undefined
+  private opening: Opening | undefined
+  /** The close still running, so a new sign-in or another close waits for it to finish. */
+  private closing: Promise<void> | undefined
   private current: Open | undefined
   private closed = false
 
@@ -51,7 +57,11 @@ export class AdminConnection {
 
   /** Runs one press over the open connection, or a new one. A connect that fails is not kept, so the next press tries again. */
   async run<T>(press: (connection: PressConnection) => Promise<T>): Promise<T> {
-    return this.hold(await this.connect(), press)
+    for (;;) {
+      const open = await this.connect()
+      if (open.dropped) continue
+      return this.hold(open, press)
+    }
   }
 
   /** Runs one press over the connection only if it is open now, opening none. Undefined when it is not. */
@@ -63,33 +73,65 @@ export class AdminConnection {
   async stopSigningIn(): Promise<boolean> {
     const opening = this.opening
     if (!opening) return false
-    this.stopped = opening
+    opening.state.stopped = true
     this.opening = undefined
-    await this.options.close().catch(() => undefined)
+    await this.finishClose(opening.state.started)
     return true
   }
 
   /** Closes it now: the host was forgotten, edited or disconnected, or Sotto is quitting. Nothing opens it again. */
   async close(): Promise<void> {
     this.closed = true
-    const had = this.opening !== undefined || this.current !== undefined
+    const had = this.opening?.state.started === true || this.current !== undefined
     if (this.current) this.end(this.current)
     this.opening = undefined
-    if (had) await this.options.close().catch(() => undefined)
+    await this.finishClose(had)
+  }
+
+  private cancelledError(state: OpeningState): Error {
+    return state.stopped ? new SignInStopped() : new Error(i18n._(CLOSED))
+  }
+
+  private finishClose(shouldClose: boolean): Promise<void> {
+    if (shouldClose) return this.queueClose()
+    return this.closing ?? Promise.resolve()
+  }
+
+  private queueClose(): Promise<void> {
+    const run = (this.closing ?? Promise.resolve()).then(() => this.options.close()).catch(() => undefined)
+    const tracked = run.finally(() => { if (this.closing === tracked) this.closing = undefined })
+    this.closing = tracked
+    return tracked
   }
 
   private connect(): Promise<Open> {
     if (this.closed) return Promise.reject(new Error(i18n._(CLOSED)))
     if (this.current) return Promise.resolve(this.current)
-    if (this.opening) return this.opening
+    if (this.opening) return this.opening.promise
     let open: Open | undefined, gone = false
     // The SSH connection ended by itself: the next press opens another.
-    const dropped = (): void => { gone = true; if (open) this.end(open) }
-    const opening: Promise<Open> = this.options.open(dropped).then(connection => {
-      if (this.opening !== opening || gone) {
+    const dropped = (): void => { gone = true; if (open) { open.dropped = true; this.end(open) } }
+    const state: OpeningState = { started: false, stopped: false }
+    const barrier = this.closing
+    let attempt: Promise<SshHostConnection>
+    if (barrier) {
+      attempt = barrier.then(() => {
+        if (this.opening !== opening || this.closed) {
+          if (this.opening === opening) this.opening = undefined
+          throw this.cancelledError(state)
+        }
+        state.started = true
+        return this.options.open(dropped)
+      })
+    } else {
+      state.started = true
+      attempt = this.options.open(dropped)
+    }
+    const promise: Promise<Open> = attempt.then(connection => {
+      if (this.opening !== opening || this.closed || gone) {
         if (this.opening === opening) this.opening = undefined
         void connection.close().catch(() => undefined)
-        throw this.stopped === opening ? new SignInStopped() : new Error(i18n._(CLOSED))
+        throw this.cancelledError(state)
       }
       this.opening = undefined
       open = this.current = { connection, uses: 0 }
@@ -97,14 +139,16 @@ export class AdminConnection {
       return open
     }, (error: unknown) => {
       if (this.opening === opening) this.opening = undefined
-      throw this.stopped === opening ? new SignInStopped() : error
+      throw state.stopped ? new SignInStopped() : error
     })
+    const opening: Opening = { promise, state }
     this.opening = opening
-    return opening
+    return promise
   }
 
   /** Counts the whole press as a use of this connection, so no idle close lands inside it. */
   private async hold<T>(open: Open, press: (connection: PressConnection) => Promise<T>): Promise<T> {
+    if (this.closed) throw new Error(i18n._(CLOSED))
     open.uses++
     clearTimeout(open.timer); open.timer = undefined
     try { return await press(this.view(open)) }
@@ -118,7 +162,7 @@ export class AdminConnection {
     open.timer = setTimeout(() => {
       if (this.current !== open || open.uses > 0) return
       this.end(open)
-      void this.options.close().catch(() => undefined)
+      void this.queueClose()
     }, this.options.idleMs ?? ADMIN_IDLE_MS)
     open.timer.unref?.()
   }
