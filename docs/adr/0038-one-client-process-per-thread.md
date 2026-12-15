@@ -71,3 +71,17 @@ minutes run and `none` once the next sweep will stop it. Each adapter names the 
 asked only while the rule says yes, so the read cannot call a session free that the sweep would keep. The headless host
 answers the read on an administrative route (`docs/host-protocol.md`) for the host machine's own measuring script; the
 desktop shows none of it. The rules themselves do not change.
+
+## Amendment: a Codex thread that cannot be opened while connecting fails alone (December 15, 2026)
+
+The rule that a thread's process affects only its thread did not hold while Codex connected. Connect opens each thread in
+view, and an open that failed with anything but a refused start, an earlier Watcher conversation or a saved session
+Codex no longer has was thrown, which disconnected all of Codex. On December 15 one thread in view on the development
+machine held a 2.76 GB rollout from before Codex's paginated history. Codex 0.177 moves such a rollout into paginated
+history on its first resume, which ran past the 15-second request deadline. Each connect, at start and on every
+Reconnect, ended at that deadline, and every Codex thread showed as disconnected. Codex's own log showed that thread's
+app-server still reading the rollout while every other thread's had answered.
+
+Now any open that fails while connecting makes that thread an error, as a refused start already did. Codex stays
+connected, its other threads open as usual, and the failed thread's next action opens it again. Only a connection ended
+or replaced while the thread opened still fails the connect. Devin made the same change in ADR-0017.

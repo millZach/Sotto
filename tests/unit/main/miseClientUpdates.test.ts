@@ -127,6 +127,32 @@ describe('what an update of a mise install runs', () => {
     expect(reading.steps).toBeUndefined()
   })
 
+  it('installs again, by force, a version mise holds without its client, and leaves a version that is not there to a plain install', async () => {
+    // forge on December 12, 2026: mise lists the empty `installs/codex/0.177.4` an interrupted upgrade left as installed,
+    // and `mise install codex@0.177.4` answers "already installed" without changing it. Codex runs from 0.177.3.
+    const { data, installs } = await miseData()
+    await mkdir(join(installs, 'codex', '0.177.4'), { recursive: true })
+    const running = join(installs, 'codex', '0.155.1', 'bin', 'codex')
+    const mise = async (): Promise<string> => '/usr/bin/mise'
+    const forced = await updateActionFor('codex', { channel: 'mise', miseTool: 'codex' }, running, async () => undefined, mise, async () => false, '0.177.4', { MISE_DATA_DIR: data })
+    expect(forced).toMatchObject({ args: ['install', '--force', 'codex@0.177.4'], command: miseInstall('--force codex', '0.177.4'),
+      byHand: ['mise cache clear codex', miseInstall('--force codex', '0.177.4')] })
+    // A version mise does not hold, and one it holds whole, are installed as they always were.
+    const plain = await updateActionFor('codex', { channel: 'mise', miseTool: 'codex' }, running, async () => undefined, mise, async () => false, '0.177.5', { MISE_DATA_DIR: data })
+    expect(plain).toMatchObject({ args: ['install', 'codex@0.177.5'], command: miseInstall('codex', '0.177.5') })
+    await mkdir(join(installs, 'codex', '0.177.4', 'bin'), { recursive: true }); await writeFile(join(installs, 'codex', '0.177.4', 'bin', 'codex'), '')
+    expect((await updateActionFor('codex', { channel: 'mise', miseTool: 'codex' }, running, async () => undefined, mise, async () => false, '0.177.4', { MISE_DATA_DIR: data }))?.args)
+      .toEqual(['install', 'codex@0.177.4'])
+  })
+
+  it('names the forced install on the card a check reads for a version mise holds without its client', async () => {
+    const { data, installs } = await miseData()
+    await mkdir(join(installs, 'codex', '0.158.0'), { recursive: true })
+    const clients = new ProviderClients({ fetchImpl: async () => answer('0.158.0'), misePath: async () => '/usr/bin/mise', miseReleaseAgeFlag: async () => false })
+    expect(await clients.check('codex', '0.155.1', join(installs, 'codex', '0.155.1', 'bin', 'codex'), { MISE_DATA_DIR: data }))
+      .toMatchObject({ channel: 'mise', behind: true, canInstall: true, command: miseInstall('--force codex', '0.158.0') })
+  })
+
   it('reads a mise install as one step to install, and Grok Build as two', async () => {
     const { data, installs, home } = await miseData()
     const clients = new ProviderClients({ fetchImpl: async url => answer(url.includes('claude-code') ? '2.1.284' : '1.0.43'), misePath: async () => '/usr/bin/mise', miseReleaseAgeFlag: async () => false })

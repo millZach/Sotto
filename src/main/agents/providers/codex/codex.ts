@@ -1045,13 +1045,17 @@ export class CodexAppServerHost extends ProviderHostBase {
       // Connecting costs the same whatever Sotto has saved: a thread resumes, and its
       // history is read, when it is opened.
       await Promise.all([...this.observed].filter(id => this.aliases[id] && this.aliases[id]!.kind !== 'personal').map(id => this.open(id).catch(error => {
-        // A thread whose own app-server would not start fails alone; its next action tries again.
-        if (error instanceof SessionUnavailable) { this.ensureThread(id).status = 'error'; return }
+        // The connection was ended or replaced while this thread opened, so this connect is over.
+        if (generation !== this.generation) throw error
         // An earlier Watcher conversation in view stays unopened; the rest of Codex connects as usual.
         if (error instanceof WatcherHistoryRefusal) return
-        if (!(error instanceof Rejected) || error.missingThreadId !== this.aliases[id]!.codexThreadId) throw error
-        // An unavailable saved thread must not take the whole provider offline.
-        // Its alias remains intact; never replace the native session implicitly.
+        // An unavailable saved thread says so in place of its history. Its alias remains intact; never replace the
+        // native session implicitly.
+        if (error instanceof Rejected && error.missingThreadId === this.aliases[id]?.codexThreadId) return
+        // Every other failure is this thread's alone and never takes the whole provider offline: one whose own
+        // app-server would not start, and one Codex took past the deadline to resume, as it does while it first moves a
+        // long legacy rollout to paginated history. Its next action tries again.
+        this.ensureThread(id).status = 'error'
       })))
       // The threads in use, and any still catching up to a rollout with no saved position; the others wait to be opened.
       await this.pollSessionLogs(); this.watcher.start()
