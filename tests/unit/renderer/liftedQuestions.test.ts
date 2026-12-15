@@ -85,4 +85,19 @@ describe('questions a reply asked on the way', () => {
     expect(quoted).toHaveLength(400)
     expect(quoted!.endsWith('…')).toBe(true)
   })
+
+  it('decodes CommonMark HTML question-mark entities and skips URL query strings and TypeScript optional syntax', () => {
+    expect(questionsIn('Should we ship this today&quest;')).toEqual(['Should we ship this today?'])
+    expect(questionsIn('Should we ship this today&#63;')).toEqual(['Should we ship this today?'])
+    expect(questionsIn('Should we ship this today&#x3f;')).toEqual(['Should we ship this today?'])
+    expect(questionsIn('Should we ship this today&#X003F;')).toEqual(['Should we ship this today?'])
+    expect(questionsIn('Should we ship this today&QUEST;')).toEqual([])
+    expect(questionsIn('Checked https://example.test/runs?page=1&sort=desc and fixed record?.id and arg?: string.')).toEqual([])
+  })
+
+  it('keeps questions followed by inline HTML comments or inside image alt text, and preserves CODE_MARK stripping', () => {
+    expect(questionsIn('Should we merge this now?<!-- trailing note -->')).toEqual(['Should we merge this now?'])
+    expect(questionsIn('![Should we keep this diagram?](https://example.test/a.png)')).toEqual(['Should we keep this diagram?'])
+    expect(questionsIn('Should we strip \uE0000\uE000 markers?')).toEqual(['Should we strip  markers?'])
+  })
 })
