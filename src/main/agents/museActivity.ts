@@ -1,6 +1,5 @@
 import { z } from 'zod'
 import { THINKING_TITLE, thinkingText, type AgentActivity } from '../../shared/agentActivity'
-import type { AgentMessage } from '../../shared/agents'
 
 /**
  * One MSP transcript item, as the view stream and a resume's history carry it. MSP evolves additively and
@@ -51,13 +50,6 @@ export function museStatus(status: string): AgentActivity['status'] {
   }
 }
 export const museTerminal = (status: string): boolean => status !== 'inProgress'
-
-/** A user or assistant item as the message Sotto records. The adapter chooses the ID, so origins stay its own. */
-export function museItemMessage(item: MuseItem, id: string): AgentMessage | undefined {
-  if (item.kind === 'userMessage') return { id, role: 'user', text: item.text ?? '', createdAt: at(item), ...(item.commandId ? { commandId: item.commandId } : {}) }
-  if (item.kind === 'agentMessage') return { id, role: 'assistant', text: item.text ?? '', createdAt: at(item) }
-  return undefined
-}
 
 function argsRecord(args: string | undefined): Record<string, unknown> | undefined {
   if (!args) return undefined
