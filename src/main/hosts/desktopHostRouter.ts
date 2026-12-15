@@ -3288,8 +3288,8 @@ export class DesktopHostRouter {
     // A card that names another host is that host's own, and goes there as before.
     if (command.type === 'answer' && isWatcherQuestionRequest(command.requestId)) {
       const local = [...this.hosts.values()].find(entry => entry.connection.kind === 'local')?.connection
-      if (references.size === 0 || local !== undefined && references.has(local.hostId)) {
-        if (!local) throw new Error(t`Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent. Turn on Run the local host in Settings > Hosts & phones, restart Sotto and answer again.`)
+      if (!local && references.size === 0) throw new Error(t`Watcher’s questions are kept on this computer, which is not running its own threads. Nothing was sent. Turn on Run the local host in Settings > Hosts & phones, restart Sotto and answer again.`)
+      if (local && (references.size === 0 || references.has(local.hostId))) {
         this.refuseHeld(command, local)
         if (!this.watcherAvailable(local, command.threadId)) throw new Error(watcherDisabledWords())
         return { connection: local, command }

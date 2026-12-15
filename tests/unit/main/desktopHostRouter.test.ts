@@ -1316,6 +1316,13 @@ describe('settings on several computers (ADR-0074)', () => {
       .rejects.toThrow('Turn on Run the local host in Settings > Hosts & phones')
     expect(only.command).not.toHaveBeenCalled()
     alone.dispose()
+    // While Watcher is off, its thread refuses this answer as it refuses every other command.
+    const stable = new DesktopHostRouter(emptyDesktopState, { watcherEnabled: false }), here = fixture(LOCAL, 'local')
+    here.state.host.threads[0]!.kind = 'watcher'
+    stable.add(here.connection)
+    await expect(stable.command({ type: 'answer', threadId: 'thread', requestId, answer: 'Run it again' }, desktopWindowClient())).rejects.toThrow('Sotto Owl')
+    expect(here.command).not.toHaveBeenCalled()
+    stable.dispose()
   })
   it('changes the named computer’s own settings without telling it which host it is, and the selected one’s when none is named', async () => {
     const { router, local, remote } = twoComputers()
