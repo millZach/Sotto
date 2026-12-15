@@ -79,6 +79,23 @@ describe('a host’s 3D models for a recorded desktop', () => {
     views.close()
   })
 
+  it('lets go of the GLB it held when a part is asked for past its end', async () => {
+    const records = new ModelRecords(data, { historyEnabled: () => true })
+    const glb = twoParts(3)
+    await mkdir(join(root, 'models'), { recursive: true })
+    await writeFile(join(root, 'models', 'barrel.glb'), glb)
+    await records.add(record('barrel'))
+    let reads = 0
+    const base = sourceOf(records)
+    const views = hostModelViews({ ...base, model: async id => { reads += 1; return base.model(id) } })
+    const first = await views.bytes({ id: 'barrel', part: 'model', offset: 0 }, 'desktop')
+    await expect(views.bytes({ id: 'barrel', part: 'model', offset: glb.byteLength + 10, digest: first!.digest }, 'desktop')).resolves.toBeNull()
+    const before = reads
+    await views.bytes({ id: 'barrel', part: 'model', offset: MODEL_3D_HOST_PART_BYTES, digest: first!.digest }, 'desktop')
+    expect(reads).toBeGreaterThan(before)
+    views.close()
+  })
+
   it('hands over nothing past the cap over the connection', async () => {
     const records = new ModelRecords(data, { historyEnabled: () => true })
     await mkdir(join(root, 'models'), { recursive: true })
