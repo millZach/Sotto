@@ -1,4 +1,3 @@
-import { readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { watcherEventSchema, type WatcherEvent } from '../../shared/watcherNews'
@@ -22,7 +21,7 @@ export class WatcherToldNews {
   private readonly store: AtomicJsonStore<File>
   private events: WatcherEvent[] = []
   private tail: Promise<unknown> = Promise.resolve()
-  constructor(private readonly directory: string, private readonly historyEnabled: () => boolean) {
+  constructor(directory: string, private readonly historyEnabled: () => boolean) {
     this.store = new AtomicJsonStore(join(directory, FILE), parseWatcherToldFile, empty)
   }
   private inTurn<T>(work: () => Promise<T>): Promise<T> {
@@ -53,13 +52,7 @@ export class WatcherToldNews {
   privacyChanged(): Promise<void> {
     return this.inTurn(async () => {
       if (this.historyEnabled()) { await this.save(); return }
-      const names = await readdir(this.directory).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[]
-        throw error
-      })
-      await Promise.all(names.filter(name => name === FILE || name.startsWith(`${FILE}.`)).map(name => unlink(join(this.directory, name)).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      })))
+      await this.store.removeFiles()
     })
   }
   /** Told, or sent in a way that is never sent twice. */

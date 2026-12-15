@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { access, copyFile, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { access, copyFile, mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
 import { retryWindowsFileOperation } from './windowsFileRetry'
 
 const MAX_CORRUPT_BACKUP_ATTEMPTS = 100
@@ -10,6 +10,20 @@ const NEWLINE = Buffer.from('\n')
 
 export function hasErrorCode(error: unknown, code: string): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === code
+}
+
+/**
+ * Removes every file in `directory` matching `match`, retrying transient Windows locks. Only a missing folder or
+ * already-gone file (`ENOENT`) is ignored; any other failure propagates so privacy cleanup can report and retry it.
+ */
+export async function removeMatchingFiles(directory: string, match: (name: string) => boolean): Promise<void> {
+  const names = await readdir(directory).catch((error: unknown) => {
+    if (hasErrorCode(error, 'ENOENT')) return [] as string[]
+    throw error
+  })
+  await Promise.all(names.filter(match).map(name => retryWindowsFileOperation(() => unlink(join(directory, name))).catch((error: unknown) => {
+    if (!hasErrorCode(error, 'ENOENT')) throw error
+  })))
 }
 
 type ReadResult<T> =
@@ -95,6 +109,16 @@ export class AtomicJsonStore<T> {
 
   peek(): Promise<T> {
     return this.enqueueOperation(async () => (await this.readInternalWithRaw(false)).value)
+  }
+
+  /** Removes this store's file and any sibling recovery or temporary files (`<file>.*`), ignoring `ENOENT`. */
+  removeFiles(): Promise<void> {
+    this.queuedLatest = undefined
+    const file = basename(this.filePath)
+    return this.enqueueOperation(async () => {
+      await removeMatchingFiles(dirname(this.filePath), name => name === file || name.startsWith(`${file}.`))
+      this.setAside.clear()
+    })
   }
 
   /**

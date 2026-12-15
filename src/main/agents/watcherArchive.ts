@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { watcherOperationSchema, watcherPromptTurnSchema, watcherRequestSchema, type WatcherOperation, type WatcherPromptTurn,
   type WatcherRecord, type WatcherRequest } from '../../shared/watcher'
-import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { AtomicJsonStore, removeMatchingFiles } from '../storage/atomicJsonStore'
 import { retryWindowsFileOperation } from '../storage/windowsFileRetry'
 
 /**
@@ -703,15 +703,9 @@ export class WatcherArchive {
   /** Whether the archive holds this request, on disk or in memory: what may leave the live record. */
   holds(id: string, version?: string): boolean { return this.requestSlot.has(id) && (version === undefined || this.versions.get(id) === version) }
   /** The archive, its index and anything the index's store left beside it. */
-  private async removeSaved(): Promise<void> {
-    const names = await readdir(this.directory).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[]
-      throw error
-    })
-    await Promise.all(names.filter(name => name === WATCHER_ARCHIVE_FILE || name === `${WATCHER_ARCHIVE_FILE}.next` || name === WATCHER_ARCHIVE_INDEX || name.startsWith(`${WATCHER_ARCHIVE_INDEX}.`))
-      .map(name => retryWindowsFileOperation(() => unlink(join(this.directory, name))).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      })))
+  private removeSaved(): Promise<void> {
+    return removeMatchingFiles(this.directory, name =>
+      name === WATCHER_ARCHIVE_FILE || name === `${WATCHER_ARCHIVE_FILE}.next` || name === WATCHER_ARCHIVE_INDEX || name.startsWith(`${WATCHER_ARCHIVE_INDEX}.`))
   }
 }
 

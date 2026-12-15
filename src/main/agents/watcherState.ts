@@ -1,4 +1,3 @@
-import { readdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { WATCHER_KEPT_CLOSED_MAX, WATCHER_KEPT_CLOSED_MS, WATCHER_KEPT_LISTS, watcherKeptLegacySchema, watcherKeptOpenMax, watcherKeptRecordSchema,
@@ -121,9 +120,9 @@ export class WatcherStateStore {
   private tail: Promise<unknown> = Promise.resolve()
   /** Whether the saved state could not be read at start: it is read again before anything is read or kept. */
   private unread = false
-  constructor(private readonly directory: string, private readonly historyEnabled: () => boolean, private readonly clock: () => number = Date.now) {
+  constructor(directory: string, private readonly historyEnabled: () => boolean, private readonly clock: () => number = Date.now) {
     this.store = new AtomicJsonStore(join(directory, FILE), input => readKeptRecord(input, new Date(this.clock()).toISOString()), nothingKept)
-    void this.inTurn(async () => { if (this.historyEnabled()) this.kept = await this.store.read(); else await this.removeSaved() }).catch(() => { this.unread = true })
+    void this.inTurn(async () => { if (this.historyEnabled()) this.kept = await this.store.read(); else await this.store.removeFiles() }).catch(() => { this.unread = true })
   }
   /**
    * The saved state once it has been read. A read that failed at start, as on a passing permission or disk error, is tried
@@ -140,17 +139,6 @@ export class WatcherStateStore {
     const next = this.tail.catch(() => undefined).then(work)
     this.tail = next
     return next
-  }
-  /** The saved file and everything the store may leave beside it: recovery copies of a damaged file and temporary writes. */
-  private async removeSaved(): Promise<void> {
-    // Only a folder that is not there holds nothing; any other failure is the privacy cleanup's to report and retry.
-    const names = await readdir(this.directory).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [] as string[]
-      throw error
-    })
-    await Promise.all(names.filter(name => name === FILE || name.startsWith(`${FILE}.`)).map(name => unlink(join(this.directory, name)).catch((error: unknown) => {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    })))
   }
   /**
    * What is kept as Watcher reads it. The room reads it on every update, so it is worked out again only when the record
@@ -173,7 +161,7 @@ export class WatcherStateStore {
       const next = applyKeep(this.kept, input, now)
       if (!('nextId' in next)) return next
       if (this.historyEnabled()) await this.store.write(next)
-      else await this.removeSaved()
+      else await this.store.removeFiles()
       const at = Date.parse(now), before = keptAsShown(this.kept, at)
       this.kept = next
       return { state: this.read(), changed: keptChanges(before, keptAsShown(next, at)) }
@@ -183,7 +171,7 @@ export class WatcherStateStore {
   privacyChanged(): Promise<void> {
     // Every settings save comes here. A saved state not read yet is read first, so what is kept is never written over it;
     // one still unreadable is left as it is, and the privacy cleanup reports it.
-    return this.inTurn(async () => { if (this.historyEnabled()) { await this.ensureRead(); await this.store.write(this.kept) } else await this.removeSaved() })
+    return this.inTurn(async () => { if (this.historyEnabled()) { await this.ensureRead(); await this.store.write(this.kept) } else await this.store.removeFiles() })
   }
   /** Whether what is kept is known: false while a saved state could not be read, when the lists say nothing of it. */
   readable(): boolean { return !this.unread }
