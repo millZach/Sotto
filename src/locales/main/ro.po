@@ -242,6 +242,10 @@ msgstr ""
 msgid "{name} is saved."
 msgstr ""
 
+#: src/main/hosts/hostPhones.ts
+msgid "{name} reconnected before this could finish. Nothing was changed. Try again."
+msgstr ""
+
 #: src/main/hosts/hostUpdate.ts
 msgid "{name} restarted, but its host says it runs {version}."
 msgstr ""

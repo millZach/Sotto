@@ -74,10 +74,11 @@ interface Entry {
   view: HostPhonesView
   /** The connect the view came from; a new one is read afresh. */
   generation?: number | undefined
-  reading?: { generation: number; promise: Promise<void> } | undefined
+  reading?: { generation: number; open: boolean; promise: Promise<void> } | undefined
   /** Until when an open dialog wants this host read again and again. */
   watchUntil: number
   timer?: ReturnType<typeof setInterval> | undefined
+  startingTimer?: ReturnType<typeof setTimeout> | undefined
   /** Reads and commands go one at a time, so an older read cannot replace a command's answer. */
   pending: Promise<unknown>
   /** Queued and running commands keep the dialog busy, including while they wait behind a read. */
@@ -103,9 +104,11 @@ export class HostPhones {
    * it is open the host is read every couple of seconds; a watch not renewed in a minute ends by itself.
    */
   watch(id: string, watching: boolean): void {
+    if (this.closed) return
     const entry = this.entry(id)
     entry.watchUntil = watching ? Date.now() + HOST_PHONES_WATCH_MS : 0
     if (!watching) { this.stopWatching(entry); return }
+    this.clearStartingTimer(entry)
     if (entry.generation !== undefined) void this.read(id, true)
     if (entry.timer) return
     entry.timer = setInterval(() => {
@@ -116,6 +119,9 @@ export class HostPhones {
   }
 
   private stopWatching(entry: Entry): void { if (entry.timer) clearInterval(entry.timer); entry.timer = undefined }
+  private clearStartingTimer(entry: Entry): void { if (entry.startingTimer) clearTimeout(entry.startingTimer); entry.startingTimer = undefined }
+  private notConnectedError(): Error { return new Error(t`This host is not connected, so its phone access cannot be changed. Nothing was changed. Connect it, then try again.`) }
+  private reconnectedError(name: string): Error { return new Error(t`${name} reconnected before this could finish. Nothing was changed. Try again.`) }
 
   /** One press in the dialog. A refusal throws its sentence; the state the host answered with is shown either way. */
   async command(id: string, command: HostPhonesCommand): Promise<void> {
@@ -128,25 +134,35 @@ export class HostPhones {
 
   private async press(id: string, command: HostPhonesCommand | { type: 'connect-link'; action: 'mint' | 'cancel' }): Promise<DesktopConnectLink | null> {
     const entry = this.entries.get(id), link = this.link(id)
-    if (!entry || !link) throw new Error(t`This host is not connected, so its phone access cannot be changed. Nothing was changed. Connect it, then try again.`)
+    if (this.closed || !entry || !link) throw this.notConnectedError()
     if (command.type === 'set-connect' || command.type === 'set-relay-address' || command.type === 'connect-link') {
       if (!this.options.connectAvailable) throw new Error(t`This computer doesn’t offer Sotto Connect. Nothing was changed. Open Sotto Owl and try again.`)
       if (!entry.view.state?.connectStatus) throw new Error(t`This host doesn’t offer Sotto Connect. Nothing was changed. Update the host to Sotto Owl and try again.`)
     }
     entry.pendingCommands++
     const run = entry.pending.then(async () => {
+      if (this.closed || entry.generation === undefined) throw this.notConnectedError()
+      if (entry.generation !== link.generation) throw this.reconnectedError(link.name)
       let answer: Answer
       try { answer = await link.press(connection => this.post(connection, link, 'phones-command', { command }, HOST_ADMIN_COMMAND_TIMEOUT_MS)) }
       catch (error) {
-        this.options.log?.('host-phones-command-failed')
+        if (!this.closed) this.options.log?.('host-phones-command-failed')
         throw new Error(this.failure(link.name, error), { cause: error })
       }
-      this.set(id, { state: answer.state, error: undefined, readAt: new Date().toISOString() })
+      if (this.closed) return null
+      if (entry.generation === link.generation) {
+        this.set(id, { state: answer.state, error: undefined, readAt: new Date().toISOString() })
+        if (answer.state.phase !== 'starting') this.clearStartingTimer(entry)
+      }
       if (answer.error) throw new Error(answer.error)
       if (command.type === 'open-serve-setup') {
+        if (entry.generation !== link.generation) {
+          throw entry.generation === undefined ? this.notConnectedError() : this.reconnectedError(link.name)
+        }
         if (!answer.url || !isTailscaleApprovalUrl(answer.url)) throw new Error(t`Tailscale did not give a page to open. Open the Tailscale admin console to turn on Serve.`)
         await this.options.openExternal(answer.url)
       }
+      // Return any minted link the host already created so PairPhoneDialog can display or withdraw it on close.
       return answer.connectLink ?? null
     }).finally(() => {
       entry.pendingCommands--
@@ -161,7 +177,10 @@ export class HostPhones {
   close(): void {
     this.closed = true
     this.off()
-    for (const entry of this.entries.values()) if (entry.timer) clearInterval(entry.timer)
+    for (const entry of this.entries.values()) {
+      this.stopWatching(entry)
+      this.clearStartingTimer(entry)
+    }
   }
 
   /** Follows the connected hosts: a new connection is read once, and a dropped one keeps what it last said. */
@@ -171,37 +190,49 @@ export class HostPhones {
     for (const link of links) {
       const entry = this.entry(link.id)
       if (entry.generation === link.generation) continue
+      this.clearStartingTimer(entry)
       entry.generation = link.generation
       void this.read(link.id, false)
     }
     for (const [id, entry] of this.entries) {
       if (links.some(link => link.id === id)) continue
       // Disconnected: keep what it last said, and the open dialog's watch, for when it connects again.
+      this.clearStartingTimer(entry)
       entry.generation = undefined
     }
   }
 
   /** Reads a host's phone access. Only a read the dialog asked for (`open`) may open an admin connection for it. */
   private async read(id: string, open: boolean): Promise<void> {
+    if (this.closed) return
     const entry = this.entries.get(id), link = this.link(id)
     if (!entry || !link) return
-    if (entry.reading?.generation === link.generation) return entry.reading.promise
+    // A dialog read (`open`) must never coalesce onto an in-flight passive read (`pressIfOpen`), which will not sign in.
+    if (entry.reading?.generation === link.generation && (entry.reading.open || !open)) return entry.reading.promise
     const run = entry.pending.then(async () => {
       if (this.closed || entry.generation !== link.generation) return
       try {
         const request = (connection: PressConnection): Promise<Answer> => this.post(connection, link, 'phones', {}, READ_TIMEOUT_MS)
         const answer = open ? await link.press(request) : await link.pressIfOpen(request)
-        if (!answer || entry.generation !== link.generation) return
+        if (this.closed || !answer || entry.generation !== link.generation) return
         this.set(id, { state: answer.state, error: undefined, readAt: new Date().toISOString() })
+        this.clearStartingTimer(entry)
         // A host that has just started is still checking Tailscale: read it again until it says how that went, so the
         // row does not keep saying it is starting.
-        if (answer.state.phase === 'starting' && !entry.timer) setTimeout(() => { if (!this.closed && entry.generation === link.generation) void this.read(id, false) }, this.options.pollMs ?? POLL_MS).unref?.()
+        if (answer.state.phase === 'starting' && !entry.timer) {
+          entry.startingTimer = setTimeout(() => {
+            entry.startingTimer = undefined
+            if (!this.closed && entry.generation === link.generation) void this.read(id, false)
+          }, this.options.pollMs ?? POLL_MS)
+          entry.startingTimer.unref?.()
+        }
       } catch (error) {
+        if (this.closed || entry.generation !== link.generation) return
         this.options.log?.('host-phones-read-failed')
-        if (entry.generation === link.generation) this.set(id, { error: this.failure(link.name, error) })
+        this.set(id, { error: this.failure(link.name, error) })
       }
     }).finally(() => { if (entry.reading?.promise === run) entry.reading = undefined })
-    entry.reading = { generation: link.generation, promise: run }
+    entry.reading = { generation: link.generation, open, promise: run }
     entry.pending = run
     return run
   }
@@ -229,6 +260,7 @@ export class HostPhones {
   }
 
   private set(id: string, patch: Partial<Omit<HostPhonesView, 'id'>>): void {
+    if (this.closed) return
     const entry = this.entries.get(id)
     if (!entry) return
     const view: HostPhonesView = { ...entry.view, ...patch }
