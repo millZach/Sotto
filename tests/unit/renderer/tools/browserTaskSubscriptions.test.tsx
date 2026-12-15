@@ -59,6 +59,23 @@ describe('browser task subscriptions', () => {
     expect(render).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps Files open when a newly visible host thread lists an existing task', async () => {
+    const store = new ToolsPanelStore()
+    const task = browserTask({ threadId: 'shown' })
+    const events = browserBridgeFixture({ workspace, tasks: [task] })
+    store.setOpen(true)
+    store.setSurface('files')
+    const showPage = vi.spyOn(store.browser, 'showPage')
+    const panel = { current: null }
+    renderHook(() => useBrowserOpensItself(true, task.threadId, store, panel))
+    await act(async () => { store.browser.watchTasks(events.bridge, [task.threadId], 1) })
+    expect(store.browser.taskSnapshot()).toEqual([task])
+    act(() => events.publish({ type: 'task', task: { ...task, updatedAt: 2 } }))
+    expect(showPage).not.toHaveBeenCalled()
+    act(() => events.publish({ type: 'task', task: { ...task, id: 'new', updatedAt: 3 } }))
+    expect(showPage).toHaveBeenCalledExactlyOnceWith(task.threadId, task.pageId)
+  })
+
   it('observes all tasks without rendering its owner or opening an old task after focus changes', () => {
     const store = new ToolsPanelStore()
     const events = browserBridgeFixture({ workspace })

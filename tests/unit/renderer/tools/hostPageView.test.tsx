@@ -10,7 +10,8 @@ import { HostPageView, MULTI_CLICK_MS, PageInputQueue, clickCounter, inputModifi
 import type { HostPageInputRequest } from '../../../../src/shared/hostBrowser'
 import { ToolsPanel } from '../../../../src/renderer/src/tools/ToolsPanel'
 import { ToolsPanelStore } from '../../../../src/renderer/src/tools/toolsPanelStore'
-import { browserBridgeFixture, browserPage } from '../../../fixtures/renderer/browserBridge'
+import { heldOperation } from '../../../fixtures/deferred'
+import { browserBridgeFixture, browserPage, browserTask } from '../../../fixtures/renderer/browserBridge'
 import { threadsStateFixture } from '../../../fixtures/renderer/liveAgentState'
 import { TOKEN_A, fakeFilesBridge } from '../../../fixtures/renderer/fakeFilesBridge'
 
@@ -275,6 +276,80 @@ describe('a paired host\'s page drawn from its pictures (ADR-0198)', () => {
 })
 
 describe('Tools > Browser for a paired host\'s thread (ADR-0198)', () => {
+  it('does not spend the host socket budget listing browser tasks for every remote thread', async () => {
+    const state = threadsStateFixture()
+    const sample = state.host.threads[0]!
+    const remote = (index: number) => ({ ...sample, id: hostEntityKey(FORGE, 'thread-' + index), remoteHost: true, hostId: FORGE })
+    state.host.threads = Array.from({ length: 130 }, (_, index) => remote(index))
+    state.connections = [{ hostId: FORGE, name: 'forge', kind: 'remote', connected: true, browser: 1 }]
+    const store = new ToolsPanelStore()
+    const browser = hostBridge()
+    const tasks = vi.mocked(browser.bridge.tasks)
+    // Missing worktrees refuse a read. Retrying every one on a list change closed the shared socket at request 101.
+    tasks.mockResolvedValue({ ok: false, error: { code: 'workspace-unavailable', message: 'Folder unavailable.' } })
+    const panel = (focused: string) => <ToolsPanel focusedThreadId={focused} state={state} browser={browser.bridge} store={store} />
+    const view = render(panel(threadId))
+    await act(async () => {})
+    expect(tasks).toHaveBeenCalledTimes(1)
+    expect(tasks).toHaveBeenCalledWith({ threadId })
+    // Doubling the remote thread list must not add host lookups on a streaming update.
+    const lookups = vi.spyOn(state.connections, 'find')
+    state.host.threads = [remote(130), ...state.host.threads]
+    await act(async () => { view.rerender(panel(threadId)) })
+    const before = lookups.mock.calls.length
+    lookups.mockClear()
+    state.host.threads = Array.from({ length: 262 }, (_, index) => remote(index))
+    await act(async () => { view.rerender(panel(threadId)) })
+    expect(lookups).toHaveBeenCalledTimes(before)
+    expect(tasks).toHaveBeenCalledTimes(1)
+    await act(async () => { view.rerender(panel(remote(2).id)) })
+    expect(tasks).toHaveBeenCalledTimes(2)
+    expect(tasks).toHaveBeenLastCalledWith({ threadId: remote(2).id })
+  })
+
+  it('reads visible panes and the pin once per connection and still hears background tasks', async () => {
+    const state = threadsStateFixture()
+    const sample = state.host.threads[0]!
+    const beside = hostEntityKey(FORGE, 'beside'), pinned = hostEntityKey(FORGE, 'pinned'), hidden = hostEntityKey(FORGE, 'hidden')
+    state.host.threads = [threadId, beside, pinned, hidden].map(id => ({ ...sample, id, remoteHost: true, hostId: FORGE }))
+    const store = new ToolsPanelStore()
+    store.pin(pinned)
+    const browser = hostBridge()
+    const tasks = vi.mocked(browser.bridge.tasks)
+    const panel = (connected: boolean, browserLink: number) => {
+      state.connections = [{ hostId: FORGE, name: 'forge', kind: 'remote', connected, browser: browserLink }]
+      return <ToolsPanel focusedThreadId={threadId} paneThreadIds={[threadId, beside]} state={state} browser={browser.bridge} store={store} />
+    }
+    const view = render(panel(false, 1))
+    expect(tasks).not.toHaveBeenCalled()
+    await act(async () => { view.rerender(panel(true, 1)) })
+    const asked = () => tasks.mock.calls.map(([request]) => request.threadId)
+    expect(asked()).toEqual([threadId, beside, pinned])
+    act(() => browser.publish({ type: 'task', task: browserTask({ threadId: hidden }) }))
+    expect(store.browser.taskSnapshot()[0]?.threadId).toBe(hidden)
+    await act(async () => { view.rerender(panel(true, 2)) })
+    expect(asked()).toEqual([threadId, beside, pinned, threadId, beside, pinned])
+  })
+
+  it('discards an old connection’s pending and queued task reads when the host reconnects', async () => {
+    const store = new ToolsPanelStore()
+    const browser = hostBridge()
+    const tasks = vi.mocked(browser.bridge.tasks)
+    const old = heldOperation()
+    tasks.mockImplementationOnce(async () => {
+      await old.wait()
+      return { ok: true, value: [browserTask({ threadId })] }
+    })
+    const panes = [threadId, hostEntityKey(FORGE, 'beside')]
+    store.browser.watchTasks(browser.bridge, panes, 1)
+    await old.entered
+    store.browser.watchTasks(browser.bridge, panes, 2)
+    old.release()
+    await waitFor(() => expect(tasks).toHaveBeenCalledTimes(3))
+    expect(tasks.mock.calls.map(([request]) => request.threadId)).toEqual([threadId, ...panes])
+    expect(store.browser.taskSnapshot()).toEqual([])
+  })
+
   function setup(connection: { connected: boolean; browser?: number }) {
     const state = threadsStateFixture()
     const sample = state.host.threads.find(item => item.id === 'visual-gate')!
