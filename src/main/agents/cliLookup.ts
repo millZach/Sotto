@@ -178,7 +178,10 @@ async function managerFolders(name: string, environment: NodeJS.ProcessEnv, home
       // 12, 2026 an hourly `mise upgrade` was stopped while downloading Codex 0.177.4, leaving `installs/codex/0.177.4`
       // empty and `latest` pointing at it. The command's own tool then falls back to its other versions, newest first,
       // after every tool's `latest`, so a whole `latest` of another of its tools (`npm-openai-codex`) still comes first.
-      for (const version of newestFirst(await list(join(miseData, 'installs', tool)))) if (version !== 'latest') olderVersionFolders.push(...commandFolders(join(miseData, 'installs', tool, version)))
+      // A tool with no `latest` at all is not that case, so its versions are not searched, and a client installed
+      // elsewhere, such as npm's, is still found.
+      const versions = await list(join(miseData, 'installs', tool))
+      if (versions.includes('latest')) for (const version of newestFirst(versions)) if (version !== 'latest') olderVersionFolders.push(...commandFolders(join(miseData, 'installs', tool, version)))
     }
     folders.push(...olderVersionFolders)
   }
