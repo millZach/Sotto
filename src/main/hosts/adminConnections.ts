@@ -35,8 +35,20 @@ export interface AdminConnectionsOptions {
   readonly idleMs?: number
 }
 
-/** One host's admin connection, the launcher it signs in with, and the SSH question that sign-in is asking, if any. */
-interface Entry { readonly connection: AdminConnection; readonly launcher: SshHostLauncher; readonly sign: { asking?: string | undefined; live: boolean } }
+/** What one active sign-in has put on the host's row, so stopping or finishing clears only its own. */
+interface ActiveSignIn {
+  asking?: string | undefined
+  approval: boolean
+}
+
+/** One host's admin connection, the launcher it signs in with, its latest host details, and any sign-in under way. */
+interface Entry {
+  readonly connection: AdminConnection
+  readonly launcher: SshHostLauncher
+  host: AdminHost
+  active?: ActiveSignIn | undefined
+  live: boolean
+}
 
 /**
  * Each saved host's admin connection (ADR-0053), while one is open or opening. The row shows a sign-in's SSH question and
@@ -44,6 +56,8 @@ interface Entry { readonly connection: AdminConnection; readonly launcher: SshHo
  */
 export class AdminConnections {
   private readonly entries = new Map<string, Entry>()
+  /** Closes still running by saved host ID, so another close or closeAll waits until teardown finishes. */
+  private readonly closing = new Map<string, Promise<void>>()
 
   constructor(private readonly options: AdminConnectionsOptions) {}
 
@@ -58,56 +72,107 @@ export class AdminConnections {
   /** Sends an answer to the sign-in that asked this question. False when no admin connection asked it. */
   answer(id: string, promptId: string, answer: string): boolean {
     const entry = this.entries.get(id)
-    if (entry?.sign.asking !== promptId) return false
+    if (entry?.active?.asking !== promptId) return false
     entry.launcher.answerPrompt(promptId, answer)
     return true
   }
 
   /** Stops a host's sign-in under way. False when none was. */
-  stopSigningIn(id: string): Promise<boolean> { return this.entries.get(id)?.connection.stopSigningIn() ?? Promise.resolve(false) }
+  stopSigningIn(id: string): Promise<boolean> {
+    const entry = this.entries.get(id)
+    if (!entry) return Promise.resolve(false)
+    this.clearSignIn(entry)
+    return entry.connection.stopSigningIn()
+  }
 
   /** Closes a host's admin connection, and any sign-in still under way. */
   async close(id: string): Promise<void> {
     const entry = this.entries.get(id)
-    if (!entry) return
-    this.entries.delete(id)
-    entry.sign.live = false
-    await entry.connection.close()
+    if (entry) {
+      this.entries.delete(id)
+      this.clearSignIn(entry)
+      entry.live = false
+      return this.trackClose(id, entry.connection.close())
+    }
+    await this.closing.get(id)
   }
 
-  async closeAll(): Promise<void> { await Promise.allSettled([...this.entries.keys()].map(id => this.close(id))) }
+  async closeAll(): Promise<void> {
+    const ids = new Set([...this.entries.keys(), ...this.closing.keys()])
+    await Promise.allSettled([...ids].map(id => this.close(id)))
+  }
+
+  private clearSignIn(entry: Entry): void {
+    const active = entry.active
+    if (!active) return
+    entry.active = undefined
+    if (!entry.live) return
+    this.options.report(entry.host.id, {
+      ...(active.asking ? { prompt: null } : {}),
+      ...(active.approval ? { approval: null } : {}),
+      signingIn: false,
+    })
+  }
+
+  private trackClose(id: string, closing: Promise<void>): Promise<void> {
+    const previous = this.closing.get(id)
+    const settled = closing.catch(() => undefined)
+    const combined = previous ? Promise.all([previous, settled]).then(() => undefined) : settled
+    const tracked = combined.finally(() => { if (this.closing.get(id) === tracked) this.closing.delete(id) })
+    this.closing.set(id, tracked)
+    return tracked
+  }
 
   private entry(host: AdminHost): Entry {
     const existing = this.entries.get(host.id)
-    if (existing) return existing
+    if (existing) {
+      existing.host = host
+      return existing
+    }
     const launcher = this.options.launcher?.() ?? new SshHostLauncher()
-    const sign: Entry['sign'] = { live: true }
-    const connection = new AdminConnection({ open: dropped => this.signIn(host, launcher, sign, dropped), close: () => launcher.disconnect(), ...(this.options.idleMs ? { idleMs: this.options.idleMs } : {}) })
-    const entry: Entry = { connection, launcher, sign }
+    const entry: Entry = {
+      connection: new AdminConnection({
+        open: dropped => this.signIn(entry, dropped),
+        close: () => launcher.disconnect(),
+        ...(this.options.idleMs ? { idleMs: this.options.idleMs } : {}),
+      }),
+      launcher,
+      host,
+      live: true,
+    }
     this.entries.set(host.id, entry)
     return entry
   }
 
-  /** One sign-in: the launch finds the running host and starts none. What it asks reaches the row only while its entry is live. */
-  private async signIn(host: AdminHost, launcher: SshHostLauncher, sign: Entry['sign'], dropped: () => void) {
-    const report = (value: AdminSignInReport): void => { if (sign.live) this.options.report(host.id, value) }
-    let approval = false
+  /** One sign-in: the launch finds the running host and starts none. What it asks reaches the row only while it is current. */
+  private async signIn(entry: Entry, dropped: () => void) {
+    const host = entry.host
+    const active: ActiveSignIn = { approval: false }
+    entry.active = active
+    const isCurrent = (): boolean => entry.live && entry.active === active
+    const report = (value: AdminSignInReport): void => { if (isCurrent()) this.options.report(host.id, value) }
     report({ signingIn: true })
     try {
-      const connection = await launcher.connect(host.route, {
-        onPrompt: prompt => { sign.asking = prompt?.id; report({ prompt }) },
-        onApproval: value => { approval = value !== null; report({ approval: value }) },
+      const connection = await entry.launcher.connect(host.route, {
+        onPrompt: prompt => {
+          if (!isCurrent()) return
+          active.asking = prompt?.id
+          report({ prompt })
+        },
+        onApproval: value => {
+          if (!isCurrent()) return
+          active.approval = value !== null
+          report({ approval: value })
+        },
         onDisconnected: dropped,
       }, { start: false, ...(host.removeBoot ? { removeBoot: true } : {}) })
+      if (!isCurrent()) return connection
       if (host.hostId && connection.hostId !== host.hostId) { await connection.close(); throw this.options.identityChanged() }
       if (connection.node) this.options.node(host.id, connection.node)
       if (connection.system) this.options.system?.(host.id, connection.system)
       return connection
     } finally {
-      // Whatever the sign-in left on the row goes with it.
-      if (sign.asking) { sign.asking = undefined; report({ prompt: null }) }
-      if (approval) report({ approval: null })
-      report({ signingIn: false })
+      if (entry.active === active) this.clearSignIn(entry)
     }
   }
 }
