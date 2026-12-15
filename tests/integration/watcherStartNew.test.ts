@@ -306,6 +306,8 @@ describe('New Watcher', () => {
     const f = await fixture()
     await f.exchange('Watch the release.', 'Watching it.')
     expect(await f.service.startNew()).toMatchObject({ status: 'ok' })
+    // Switch off Watcher's observe pass so no host publish (from the exchange's trailing window or the move) runs a second followLateQueue before the re-queued targets are checked (#3129).
+    vi.spyOn(f.service, 'observe').mockImplementation(() => undefined)
     const second = f.service.state().current!.target
     const store = followupStoreOf(f.control)
     await store.enqueue({ threadId: f.first.threadId, draftId: randomUUID(), text: 'Late words', attachments: [] })
