@@ -837,12 +837,12 @@ Turning off **Let phones connect** stops access over your tailnet. Phones paired
 You need a Cloudflare account, a copy of the Sotto repository and the Node.js version in `.node-version`. The relay uses your account's Workers allowance.
 
 1. Open a terminal in `workers/connect` and run `npm ci`.
-2. In your local copy of `wrangler.jsonc`, replace the whole `"routes"` line with `"workers_dev": true,`. This gives the relay an address under your account's `workers.dev` subdomain. Leave the push secrets unset.
+2. In your local copy of `wrangler.jsonc`, replace the whole `"routes"` line with `"workers_dev": true,`. This gives the relay an address under your account's `workers.dev` subdomain. Leave the secrets for pushed alerts and push grants unset.
 3. Run `npx wrangler login` and sign in to your Cloudflare account. Run `npx wrangler deploy` and copy the `https://` address it prints.
 4. In **Settings › Hosts & phones**, turn on **Reach this computer from anywhere**. Beside **Relay address**, choose **Use my own**, paste the address and press **Save**. For a [headless host](#phones-on-a-host), do this in that host's **Phones** dialog.
 5. Once the computer reaches your relay, press **Pair a phone**. On the iPhone, choose **Add computer › Scan code**, check the relay address and tap **Pair**. Make a new link for each iPhone.
 
-Your relay carries the connection. Pushed alerts and requests for push grants still go through Sotto's Connect relay. Only your phone can read the alert's words.
+Your relay carries the connection. Pushed alerts and requests for push grants always go through Sotto's Connect relay. Until Sotto's relay is live, phones using your own relay receive no pushed alerts. Only your phone can read an alert's words.
 
 ### Apps on this computer
 

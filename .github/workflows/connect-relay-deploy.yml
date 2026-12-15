@@ -14,36 +14,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: Check relay deploy settings
+    if: github.repository == 'millZach/Sotto' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.config.outputs.ready }}
+    steps:
+      - id: config
+        env:
+          DEPLOY_READY: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+        run: |
+          echo "ready=$DEPLOY_READY" >> "$GITHUB_OUTPUT"
+          if [ "$DEPLOY_READY" != "true" ]; then
+            echo "::notice::Skipping the Connect relay deploy. Set both CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Actions secrets."
+          fi
+
   deploy:
-    # A manual run must also deploy from main.
-    if: github.ref == 'refs/heads/main'
+    needs: check
+    if: needs.check.outputs.ready == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      DEPLOY_READY: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
     steps:
-      - name: Skip until both Cloudflare secrets are set
-        if: env.DEPLOY_READY != 'true'
-        run: echo "::notice::Skipping the Connect relay deploy. Set both CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in GitHub Actions secrets."
       - name: Check out the repository
-        if: env.DEPLOY_READY == 'true'
         uses: actions/checkout@v4
       - name: Set up Node.js
-        if: env.DEPLOY_READY == 'true'
         uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
           cache: npm
           cache-dependency-path: workers/connect/package-lock.json
       - name: Install, typecheck and test the relay in workerd
-        if: env.DEPLOY_READY == 'true'
         working-directory: workers/connect
         run: |
           npm ci
           npm run typecheck
           npm test
       - name: Deploy to connect.saysotto.com
-        if: env.DEPLOY_READY == 'true'
         working-directory: workers/connect
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
