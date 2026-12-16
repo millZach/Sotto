@@ -156,4 +156,83 @@ describe('a phone\'s step window (ADR-0194)', () => {
     const delta = { threadId: 't', baseRevision: 1, revision: 2, messageDeltas: [], activityDeltas: [] }
     expect(deltaInStepWindow(delta, detailInStepWindow(thread([1]), null).cut)).toBe(delta)
   })
+
+  it('sorts out-of-order activity sequences without mutating detail.activities', () => {
+    const base = thread([3, 3])
+    const reversed = base.activities!.slice().reverse()
+    const snapshot = reversed.slice()
+    const detail: AgentThreadDetail = { ...base, activities: reversed }
+    const start = stepWindowStart(detail, 2)
+    expect(start).toEqual({ from: 'ask-1', minSequence: 7 })
+    expect(reversed).toEqual(snapshot)
+    const { detail: sent, cut } = detailInStepWindow(detail, start)
+    expect(stepIds(sent)).toEqual(['step-1-2', 'step-1-1'])
+    expect(cut.steps).toBe(2)
+    expect(cut.newest).toBe(8)
+  })
+
+  it('handles turn-padded activity counts, earlierAvailable fallback, undated messages, and one-sided delta filtering', () => {
+    // Turn records inflate activities.length past count while actual steps <= count.
+    const padded = thread([1, 1, 1])
+    expect(padded.activities!.length).toBe(6)
+    expect(stepWindowStart(padded, 3)).toBeNull()
+
+    // Undated messages fall back to afterLastUser even when steps carry startedAt.
+    const undated: AgentThreadDetail = {
+      threadId: 't',
+      revision: 1,
+      messages: [
+        { id: 'u-0', role: 'user', text: 'First', createdAt: 'not-a-date' },
+        { id: 'a-0', role: 'assistant', text: 'Reply', createdAt: 'not-a-date' },
+      ],
+      activities: [
+        { id: 's-1', sequence: 1, kind: 'command', status: 'completed', title: 'One', startedAt: at(1) } as AgentActivity,
+        { id: 's-2', sequence: 2, kind: 'command', status: 'completed', title: 'Two', startedAt: at(2) } as AgentActivity,
+        { id: 's-3', sequence: 3, kind: 'command', status: 'completed', title: 'Three', startedAt: at(3) } as AgentActivity,
+      ],
+    }
+    expect(stepWindowStart(undated, 1)).toEqual({ from: 'u-0', minSequence: 3 })
+
+    // earlierAvailable keeps steps referencing an unloaded message or earlier timestamp at `previous` slot.
+    const partial: AgentThreadDetail = {
+      threadId: 't',
+      revision: 1,
+      earlierAvailable: true,
+      messages: [
+        { id: 'm-1', role: 'user', text: 'Later', createdAt: at(100) },
+        { id: 'm-2', role: 'assistant', text: 'Done', createdAt: at(110) },
+      ],
+      activities: [
+        { id: 's-old-anchor', sequence: 1, afterMessageId: 'm-0', kind: 'command', status: 'completed', title: 'Old' } as AgentActivity,
+        { id: 's-old-time', sequence: 2, kind: 'command', status: 'completed', title: 'Old time', startedAt: at(10) } as AgentActivity,
+        { id: 's-mid', sequence: 3, afterMessageId: 'm-1', kind: 'command', status: 'completed', title: 'Mid' } as AgentActivity,
+        { id: 's-late', sequence: 4, afterMessageId: 'm-2', kind: 'command', status: 'completed', title: 'Late' } as AgentActivity,
+      ],
+    }
+    expect(stepWindowStart(partial, 3)).toBeNull()
+    expect(stepWindowStart(partial, 2)).toEqual({ from: 'm-1', minSequence: 3 })
+
+    // One-sided delta filtering drops only above-window messages or only above-window activities.
+    const full = thread([3, 3])
+    const { cut } = detailInStepWindow(full, stepWindowStart(full, 2))
+    const msgOnly = deltaInStepWindow({
+      threadId: 't',
+      baseRevision: 1,
+      revision: 2,
+      messageDeltas: [{ id: 'ask-0', appendText: '!' }, { id: 'answer-1', appendText: '!' }],
+      activityDeltas: [{ id: 'step-1-2', removed: true }],
+    }, cut)
+    expect(msgOnly.messageDeltas).toEqual([{ id: 'answer-1', appendText: '!' }])
+    expect(msgOnly.activityDeltas).toEqual([{ id: 'step-1-2', removed: true }])
+
+    const actOnly = deltaInStepWindow({
+      threadId: 't',
+      baseRevision: 1,
+      revision: 2,
+      messageDeltas: [{ id: 'answer-1', appendText: '!' }],
+      activityDeltas: [{ record: full.activities!.find(record => record.id === 'step-0-0')! }],
+    }, cut)
+    expect(actOnly.messageDeltas).toEqual([{ id: 'answer-1', appendText: '!' }])
+    expect(actOnly.activityDeltas).toEqual([])
+  })
 })
