@@ -8,10 +8,11 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runHeadlessCommandLine, startHeadlessHost, type HeadlessHostOptions } from '../../src/host'
 import { CONNECT_NOT_OFFERED } from '../../src/host/phones'
-import { desktopWindowClient } from '../../src/main/agents/hostService'
+import { desktopWindowClient, type HostService } from '../../src/main/agents/hostService'
 import { relayIdOf } from '../../src/main/connect/keys'
 import { readConnectLink } from '../../src/main/connect/link'
 import { x25519KeyPair } from '../../src/main/connect/noise'
+import type { AgentState } from '../../src/shared/agents'
 import { hostPairingSchema } from '../../src/shared/hostProtocol'
 import { fakeConnectRelay, openPhone, pushRegistration, registerPushPhone } from '../fixtures/fakeConnectRelay'
 import { E2EAgentHost, e2eAgentReasoner } from '../../src/main/e2e/agentEffects'
@@ -95,17 +96,58 @@ async function pairedPushPhone() {
   return { host, codex, link, relay, ...await registerPushPhone(relay, link) }
 }
 
+/**
+ * Runs a provider update and waits for the host service to broadcast a state carrying it.
+ * Both `AgentWorkspace` and `AgentControl` coalesce non-opening updates behind 16 ms timers,
+ * and `AgentControl.broadcast()` invokes every `host.service` subscriber in one synchronous
+ * pass (where `computerPushes` queues `pairing.nextPushCounter()` before its first `await`).
+ * Waiting here ensures `computerPushes` has seen the update when subscribed, keeps an
+ * unpublished question from leaking past a later `push` re-subscription, and prevents a
+ * zero-push check from passing before the event was broadcast.
+ */
+async function publishEvent(
+  service: Pick<HostService, 'subscribe'>,
+  emit: () => void,
+  match: (state: AgentState) => boolean,
+  description: string,
+): Promise<void> {
+  let resolve!: () => void
+  let reject!: (error: Error) => void
+  const done = new Promise<void>((ok, fail) => { resolve = ok; reject = fail })
+  const off = service.subscribe(state => { if (match(state)) resolve() })
+  const timer = setTimeout(() => reject(new Error(`Expected host broadcast for ${description}.`)), 5_000)
+  try {
+    emit()
+    await done
+  } finally {
+    clearTimeout(timer)
+    off()
+  }
+}
+
+const workshopThread = (state: AgentState) => state.host.threads.find(thread => thread.title === 'Workshop')
+
 it('folds identical questions for one minute, signs and seals each push and forgets a retired token', async ({ onTestFinished }) => {
   const { host, codex, push, phone, link, relay, key } = await pairedPushPhone()
   const post = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 204 })).mockResolvedValue(new Response('token-gone', { status: 410 }))
   onTestFinished(() => post.mockRestore())
-  const question = () => codex.event({ type: 'question', threadId: 'workshop', text: 'Private question' })
-  question()
+  const question = (requestId?: string) => codex.event({ type: 'question', threadId: 'workshop', text: 'Private question', ...(requestId ? { requestId } : {}) })
+  await publishEvent(
+    host.service,
+    () => question('connected-question'),
+    state => workshopThread(state)?.requests.some(request => request.id === 'connected-question') === true,
+    'connected-phone question',
+  )
   phone.close()
   // The next handshake goes through the same relay socket after the close. It has no session.
   const next = await openPhone(relay, 2, key, link.handshakeKey)
   next.close()
-  codex.event({ type: 'failure', threadId: 'workshop', text: 'Errors are off for this phone' })
+  await publishEvent(
+    host.service,
+    () => codex.event({ type: 'failure', threadId: 'workshop', text: 'Errors are off for this phone' }),
+    state => workshopThread(state)?.status === 'error',
+    'Workshop failure',
+  )
   await host.pairing.settled()
   expect(post.mock.calls.length).toBe(0)
   question()
@@ -126,7 +168,12 @@ it('folds identical questions for one minute, signs and seals each push and forg
   expect(alert).toEqual({ computer: expect.any(String), threadId: expect.any(String), title: 'Workshop',
     body: `Codex is asking a question on ${alert.computer}.`, counter: 1, sentAt: expect.any(Number) })
 
-  question()
+  await publishEvent(
+    host.service,
+    () => question('folded-question'),
+    state => workshopThread(state)?.requests.some(request => request.id === 'folded-question') === true,
+    'folded question',
+  )
   await host.pairing.settled()
   expect(post.mock.calls.length).toBe(1)
   const now = Date.now
@@ -145,7 +192,12 @@ it('sends nothing with the phone switch off or with a saved registration outside
   phone.close()
   const next = await openPhone(relay, 2, key, link.handshakeKey)
   expect(host.pairing.pushClients().length).toBe(0)
-  codex.event({ type: 'question', threadId: 'workshop', text: 'Phone switch off' })
+  await publishEvent(
+    host.service,
+    () => codex.event({ type: 'question', threadId: 'workshop', text: 'Phone switch off' }),
+    state => workshopThread(state)?.requests.some(request => request.text === 'Phone switch off') === true,
+    'phone-switch-off question',
+  )
   await next.call('session', { token: paired.token })
   await next.call('push', { push })
   next.close()
@@ -153,7 +205,12 @@ it('sends nothing with the phone switch off or with a saved registration outside
   const stable = await start(standInTailscale().tailscale, { owlFeatures: { 'sotto-connect': false }, connectWebSocket: relay.webSocket })
   expect(stable.host.pairing.pushClients().length).toBe(1)
   await stable.host.service.command({ type: 'connect', provider: 'codex' }, desktopWindowClient('push-test'))
-  stable.codex.event({ type: 'question', threadId: 'workshop', text: 'Owl gate off' })
+  await publishEvent(
+    stable.host.service,
+    () => stable.codex.event({ type: 'question', threadId: 'workshop', text: 'Owl gate off' }),
+    state => workshopThread(state)?.requests.some(request => request.text === 'Owl gate off') === true,
+    'Connect-gate-off question',
+  )
   await stable.host.pairing.settled()
   expect(post.mock.calls.length).toBe(0)
 })
