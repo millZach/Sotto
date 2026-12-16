@@ -247,4 +247,44 @@ describe('watcher-phone-parts encoding and reassembly', () => {
     expect(freshWire.receiptGroups).toEqual(freshNext.receiptGroups)
     expect(withWatcherPhonePartsPutBack(freshWire, prev)).toEqual(freshNext)
   })
+
+  it('distinguishes receipt groups by replyMessageId and falls back to whole receiptGroups when all entries are replaced', () => {
+    const prev = basePage({
+      receiptGroups: [
+        { requestId: 'req-1', replyMessageId: 'r-1', count: 1 } as unknown as { requestId: string; count: number },
+        { requestId: 'req-1', replyMessageId: 'r-2', count: 2 } as unknown as { requestId: string; count: number },
+        { requestId: 'req-2', count: 3 },
+      ],
+    })
+    // Same requestId with different replyMessageId does not falsely match; shifting to the second group sets dropHead = 1.
+    const shifted = basePage({
+      observedAt: '2026-11-22T12:00:05.000Z',
+      receiptGroups: [
+        prev.receiptGroups[1]!,
+        prev.receiptGroups[2]!,
+        { requestId: 'req-3', count: 4 },
+      ],
+    })
+    const shiftedWire = withWatcherPhoneParts(shifted, prev, { receiptDeltas: true })
+    expect(shiftedWire.receiptGroupsDelta).toEqual({
+      dropHead: 1,
+      keep: 2,
+      tail: [{ requestId: 'req-3', count: 4 }],
+    })
+    expect(withWatcherPhonePartsPutBack(shiftedWire, prev)).toEqual(shifted)
+
+    // When every kept group is replaced (replaced.length + tail.length >= next.length), fall back to whole receiptGroups.
+    const allReplaced = basePage({
+      observedAt: '2026-11-22T12:00:06.000Z',
+      receiptGroups: [
+        { requestId: 'req-1', replyMessageId: 'r-1', count: 10 } as unknown as { requestId: string; count: number },
+        { requestId: 'req-1', replyMessageId: 'r-2', count: 20 } as unknown as { requestId: string; count: number },
+        { requestId: 'req-2', count: 30 },
+      ],
+    })
+    const allReplacedWire = withWatcherPhoneParts(allReplaced, prev, { receiptDeltas: true })
+    expect(allReplacedWire.receiptGroupsDelta).toBeUndefined()
+    expect(allReplacedWire.receiptGroups).toEqual(allReplaced.receiptGroups)
+    expect(withWatcherPhonePartsPutBack(allReplacedWire, prev)).toEqual(allReplaced)
+  })
 })

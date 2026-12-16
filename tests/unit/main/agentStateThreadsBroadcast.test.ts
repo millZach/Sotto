@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { AgentStateBroadcaster, samePlainData } from '../../../src/main/agents/agentStateBroadcast'
+import { noteThreadsReplaced } from '../../../src/shared/threadListPatches'
 import type { AgentState, AgentStateBroadcast, AgentThread } from '../../../src/shared/agents'
 import { agentThread, threadsStateFixture } from '../../fixtures/agentState'
 
@@ -139,6 +140,54 @@ describe('AgentStateBroadcaster thread records (#1330)', () => {
     // After the window read the whole state, a reply lists every thread again.
     broadcaster.windowRead()
     expect(broadcaster.encodeChangedThreadRecordsReceipt(shell(changed)).host.threads).toMatchObject({ base: null, changed })
+  })
+
+  it('handles patched broadcasts for zero, one, and unsorted multiple replaced positions', () => {
+    const broadcaster = new AgentStateBroadcaster()
+    const { sent, deliver } = recorder()
+    const first = shell(threads())
+    broadcaster.send(first, deliver)
+
+    // Zero replaced positions: patched fast path returns empty changed without walking.
+    const zeroNext = shell(first.host.threads.slice())
+    noteThreadsReplaced(zeroNext.host, first.host, [])
+    broadcaster.send(zeroNext, deliver)
+    expect(sent[1]!.host.threads).toEqual({ revision: 2, base: 1, changed: [] })
+    expect(broadcaster.threadEncodes.patched).toBe(1)
+
+    // Single replaced position: unchanged data yields empty changed, modified data yields [thread].
+    const oneSame = shell(rebuilt(zeroNext.host.threads))
+    noteThreadsReplaced(oneSame.host, zeroNext.host, [1])
+    broadcaster.send(oneSame, deliver)
+    expect(sent[2]!.host.threads).toEqual({ revision: 3, base: 2, changed: [] })
+    expect(broadcaster.threadEncodes.patched).toBe(2)
+
+    const oneChangedThreads = oneSame.host.threads.slice()
+    oneChangedThreads[1] = { ...oneChangedThreads[1]!, status: 'running' }
+    const oneChanged = shell(oneChangedThreads)
+    noteThreadsReplaced(oneChanged.host, oneSame.host, [1])
+    broadcaster.send(oneChanged, deliver)
+    expect(sent[3]!.host.threads).toEqual({ revision: 4, base: 3, changed: [oneChangedThreads[1]] })
+    expect(broadcaster.threadEncodes.patched).toBe(3)
+
+    // Unsorted multiple replaced positions still emit changed records in list order.
+    const multiThreads = oneChanged.host.threads.slice()
+    multiThreads[0] = { ...multiThreads[0]!, title: 'One edited' }
+    multiThreads[2] = { ...multiThreads[2]!, title: 'Three edited' }
+    const multiChanged = shell(multiThreads)
+    noteThreadsReplaced(multiChanged.host, oneChanged.host, [2, 0])
+    broadcaster.send(multiChanged, deliver)
+    expect(sent[4]!.host.threads).toEqual({ revision: 5, base: 4, changed: [multiThreads[0], multiThreads[2]] })
+    expect(broadcaster.threadEncodes.patched).toBe(4)
+
+    // Invalid position in replaced set falls back to a full walk cleanly.
+    const badPosThreads = multiChanged.host.threads.slice()
+    badPosThreads[0] = { ...badPosThreads[0]!, status: 'error' }
+    const badPos = shell(badPosThreads)
+    noteThreadsReplaced(badPos.host, multiChanged.host, [99])
+    broadcaster.send(badPos, deliver)
+    expect(sent[5]!.host.threads).toEqual({ revision: 6, base: 5, changed: [badPosThreads[0]] })
+    expect(broadcaster.threadEncodes.patched).toBe(4)
   })
 })
 
