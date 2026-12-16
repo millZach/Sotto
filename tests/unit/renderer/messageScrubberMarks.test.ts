@@ -20,6 +20,15 @@ describe('the ticks', () => {
     expect(marks.map(mark => [mark.messageId, mark.index, mark.reply?.id, mark.newest])).toEqual([['u1', 0, 'r1c', false], ['u2', 4, 'r2', false], ['u3', 6, undefined, true]])
   })
 
+  it('ignores assistant replies containing only Unicode whitespace', () => {
+    const marks = scrubberMarks([
+      user('u1', 'First question'),
+      reply('r1a', 'Real reply.'),
+      reply('r1b', ' \u00a0\u3000\t\n '),
+    ])
+    expect(marks[0]?.reply?.id).toBe('r1a')
+  })
+
   it('leaves out Sotto’s wake-ups and another thread’s briefs, and what answered them', () => {
     const marks = scrubberMarks([
       user('u1', 'Open the PR.'), reply('r1', 'Opened #1102.'),
@@ -133,6 +142,11 @@ describe('what a card shows', () => {
     expect(plainOpening('x'.repeat(300), 20)).toBe(`${'x'.repeat(19)}…`)
     // A message of code alone still shows its code.
     expect(plainOpening('```ts\nconst one = 1\n```')).toBe('const one = 1')
+    // Clean single-line text, Unicode whitespace, blank-line block prefixes, and 4-space indents match exact rules.
+    expect(plainOpening('Plain single line with no markdown.')).toBe('Plain single line with no markdown.')
+    expect(plainOpening('\u00a0Leading  double\u3000space\u00a0')).toBe('Leading double space')
+    expect(plainOpening('\n\n   # Heading after blanks\n\n   > Quote\n    - four spaces kept')).toBe('Heading after blanks Quote - four spaces kept')
+    expect(plainOpening('~~struck~~ and _italic_ and ![alt text](img.png)')).toBe('struck and italic and alt text')
   })
 
   it('shows the question a reply ended on', () => {

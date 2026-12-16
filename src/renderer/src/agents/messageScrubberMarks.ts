@@ -50,21 +50,104 @@ export const SCRUBBER_NARROWEST_LANE_PX = 14
 export const SCRUBBER_CHOICES = 3
 
 const OPENING = 220
+const EMPTY_IDS: ReadonlySet<string> = new Set()
+
+const CODE_FENCE_RE = /```[^\n]*\n?([\s\S]*?)(?:```|$)/gu
+const IMAGE_RE = /!\[([^\]]*)\]\([^)]*\)/gu
+const LINK_RE = /\[([^\]]+)\]\([^)]*\)/gu
+const INLINE_CODE_RE = /`([^`]*)`/gu
+const BLOCK_PREFIX_RE = /^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gmu
+const EMPHASIS_RE = /(\*\*|__|\*|_|~~)(?=\S)([^\n]*?\S)\1/gu
+const WHITESPACE_RE = /\s+/gu
+
+/** Exact UTF-16 code-unit match for `/^\s$/u` across the full BMP (no astral code points match `\s`). */
+function isWhitespaceCode(code: number): boolean {
+  if (code <= 0x20) return code === 0x20 || (code >= 0x09 && code <= 0x0d)
+  if (code < 0xa0) return false
+  return code === 0x00a0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028 || code === 0x2029 || code === 0x202f || code === 0x205f
+    || code === 0x3000 || code === 0xfeff
+}
+
+function isLineTerminatorCode(code: number): boolean {
+  return code === 10 || code === 13 || code === 0x2028 || code === 0x2029
+}
+
+function hasNonWhitespace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (!isWhitespaceCode(text.charCodeAt(i))) return true
+  }
+  return false
+}
+
+/** Whether any line in `text` begins with 0–3 whitespace chars followed by a Markdown block prefix start (`#`, `>`, `-`, `*`, `+`, or digit). */
+function hasBlockPrefixHint(text: string): boolean {
+  const len = text.length
+  let i = 0
+  while (i < len) {
+    let ws = 0
+    while (i < len && ws < 3) {
+      const code = text.charCodeAt(i)
+      if (!isWhitespaceCode(code) || isLineTerminatorCode(code)) break
+      ws++
+      i++
+    }
+    if (i < len) {
+      const code = text.charCodeAt(i)
+      if (code === 35 /* '#' */ || code === 62 /* '>' */ || code === 45 /* '-' */ || code === 42 /* '*' */ || code === 43 /* '+' */ || (code >= 48 && code <= 57 /* '0'-'9' */)) {
+        return true
+      }
+    }
+    while (i < len && !isLineTerminatorCode(text.charCodeAt(i))) i++
+    while (i < len && isLineTerminatorCode(text.charCodeAt(i))) i++
+  }
+  return false
+}
+
+/** Whether `text` contains any emphasis delimiter (`*`, `_`, or `~`) that `EMPHASIS_RE` can match. */
+function hasEmphasisHint(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 42 /* '*' */ || code === 95 /* '_' */ || code === 126 /* '~' */) return true
+  }
+  return false
+}
+
+/** Whether `text.replace(/\s+/gu, ' ').trim()` would change `text`. */
+function needsWhitespaceNormalize(text: string): boolean {
+  const len = text.length
+  if (len === 0) return false
+  if (isWhitespaceCode(text.charCodeAt(0)) || isWhitespaceCode(text.charCodeAt(len - 1))) return true
+  let prevSpace = false
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 32) {
+      if (prevSpace) return true
+      prevSpace = true
+    } else if (isWhitespaceCode(code)) {
+      return true
+    } else {
+      prevSpace = false
+    }
+  }
+  return false
+}
 
 /**
  * The ticks, in order. A wake-up is Sotto's and a brief another thread delegated is that thread's (ADR-0061, ADR-0081),
  * so neither is a message the user sent. Each mark carries the last reply with words before the next message the user
  * sent, which is the reply a finished turn shows unfolded. What answers a wake-up or a brief belongs to neither tick.
  */
-export function scrubberMarks(messages: readonly AgentMessage[], notTheUsers: ReadonlySet<string> = new Set()): ScrubberMark[] {
+export function scrubberMarks(messages: readonly AgentMessage[], notTheUsers: ReadonlySet<string> = EMPTY_IDS): ScrubberMark[] {
   const marks: { messageId: string; index: number; message: AgentMessage; attachments: number; reply: AgentMessage | undefined; newest: boolean }[] = []
   let current: typeof marks[number] | undefined
-  for (const [index, message] of messages.entries()) {
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!
     if (message.role === 'user') {
       current = isWakeUpMessage(message) || notTheUsers.has(message.id) ? undefined
         : { messageId: message.id, index, message, attachments: message.attachments?.length ?? 0, reply: undefined, newest: false }
       if (current) marks.push(current)
-    } else if (current && message.role === 'assistant' && !isVisualMessage(message) && message.text.trim().length > 0) current.reply = message
+    } else if (current && message.role === 'assistant' && !isVisualMessage(message) && hasNonWhitespace(message.text)) current.reply = message
   }
   // A wake-up or a brief after the last message sent starts a turn of its own, and what it asks is not this message's.
   if (current) current.newest = true
@@ -75,9 +158,10 @@ export function scrubberMarks(messages: readonly AgentMessage[], notTheUsers: Re
  * The ticks for the prompts the thread's store holds above the window. Wake-ups never reach here; a brief another thread
  * delegated is left out as it is in the window, and the reply that answered it with it.
  */
-export function storedMarks(prompts: readonly AgentThreadPrompt[], notTheUsers: ReadonlySet<string> = new Set()): ScrubberMark[] {
+export function storedMarks(prompts: readonly AgentThreadPrompt[], notTheUsers: ReadonlySet<string> = EMPTY_IDS): ScrubberMark[] {
   const marks: ScrubberMark[] = []
-  for (const prompt of prompts) {
+  for (let i = 0; i < prompts.length; i++) {
+    const prompt = prompts[i]!
     if (!notTheUsers.has(prompt.id)) marks.push({ messageId: prompt.id, index: -1, message: prompt, attachments: prompt.attachments ?? 0, reply: prompt.reply, newest: false })
   }
   return marks
@@ -89,17 +173,33 @@ export function storedMarks(prompts: readonly AgentThreadPrompt[], notTheUsers: 
  */
 export function aboveWindow(stored: readonly ScrubberMark[], slid: readonly ScrubberMark[]): readonly ScrubberMark[] {
   if (slid.length === 0) return stored
-  const read = new Set(stored.map(mark => mark.messageId))
-  const after = slid.filter(mark => !read.has(mark.messageId))
-  return after.length === 0 ? stored : stored.length === 0 ? after : [...stored, ...after]
+  if (stored.length === 0) return slid.slice()
+  const read = new Set<string>()
+  for (let i = 0; i < stored.length; i++) read.add(stored[i]!.messageId)
+  let out: ScrubberMark[] | undefined
+  for (let i = 0; i < slid.length; i++) {
+    const mark = slid[i]!
+    if (!read.has(mark.messageId)) {
+      if (!out) out = stored.slice()
+      out.push(mark)
+    }
+  }
+  return out ?? stored
 }
 
 /** The store's ticks, then the window's: a message the window has loaded since the store was read is the window's tick. */
 export function joinedMarks(stored: readonly ScrubberMark[], window: readonly ScrubberMark[]): readonly ScrubberMark[] {
   if (stored.length === 0) return window
-  const drawn = new Set(window.map(mark => mark.messageId))
-  const above = drawn.size === 0 ? stored : stored.filter(mark => !drawn.has(mark.messageId))
-  return window.length === 0 ? above : [...above, ...window]
+  if (window.length === 0) return stored
+  const drawn = new Set<string>()
+  for (let i = 0; i < window.length; i++) drawn.add(window[i]!.messageId)
+  const out: ScrubberMark[] = []
+  for (let i = 0; i < stored.length; i++) {
+    const mark = stored[i]!
+    if (!drawn.has(mark.messageId)) out.push(mark)
+  }
+  for (let i = 0; i < window.length; i++) out.push(window[i]!)
+  return out
 }
 
 /** Whether the scrubber shows: enough messages sent, and a conversation taller than a screen or two, or with more above. */
@@ -110,15 +210,14 @@ export function scrubberShown(marks: number, contentHeight: number, viewHeight: 
 
 /** Markdown read as the words it shows, on one line: code kept as its text, links as their words, emphasis, headings and list marks set aside. */
 export function plainOpening(text: string, most = OPENING): string {
-  const words = text
-    .replace(/```[^\n]*\n?([\s\S]*?)(?:```|$)/gu, ' $1 ')
-    .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
-    .replace(/`([^`]*)`/gu, '$1')
-    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gmu, '')
-    .replace(/(\*\*|__|\*|_|~~)(?=\S)([^\n]*?\S)\1/gu, '$2')
-    .replace(/\s+/gu, ' ')
-    .trim()
+  let words = text
+  if (words.includes('```')) words = words.replace(CODE_FENCE_RE, ' $1 ')
+  if (words.includes('![')) words = words.replace(IMAGE_RE, '$1')
+  if (words.includes('](')) words = words.replace(LINK_RE, '$1')
+  if (words.includes('`')) words = words.replace(INLINE_CODE_RE, '$1')
+  if (hasBlockPrefixHint(words)) words = words.replace(BLOCK_PREFIX_RE, '')
+  if (hasEmphasisHint(words)) words = words.replace(EMPHASIS_RE, '$2')
+  if (needsWhitespaceNormalize(words)) words = words.replace(WHITESPACE_RE, ' ').trim()
   return words.length > most ? `${words.slice(0, most - 1).trimEnd()}…` : words
 }
 
@@ -172,8 +271,8 @@ export function tickPlaces(count: number, height: number): { readonly pitch: num
 export function nearestTick(places: readonly number[], y: number, reach: number): number {
   let best = -1
   let distance = Number.POSITIVE_INFINITY
-  for (const [index, place] of places.entries()) {
-    const gap = Math.abs(place - y)
+  for (let index = 0; index < places.length; index++) {
+    const gap = Math.abs(places[index]! - y)
     if (gap < distance) { distance = gap; best = index }
   }
   return distance <= reach ? best : -1
