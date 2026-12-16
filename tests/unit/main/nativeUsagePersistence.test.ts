@@ -44,7 +44,7 @@ function frame(index: number, output = 100) {
 
 it('overlaps a bounded number of usage files at startup and restores every total exactly once', async () => {
   const { root, usage } = await fixture()
-  for (let i = 0; i < 21; i++) usage.claude(`thread-${i}`, frame(i))
+  for (let i = 0; i < 21; i++) usage.claude(`thread-${i}`, frame(i, 100 + i))
   await usage.flushed()
   const read = AtomicJsonStore.prototype.read
   let active = 0, peak = 0
@@ -57,8 +57,9 @@ it('overlaps a bounded number of usage files at startup and restores every total
   expect(peak).toBeGreaterThan(1)
   expect(peak).toBeLessThanOrEqual(8)
   for (let i = 0; i < 21; i++) {
-    reopened.claude(`thread-${i}`, frame(i))
-    expect(reopened.get(`thread-${i}`)?.total?.output).toBe(100)
+    expect(reopened.get(`thread-${i}`)?.total?.output).toBe(100 + i)
+    reopened.claude(`thread-${i}`, frame(i, 100 + i))
+    expect(reopened.get(`thread-${i}`)?.total?.output).toBe(100 + i)
   }
   await reopened.flushed()
 })
