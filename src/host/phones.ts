@@ -71,6 +71,8 @@ const NOT_SAVED = 'Phone access could not be saved on this host. Nothing was cha
 export const CONNECT_NOT_OFFERED = 'This host does not offer Sotto Connect.'
 const ALWAYS_ANSWERS = 'A paired phone can always answer now. To stop a phone answering, remove it. Nothing was changed.'
 const TAILNET_NOT_SAVED = 'Tailnet connections could not be saved on this host. Nothing was changed. Try again.'
+const HOST_STOPPING = 'This host is stopping. Nothing was changed. Try again once it is running.'
+const CONNECT_PRINT_STOPPING = 'This host is stopping. Sotto Connect was turned on; print a link once it is running.'
 
 /** The tailnet address in a phone access state: there only while Serve carries the listener. */
 const tailnetAddress = (state: Pick<PhonesState, 'phase' | 'address'>): string | undefined => state.phase === 'on' && state.address ? state.address : undefined
@@ -89,18 +91,8 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
   let connectSettings = options.connect
     ? { connectEnabled: options.startup.connectEnabled, connectRelayAddress: options.startup.connectRelayAddress }
     : undefined
-  let revoking: Promise<void> = Promise.resolve()
-  const revoked = (clientId: string): void => {
-    options.onClientRevoked?.(clientId)
-    revoking = revoking.then(async () => {
-      const left = await options.desktops.remove(clientId)
-      // Only a desktop's revocation counts, and a record that cannot be read says nothing about who is left: either way
-      // the setting stays as the owner set it.
-      if (!left || !current.tailnetConnections) return
-      if (options.pairing.list().some(client => left.has(client.clientId))) return
-      if ((await setTailnet(false)).error) options.log?.('tailnet-connections-off-failed')
-    }).catch(() => options.log?.('tailnet-connections-off-failed'))
-  }
+  let closed = false
+  let closing: Promise<void> | undefined
   const access: PhoneAccess = new PhoneAccess({
     directory: options.directory, service: options.service, pairing: options.pairing,
     tailscale: options.tailscale ?? new TailscaleCli(),
@@ -110,30 +102,79 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
     openExternal: async () => { throw new Error(NO_PAGE) },
     // A host its boot unit started may come up before tailscaled, which a user unit cannot wait for (ADR-0054).
     startRetryWindowMs: HOST_START_RETRY_WINDOW_MS,
-    listener: { ...options.listener, desktops: options.desktops, phoneAccess: (): HostPhoneAccessSummary => phoneAccessSummary(access.brief()), onRevoked: revoked },
+    listener: { ...options.listener, desktops: options.desktops, phoneAccess: (): HostPhoneAccessSummary => phoneAccessSummary(access.brief()), onRevoked: clientId => revoked(clientId) },
     ...(options.log ? { log: options.log } : {}),
   })
   // Tailscale's checks take seconds, so they run beside the host's start rather than in front of it.
   const started = access.start().catch(() => options.log?.('phone-access-start-failed'))
+  /** Serializes settings writes and desktop revocations behind startup in exact arrival order. */
+  let mutations: Promise<void> = started
+  const mutate = <T>(operation: () => Promise<T>): Promise<T> => {
+    const next = mutations.then(operation, operation)
+    mutations = next.then(() => undefined, () => undefined)
+    return next
+  }
+  const stopping = (): HostPhonesAnswer => ({ state: access.get(), error: HOST_STOPPING })
+  /** Persists a settings patch inside `mutate`, updates in-memory state, and notifies its owner unless stopping. */
+  async function persist(patch: Partial<AppSettings>, apply: () => void, notify: () => void, onError: () => string): Promise<string | undefined> {
+    try { await options.settings.update(patch) }
+    catch { return onError() }
+    apply()
+    if (!closed) notify()
+    return undefined
+  }
+  const persistTailnet = (enabled: boolean): Promise<string | undefined> =>
+    current.tailnetConnections === enabled
+      ? Promise.resolve(undefined)
+      : persist(
+          { tailnetConnections: enabled },
+          () => { current = { ...current, tailnetConnections: enabled } },
+          () => access.settingsChanged(),
+          () => { options.log?.('tailnet-connections-setting-failed'); return TAILNET_NOT_SAVED },
+        )
+  const revoked = (clientId: string): void => {
+    // Runs even while stopping so an already-committed pairing revocation still clears desktop account copies (ADR-0205).
+    options.onClientRevoked?.(clientId)
+    if (closed) return
+    void mutate(async () => {
+      try {
+        const left = await options.desktops.remove(clientId)
+        // Only a desktop's revocation counts, and a record that cannot be read says nothing about who is left: either way
+        // the setting stays as the owner set it.
+        if (!left || !current.tailnetConnections) return
+        if (options.pairing.list().some(client => left.has(client.clientId))) return
+        if (await persistTailnet(false)) options.log?.('tailnet-connections-off-failed')
+      } catch {
+        options.log?.('tailnet-connections-off-failed')
+      }
+    })
+  }
   const command = async (request: HostAdminPhonesCommand): Promise<HostPhonesAnswer> => {
-    await started
+    if (closed) return stopping()
     if (request.type === 'set-connect' || request.type === 'set-relay-address' || request.type === 'connect-link') {
       const connect = access.connect
       if (!connect || !connectSettings) return { state: access.get(), error: CONNECT_NOT_OFFERED }
       if (request.type === 'set-relay-address' && request.address && !relayOrigin(request.address)) {
         return { state: access.get(), error: 'Enter the https:// address of your Connect relay. Nothing was changed.' }
       }
-      if (request.type !== 'connect-link' || request.action === 'print') {
+      const writes = request.type !== 'connect-link' || request.action === 'print'
+      const error = await mutate(async () => {
+        if (closed) return HOST_STOPPING
+        if (!writes) return undefined
         const patch = request.type === 'set-relay-address'
           ? { connectRelayAddress: request.address }
           : { connectEnabled: request.type === 'connect-link' || request.enabled }
-        try { await options.settings.update(patch) }
-        catch { return { state: access.get(), error: 'Sotto Connect could not be saved on this host. Nothing was changed. Try again.' } }
-        connectSettings = { ...connectSettings, ...patch }
-        connect.settingsChanged()
-      }
+        return persist(
+          patch,
+          () => { if (connectSettings) connectSettings = { ...connectSettings, ...patch } },
+          () => connect.settingsChanged(),
+          () => 'Sotto Connect could not be saved on this host. Nothing was changed. Try again.',
+        )
+      })
+      if (error) return { state: access.get(), error }
       await connect.settled()
       if (request.type !== 'connect-link') return { state: access.get() }
+      if (closed) return writes ? { state: access.get(), connectLink: null, error: CONNECT_PRINT_STOPPING } : stopping()
       if (request.action === 'cancel') {
         connect.listener?.cancelLink()
         return { state: access.get() }
@@ -142,12 +183,19 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
       return { state: access.get(), connectLink }
     }
     if (request.type === 'set-enabled') {
-      try { await options.settings.update({ phoneAccess: request.enabled }) }
-      catch { options.log?.('phone-access-setting-failed'); return { state: access.get(), error: NOT_SAVED } }
-      current = { ...current, phoneAccess: request.enabled }
-      access.settingsChanged()
-      return { state: access.get() }
+      const error = await mutate(async () => {
+        if (closed) return HOST_STOPPING
+        return persist(
+          { phoneAccess: request.enabled },
+          () => { current = { ...current, phoneAccess: request.enabled } },
+          () => access.settingsChanged(),
+          () => { options.log?.('phone-access-setting-failed'); return NOT_SAVED },
+        )
+      })
+      return error ? { state: access.get(), error } : { state: access.get() }
     }
+    await started
+    if (closed) return stopping()
     if (request.type === 'open-serve-setup') {
       const url = access.serveSetupUrl()
       return url ? { state: access.get(), url } : { state: access.get(), error: NO_PAGE }
@@ -160,21 +208,29 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
   }
   /** Turns tailnet connections on or off and waits for Serve to follow, so the answer says how it came out. */
   async function setTailnet(enabled: boolean): Promise<HostTailnetAnswer> {
-    await started
-    if (current.tailnetConnections !== enabled) {
-      try { await options.settings.update({ tailnetConnections: enabled }) }
-      catch { options.log?.('tailnet-connections-setting-failed'); return { enabled: current.tailnetConnections, state: access.get(), error: TAILNET_NOT_SAVED } }
-      current = { ...current, tailnetConnections: enabled }
-      access.settingsChanged()
-    }
+    if (closed) return { enabled: current.tailnetConnections, state: access.get(), error: HOST_STOPPING }
+    const error = await mutate(async () => {
+      if (closed) return HOST_STOPPING
+      return persistTailnet(enabled)
+    })
+    if (error) return { enabled: current.tailnetConnections, state: access.get(), error }
     await access.settled()
     return { enabled: current.tailnetConnections, state: access.get() }
   }
   const tailnet = async (request: { readonly enabled?: boolean | undefined }): Promise<HostTailnetAnswer> => {
     if (request.enabled !== undefined) return setTailnet(request.enabled)
-    // A revocation still deciding whether it was the last desktop's is part of what the setting is now.
-    await started; await revoking
+    // A revocation or toggle still settling is part of what the setting is now.
+    await mutations
+    await access.settled()
     return { enabled: current.tailnetConnections, state: access.get() }
+  }
+  const close = (): Promise<void> => {
+    closing ??= (async () => {
+      closed = true
+      await mutations
+      await access.close()
+    })()
+    return closing
   }
   return {
     administration: { get: () => access.get(), command, tailnet },
@@ -186,6 +242,6 @@ export function startHostPhoneAccess(options: HostPhoneAccessOptions): HostPhone
     subscribe: listener => access.watch(brief => listener(tailnetAddress(brief))),
     revoked,
     isPhone: clientId => access.isPhone(clientId),
-    close: async () => { await started; await revoking; await access.close() },
+    close,
   }
 }
