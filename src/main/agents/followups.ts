@@ -12,7 +12,7 @@ import { isResumeNoteText } from '../../shared/restartResume'
 import { isLimitRestartNoteText } from '../../shared/limitRestart'
 import { hiddenEvents } from './hiddenWakeUp'
 import type { WatcherEvent } from '../../shared/watcherNews'
-import { wakeUpNewsSchema, foldWakeUpNews, isAnyRestartNews, isBabysitNews, isCoordinationNews, isCoordinationOnlyWakeUp, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isWatcherNews, isWatcherOnlyWakeUp,
+import { wakeUpNewsSchema, foldWakeUpNews, queuedWakeUpText, isAnyRestartNews, isLimitRestartNews, isRestartNews, isBabysitNews, isCoordinationNews, isCoordinationOnlyWakeUp, isDelegationNews, isDelegationOnlyWakeUp, isHiddenWakeUp, isWatcherNews, isWatcherOnlyWakeUp,
   WAKE_UP_NEWS_MAX, type WakeUpNews } from './wakeUp'
 
 /** Why a follow-up came back from a restart without an image it had, whatever the reason the image was not kept. */
@@ -81,6 +81,22 @@ export interface WakeUpPruning {
 export const UNKNOWN_TURN = 'unknown'
 /** Sotto's wake-up still waiting in a queue (ADR-0061 decision 8): one that has not started to send. */
 export const isWaitingWakeUp = (item: Pick<QueuedFollowup, 'wakeUp' | 'status'>): boolean => item.wakeUp === true && ['queued', 'paused', 'failed'].includes(item.status)
+/** A refused wake-up can lose just the restart note and keep the remaining news for review. */
+function hasRestartNote(item: Readonly<QueuedFollowup>): boolean {
+  return !!(item.news?.some(isRestartNews) && isResumeNoteText(item.text)
+    || item.news?.some(isLimitRestartNews) && isLimitRestartNoteText(item.text))
+}
+/** Only Sotto's own standalone restart may leave after an uncertain send. A user's words or mixed news stay. */
+export function restartOnly(item: Readonly<QueuedFollowup>): boolean {
+  return item.wakeUp === true && !item.watcherOperationId && !item.phoneOrigin && !item.attachments.length
+    && !item.skills?.length && !item.files?.length && item.news?.length === 1 && isAnyRestartNews(item.news[0]!)
+    && item.text === queuedWakeUpText(item.news, { tool: false })
+}
+/** The matching automatic send is the only outbox entry that can go with this note. */
+export function restartSend(item: Readonly<QueuedFollowup>, send: { id: string; type: string; wakeUp?: boolean | undefined; threadId?: string | undefined; messageId?: string | undefined }): boolean {
+  return send.wakeUp === true && send.type === 'send' && send.id === item.commandId
+    && send.threadId === item.threadId && send.messageId === item.messageId
+}
 /** Sotto's wake-up waiting in this thread's queue. */
 const waitingWakeUp = (item: QueuedFollowup, threadId: string): boolean => item.threadId === threadId && isWaitingWakeUp(item)
 /**
@@ -426,6 +442,27 @@ export class FollowupStore {
       const receipts = state.receipts.filter(receipt => !threadIds.has(receipt.threadId))
       if (items.length === state.items.length && receipts.length === state.receipts.length) return false
       state.items = items; state.receipts = receipts
+    })
+  }
+  /**
+   * A resume note the provider refused leaves the queue (#1187). A failure before it was offered still waits for
+   * review. Recheck an uncertain restart alone so the next pass checks for an echo and releases the note.
+   */
+  async settleDelivery(item: Readonly<QueuedFollowup>, outcome: 'accepted' | 'uncertain' | 'failed', offered: boolean,
+    word: WordWakeUp, error?: string): Promise<'recheck' | 'settled'> {
+    if (outcome === 'failed' && offered && hasRestartNote(item)) {
+      await this.dropFailedResume(item.id, word, error)
+      return 'settled'
+    }
+    await this.settle(item.id, outcome, error)
+    return outcome === 'uncertain' && restartOnly(item) ? 'recheck' : 'settled'
+  }
+  /** The outbox was saved first. A crash between saves leaves an uncertain note we can release again without sending. */
+  setAsideRestart(id: string): Promise<void> {
+    return this.change(state => {
+      const index = state.items.findIndex(item => item.id === id && item.status === 'uncertain' && restartOnly(item))
+      if (index < 0) return false
+      state.items.splice(index, 1)
     })
   }
   /** Takes these hidden wake-ups out of the queue whole, in one change, in whatever state each is (hiddenWakeUp.ts). */

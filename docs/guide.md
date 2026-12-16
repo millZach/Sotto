@@ -1469,6 +1469,8 @@ Your own message is never sent again. Follow-ups you queued behind the stopped t
 
 **Settings → Threads → Restart stopped threads** is on by default. It carries on a thread that was working when something other than you stopped it: a provider's usage limit, or Sotto closing. If you had turned **Resume threads after a restart** off before this setting came to stable, it starts off.
 
+If the provider doesn't confirm a restart note, Sotto sets the note aside so you can send a message. The note may have arrived, so Sotto doesn't send it again. Your own messages and notes that also carry other news still wait for confirmation.
+
 When a provider's usage limit stops a turn, Sotto reads when the limit resets: Claude Code says so in its stop, and Codex, Grok Build and Muse in their usage readings. A band at the top of the Threads sidebar says, for example, "Claude Code's limit resets at 3:00 PM. Sotto restarts 4 threads then.", and lists them; a thread on that provider that had background work running is one of them, since it was working too. Each one's sidebar row reads **Restarts at 3:00 PM**, and a strip over its composer says the same. **Don't restart** on the strip, or **Don't restart them** on the band, drops the restart, and the thread waits for you. Watched or not makes no difference.
 
 A minute after the reset, Sotto sends each thread this note, shown in the thread as Sotto's with a **Restarted** tag, ahead of anything you queued:
