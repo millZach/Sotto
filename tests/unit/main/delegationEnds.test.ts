@@ -181,6 +181,7 @@ it('checks settled delegations without starting their provider sessions on start
   const lost = Array.from({ length: 30 }, (_, index) => brief({ delegatedThreadId: `child-${index}`,
     outcome: 'unknown', unknownBecause: 'restarted', told: 'unknown' }))
   const children = lost.map((record, index) => thread(`child-${index}`, { workspaceSettledAt: at, clientConnected: false,
+    ...(index > 0 ? { subagentSummary: { total: 1, working: 0, unknown: 1, completed: 0, interrupted: 0, failed: 0 } } : {}),
     messages: [{ id: record.messageId, role: 'user', text: 'Synthetic brief', createdAt: at }] }))
   const f = await service(lost, [parent, ...children], true)
   expect(f.atRegistration).toEqual([])
@@ -220,9 +221,9 @@ it('checks a settled project without opening clients and reads the exact saved a
   f.delegation.close()
 })
 
-it.each(['working', 'unknown'] as const)('keeps the session check for a settled delegation with a %s subagent', async status => {
+it.each(['working', 'unknown'] as const)('keeps the session check for a settled delegation with live work or an open session (%s)', async status => {
   const lost = brief({ outcome: 'unknown', unknownBecause: 'restarted', told: 'unknown' })
-  const child = thread('child', { workspaceSettledAt: at, clientConnected: false,
+  const child = thread('child', { workspaceSettledAt: at, clientConnected: false, ...(status === 'unknown' ? { providerSessionOpen: true as const } : {}),
     subagentSummary: { total: 1, working: 0, unknown: 0, completed: 0, interrupted: 0, failed: 0, [status]: 1 } })
   const f = await service([lost], [thread('parent', { workspaceSettledAt: at }), child], true)
   expect(f.atRegistration).toEqual(['child'])

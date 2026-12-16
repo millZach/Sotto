@@ -279,9 +279,15 @@ const busyFinish = (event: WatcherEvent): boolean => event.kind === 'turn-finish
 export function watcherBackgroundWorkCount(thread: AgentThread): number {
   return Math.max(thread.backgroundWork?.length ?? 0, watcherRosterWork(thread)) + (thread.monitoring?.length ?? 0)
 }
-/** A startup observation must not skip a thread with work or a question still outstanding. */
+/**
+ * Whether observing a settled thread at startup needs a provider client. A roster restored from history may still
+ * list unknown subagents long after the user settled the thread. Those rows alone are not a reason to open a new
+ * process. They still count for finish news and turn outcomes, and we never drop an open session or live work.
+ */
 export function threadNeedsAttention(thread: AgentThread): boolean {
-  return isThreadTurnRunning(thread) || thread.requests.length > 0 || watcherBackgroundWorkCount(thread) > 0
+  return thread.providerSessionOpen === true || isThreadTurnRunning(thread) || thread.requests.length > 0
+    || !!thread.backgroundWork?.length || !!thread.monitoring?.length
+    || thread.providerId !== 'claude' && !!thread.subagentSummary?.working
 }
 /**
  * The sub-agents the roster still holds as working or not known to have ended, as they count toward a thread's background

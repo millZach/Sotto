@@ -28,7 +28,7 @@ workspace contains private conversations.
 
 The live recovery build tested the three reductions together. Review added checks for a settled
 project, unfinished work, sessions already open, saved answers and exact equality of server
-settings. The live session was left running during these checks.
+settings.
 
 - The focused Vitest run passed 48 tests across seven files, including delegation observation
   counts, an idle interval, restart, reconnect, the next send and duplicate server handling.
@@ -36,3 +36,17 @@ settings. The live session was left running during these checks.
   profiles. Each mode returned a host ID.
 - A separate local copy of the installed package loaded the rebuilt engine. Of 1,293 files
   checked in the archive, only the desktop engine chunk changed.
+
+## Repeat launch
+
+The first reviewed revision still failed with the existing workspace. It treated an old subagent
+of unknown outcome just like a working one. Eleven settled Codex threads and one settled Muse
+thread had those entries with no live session, running turn, pending question or background task.
+Their clients started again. The process sample reached 17 Codex processes.
+
+The revised check leaves the unknown entries in the roster and counts them for outcome news.
+They no longer open a process on their own. The desktop reached Threads again, with at most
+six Codex processes sampled during the first minute. This run had more system memory available
+at launch. It verifies which clients opened, without establishing a minimum memory requirement.
+The focused follow-up run passed 28 tests, including settled threads with unknown subagents,
+open sessions and working subagents.

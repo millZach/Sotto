@@ -98,7 +98,9 @@ The window stayed open after its engine died. Restarting repeated the same work.
 - A delegation whose outcome is unknown after a restart still gets its exact turn checked on connect.
   When both threads are settled or archived and quiet, Sotto checks the snapshot without opening a provider
   client for that check alone. Reading the delegation can still recover its outcome. On the next connection,
-  a restored thread gets the usual history check. No brief is sent again.
+  a restored thread gets the usual history check. No brief is sent again. A working subagent or an open
+  session still needs a client. Historical subagents whose endings are unknown do not start one on their
+  own. They still count in the outcome and in the news that work has settled.
 - Antigravity already launches the local servers in its own profile. Handing the same named entry to that
   session again starts a second process. Sotto leaves out only an identical local entry when forwarding the
   user's configuration. A different command, argument or environment still goes to the session.

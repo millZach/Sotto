@@ -13,8 +13,7 @@ import type { HostThreadsChange } from './control'
  * and unfinished work. A send or queue can still start a session independently of the watch (ADR-0038).
  */
 export function watchNeedsSession(thread: AgentThread | undefined, watcherId: string | undefined): boolean {
-  return thread?.providerId !== 'claude' || thread.id === watcherId || thread.providerSessionOpen === true
-    || threadNeedsAttention(thread)
+  return thread?.providerId !== 'claude' || thread.id === watcherId || threadNeedsAttention(thread)
 }
 
 /** Main-owned capability. This object never crosses IPC or a socket. */
