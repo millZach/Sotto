@@ -40,6 +40,13 @@ describe('diagram source inspection', () => {
     expect(isFenceClosed('> ```mermaid\n> graph TD\n> ```')).toBe(true)
     expect(isFenceClosed('- ```mermaid\n  graph TD\n  ```')).toBe(true)
     expect(isFenceClosed('```mermaid')).toBe(false)
+    expect(isFenceClosed('```mermaid\n')).toBe(false)
+    expect(isFenceClosed('```ts\r\nconst x = 1\r\n```\r\n')).toBe(true)
+    expect(isFenceClosed('```ts\rconst x = 1\r```')).toBe(false)
+    expect(isFenceClosed('1. ```ts\n   const x = 1\n   ```   \t\n')).toBe(true)
+    expect(isFenceClosed('> > ~~~py\n> > x = 1\n> > ~~~\u00a0')).toBe(true)
+    expect(isFenceClosed('```ts\nconst x = 1\n``` extra')).toBe(false)
+    expect(isFenceClosed('1234567890. ```ts\nconst x = 1\n```')).toBe(false)
   })
 })
 it('reinspection keeps quoted titles stable while stripping configuration', () => {

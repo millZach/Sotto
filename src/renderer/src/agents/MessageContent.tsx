@@ -516,15 +516,110 @@ const components: Components = {
 const remarkPlugins = [remarkGfm, remarkFileLinks]
 const skillPlugins = [rehypeSkillTokens]
 
-const BLOCK_FENCE = /^ {0,3}(`{3,}|~{3,})/u
-const BLOCK_FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u
+function isTrimWhitespaceCode(code: number): boolean {
+  if (code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0b || code === 0x0c) return true
+  if (code < 0x80) return false
+  return code === 0xa0
+    || code === 0xfeff
+    || code === 0x1680
+    || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028
+    || code === 0x2029
+    || code === 0x202f
+    || code === 0x205f
+    || code === 0x3000
+}
+
+function isBlankSlice(text: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (!isTrimWhitespaceCode(text.charCodeAt(i))) return false
+  }
+  return true
+}
+
+function isIuWordCode(code: number): boolean {
+  return (code >= 0x30 && code <= 0x39)
+    || (code >= 0x41 && code <= 0x5a)
+    || (code >= 0x61 && code <= 0x7a)
+    || code === 0x5f
+    || code === 0x017f
+    || code === 0x212a
+}
+
+function matchesTagAt(text: string, start: number, end: number, tag: string): boolean {
+  const tagLen = tag.length
+  if (start + tagLen > end) return false
+  for (let i = 0; i < tagLen; i++) {
+    let c = text.charCodeAt(start + i)
+    if (c >= 0x41 && c <= 0x5a) c += 32
+    else if (c === 0x017f) c = 0x73
+    if (c !== tag.charCodeAt(i)) return false
+  }
+  return start + tagLen === end || !isIuWordCode(text.charCodeAt(start + tagLen))
+}
+
+// Link and footnote definitions are resolved from anywhere in the message, and these HTML blocks run
+// on past blank lines, so a message holding one is never split:
+// matches `^ {0,3}(?:\[[^\]]*\]:|<(?:script|pre|style|textarea)\b|<!|<\?)` (case-insensitive, Unicode).
+function isWholeMessageOnlyLine(text: string, start: number, end: number): boolean {
+  let p = start
+  const maxIndent = start + 3 < end ? start + 3 : end
+  while (p < maxIndent && text.charCodeAt(p) === 0x20) p++
+  if (p >= end) return false
+  const first = text.charCodeAt(p)
+  if (first === 0x5b) {
+    for (let i = p + 1; i < end; i++) {
+      if (text.charCodeAt(i) === 0x5d) return i + 1 < end && text.charCodeAt(i + 1) === 0x3a
+    }
+    return false
+  }
+  if (first !== 0x3c || p + 1 >= end) return false
+  const second = text.charCodeAt(p + 1)
+  if (second === 0x21 || second === 0x3f) return true
+  return matchesTagAt(text, p + 1, end, 'script')
+    || matchesTagAt(text, p + 1, end, 'pre')
+    || matchesTagAt(text, p + 1, end, 'style')
+    || matchesTagAt(text, p + 1, end, 'textarea')
+}
+
 // A block that opens with one of these can still be claimed by whatever precedes the blank line
 // above it — list continuation, a loose list item, a lazy blockquote, indented code, a setext rule
-// or an HTML block — so the two sides would not parse the same apart as together.
-const CLAIMABLE_BLOCK_START = /^(?:[ \t]|[-*+>=]|\d{1,9}[.)]|\[|<)/u
-// Link and footnote definitions are resolved from anywhere in the message, and these HTML blocks run
-// on past blank lines, so a message holding one is never split.
-const WHOLE_MESSAGE_ONLY = /^ {0,3}(?:\[[^\]]*\]:|<(?:script|pre|style|textarea)\b|<!|<\?)/iu
+// or an HTML block — so the two sides would not parse the same apart as together:
+// matches `^(?:[ \t]|[-*+>=]|\d{1,9}[.)]|\[|<)`.
+function isClaimableBlockStart(text: string, start: number, end: number): boolean {
+  if (start >= end) return false
+  const first = text.charCodeAt(start)
+  if (first === 0x20 || first === 0x09 || first === 0x2d || first === 0x2a || first === 0x2b
+    || first === 0x3e || first === 0x3d || first === 0x5b || first === 0x3c) return true
+  if (first < 0x30 || first > 0x39) return false
+  let p = start + 1
+  const maxDigits = start + 9 < end ? start + 9 : end
+  while (p < maxDigits) {
+    const c = text.charCodeAt(p)
+    if (c < 0x30 || c > 0x39) break
+    p++
+  }
+  if (p >= end) return false
+  const delim = text.charCodeAt(p)
+  return delim === 0x2e || delim === 0x29
+}
+
+// Matches `^ {0,3}(`{3,}|~{3,})[ \t]*$` against the currently open fence character and length.
+function isClosingFenceLine(text: string, start: number, end: number, fenceChar: number, fenceLen: number): boolean {
+  let p = start
+  const maxIndent = start + 3 < end ? start + 3 : end
+  while (p < maxIndent && text.charCodeAt(p) === 0x20) p++
+  if (p >= end || text.charCodeAt(p) !== fenceChar) return false
+  let q = p + 1
+  while (q < end && text.charCodeAt(q) === fenceChar) q++
+  if (q - p < fenceLen) return false
+  while (q < end) {
+    const c = text.charCodeAt(q)
+    if (c !== 0x20 && c !== 0x09) return false
+    q++
+  }
+  return true
+}
 
 /**
  * Splits a message still being written into blocks that are already final, followed by the block
@@ -534,26 +629,30 @@ const WHOLE_MESSAGE_ONLY = /^ {0,3}(?:\[[^\]]*\]:|<(?:script|pre|style|textarea)
  */
 export function splitStreamingMarkdown(text: string): string[] {
   const segments: string[] = []
+  const len = text.length
   let start = 0
   let blank = -1
   let offset = 0
-  let fence: string | null = null
+  let fenceChar = 0
+  let fenceLen = 0
   // The open fence began a top-level block, so its closing line ends a leaf block that no later
   // text can reach into: the blank line after it is a boundary whatever comes next, even a list.
   let fenceSeals = false
   let sealed = false
   let blockStart = true
-  for (const line of text.split('\n')) {
-    const next = offset + line.length + 1
-    if (fence !== null) {
-      const closing = BLOCK_FENCE_END.exec(line)?.[1]
-      if (closing && closing[0] === fence[0] && closing.length >= fence.length) {
-        fence = null
+  while (true) {
+    const nl = text.indexOf('\n', offset)
+    const lineEnd = nl < 0 ? len : nl
+    const next = lineEnd + 1
+    if (fenceChar !== 0) {
+      if (isClosingFenceLine(text, offset, lineEnd, fenceChar, fenceLen)) {
+        fenceChar = 0
+        fenceLen = 0
         sealed = fenceSeals
       }
-    } else if (!line.trim()) {
+    } else if (isBlankSlice(text, offset, lineEnd)) {
       // The trailing element of the split is past the end of the text, so it never becomes a block.
-      if (sealed && next <= text.length) {
+      if (sealed && next <= len) {
         segments.push(text.slice(start, next))
         start = next
         sealed = false
@@ -561,19 +660,35 @@ export function splitStreamingMarkdown(text: string): string[] {
       } else blank = next
       blockStart = true
     } else {
-      if (WHOLE_MESSAGE_ONLY.test(line)) return [text]
-      if (blank > start && !CLAIMABLE_BLOCK_START.test(line)) {
+      if (isWholeMessageOnlyLine(text, offset, lineEnd)) return [text]
+      if (blank > start && !isClaimableBlockStart(text, offset, lineEnd)) {
         segments.push(text.slice(start, blank))
         start = blank
       }
       blank = -1
       sealed = false
-      fence = BLOCK_FENCE.exec(line)?.[1] ?? null
-      // Indented fences belong to a list item or a quote, which the text after them can still extend.
-      fenceSeals = fence !== null && blockStart && !/^[ \t]/u.test(line)
+      let p = offset
+      const maxIndent = offset + 3 < lineEnd ? offset + 3 : lineEnd
+      while (p < maxIndent && text.charCodeAt(p) === 0x20) p++
+      const ch = p < lineEnd ? text.charCodeAt(p) : 0
+      if (ch === 0x60 || ch === 0x7e) {
+        let q = p + 1
+        while (q < lineEnd && text.charCodeAt(q) === ch) q++
+        if (q - p >= 3) {
+          fenceChar = ch
+          fenceLen = q - p
+          // Indented fences belong to a list item or a quote, which the text after them can still extend.
+          fenceSeals = blockStart && p === offset
+        } else {
+          fenceSeals = false
+        }
+      } else {
+        fenceSeals = false
+      }
       blockStart = false
     }
     offset = next
+    if (nl < 0) break
   }
   segments.push(text.slice(start))
   return segments

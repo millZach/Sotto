@@ -130,6 +130,18 @@ describe('splitting a message being written', () => {
     expect(splitStreamingMarkdown('# Title\n\n```sh\nnpm test\n```\n\n| a |\n| - |\n\nEnd')).toEqual(
       ['# Title\n\n', '```sh\nnpm test\n```\n\n', '| a |\n| - |\n\n', 'End'])
   })
+
+  it('matches whole-message, Unicode whitespace, digit-list, and fence-closing edge cases', () => {
+    expect(splitStreamingMarkdown('Before\n\n<SCRIPT>alert(1)</SCRIPT>\n\nAfter')).toEqual(['Before\n\n<SCRIPT>alert(1)</SCRIPT>\n\nAfter'])
+    expect(splitStreamingMarkdown('Before\n\n<ſcript>x</ſcript>\n\nAfter')).toEqual(['Before\n\n<ſcript>x</ſcript>\n\nAfter'])
+    expect(splitStreamingMarkdown('Before\n\n<?xml version="1.0"?>\n\nAfter')).toEqual(['Before\n\n<?xml version="1.0"?>\n\nAfter'])
+    expect(splitStreamingMarkdown('Before\n\n<scripted>\n\nAfter')).toEqual(['Before\n\n<scripted>\n\n', 'After'])
+    expect(splitStreamingMarkdown('One.\n\u00a0\u3000\nTwo.')).toEqual(['One.\n\u00a0\u3000\n', 'Two.'])
+    expect(splitStreamingMarkdown('One.\n\n123456789) nine digits')).toEqual(['One.\n\n123456789) nine digits'])
+    expect(splitStreamingMarkdown('One.\n\n1234567890. ten digits')).toEqual(['One.\n\n', '1234567890. ten digits'])
+    expect(splitStreamingMarkdown('```ts\ncode\n```\t \n\nAfter')).toEqual(['```ts\ncode\n```\t \n\n', 'After'])
+    expect(splitStreamingMarkdown('```ts\ncode\n```\r\n\nAfter')).toEqual(['```ts\ncode\n```\r\n\nAfter'])
+  })
 })
 
 describe('parsing only the block being written', () => {
