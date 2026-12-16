@@ -1,6 +1,6 @@
 import type { WatcherPhoneOrigin } from '../../shared/watcherPhone'
 import type { AgentCommand, AgentHostSnapshot, AgentSpeed, AgentThread } from '../../shared/agents'
-import { isThreadTurnRunning } from '../../shared/threadActivity'
+import { threadNeedsAttention } from './watcherWakeUp'
 import type { WatcherNextTurnOptions } from '../../shared/watcherRoom'
 import type { AgentHostCommand } from './host'
 import type { WatcherEvent } from '../../shared/watcherNews'
@@ -14,7 +14,7 @@ import type { HostThreadsChange } from './control'
  */
 export function watchNeedsSession(thread: AgentThread | undefined, watcherId: string | undefined): boolean {
   return thread?.providerId !== 'claude' || thread.id === watcherId || thread.providerSessionOpen === true
-    || isThreadTurnRunning(thread) || thread.requests.length > 0 || !!thread.backgroundWork || !!thread.monitoring?.length
+    || threadNeedsAttention(thread)
 }
 
 /** Main-owned capability. This object never crosses IPC or a socket. */
@@ -63,7 +63,7 @@ export interface WatcherControlHooks {
   stoppedTurn?(threadId: string): string | undefined
   watchedThreadIds?(): string[]
   /** Watcher and its watched threads here. The coordinator keeps observing each, even when Claude can follow its log alone. */
-  liveThreadIds?(): string[]
+  observedThreadIds?(): string[]
   /** Whether Watcher started this thread. */
   startedByWatcher?(hostId: string, threadId: string): boolean
   /** Whether each queued event may still go, answered in one pass that reads the snapshot and the record once. */

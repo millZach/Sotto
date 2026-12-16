@@ -23,7 +23,8 @@ describe('the user’s own agy MCP servers', () => {
       same: { env: local.env, command: local.command, args: local.args },
       different: { ...local, env: { MODE: 'second' } }, disabled: local, another: local,
     } }))
-    expect((await readAntigravityUserServers(config, true, own)).map(server => server.name)).toEqual(['different', 'disabled', 'another'])
+    const started = await readAntigravityOwnServers(own)
+    expect((await readAntigravityUserServers(config, true, started)).map(server => server.name)).toEqual(['different', 'disabled', 'another'])
   })
 
   it('is none when the file is missing, empty, not JSON or not agy’s shape', async () => {
@@ -74,14 +75,14 @@ describe('the local servers agy starts from Sotto’s own MCP file', () => {
   let folder = '', config = ''
   beforeEach(async () => { folder = await mkdtemp(join(tmpdir(), 'sotto-agy-own-mcp-')); config = join(folder, 'mcp_config.json') })
   afterEach(async () => { await rm(folder, { recursive: true, force: true }) })
-  const read = async (text: string) => { await writeFile(config, text); return readAntigravityOwnServers(config) }
+  const read = async (text: string) => { await writeFile(config, text); return (await readAntigravityOwnServers(config)).servers }
 
   it('is the config file under Sotto’s Gemini folder', () => {
     expect(antigravityOwnMcpConfig(join('data', 'antigravity', 'gemini'))).toBe(join('data', 'antigravity', 'gemini', 'config', 'mcp_config.json'))
   })
 
   it('is none when the file is missing, empty, not JSON or not agy’s shape', async () => {
-    expect(await readAntigravityOwnServers(join(folder, 'missing.json'))).toEqual([])
+    expect((await readAntigravityOwnServers(join(folder, 'missing.json'))).servers).toEqual([])
     expect(await read('')).toEqual([])
     expect(await read('{ not json')).toEqual([])
     expect(await read('{"mcpServers": []}')).toEqual([])

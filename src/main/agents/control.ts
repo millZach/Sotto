@@ -2750,7 +2750,7 @@ export class AgentControl {
    */
   private observe(...threadIds: string[]): void {
     const host = this.dependencies.host
-    const watched = this.watcherHooks?.liveThreadIds?.() ?? []
+    const watched = this.watcherHooks?.observedThreadIds?.() ?? []
     const live = this.liveSessionIds(threadIds, watched)
     this.liveSessionsSent = live.join('\n')
     host.keepSessionsLive?.(live)
@@ -2765,7 +2765,7 @@ export class AgentControl {
    * its messages are held only while it is observed, and the send is confirmed by its echo among them. Without it, a send
    * waiting on its lane to a thread the user moved away from read as unconfirmed although the provider took it.
    */
-  private liveSessionIds(extra: readonly string[] = [], watched = this.watcherHooks?.liveThreadIds?.() ?? []): string[] {
+  private liveSessionIds(extra: readonly string[] = [], watched = this.watcherHooks?.observedThreadIds?.() ?? []): string[] {
     const live = watched.filter(id => watchNeedsSession(this.threadById(id), this.watcher.current?.target.threadId))
     return [...new Set([...live, ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
       ...this.outboxEntries.flatMap(item => item.threadId ? [item.threadId] : []), ...this.threadPrompts.keys(), ...this.draftSends.keys(), ...extra])].filter(id => this.threadAvailable(id))
@@ -2875,7 +2875,7 @@ export class AgentControl {
   private watcherObservedIds = ''
   refreshWatcherObservation(): void {
     if (this.dependencies.watcherEnabled !== true) return
-    const ids = JSON.stringify(this.watcherHooks?.liveThreadIds?.() ?? [])
+    const ids = JSON.stringify(this.watcherHooks?.observedThreadIds?.() ?? [])
     if (this.watcherObservedIds === ids) return
     this.watcherObservedIds = ids; this.observe()
   }

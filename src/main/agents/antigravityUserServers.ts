@@ -35,7 +35,7 @@ const entrySchema = z.object({
 type Entry = z.infer<typeof entrySchema>
 const needsMoreThanAcp = (entry: Entry) => entry.enabledTools !== undefined || entry.cwd !== undefined || entry.oauth !== undefined
   || entry.authProviderType !== undefined || (entry.disabledTools !== undefined && !(Array.isArray(entry.disabledTools) && entry.disabledTools.length === 0))
-// Sotto's own file is read only for the processes `agy` starts from it: what names one, and whether it is switched off.
+// Only the command, arguments and switch identify processes agy starts from its own file.
 const ownEntrySchema = z.object({ command: z.string().min(1).optional(), args: z.array(z.string()).optional(), disabled: z.boolean().optional() })
 const configSchema = z.object({ mcpServers: z.record(z.string(), z.unknown()).optional() })
 const pairs = (record: Record<string, string> | undefined) => Object.entries(record ?? {}).map(([name, value]) => ({ name, value }))
@@ -46,17 +46,14 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
  * cannot carry, such as `disabledTools`) is left out alone. `httpServers` is false when this `agy` refuses HTTP
  * servers, so only local ones go.
  */
-export async function readAntigravityUserServers(path: string, httpServers: boolean, ownConfig?: string): Promise<AntigravitySessionServer[]> {
+export async function readAntigravityUserServers(path: string, httpServers: boolean, own?: OwnServers): Promise<AntigravitySessionServer[]> {
   const servers: AntigravitySessionServer[] = []
-  // agy already starts its own local servers. Compare the whole entry so a different command, argument or environment
-  // under the same name still reaches the user's session. Never hand the contents of agy's file to the session.
-  const started = new Map(ownConfig ? await readEntries(ownConfig) : [])
   for (const [name, value] of await readEntries(path)) {
     const parsed = entrySchema.safeParse(value)
     if (!parsed.success) continue
     const entry = parsed.data
     if (entry.disabled || needsMoreThanAcp(entry)) continue
-    if (entry.command && isDeepStrictEqual(started.get(name), value)) continue
+    if (entry.command && own?.starts(name, value)) continue
     const url = entry.url ?? entry.serverUrl
     if (entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: pairs(entry.env) })
     else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.headers) })
@@ -73,17 +70,25 @@ export function antigravityOwnMcpConfig(gemini: string): string { return join(ge
 
 /**
  * The local servers `agy` starts by itself from a file it reads directly: every entry with a command that is not
- * switched off, settings ACP cannot carry included, since `agy` reads those itself. Only for knowing their processes as
- * the session's own rather than background work; never handed to a session.
+ * switched off, settings ACP cannot carry included, since `agy` reads those itself. Recognize their processes and
+ * avoid starting them twice. The file's private settings never go to the session.
  */
-export async function readAntigravityOwnServers(path: string): Promise<AntigravityStdioServer[]> {
+interface OwnServers {
+  servers: AntigravityStdioServer[]
+  starts(name: string, value: unknown): boolean
+}
+export async function readAntigravityOwnServers(path: string): Promise<OwnServers> {
   const servers: AntigravityStdioServer[] = []
+  const started = new Map<string, unknown>()
   for (const [name, value] of await readEntries(path)) {
     // Only what names the process is read, so a field it does not need, malformed or not, never hides a server.
     const entry = ownEntrySchema.safeParse(value)
-    if (entry.success && !entry.data.disabled && entry.data.command) servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: [] })
+    if (!entry.success || entry.data.disabled || !entry.data.command) continue
+    servers.push({ name, command: entry.data.command, args: entry.data.args ?? [], env: [] })
+    started.set(name, value)
   }
-  return servers
+  // Compare the whole entry without passing any of its private settings to the session.
+  return { servers, starts: (name, value) => isDeepStrictEqual(started.get(name), value) }
 }
 
 /** A file's named entries, in its order, unparsed. A missing, empty or unreadable file has none. */

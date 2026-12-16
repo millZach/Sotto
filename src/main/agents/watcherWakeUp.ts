@@ -279,6 +279,10 @@ const busyFinish = (event: WatcherEvent): boolean => event.kind === 'turn-finish
 export function watcherBackgroundWorkCount(thread: AgentThread): number {
   return Math.max(thread.backgroundWork?.length ?? 0, watcherRosterWork(thread)) + (thread.monitoring?.length ?? 0)
 }
+/** A startup observation must not skip a thread with work or a question still outstanding. */
+export function threadNeedsAttention(thread: AgentThread): boolean {
+  return isThreadTurnRunning(thread) || thread.requests.length > 0 || watcherBackgroundWorkCount(thread) > 0
+}
 /**
  * The sub-agents the roster still holds as working or not known to have ended, as they count toward a thread's background
  * work. A Claude thread's count none (#2323): Claude Code reports its own live background work, which its adapter

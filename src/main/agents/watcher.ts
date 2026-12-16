@@ -1533,7 +1533,7 @@ export class WatcherService implements WatcherControlHooks {
    * Sotto sends wake-ups unasked. Reaped after an idle half hour, an Antigravity Watcher was started again by the next
    * send, and its provider stopped every background task Watcher had running (December 5, 2026).
    */
-  liveThreadIds(): string[] {
+  observedThreadIds(): string[] {
     const own = this.view().current?.target, watched = this.watchedThreadIds()
     return own && own.hostId === this.options.control.hostId() ? [own.threadId, ...watched] : watched
   }

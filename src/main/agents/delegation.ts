@@ -13,7 +13,9 @@ import { allowedProviders, DYNAMIC_WHY_MAX, isDynamicThread, providerAbilities, 
 import { providerProfile } from '../../shared/providerProfile'
 import { effortLevel, effortRank } from '../../shared/reasoningEfforts'
 import { reportsUsageLimits, type UsageQuotaRead } from '../../shared/usageDashboard'
-import { isThreadClosed, isThreadTurnRunning, isWorkspaceThreadSettled } from '../../shared/threadActivity'
+import { isThreadClosed, isThreadTurnRunning } from '../../shared/threadActivity'
+import type { AgentActivity } from '../../shared/agentActivity'
+import { settledIn } from './finishedUnread'
 import { countWorkingThreads, machineWorkingThreadsWarning, workingThreadsWarning, THIS_COMPUTER } from '../../shared/workingThreads'
 import { workerMachineHostId, type WorkerMachineSetting, type WorkerPlacementReceipt } from '../../shared/workerMachine'
 import type { WatcherRefusal } from '../../shared/watcher'
@@ -30,7 +32,7 @@ import { cancelDelegationInputSchema, delegatedThreadsBelow, delegateInputSchema
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
 import { userWordsOf } from './continueThread'
 import { WATCHER_FINAL_OUTCOMES, watcherBriefTurnIsNewest, watcherNewestTurnReply, watcherTurnOutcome } from './watcherOutcomes'
-import { watcherBackgroundWorkCount } from './watcherWakeUp'
+import { threadNeedsAttention, watcherBackgroundWorkCount } from './watcherWakeUp'
 import { delegationNewsText, foldDelegationNews, heldWords, type DelegationNewsDetail } from './delegationNews'
 import { WATCHER_QUIET_MS } from '../../shared/watcherOverview'
 import type { AgentState } from '../../shared/agents'
@@ -102,6 +104,8 @@ export interface DelegationHost {
   /** Lets delegation's guarded commands through to the provider, as Watcher's are. */
   admitDelegationCommands?(): void
   threadMessage(threadId: string, messageId: string): { readonly id: string; readonly role: string; readonly text: string } | undefined
+  threadMessages?(threadId: string): readonly AgentMessage[]
+  threadActivities?(threadId: string): readonly AgentActivity[]
 }
 export interface DelegationServiceOptions {
   /** Sotto's data folder: the delegation record lives in it, and its reserved project folders are found from it. */
@@ -701,7 +705,8 @@ export class DelegationService {
       this.indexSwarm(swarm)
     }
     // A link whose thread record lost it, as when Sotto stopped between the two writes, is put back.
-    const threads = new Map(this.options.control.watcherSnapshot().threads.map(thread => [thread.id, thread]))
+    const snapshot = this.options.control.watcherSnapshot()
+    const threads = new Map(snapshot.threads.map(thread => [thread.id, thread]))
     for (const link of this.links.values()) {
       const thread = threads.get(link.threadId)
       if (thread && thread.delegatedBy === undefined) await this.options.host.setDelegatedBy(link.threadId, link.delegatingThreadId).catch(() => undefined)
@@ -715,7 +720,7 @@ export class DelegationService {
       ? this.options.relayedCallers.tell(callerId, news, replies)
       : this.options.control.deliverWakeUp(callerId, news, { tool: this.options.tool?.(callerId) ?? false }))
     // Register the startup candidates before the coordinator asks which histories to load.
-    this.prepareRestartChecks(threads)
+    this.prepareRestartChecks(snapshot, id => threads.get(id))
     this.unhook = this.options.control.useDelegation({
       userCommand: (command, threadId, answersQuestion) => this.userCommand(command, threadId, answersQuestion),
       observe: (snapshot, threads) => this.observe(snapshot, threads),
@@ -3006,13 +3011,13 @@ export class DelegationService {
    * the provider connects. When both threads are settled and quiet, check the turn already in the snapshot without
    * starting a session for it. An explicit read can still recover the outcome, and a restore counts at the next connect.
    */
-  private prepareRestartChecks(threads: Pick<ReadonlyMap<string, AgentThread>, 'get'>): void {
+  private prepareRestartChecks(snapshot: AgentHostSnapshot, find: (id: string) => AgentThread | undefined): void {
     this.restartPending.clear()
-    const settled = (thread: AgentThread | undefined): boolean => !!thread && (isThreadClosed(thread) || isWorkspaceThreadSettled(thread))
-      && !isThreadTurnRunning(thread) && !thread.requests.length && !thread.backgroundWork && !thread.monitoring?.length
+    const settled = settledIn(snapshot)
+    const quiet = (thread: AgentThread | undefined): boolean => !!thread && settled(thread) && !threadNeedsAttention(thread)
     for (const record of this.records) if (this.restarted(record)) {
-      const quiet = settled(threads.get(record.delegatedThreadId)) && settled(threads.get(record.delegatingThreadId))
-      this.restartPending.set(record.id, quiet ? 'snapshot' : 'session')
+      const bothQuiet = quiet(find(record.delegatedThreadId)) && quiet(find(record.delegatingThreadId))
+      this.restartPending.set(record.id, bothQuiet ? 'snapshot' : 'session')
     }
   }
   private observedThreadIds(): string[] {
@@ -3029,19 +3034,16 @@ export class DelegationService {
   private observe(snapshot: AgentHostSnapshot, view?: HostThreadsView): void {
     if (this.closed) return
     let listed: Map<string, AgentThread> | undefined
-    const threads: Pick<ReadonlyMap<string, AgentThread>, 'get'> = view
-      ? { get: id => view.thread(id) }
-      : { get: id => (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(id) }
     const connections = JSON.stringify([snapshot.connected, snapshot.providers?.map(provider => [provider.id, provider.connection])])
     let observationChanged = connections !== this.restartConnections
     if (observationChanged) {
       this.restartConnections = connections
-      this.prepareRestartChecks(threads)
+      this.prepareRestartChecks(snapshot, id => view ? view.thread(id) : (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(id))
     }
     this.options.swarms?.admission.refresh(THIS_COMPUTER)
     if (this.options.swarms && this.activeSwarms.size) {
       for (const swarm of this.activeSwarms.values()) {
-        const lead = swarm.leadThreadId ? threads.get(swarm.leadThreadId) : undefined
+        const lead = swarm.leadThreadId ? view?.thread(swarm.leadThreadId) ?? (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(swarm.leadThreadId) : undefined
         if (!lead) {
           if (snapshot.connected && swarm.leadThreadId && (!swarm.leadDelegationId || !this.creating.has(swarm.leadDelegationId))) {
             this.releaseMissingLeadSwarm(swarm)
@@ -3076,6 +3078,9 @@ export class DelegationService {
       if (observationChanged) this.options.control.refreshDelegationObservation()
       return
     }
+    const threads: Pick<ReadonlyMap<string, AgentThread>, 'get'> = view
+      ? { get: id => view.thread(id) }
+      : { get: id => (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(id) }
     let briefIds: Set<string> | undefined
     const briefs = { has: (messageId: string) => (briefIds ??= new Set(this.records.map(record => record.messageId))).has(messageId) }
     let changed = false
@@ -3091,7 +3096,7 @@ export class DelegationService {
         if (this.gone(record)) changed = true
         continue
       }
-      if (!isThreadProviderConnected(snapshot, thread) || thread.clientConnected === false) continue
+      if (this.restartPending.get(record.id) === 'snapshot' ? !snapshot.connected : !isThreadProviderConnected(snapshot, thread)) continue
       if (this.restarted(record)) {
         if (thread.historyStatus === 'loading') continue
         this.restartPending.delete(record.id); observationChanged = true
@@ -3125,8 +3130,20 @@ export class DelegationService {
   private reconsiderRestarted(record: DelegationRecord): boolean {
     if (!this.restarted(record)) return false
     const snapshot = this.snapshot(), thread = snapshot.threads.find(item => item.id === record.delegatedThreadId)
-    if (!thread || !isThreadProviderConnected(snapshot, thread) || thread.clientConnected === false) return false
-    const recovered = this.observeOutcome(record, thread, messageId => this.records.some(item => item.messageId === messageId) || isWakeUpOf(thread, messageId))
+    if (!thread) return false
+    const quiet = snapshot.connected && settledIn(snapshot)(thread) && !threadNeedsAttention(thread)
+    if (!quiet && !isThreadProviderConnected(snapshot, thread)) return false
+    // An unobserved thread can have an empty pane even when the store still holds the exact turn. Only a read
+    // pays for that history. Never put it back into the shared snapshot or open a client to fetch it.
+    let proof = thread
+    if (quiet && this.options.historyEnabled() && !thread.messages.some(item => item.id === record.messageId)) {
+      const saved = this.options.host.threadMessages?.(thread.id)
+      if (saved?.some(item => item.id === record.messageId)) {
+        const activities = this.options.host.threadActivities?.(thread.id)
+        proof = { ...thread, messages: [...saved], ...activities?.length ? { activities: [...activities] } : {} }
+      }
+    }
+    const recovered = this.observeOutcome(record, proof, messageId => this.records.some(item => item.messageId === messageId) || isWakeUpOf(proof, messageId))
     if (recovered) this.options.control.refreshDelegationObservation()
     return recovered
   }

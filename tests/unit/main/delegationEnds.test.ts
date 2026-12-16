@@ -32,11 +32,12 @@ const brief = (patch: Record<string, unknown>) => ({ id: randomUUID(), delegatin
   deliveryState: 'accepted', outcome: 'working', told: 'working', charged: true, createdAt: at, updatedAt: at, ...patch })
 const settle = () => new Promise(resolve => setTimeout(resolve, 0))
 
-async function service(delegations: Record<string, unknown>[], threads: AgentThread[], saved = false, delivery?: () => Promise<void>) {
+async function service(delegations: Record<string, unknown>[], threads: AgentThread[], saved = false, delivery?: () => Promise<void>,
+  projects: AgentHostSnapshot['projects'] = []) {
   const root = await mkdtemp(join(tmpdir(), 'sotto-delegation-ends-')); roots.push(root)
   const links = delegations.map(record => ({ threadId: record['delegatedThreadId'], delegatingThreadId: record['delegatingThreadId'], createdAt: at, seenHead: null }))
   await writeFile(join(root, 'delegations.json'), JSON.stringify({ version: 1, delegations: saved ? delegations : [], links, roots: [] }))
-  const snapshot: AgentHostSnapshot = { ...EMPTY_AGENT_HOST, connected: true, threads }
+  const snapshot: AgentHostSnapshot = { ...EMPTY_AGENT_HOST, connected: true, threads, projects }
   let hooks: DelegationControlHooks | undefined
   let atRegistration: readonly string[] = []
   const told: DelegationNews[] = []
@@ -49,13 +50,15 @@ async function service(delegations: Record<string, unknown>[], threads: AgentThr
     hasPendingThreadWork: () => state.pendingWork, hasUserDraft: () => false, refreshDelegationObservation: () => undefined,
     deliverWakeUp: async (_threadId, news) => { told.push(news); await delivery?.() },
   }
-  const delegation = new DelegationService({ directory: root, control, host: { setDelegatedBy: async () => undefined,
-    threadMessage: (id, messageId) => snapshot.threads.find(item => item.id === id)?.messages.find(message => message.id === messageId) },
+  const history = vi.fn((_id: string): AgentThread['messages'] => [])
+  const delegation = new DelegationService({ directory: root, control, host: { setDelegatedBy: async () => undefined, threadMessages: history,
+    threadMessage: (id, messageId) => snapshot.threads.find(item => item.id === id)?.messages.find(message => message.id === messageId)
+      ?? history(id).find(message => message.id === messageId) },
     historyEnabled: () => true })
   await delegation.recover()
   if (!saved) (delegation as unknown as { records: unknown[] }).records = structuredClone(delegations)
   const internals = delegation as unknown as { queuedBriefs: Map<string, string> }
-  return { delegation, hooks: hooks!, snapshot, told, state, internals, command, atRegistration }
+  return { delegation, hooks: hooks!, snapshot, told, state, internals, command, atRegistration, history }
 }
 
 it('ends a brief whose delivery was never confirmed as unknown once nothing can prove it and tells the delegating thread', async () => {
@@ -198,6 +201,33 @@ it('checks settled delegations without starting their provider sessions on start
   expect(f.command).not.toHaveBeenCalled()
   f.delegation.close()
   await f.delegation.drained()
+})
+
+it('checks a settled project without opening clients and reads the exact saved answer on demand', async () => {
+  const lost = brief({ outcome: 'unknown', unknownBecause: 'restarted', told: 'unknown' })
+  const child = thread('child', { clientConnected: false, lastTurn: { id: lost.messageId, status: 'completed' } })
+  const f = await service([lost], [thread('parent'), child], true, undefined, [{ id: 'project', title: 'Settled', path: '.', workspaceSettledAt: at }])
+  expect(f.atRegistration).toEqual([])
+  f.snapshot.connected = false; f.hooks.observe(f.snapshot)
+  expect(f.hooks.observedThreadIds()).toEqual([])
+  f.snapshot.connected = true; f.hooks.observe(f.snapshot)
+  expect(f.history).not.toHaveBeenCalled()
+  f.history.mockReturnValue([{ id: lost.messageId, role: 'user', text: 'Synthetic brief', createdAt: at },
+    { id: 'answer', role: 'assistant', text: 'Synthetic answer', createdAt: at }])
+  expect(await f.delegation.read('parent', { delegation: lost.id })).toMatchObject({ delegation: { outcome: 'answered', reply: { text: 'Synthetic answer' } } })
+  expect(child.messages).toEqual([])
+  expect(f.command).not.toHaveBeenCalled()
+  f.delegation.close()
+})
+
+it.each(['working', 'unknown'] as const)('keeps the session check for a settled delegation with a %s subagent', async status => {
+  const lost = brief({ outcome: 'unknown', unknownBecause: 'restarted', told: 'unknown' })
+  const child = thread('child', { workspaceSettledAt: at, clientConnected: false,
+    subagentSummary: { total: 1, working: 0, unknown: 0, completed: 0, interrupted: 0, failed: 0, [status]: 1 } })
+  const f = await service([lost], [thread('parent', { workspaceSettledAt: at }), child], true)
+  expect(f.atRegistration).toEqual(['child'])
+  expect(f.hooks.observedThreadIds()).toEqual(['child'])
+  f.delegation.close()
 })
 
 it('waits for history, then retries restart proof on reconnect after an attempt found none', async () => {
