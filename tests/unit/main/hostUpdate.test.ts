@@ -7,7 +7,7 @@ import type { SshHostUpdateOperation, SshHostUpdateOptions, SshHostUpdateResult 
 import { SshFailure } from '../../../src/main/hosts/sshFailure'
 import type { HostUpdateState } from '../../../src/shared/hostUpdates'
 import type { HostUpdateRestartResult } from '../../../src/shared/hostSelfUpdate'
-import { deferred } from '../../fixtures/deferred'
+import { deferred, heldOperation } from '../../fixtures/deferred'
 
 const DESKTOP = '0.1.24'
 const FILE = 'Sotto-host-0.1.24-linux-x64.tar.gz'
@@ -73,6 +73,15 @@ class Clients implements HostUpdateClients {
   updating(hostId: string): boolean { return hostId === HOST_ID && this.running }
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
   set(running: boolean): void { this.running = running; for (const listener of this.listeners) listener() }
+}
+function holdInterrupt(threads: Threads) {
+  const interrupting = heldOperation()
+  threads.interrupt = async threadId => {
+    threads.interrupted.push(threadId)
+    await interrupting.wait()
+    threads.busy.set(HOST_ID, [])
+  }
+  return interrupting
 }
 function setup(options: { download?: (url: string, limit: number, signal: AbortSignal) => Promise<Uint8Array> } = {}) {
   const hosts = new Hosts(), threads = new Threads(), clients = new Clients()
@@ -711,6 +720,39 @@ describe('the version this computer is downloading (ADR-0077 decision 6)', () =>
     } finally { vi.useRealTimers() }
   })
 
+  it('resets the archive retry timer when a newer waiting version arrives, and probes nothing after dispose', async () => {
+    const NEXT_WAITING = '0.1.38-owl.20261014.3'
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { updates, releases } = aimed([])
+      // Advance the first waiting version onto its 16-minute backoff timer.
+      updates.pending(WAITING)
+      await vi.waitFor(() => expect(releases.asked).toHaveLength(1))
+      await vi.waitFor(() => expect(updates.checking()).toEqual([]))
+      vi.advanceTimersByTime(FIRST)
+      await vi.waitFor(() => expect(releases.asked).toHaveLength(2))
+      await vi.waitFor(() => expect(updates.checking()).toEqual([]))
+      vi.advanceTimersByTime(ARCHIVE_RETRY_DELAYS_MS[1]!)
+      await vi.waitFor(() => expect(releases.asked).toHaveLength(3))
+      await vi.waitFor(() => expect(updates.checking()).toEqual([]))
+
+      // A newer waiting version arrives while the 16-minute timer is armed: it retries on its own 4-minute first delay.
+      updates.pending(NEXT_WAITING)
+      await vi.waitFor(() => expect(releases.asked).toHaveLength(4))
+      await vi.waitFor(() => expect(updates.checking()).toEqual([]))
+      vi.advanceTimersByTime(FIRST - 1_000)
+      expect(releases.asked).toHaveLength(4)
+      vi.advanceTimersByTime(1_000)
+      await vi.waitFor(() => expect(releases.asked).toHaveLength(5))
+      expect(releases.asked.at(-1)).toContain(NEXT_WAITING)
+
+      // Calling pending() after dispose probes nothing.
+      updates.dispose()
+      updates.pending('0.1.38-owl.20261014.4')
+      expect(releases.asked).toHaveLength(5)
+    } finally { vi.useRealTimers() }
+  })
+
   it('aims an older host at the waiting version too, and keeps a started update on the version it began with', async () => {
     const { hosts, updates, releases, one } = aimed([archive(WAITING), `${archive(WAITING)}.sha256`], { version: '0.1.37' })
     expect(one()).toMatchObject({ from: '0.1.37', to: RUNNING })
@@ -864,6 +906,71 @@ describe('Sotto quitting or restarting during a host update (Sotto Bug Bot, revi
     installing.resolve({ type: 'update-installed', version: DESKTOP })
     // Nothing was aborted: the restart is still asked for, as the launch script would finish it on the host anyway.
     await vi.waitFor(() => expect(hosts.operations.map(operation => operation.op)).toEqual(['update-fetch', 'update-install', 'update-restart']))
+  })
+
+  it('ignores commands after dispose, including one resuming from waitWhileReconnecting', async () => {
+    const idle = setup()
+    idle.updates.dispose()
+    await idle.updates.command(ID, 'update')
+    expect(idle.hosts.operations).toEqual([])
+
+    let reconnecting = true
+    const reconnectWait = heldOperation()
+    const { hosts, updates } = setup()
+    hosts.saved = () => true
+    hosts.reconnecting = (id: string) => id === ID && reconnecting
+    hosts.waitWhileReconnecting = async () => reconnectWait.wait()
+    hosts.list = []; hosts.emit()
+    const pendingUpdate = updates.command(ID, 'update')
+    await reconnectWait.entered
+    reconnecting = false
+    hosts.list = [forge()]
+    updates.dispose()
+    reconnectWait.release()
+    await pendingUpdate
+    expect(hosts.operations).toEqual([])
+  })
+
+  it('starts nothing when Stop threads settles after dispose', async () => {
+    const { hosts, threads, updates } = setup()
+    threads.set(['thread-1'])
+    const interrupting = holdInterrupt(threads)
+    await updates.command(ID, 'update')
+    const stopping = updates.command(ID, 'stop-threads')
+    await interrupting.entered
+    updates.dispose()
+    interrupting.release()
+    await stopping
+    expect(hosts.operations).toEqual([])
+  })
+
+  it('does not start a waiting second host during quit when an unpacking host finishes', async () => {
+    const SECOND_ID = '33333333-3333-4333-8333-333333333333'
+    const SECOND_HOST = '44444444-4444-4444-8444-444444444444'
+    const { hosts, threads, updates } = setup()
+    hosts.list = [forge(), forge({ id: SECOND_ID, name: 'lab', hostId: SECOND_HOST })]
+    hosts.emit()
+    threads.busy.set(SECOND_HOST, ['busy-1'])
+    for (const listener of threads.listeners) listener()
+
+    const installing = deferred<SshHostUpdateResult>()
+    const startedIds: string[] = []
+    const run = hosts.run.bind(hosts)
+    hosts.run = async (id, operation, options) => { startedIds.push(id); return run(id, operation, options) }
+    hosts.steps['update-install'] = () => installing.promise
+
+    await updates.command(ID, 'update')
+    await vi.waitFor(() => expect(updates.state().find(item => item.id === ID)).toMatchObject({ step: 'install' }))
+    await updates.command(SECOND_ID, 'update')
+    await updates.command(SECOND_ID, 'when-idle')
+    expect(updates.state().find(item => item.id === SECOND_ID)).toMatchObject({ phase: 'waiting' })
+
+    updates.dispose()
+    threads.busy.set(SECOND_HOST, [])
+    installing.resolve({ type: 'update-installed', version: DESKTOP })
+    await vi.waitFor(() => expect(hosts.operations.map(op => op.op)).toEqual(['update-fetch', 'update-install', 'update-restart']))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(startedIds.every(id => id === ID)).toBe(true)
   })
 })
 
@@ -1054,6 +1161,43 @@ describe('forgetting a host and stale entries', () => {
     wait.resolve()
     await stopRetry
     expect(threads.interrupted).toEqual(['thread-1'])
+    updates.dispose()
+  })
+
+  it('does not start a detached entry when Stop threads finishes after the host disconnected and reconnected as a new entry', async () => {
+    const { hosts, threads, updates } = setup()
+    threads.set(['thread-1'])
+    const interrupting = holdInterrupt(threads)
+    await updates.command(ID, 'update')
+    const stopping = updates.command(ID, 'stop-threads')
+    await interrupting.entered
+
+    // Permanent disconnect drops the original entry; reconnecting creates a fresh needs entry for the same ID.
+    hosts.list = []; hosts.emit()
+    hosts.list = [forge()]; hosts.emit()
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'needs' }])
+
+    interrupting.release()
+    await stopping
+    expect(hosts.operations).toEqual([])
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'needs' }])
+    updates.dispose()
+  })
+
+  it('does not start a detached entry when Stop threads finishes after forget() replaced the entry', async () => {
+    const { hosts, threads, updates } = setup()
+    threads.set(['thread-1'])
+    const interrupting = holdInterrupt(threads)
+    await updates.command(ID, 'update')
+    const stopping = updates.command(ID, 'stop-threads')
+    await interrupting.entered
+
+    // Keep the candidate present so only the detached-entry check prevents begin() on the forgotten entry.
+    updates.forget(ID)
+    interrupting.release()
+    await stopping
+    expect(hosts.operations).toEqual([])
+    expect(updates.state()).toMatchObject([{ id: ID, phase: 'needs' }])
     updates.dispose()
   })
 })

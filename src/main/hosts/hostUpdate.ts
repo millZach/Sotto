@@ -214,6 +214,8 @@ export class HostUpdates {
   private readonly archiveRetries = new Map<string, number>()
   /** Installed updates holding their restart for the host's client update line, each told on every change to look again. */
   private readonly restarts = new Set<() => void>()
+  /** Sotto is quitting: commands, probes and syncs start nothing new. */
+  private disposed = false
   constructor(private readonly options: HostUpdatesOptions) {
     this.releasesUrl = options.releasesUrl ?? HOST_RELEASES_URL
     this.off = [options.hosts.subscribe(() => this.sync()), options.threads.subscribe(() => this.sync())]
@@ -226,6 +228,9 @@ export class HostUpdates {
    * page that did not answer, or had no host archive yet, is asked again at most that often.
    */
   pending(version: string | undefined): void {
+    if (this.disposed) return
+    clearTimeout(this.archiveRetry)
+    this.archiveRetry = undefined
     for (const [key, answer] of this.archives) if (answer === 'unknown' || answer === 'missing') this.archives.delete(key)
     const before = this.waiting
     this.waiting = version !== undefined && HOST_VERSION_PATTERN.test(version) && behind(this.options.version, version) ? version : undefined
@@ -268,6 +273,7 @@ export class HostUpdates {
   }
   /** Drops any update entry, hidden mark and learned system for a saved host that has been forgotten. */
   forget(id: string): void {
+    if (this.disposed) return
     const entry = this.entries.get(id)
     const hadNotNow = this.notNow.delete(id)
     this.systems.delete(id)
@@ -297,9 +303,10 @@ export class HostUpdates {
   /**
    * Sotto is quitting. A download still under way stops, as Cancel update would. An update the host has begun to unpack
    * is left alone: its launch script finishes the install and the restart on the host after the connection closes, so
-   * the host is left on one version or the other, never between them.
+   * the host is left on one version or the other, never between them. Later commands and probes start nothing new.
    */
   dispose(): void {
+    this.disposed = true
     for (const off of this.off) off()
     for (const entry of this.entries.values()) if (!entry.installing) entry.run?.abort()
     this.probing.abort()
@@ -310,10 +317,12 @@ export class HostUpdates {
   }
 
   async command(id: string, action: HostUpdateAction): Promise<void> {
+    if (this.disposed) return
     // Only yield when the host is actually reconnecting so synchronous state transitions on connected hosts stay immediate.
     if ((action === 'update' || action === 'when-idle' || action === 'stop-threads')
       && this.options.hosts.reconnecting?.(id) && this.options.hosts.waitWhileReconnecting) {
       await this.options.hosts.waitWhileReconnecting(id)
+      if (this.disposed) return
     }
     const entry = this.entries.get(id)
     if (!entry) throw new Error(t`This host no longer needs an update. Nothing was changed.`)
@@ -355,6 +364,7 @@ export class HostUpdates {
   private async stopThreadsAndUpdate(entry: Entry): Promise<void> {
     if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
     await stopWorkingThreads(this.options.threads, entry.hostId)
+    if (this.disposed || this.entries.get(entry.id) !== entry) return
     if (entry.phase === 'confirm' || entry.phase === 'waiting') {
       if (!this.options.hosts.candidates().some(item => item.id === entry.id)) { entry.error = 'not-connected'; return }
       this.begin(entry)
@@ -573,6 +583,7 @@ export class HostUpdates {
   }
   /** The interface language changed: a failure or refusal on the panel is worded again in it (ADR-0123). */
   languageChanged(): void {
+    if (this.disposed) return
     if ([...this.entries.values()].some(entry => entry.stopped || entry.error || entry.withdrawn)) this.sync(true)
   }
   private working(entry: Entry): readonly string[] { return this.options.threads.working(entry.hostId) }
@@ -689,6 +700,7 @@ export class HostUpdates {
    * its threads starts once none is working and its client update line is empty.
    */
   private sync(changed = false): void {
+    if (this.disposed) return
     // An installed update holding its restart for the client update line looks again: the router's changes arrive here.
     for (const look of [...this.restarts]) look()
     const candidates = this.options.hosts.candidates()
