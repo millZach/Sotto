@@ -7,13 +7,14 @@ import { agentJobTools, HOST_SETUP_MCP_SERVER, HostSetupToolServer, providerJobT
 import { listedTool } from '../../../src/main/agents/threadToolServer'
 import type { AgentProviderStatus, ProviderId } from '../../../src/shared/agents'
 import type { HostSetupChoice, HostsCommand } from '../../../src/shared/hosts'
-import { deferred } from '../../fixtures/deferred'
+import { deferred, heldOperation } from '../../fixtures/deferred'
 
 // A provider job (ADR-0035, amended for #461): one provider on one saved host, a brief with no secret in it, a tool only
 // that thread gets and that reaches only that host's provider, and the job ending once the host finds the provider.
 const FORGE = '44444444-4444-4444-8444-444444444444'
 const LAB = '77777777-7777-4777-8777-777777777777'
 const JOB = '55555555-5555-4555-8555-555555555555'
+const SECOND_JOB = '88888888-8888-4888-8888-888888888888'
 const CHOICE: HostSetupChoice = { models: [{ id: 'claude:opus', name: 'Claude Opus 5.5', provider: 'Claude Code' }], modelId: 'claude:opus' }
 const capabilities = { projects: true, threads: true, submit: true, observe: true, questions: true, permissions: true, interrupt: true, messageOrigin: true, reconcile: true }
 const status = (id: ProviderId, patch: Partial<AgentProviderStatus>): AgentProviderStatus => ({ id, name: id, version: '', connection: 'error', capabilities, ...patch })
@@ -112,7 +113,7 @@ describe('a provider job', () => {
     await expect(g.jobs.command(start({ provider: 'codex' }))).rejects.toThrow("forge's host can already use Codex, so there is nothing for an agent to install, update or fix. Nothing was started.")
     await expect(g.jobs.command(start({ hostId: '99999999-9999-4999-8999-999999999999' }))).rejects.toThrow('This host is not connected. Nothing was started.')
     await g.jobs.command(start())
-    await expect(g.jobs.command(start({ id: '88888888-8888-4888-8888-888888888888', provider: 'grok' }))).rejects.toThrow('An agent is installing Devin on forge now. Stop it first. Nothing was started.')
+    await expect(g.jobs.command(start({ id: SECOND_JOB, provider: 'grok' }))).rejects.toThrow('An agent is installing Devin on forge now. Stop it first. Nothing was started.')
     expect(g.threads.start).toHaveBeenCalledTimes(1)
   })
 
@@ -231,6 +232,180 @@ describe('a provider job', () => {
     f.threads.start.mockImplementationOnce(async request => { request.created('thread-9'); throw new Error('The provider rejected thread creation.') })
     await f.jobs.command(start())
     expect(f.jobs.state()).toMatchObject({ phase: 'failed', error: 'The thread Install Devin on forge did not start working. The provider rejected thread creation. Nothing was changed on forge.' })
+  })
+
+  it('revokes the thread tool inside created and still announces the thread link on a stopped tile when Stop lands before creation', async () => {
+    const f = fixture()
+    const createdGate = deferred<void>()
+    const finishGate = deferred<void>()
+    const updates: (string | undefined)[] = []
+    f.jobs.subscribe(() => updates.push(f.jobs.state()?.threadId))
+    let revokedAtCreate = false
+    f.threads.start.mockImplementationOnce(async request => {
+      await createdGate.promise
+      request.created('thread-1')
+      revokedAtCreate = f.revoked.includes('thread-1')
+      await finishGate.promise
+    })
+    const starting = f.jobs.command(start())
+    await f.jobs.command({ type: 'stop-provider-job', id: JOB })
+    createdGate.resolve()
+    await vi.waitFor(() => expect(revokedAtCreate).toBe(true))
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(updates.at(-1)).toBe('host:local:thread-1')
+    finishGate.resolve()
+    await starting
+    expect(f.jobs.state()).toMatchObject({ id: JOB, phase: 'stopped', threadId: 'host:local:thread-1' })
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+  })
+
+  it('revokes the tool once, stays silent and interrupts a stopped job thread even after a replacement job starts before startup finishes', async () => {
+    const f = fixture()
+    const firstSend = deferred<void>()
+    const updates: (string | undefined)[] = []
+    f.threads.start
+      .mockImplementationOnce(async request => {
+        await firstSend.promise
+        request.created('thread-1')
+      })
+      .mockImplementationOnce(async request => {
+        request.created('thread-2')
+      })
+    const first = f.jobs.command(start())
+    await f.jobs.command({ type: 'stop-provider-job', id: JOB })
+    await f.jobs.command(start({ id: SECOND_JOB, provider: 'grok' }))
+    expect(f.jobs.state()).toMatchObject({ id: SECOND_JOB, phase: 'running', threadId: 'host:local:thread-2' })
+
+    f.jobs.subscribe(() => updates.push(f.jobs.state()?.id))
+    firstSend.resolve()
+    await first
+    expect(updates).toEqual([])
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+    expect(f.threads.interrupt).not.toHaveBeenCalledWith('thread-2')
+    expect(f.jobs.admits('thread-1')).toBe(false)
+    expect(f.jobs.admits('thread-2')).toBe(true)
+  })
+
+  it('revokes the tool if a stopped and replaced job thread fails after being created', async () => {
+    const f = fixture()
+    const firstSend = deferred<void>()
+    f.threads.start
+      .mockImplementationOnce(async request => {
+        await firstSend.promise
+        request.created('thread-1')
+        throw new Error('Provider rejected brief.')
+      })
+      .mockImplementationOnce(async request => {
+        request.created('thread-2')
+      })
+    const first = f.jobs.command(start())
+    await f.jobs.command({ type: 'stop-provider-job', id: JOB })
+    await f.jobs.command(start({ id: SECOND_JOB, provider: 'grok' }))
+    firstSend.resolve()
+    await first
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.jobs.state()).toMatchObject({ id: SECOND_JOB, phase: 'running', threadId: 'host:local:thread-2' })
+  })
+
+  it('does not interrupt a job thread that already found the provider before startup finishes', async () => {
+    const f = fixture()
+    const sending = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-1')
+      await sending.wait()
+    })
+    const starting = f.jobs.command(start())
+    await sending.entered
+    f.providers.set(`${FORGE}:devin`, status('devin', { problem: 'signed-out', version: '2026.9.1' }))
+    expect(await f.jobs.run('thread-1', 'provider_check')).toMatchObject({ result: { found: true } })
+    expect(f.jobs.state()?.phase).toBe('found')
+    sending.release()
+    await starting
+    expect(f.jobs.state()?.phase).toBe('found')
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).not.toHaveBeenCalled()
+  })
+
+  it('stops the job when its thread is archived while the brief is still being sent', async () => {
+    const f = fixture()
+    const sending = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-1')
+      await sending.wait()
+    })
+    const starting = f.jobs.command(start())
+    await sending.entered
+    f.archive()
+    sending.release()
+    await starting
+    expect(f.jobs.state()).toMatchObject({ id: JOB, phase: 'stopped' })
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+  })
+
+  it('waits for stop to finish interrupting when the host is forgotten while the brief is still being sent', async () => {
+    const f = fixture()
+    const sending = heldOperation()
+    const interrupting = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-1')
+      await sending.wait()
+    })
+    f.threads.interrupt.mockImplementationOnce(async () => { await interrupting.wait(); return undefined })
+    let settled = false
+    const starting = f.jobs.command(start()).then(() => { settled = true })
+    await sending.entered
+    f.hosts.host.mockReturnValue(undefined)
+    f.hostsChanged()
+    sending.release()
+    await interrupting.entered
+    expect(settled).toBe(false)
+    interrupting.release()
+    await starting
+    expect(settled).toBe(true)
+    expect(f.jobs.state()).toMatchObject({ id: JOB, phase: 'stopped' })
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+  })
+
+  it('starts nothing after close, stays silent and revokes a late-created thread tool once without interrupting it', async () => {
+    const f = fixture()
+    const afterClose = heldOperation()
+    const updates: number[] = []
+    f.threads.start.mockImplementationOnce(async request => {
+      await afterClose.wait()
+      request.created('thread-1')
+    })
+    const starting = f.jobs.command(start())
+    await afterClose.entered
+    f.jobs.close()
+    f.jobs.subscribe(() => updates.push(1))
+    afterClose.release()
+    await starting
+    expect(updates).toEqual([])
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).not.toHaveBeenCalled()
+
+    await f.jobs.command(start({ id: '99999999-9999-4999-8999-999999999999' }))
+    expect(f.threads.start).toHaveBeenCalledTimes(1)
+  })
+
+  it('revokes a thread tool created before close once without interrupting it when startup resolves after close', async () => {
+    const f = fixture()
+    const beforeClose = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-2')
+      await beforeClose.wait()
+    })
+    const starting = f.jobs.command(start())
+    await beforeClose.entered
+    f.jobs.close()
+    beforeClose.release()
+    await starting
+    expect(f.revoked).toEqual(['thread-2'])
+    expect(f.threads.interrupt).not.toHaveBeenCalled()
   })
 })
 
