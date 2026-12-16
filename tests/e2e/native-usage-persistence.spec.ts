@@ -218,6 +218,8 @@ test('native Claude usage survives replay and a graceful quit with its latest ar
     await openThreads(page!)
     // Usage restores independently of messages. Prove history before replay can supply any text.
     await visibleHistory('restored')
+    // Observing an idle thread no longer starts Claude. Start it as the composer does on typing (ADR-0057).
+    await page!.evaluate(threadId => window.sotto!.agents!.command({ type: 'start-thread-session', threadId }), id)
     // A second replay goes through the restarted native process, using the persisted request identity.
     const restartWrites = await writes()
     await action(nativeId, { type: 'raw-burst', frames: [...Array.from({ length: 100 }, () => first), result(nativeId, 333)] })
