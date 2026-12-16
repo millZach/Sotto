@@ -362,6 +362,8 @@ for (const held of [false, true]) {
       await expect.poll(async () => (await requests('turn/start')).length).toBe(3)
       expect(JSON.stringify((await requests('turn/start'))[2]?.params)).toContain('After it')
       await expect.poll(() => ownThread()?.status).toBe('running')
+      // Wait for the queued follow-up's dispatch and outbox reconciliation to finish before steering from the composer (#2314).
+      await expect.poll(() => control.get().followups).toEqual([])
 
       // From the composer: not sent, its draft kept, and the thread takes the next send.
       const draftId = randomUUID()
