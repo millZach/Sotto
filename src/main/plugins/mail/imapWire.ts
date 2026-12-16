@@ -1,4 +1,5 @@
 import type { Duplex } from 'node:stream'
+import { MailWireSocket } from './wireSocket'
 
 /**
  * IMAP as it goes over the wire (RFC 3501), as far as reading mail needs it: what a server says is cut into answers
@@ -214,27 +215,17 @@ function statusOf(parts: readonly (string | Buffer)[]): (ImapStatus & { readonly
  */
 export class ImapConnection {
   private readonly frames = new ImapFrames()
-  private received = 0
-  /** The most read from this connection, which `allowLiteral` raises. */
-  private sessionMax = SESSION_MAX
-  private failure: Error | null = null
-  private wake: (() => void) | null = null
+  private readonly wire: MailWireSocket<ImapProtocolError>
   private tags = 0
-  private readonly ended = (): void => this.fail(new ImapClosed())
-  private readonly heard = (chunk: Buffer): void => {
-    this.received += chunk.length
-    if (this.received > this.sessionMax) return this.fail(new ImapProtocolError('The server sent too much.'))
-    this.frames.add(chunk)
-    this.wake?.()
-  }
 
-  constructor(private readonly socket: Duplex, private readonly signal: AbortSignal) {
-    socket.on('data', this.heard)
-    socket.on('error', this.ended)
-    socket.on('end', this.ended)
-    socket.on('close', this.ended)
-    if (signal.aborted) this.ended()
-    else signal.addEventListener('abort', this.ended, { once: true })
+  constructor(socket: Duplex, signal: AbortSignal) {
+    this.wire = new MailWireSocket(socket, signal, {
+      sessionMax: SESSION_MAX,
+      closedError: () => new ImapClosed(),
+      protocolError: words => new ImapProtocolError(words),
+      hasPending: () => this.frames.pending,
+      onData: chunk => this.frames.add(chunk),
+    })
   }
 
   /**
@@ -242,21 +233,7 @@ export class ImapConnection {
    * after that yes came in the clear and was not asked for, as a server in the middle could add it, so it is never
    * read as an answer: the connection ends instead. This object reads nothing more.
    */
-  release(): Duplex {
-    if (this.failure) throw this.failure
-    if (this.frames.pending) {
-      const error = new ImapProtocolError('The server answered before it was asked.')
-      this.fail(error)
-      throw error
-    }
-    this.socket.off('data', this.heard)
-    this.socket.off('error', this.ended)
-    this.socket.off('end', this.ended)
-    this.socket.off('close', this.ended)
-    this.signal.removeEventListener('abort', this.ended)
-    this.failure = new ImapClosed()
-    return this.socket
-  }
+  release(): Duplex { return this.wire.release() }
 
   /**
    * Lets this connection take one literal of up to `bytes`, and that many more bytes in all, as one file saved from a
@@ -265,7 +242,7 @@ export class ImapConnection {
    */
   allowLiteral(bytes: number): void {
     this.frames.literalMax = Math.max(this.frames.literalMax, bytes)
-    this.sessionMax += bytes
+    this.wire.raiseSessionMax(bytes)
   }
 
   /** What the server says first. */
@@ -299,50 +276,30 @@ export class ImapConnection {
       if (arg.text.includes('\0')) throw new ImapProtocolError('A string held a character mail servers do not take.')
       if (QUOTABLE.test(arg.text)) { line += ` "${arg.text.replace(/[\\"]/gu, '\\$&')}"`; continue }
       const bytes = Buffer.from(arg.text, 'utf8')
-      this.write(`${line} {${bytes.length}}\r\n`)
+      this.wire.write(`${line} {${bytes.length}}\r\n`)
       // The server refused the command before its string was sent.
       const refused = await until(true)
       if (refused) return refused
-      this.write(bytes)
+      this.wire.write(bytes)
       line = ''
     }
-    this.write(`${line}\r\n`)
+    this.wire.write(`${line}\r\n`)
     return (await until(false))!
   }
 
   /** Ends the connection. One that is still good says goodbye first; nothing waits for the server's answer. */
-  close(): void {
-    this.signal.removeEventListener('abort', this.ended)
-    if (this.failure) return void this.socket.destroy()
-    this.failure = new ImapClosed()
-    this.socket.end(`S${this.tags + 1} LOGOUT\r\n`)
-    setTimeout(() => this.socket.destroy(), 2_000).unref()
-  }
-
-  private write(bytes: string | Buffer): void {
-    if (this.failure) throw this.failure
-    this.socket.write(bytes)
-  }
-
-  private fail(error: Error): void {
-    if (this.failure) return
-    this.failure = error
-    this.socket.destroy()
-    this.wake?.()
-  }
+  close(): void { this.wire.close(`S${this.tags + 1} LOGOUT\r\n`) }
 
   /** The next whole answer. What had arrived before the connection ended is still read. */
   private async frame(): Promise<(string | Buffer)[]> {
     for (;;) {
       let parts: (string | Buffer)[] | null
       try { parts = this.frames.next() } catch (error) {
-        this.fail(error as Error)
+        this.wire.fail(error as Error)
         throw error
       }
       if (parts) return parts
-      if (this.failure) throw this.failure
-      await new Promise<void>(resolve => { this.wake = resolve })
-      this.wake = null
+      await this.wire.wait()
     }
   }
 }
