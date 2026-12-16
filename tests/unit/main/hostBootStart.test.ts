@@ -7,10 +7,11 @@ import { SshFailure } from '../../../src/main/hosts/sshFailure'
 import { LAUNCH_SCRIPT_SOURCE } from '../../../src/main/hosts/launchScript'
 import { posix } from 'node:path'
 import type { BootStatus, HostBootState } from '../../../src/shared/bootStart'
-import { deferred } from '../../fixtures/deferred'
+import { deferred, heldOperation } from '../../fixtures/deferred'
 
 const ID = '11111111-1111-4111-8111-111111111111'
 const HOST_ID = '22222222-2222-4222-8222-222222222222'
+const REMOVED = 'forge was switched off or removed before start at boot changed. Nothing was changed. Switch it on, then try again.'
 const off: BootStatus = { supported: true, installed: false, enabled: false, active: false, linger: true, nodeDrift: false }
 const on: BootStatus = { supported: true, installed: true, enabled: true, active: true, linger: true, nodeDrift: false }
 const forge = (patch: Partial<HostBootCandidate> = {}): HostBootCandidate => ({ id: ID, name: 'forge', hostId: HOST_ID, owned: true, bootStart: off, installPath: '~/.local/share/sotto-host', ...patch })
@@ -42,6 +43,16 @@ class Threads implements BusyHostThreads {
   subscribe(listener: () => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
   set(ids: string[]): void { this.busy = ids; for (const listener of this.listeners) listener() }
 }
+function holdInterrupts(threads: Threads) {
+  const interrupting = heldOperation()
+  threads.interrupt = async threadId => {
+    threads.interrupted.push(threadId)
+    await interrupting.wait()
+    threads.busy = []
+  }
+  return interrupting
+}
+function flush(): Promise<void> { return new Promise(resolve => setImmediate(resolve)) }
 function setup() {
   const hosts = new Hosts(), threads = new Threads()
   const boot = new HostBootChanges({ hosts, threads })
@@ -254,6 +265,122 @@ describe('start at boot changes (ADR-0054)', () => {
     expect(hosts.changes).toEqual([])
     expect(boot.state()).toEqual([])
     expect(boot.busy(ID)).toBeUndefined()
+  })
+
+  it('waits for reconnect when When idle is pressed after the host dropped and its threads became idle', async () => {
+    const { boot, hosts, threads, view, settled } = setup()
+    threads.set(['a'])
+    await boot.command(ID, 'install')
+    hosts.host = undefined
+    threads.set([])
+    await boot.command(ID, 'when-idle')
+    expect(view()).toMatchObject({ phase: 'waiting', working: 0 })
+    expect(hosts.changes).toEqual([])
+    hosts.host = forge()
+    hosts.emit()
+    expect(hosts.changes).toEqual(['install'])
+    expect(await settled()).toMatchObject({ phase: 'done' })
+  })
+
+  it('fails without sending when When idle is pressed after the host was switched off or removed', async () => {
+    const { boot, hosts, threads, view } = setup()
+    threads.set(['a'])
+    await boot.command(ID, 'install')
+    hosts.host = undefined
+    hosts.kept = false
+    await boot.command(ID, 'when-idle')
+    expect(view()).toMatchObject({ phase: 'failed', failure: { kind: 'failed', message: REMOVED } })
+    expect(hosts.changes).toEqual([])
+  })
+
+  it('waits for reconnect instead of sending when the host drops while Stop threads is interrupting turns', async () => {
+    const { boot, hosts, threads, view, settled } = setup()
+    threads.set(['a'])
+    const interrupting = holdInterrupts(threads)
+    await boot.command(ID, 'install')
+    const stopping = boot.command(ID, 'stop-threads')
+    await interrupting.entered
+    hosts.host = undefined
+    hosts.emit()
+    interrupting.release()
+    await stopping
+    expect(view()).toMatchObject({ phase: 'waiting', working: 0 })
+    expect(hosts.changes).toEqual([])
+    hosts.host = forge()
+    hosts.emit()
+    expect(hosts.changes).toEqual(['install'])
+    expect(await settled()).toMatchObject({ phase: 'done' })
+  })
+
+  it('fails without interrupting or sending when Stop threads is pressed after the host was switched off or removed', async () => {
+    const { boot, hosts, threads, view } = setup()
+    threads.set(['a'])
+    await boot.command(ID, 'install')
+    hosts.host = undefined
+    hosts.kept = false
+    await boot.command(ID, 'stop-threads')
+    expect(threads.interrupted).toEqual([])
+    expect(hosts.changes).toEqual([])
+    expect(view()).toMatchObject({ phase: 'failed', failure: { kind: 'failed', message: REMOVED } })
+  })
+
+  it('fails without sending when the host is switched off or removed while Stop threads is interrupting turns', async () => {
+    const { boot, hosts, threads, view } = setup()
+    threads.set(['a'])
+    const interrupting = holdInterrupts(threads)
+    await boot.command(ID, 'install')
+    const stopping = boot.command(ID, 'stop-threads')
+    await interrupting.entered
+    hosts.host = undefined
+    hosts.kept = false
+    interrupting.release()
+    await stopping
+    expect(hosts.changes).toEqual([])
+    expect(view()).toMatchObject({ phase: 'failed', failure: { kind: 'failed', message: REMOVED } })
+  })
+
+  it('unsubscribes, drops listeners, and stops commands or in-flight Stop threads after dispose', async () => {
+    const { boot, hosts, threads, view } = setup()
+    let notified = 0
+    boot.subscribe(() => { notified++ })
+    threads.set(['a'])
+    const interrupting = holdInterrupts(threads)
+    await boot.command(ID, 'install')
+    const stopping = boot.command(ID, 'stop-threads')
+    await interrupting.entered
+    const beforeDispose = notified
+    boot.dispose()
+    expect(hosts.listeners.size).toBe(0)
+    expect(threads.listeners.size).toBe(0)
+    interrupting.release()
+    await stopping
+    expect(hosts.changes).toEqual([])
+    expect(view()).toMatchObject({ phase: 'confirm' })
+    await boot.command(ID, 'install')
+    expect(hosts.changes).toEqual([])
+    expect(notified).toBe(beforeDispose)
+  })
+
+  it('ignores an in-flight boot change that resolves or rejects after dispose', async () => {
+    const first = setup()
+    const resolved = deferred<SshBootResult>()
+    first.hosts.answer = () => resolved.promise
+    await first.boot.command(ID, 'install')
+    expect(first.view()).toMatchObject({ phase: 'changing' })
+    first.boot.dispose()
+    resolved.resolve({ type: 'boot-installed', installed: true, stopped: true, bootStart: on })
+    await flush()
+    expect(first.view()).toMatchObject({ phase: 'changing' })
+
+    const second = setup()
+    const rejected = deferred<SshBootResult>()
+    second.hosts.answer = () => rejected.promise
+    await second.boot.command(ID, 'install')
+    expect(second.view()).toMatchObject({ phase: 'changing' })
+    second.boot.dispose()
+    rejected.reject(new SshFailure('boot-failed'))
+    await flush()
+    expect(second.view()).toMatchObject({ phase: 'changing' })
   })
 })
 
