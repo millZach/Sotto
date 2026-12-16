@@ -1,45 +1,13 @@
-import { useEffect, useSyncExternalStore } from 'react'
 import type { CheckQueueEntry, CheckQueuesBridge, CheckQueuesView, MachineChecks } from '../../../shared/checkQueue'
 import { useOwlFeature } from '../state/owlFeature'
+import { SharedBridgeStore, useSharedBridgeValue } from './sharedBridgeStore'
 
 /**
  * Every machine's check queue as main last sent it (#1312, fourth part, Zach's pick C), shared by the machines line, the
  * machine's panel and Tools › Agents. Read once when the first of them appears, then kept current by main's pushes, which
  * come only when a queue changes; nothing reads on a timer. Forgotten once nothing shows it.
  */
-class CheckQueuesStore {
-  private view: CheckQueuesView | null = null
-  private readonly listeners = new Set<() => void>()
-  private bridge: CheckQueuesBridge | null = null
-  private users = 0
-  private stop: (() => void) | null = null
-  readonly subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  readonly get = (): CheckQueuesView | null => this.view
-  /** Starts reading through `bridge` for one more user. Returns the way to stop, which stops reading after the last. */
-  use(bridge: CheckQueuesBridge): () => void {
-    if (this.bridge !== bridge) { this.stop?.(); this.stop = null; this.users = 0; this.bridge = bridge; this.set(null) }
-    if (this.users++ === 0) {
-      // A push that answers before the first read is newer than it, so that read is dropped.
-      let pushed = false
-      this.stop = bridge.onChanged(view => { pushed = true; this.set(view) })
-      void bridge.read().then(view => { if (!pushed && this.bridge === bridge && this.users > 0) this.set(view) }, () => undefined)
-    }
-    let stopped = false
-    return () => {
-      if (stopped || this.bridge !== bridge) return
-      stopped = true
-      if (--this.users === 0) { this.stop?.(); this.stop = null; this.set(null) }
-    }
-  }
-  private set(view: CheckQueuesView | null): void {
-    if (this.view === view) return
-    this.view = view
-    for (const listener of [...this.listeners]) listener()
-  }
-  /** For tests: forget everything. */
-  clear(): void { this.stop?.(); this.stop = null; this.users = 0; this.bridge = null; this.view = null }
-}
-export const checkQueuesStore = new CheckQueuesStore()
+export const checkQueuesStore = new SharedBridgeStore<CheckQueuesBridge, CheckQueuesView>(bridge => bridge.read())
 
 /** An end-to-end run's queues, in place of main's (`createE2ECheckQueuesBridge`). */
 let standIn: CheckQueuesBridge | undefined
@@ -50,11 +18,7 @@ export function setCheckQueuesStandIn(bridge: CheckQueuesBridge | undefined): vo
  * and until the first read answers.
  */
 export function useCheckQueues(bridge: CheckQueuesBridge | undefined = standIn ?? window.sotto?.checks): CheckQueuesView | null {
-  const enabled = useOwlFeature('cross-machine-work')
-  const active = enabled ? bridge : undefined
-  useEffect(() => active ? checkQueuesStore.use(active) : undefined, [active])
-  const view = useSyncExternalStore(checkQueuesStore.subscribe, checkQueuesStore.get)
-  return active ? view : null
+  return useSharedBridgeValue(checkQueuesStore, useOwlFeature('cross-machine-work') ? bridge : undefined)
 }
 
 /** One machine's queue, by whether it is this computer or by its host ID. */
