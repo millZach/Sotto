@@ -14,7 +14,7 @@ import { writeClipboard } from '../agents/richActions'
 import { menuEntries } from '../agents/gitActionButton.logic'
 import { Button } from '../components/Button'
 import { ConfirmationDialog } from '../components/ConfirmationDialog'
-import { PaneMenu, type PaneMenuItem } from '../agents/PaneMenu'
+import { menuKeyDown, PaneMenu, useMenuDismiss, type PaneMenuItem } from '../agents/PaneMenu'
 import { babysitClock, babysitEndedOf, babysitLine, babysittingOf, type BabysitLine } from '../agents/babysitting'
 import { useBabysitEndingsDismissed } from './babysitEndingsDismissed'
 import { useRestartStopped } from '../agents/RestartStopped'
@@ -689,18 +689,7 @@ function MergeMethodMenu({ allowed, selected, base, disabled, onChoose }: {
     const menu = list.current?.getBoundingClientRect(), body = list.current?.closest('.pr-surface__body')?.getBoundingClientRect()
     if (menu && body && menu.top < body.top) setBelow(true)
   }, [open])
-  useEffect(() => {
-    if (!open) return
-    list.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus()
-    const dismiss = (event: PointerEvent): void => {
-      const target = event.target as Node
-      if (!list.current?.contains(target) && !button.current?.contains(target)) setOpen(false)
-    }
-    const away = (): void => setOpen(false)
-    document.addEventListener('pointerdown', dismiss, true)
-    window.addEventListener('blur', away)
-    return () => { document.removeEventListener('pointerdown', dismiss, true); window.removeEventListener('blur', away) }
-  }, [open])
+  useMenuDismiss(open, list, button, () => setOpen(false), () => list.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus())
   const close = (): void => { setOpen(false); button.current?.focus() }
   return <div className="pr-surface__method">
     <Button ref={button} variant="secondary" className="pr-surface__method-button" aria-label={t({ message: `Merge method: ${method}`, comment: '{method} is the merge method, as in "Squash and merge".' })} title={t`Merge method`}
@@ -712,15 +701,7 @@ function MergeMethodMenu({ allowed, selected, base, disabled, onChoose }: {
       {MERGE_METHOD_SHORT[selected]}<ChevronDown size={14} aria-hidden="true" />
     </Button>
     {open ? <div ref={list} className="pr-surface__method-list" data-below={below || undefined} role="menu" aria-label={t`Merge method`}
-      onKeyDown={event => {
-        if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(); return }
-        const entries = [...(list.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])]
-        const index = entries.indexOf(document.activeElement as HTMLElement)
-        const next = event.key === 'ArrowDown' ? index + 1 : event.key === 'ArrowUp' ? index - 1 : event.key === 'Home' ? 0 : event.key === 'End' ? entries.length - 1 : null
-        if (next === null) return
-        event.preventDefault()
-        entries[(next + entries.length) % entries.length]?.focus()
-      }}>
+      onKeyDown={event => menuKeyDown(list.current, event, close)}>
       {allowed.map(method => <button key={method} type="button" role="menuitemradio" aria-checked={method === selected} tabIndex={-1} className="pr-surface__method-item"
         aria-label={mergeLabel(method)} aria-description={mergeEffect(method, base)} onClick={() => { onChoose(method); close() }}>
         <span><span>{mergeLabel(method)}</span><small>{mergeEffect(method, base)}</small></span>

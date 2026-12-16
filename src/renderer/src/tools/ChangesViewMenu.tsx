@@ -1,7 +1,7 @@
-import React, { useEffect, useRef, useState, type ReactNode } from 'react'
+import React, { useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown } from 'lucide-react'
 import { useLingui } from '@lingui/react/macro'
-import { firstMenuItem, menuKeyDown } from '../agents/PaneMenu'
+import { menuKeyDown, useMenuDismiss } from '../agents/PaneMenu'
 import type { ChangesView } from './changesStore'
 
 interface ViewRow {
@@ -29,18 +29,7 @@ export function ChangesViewMenu({ view, hasFiles, onView }: {
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!open) return
-    firstMenuItem(list.current)?.focus()
-    const dismiss = (event: PointerEvent): void => {
-      const target = event.target as Node
-      if (!list.current?.contains(target) && !button.current?.contains(target)) setOpen(false)
-    }
-    const away = (): void => setOpen(false)
-    document.addEventListener('pointerdown', dismiss, true)
-    window.addEventListener('blur', away)
-    return () => { document.removeEventListener('pointerdown', dismiss, true); window.removeEventListener('blur', away) }
-  }, [open])
+  useMenuDismiss(open, list, button, () => setOpen(false))
   const close = (restore: boolean): void => {
     setOpen(false)
     if (restore) button.current?.focus()
