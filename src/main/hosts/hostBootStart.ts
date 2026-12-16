@@ -91,6 +91,7 @@ export class HostBootChanges {
   private readonly listeners = new Set<() => void>()
   private readonly off: (() => void)[]
   private published = '[]'
+  private disposed = false
   constructor(private readonly options: HostBootChangesOptions) {
     this.off = [options.hosts.subscribe(() => this.sync()), options.threads.subscribe(() => this.sync())]
   }
@@ -102,21 +103,27 @@ export class HostBootChanges {
     const entry = this.entries.get(id)
     return entry?.phase === 'changing' ? t`Sotto is changing whether the host on ${{ host: entry.name }} starts at boot. Nothing was changed. Wait for it to finish, then try again.` : undefined
   }
+  /** Quitting stops listening, drops listeners, and keeps later commands or in-flight work from changing anything. */
   dispose(): void {
+    this.disposed = true
     for (const off of this.off) off()
     this.listeners.clear()
   }
 
   async command(id: string, action: HostBootAction): Promise<void> {
+    if (this.disposed) return
     const entry = this.entries.get(id)
     if (action === 'install' || action === 'remove') this.press(id, action)
     else if (!entry) throw new Error(t`This start at boot change is no longer there. Nothing was changed.`)
-    else if (action === 'when-idle') { if (entry.phase === 'confirm') { if (whenIdle(this.workingNow(entry).length) === 'waiting') entry.phase = 'waiting'; else this.begin(entry) } }
+    else if (action === 'when-idle') { if (entry.phase === 'confirm') this.proceed(entry, true) }
     else if (action === 'stop-threads') {
       if (this.asking(entry)) {
-        await stopWorkingThreads(this.options.threads, entry.hostId)
-        // A Cancel, or another press, that came while the turns stopped wins: only the question still on screen goes ahead.
-        if (this.asking(entry)) this.begin(entry)
+        if (!this.options.hosts.keeps(entry.id)) this.failRemoved(entry)
+        else {
+          await stopWorkingThreads(this.options.threads, entry.hostId)
+          // A Cancel, another press, a host drop or removal, or dispose while the turns stopped wins.
+          if (this.asking(entry)) this.proceed(entry, false)
+        }
       }
     } else if (entry.phase === 'changing') throw new Error(t`Sotto is already changing whether the host on ${{ host: entry.name }} starts at boot. Wait for it to finish.`)
     // Cancel before anything was sent, and Dismiss once it is over, both put it away.
@@ -144,7 +151,7 @@ export class HostBootChanges {
     })
   }
   private finish(entry: Entry, result: SshBootResult): void {
-    if (this.entries.get(entry.id) !== entry) return
+    if (this.disposed || this.entries.get(entry.id) !== entry) return
     if (result.type === 'boot-installed' && result.installed) { entry.phase = 'done'; entry.restarted = result.stopped }
     else if (result.type === 'boot-removed') { entry.phase = 'done'; entry.restarted = result.stopped }
     else if (result.type === 'boot-installed' || result.type === 'boot-status') this.fail(entry, this.notInstalled(entry.name, result.bootStart))
@@ -153,13 +160,22 @@ export class HostBootChanges {
   }
   /** Whether this entry is still the host's, asking its question or waiting for its threads. */
   private asking(entry: Entry): boolean {
-    return this.entries.get(entry.id) === entry && (entry.phase === 'confirm' || entry.phase === 'waiting')
+    return !this.disposed && this.entries.get(entry.id) === entry && (entry.phase === 'confirm' || entry.phase === 'waiting')
   }
   private fail(entry: Entry, failure: HostBootFailure): void {
-    if (this.entries.get(entry.id) !== entry) return
+    if (this.disposed || this.entries.get(entry.id) !== entry) return
     entry.phase = 'failed'
     entry.failure = failure
     this.emit()
+  }
+  /** Advances an entry once the user has chosen when-idle or stopped threads, waiting if the host is away. */
+  private proceed(entry: Entry, waitIfWorking: boolean): void {
+    if (!this.options.hosts.keeps(entry.id)) this.failRemoved(entry)
+    else if ((waitIfWorking && whenIdle(this.workingNow(entry).length) === 'waiting') || !this.options.hosts.candidate(entry.id)) entry.phase = 'waiting'
+    else this.begin(entry)
+  }
+  private failRemoved(entry: Entry): void {
+    this.fail(entry, { kind: 'failed', message: t`${{ host: entry.name }} was switched off or removed before start at boot changed. Nothing was changed. Switch it on, then try again.` })
   }
   /** The install wrote nothing: the host would not turn linger on, or cannot start at boot at all. */
   private notInstalled(name: string, status: BootStatus): HostBootFailure {
@@ -207,7 +223,7 @@ export class HostBootChanges {
     for (const entry of [...this.entries.values()]) {
       if (entry.phase !== 'confirm' && entry.phase !== 'waiting') continue
       if (!this.options.hosts.keeps(entry.id)) {
-        this.fail(entry, { kind: 'failed', message: t`${{ host: entry.name }} was switched off or removed before start at boot changed. Nothing was changed. Switch it on, then try again.` })
+        this.failRemoved(entry)
         continue
       }
       if (this.options.hosts.candidate(entry.id) && idleNow(entry.phase, this.working(entry).length) && !this.workingNow(entry).length) this.begin(entry)
