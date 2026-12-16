@@ -63,6 +63,8 @@ interface Run {
   request?: { readonly id: string; readonly resolve: (answer: 'add' | 'decline' | 'stopped') => void }
   /** The add under way, from the question to its result; a host_add repeated after a client timeout waits on it. */
   adding?: Promise<HostSetupToolReply>
+  /** Set once the setup thread's tool has been revoked, so repeated teardown calls revoke it once. */
+  revoked?: boolean
 }
 /** Reasons that are the user's to answer, not something the agent fixed, so a later pass is not the agent's. */
 const ANSWERED_BY_USER = new Set(['tailscale-unapproved', 'prompt-unanswered', 'host-key-rejected', 'cancelled'])
@@ -77,6 +79,7 @@ const running = (run: Run | undefined): run is Run => run !== undefined && (run.
  */
 export class HostSetup implements HostSetupSource, HostSetupToolHandlers {
   private current: Run | undefined
+  private closed = false
   /** The waiting request as last worded: for which request and thread, in which language. */
   private shownRequest: { readonly request: object; readonly threadId: string; readonly locale: string; readonly requests: ReadonlyMap<string, readonly AgentRequest[]> } | undefined
   private readonly listeners = new Set<() => void>()
@@ -160,6 +163,7 @@ Sotto connects to ${{ target: run.connection.target }}, starts the host there if
   }
   /** Quitting ends the setup the way Stop setup does, without waiting on the thread. */
   async close(): Promise<void> {
+    this.closed = true
     this.unsubscribe()
     const run = this.current
     if (!running(run)) return
@@ -169,6 +173,7 @@ Sotto connects to ${{ target: run.connection.target }}, starts the host there if
   }
 
   private async start(command: Extract<HostsCommand, { type: 'start-setup' }>): Promise<void> {
+    if (this.closed) return
     if (running(this.current)) throw new Error(t`Sotto is already setting up ${{ host: this.current.name }}. Stop that setup first. Nothing was started.`)
     const busy = this.options.busy?.()
     if (busy) throw new Error(busy)
@@ -186,38 +191,56 @@ Sotto connects to ${{ target: run.connection.target }}, starts the host there if
     if (command.after) {
       const previous = this.options.hosts.attempt(command.after)
       if (previous?.phase === 'error' && previous.step) failure = { step: previous.step, ...(previous.reason ? { reason: previous.reason } : {}) }
-      await this.options.hosts.cancelAttempt(command.after)
     }
     const run: Run = { id: command.id, connection, name: connection.name, modelName: model.name, threadTitle: `Set up ${connection.name}`,
       phase: 'starting', busy: false, failed: new Map(failure ? [[failure.step, failure.reason]] : []), byAgent: new Set() }
     this.current = run
     this.emit()
+    if (command.after) {
+      try { await this.options.hosts.cancelAttempt(command.after) }
+      catch (error) {
+        if (this.superseded(run)) return
+        this.current = undefined; this.emit()
+        throw error
+      }
+      if (this.superseded(run)) return
+    }
     const brief = hostSetupBrief({ name: run.name, target: connection.target, sshPort: connection.sshPort, installPath: connection.installPath,
       dataDirectory: connection.dataDirectory, version: this.options.version, failure })
     try {
-      await this.options.threads.start({ title: run.threadTitle, modelId: model.id, brief, created: threadId => { run.threadId = threadId; this.emit() } })
+      await this.options.threads.start({
+        title: run.threadTitle, modelId: model.id, brief,
+        created: threadId => {
+          run.threadId = threadId
+          if (this.superseded(run)) this.end(run)
+          if (this.current === run && !this.closed) this.emit()
+        },
+      })
     } catch (error) {
-      if (this.current !== run || run.phase !== 'starting') return
-      const message = error instanceof Error ? error.message : t`The setup thread could not start.`
       this.end(run)
+      if (this.superseded(run)) return
+      const message = error instanceof Error ? error.message : t`The setup thread could not start.`
       // No thread: the form stays, with the reason. A thread that exists but did not take its brief stays open to look at.
       if (!run.threadId) { this.current = undefined; this.emit(); throw new Error(t`${message} Nothing was started.`, { cause: error }) }
       run.phase = 'failed'; run.error = t`The setup thread did not start working. ${message} Nothing was saved as a host.`
       this.emit()
       return
     }
-    if (this.current !== run) return
-    // Stop setup pressed while the thread was being made: the brief went after the stop could interrupt anything, so
-    // the tool goes and the turn it began is interrupted now.
-    if (run.phase === 'stopped' && run.threadId) {
+    // Stop setup, dismiss, replacement or close landed while the thread was being made: the brief went after the stop
+    // could interrupt anything, so revoke the tool and interrupt the turn it began unless Sotto is closing.
+    if (this.superseded(run)) {
       this.end(run)
-      await this.options.threads.interrupt(run.threadId).catch(() => undefined)
+      if (!this.closed && run.threadId) await this.options.threads.interrupt(run.threadId).catch(() => undefined)
       return
     }
-    if (run.phase !== 'starting') return
     run.phase = 'running'
     this.emit()
+    if (this.archived(run)) await this.stop(run.id)
   }
+
+  /** Whether a starting run has already been stopped, replaced, dismissed or closed. */
+  private superseded(run: Run): boolean { return this.closed || this.current !== run || run.phase !== 'starting' }
+  private archived(run: Run): boolean { return run.threadId !== undefined && this.options.threads.thread(run.threadId)?.archived === true }
   private async stop(id: string): Promise<void> {
     const run = this.current
     if (run?.id !== id || !running(run)) return
@@ -237,7 +260,7 @@ Sotto connects to ${{ target: run.connection.target }}, starts the host there if
   /** The setup is over: its request goes, and its thread's tool with it. */
   private end(run: Run): void {
     if (run.request) { const { resolve } = run.request; delete run.request; resolve('stopped'); this.requestsChanged() }
-    if (run.threadId) this.revokeTool?.(run.threadId)
+    if (run.threadId && !run.revoked) { run.revoked = true; this.revokeTool?.(run.threadId) }
   }
   private async check(run: Run): Promise<HostSetupToolReply> {
     const id = randomUUID()
@@ -345,7 +368,7 @@ Sotto connects to ${{ target: run.connection.target }}, starts the host there if
   /** The threads changed: the setup's waiting line, an archived setup thread, or a model becoming ready. */
   private threadsChanged(): void {
     const run = this.current
-    if (running(run) && run.phase === 'running' && run.threadId && this.options.threads.thread(run.threadId)?.archived) { void this.stop(run.id); return }
+    if (running(run) && run.phase === 'running' && this.archived(run)) { void this.stop(run.id); return }
     const choice = this.options.threads.choice()
     const watched = JSON.stringify([run ? this.waiting(run) : null, choice.unavailable ?? '', choice.modelId ?? '', choice.models.map(model => model.id)])
     if (watched === this.watched) return

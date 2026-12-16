@@ -5,7 +5,7 @@ import { hostSetupBrief } from '../../../src/main/hosts/hostSetupBrief'
 import { HOST_SETUP_MCP_SERVER, HostSetupToolServer, hostSetupToolDefinitions } from '../../../src/main/hosts/hostSetupTools'
 import { listedTool } from '../../../src/main/agents/threadToolServer'
 import type { HostSetupChoice, HostsCommand, HostStatus, RemoteHost } from '../../../src/shared/hosts'
-import { deferred } from '../../fixtures/deferred'
+import { deferred, heldOperation } from '../../fixtures/deferred'
 
 // The host setup (ADR-0035): one device, one thread, a brief with no secret in it, a tool only that thread gets,
 // and an add that waits for the user's answer in the thread.
@@ -320,6 +320,193 @@ await pending2.promise })
     await f.setup.command(start())
     expect(f.setup.state()).toMatchObject({ phase: 'failed', threadId: 'host:local:thread-9', error: expect.stringContaining('Nothing was saved as a host.') })
     expect(f.revoked).toEqual(['thread-9'])
+  })
+
+  it('refuses a second setup while an earlier setup is still cancelling a failed Add it attempt', async () => {
+    const f = fixture()
+    const cancelling = heldOperation()
+    f.statuses.set(AFTER_ID, { ...host, id: AFTER_ID, enabled: true, phase: 'error', step: 'install', reason: 'node-missing' })
+    f.hosts.cancelAttempt.mockImplementationOnce(async id => { await cancelling.wait(); f.statuses.delete(id) })
+    const first = f.setup.command(start({ after: AFTER_ID }))
+    await cancelling.entered
+    await expect(f.setup.command(start({ id: '77777777-7777-4777-8777-777777777777' }))).rejects.toThrow('already setting up forge')
+    cancelling.release()
+    await first
+    expect(f.threads.start).toHaveBeenCalledTimes(1)
+    expect(f.setup.state()).toMatchObject({ id: SETUP_ID, phase: 'running' })
+  })
+
+  it('does not start a thread when Stop setup or close lands while cancelling a failed Add it attempt', async () => {
+    const f = fixture()
+    const cancelling = heldOperation()
+    f.statuses.set(AFTER_ID, { ...host, id: AFTER_ID, enabled: true, phase: 'error', step: 'install', reason: 'node-missing' })
+    f.hosts.cancelAttempt.mockImplementationOnce(async id => { await cancelling.wait(); f.statuses.delete(id) })
+    const starting = f.setup.command(start({ after: AFTER_ID }))
+    await cancelling.entered
+    await f.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    cancelling.release()
+    await starting
+    expect(f.threads.start).not.toHaveBeenCalled()
+    expect(f.setup.state()).toMatchObject({ id: SETUP_ID, phase: 'stopped' })
+
+    const g = fixture()
+    const cancellingClose = heldOperation()
+    g.statuses.set(AFTER_ID, { ...host, id: AFTER_ID, enabled: true, phase: 'error', step: 'install', reason: 'node-missing' })
+    g.hosts.cancelAttempt.mockImplementationOnce(async id => { await cancellingClose.wait(); g.statuses.delete(id) })
+    const startingClose = g.setup.command(start({ after: AFTER_ID }))
+    await cancellingClose.entered
+    await g.setup.close()
+    cancellingClose.release()
+    await startingClose
+    expect(g.threads.start).not.toHaveBeenCalled()
+  })
+
+  it('clears the starting state if cancelling a failed Add it attempt fails, and ignores a cancel error after Stop setup', async () => {
+    const f = fixture()
+    f.hosts.cancelAttempt.mockRejectedValueOnce(new Error('Could not cancel previous attempt.'))
+    await expect(f.setup.command(start({ after: AFTER_ID }))).rejects.toThrow('Could not cancel previous attempt.')
+    expect(f.setup.state()).toBeUndefined()
+    expect(f.threads.start).not.toHaveBeenCalled()
+
+    const g = fixture()
+    const failGate = deferred<void>()
+    g.hosts.cancelAttempt.mockImplementationOnce(async () => { await failGate.promise; throw new Error('Late cancel error.') })
+    const starting = g.setup.command(start({ after: AFTER_ID }))
+    await g.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    failGate.resolve()
+    await expect(starting).resolves.toBeUndefined()
+    expect(g.setup.state()).toMatchObject({ id: SETUP_ID, phase: 'stopped' })
+  })
+
+  it('still announces the thread link on a stopped card when Stop setup lands before the thread is created', async () => {
+    const f = fixture()
+    const createdGate = deferred<void>()
+    const updates: (string | undefined)[] = []
+    f.setup.subscribe(() => updates.push(f.setup.state()?.threadId))
+    f.threads.start.mockImplementationOnce(async request => {
+      await createdGate.promise
+      request.created('thread-1')
+    })
+    const starting = f.setup.command(start())
+    await f.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    createdGate.resolve()
+    await starting
+    expect(f.setup.state()).toMatchObject({ id: SETUP_ID, phase: 'stopped', threadId: 'host:local:thread-1' })
+    expect(updates.at(-1)).toBe('host:local:thread-1')
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+  })
+
+  it('revokes tools and interrupts a stopped setup thread even after it is dismissed or replaced before start finishes', async () => {
+    const f = fixture()
+    const firstSend = deferred<void>()
+    const SECOND_ID = '88888888-8888-4888-8888-888888888888'
+    f.threads.start
+      .mockImplementationOnce(async request => {
+        await firstSend.promise
+        request.created('thread-1')
+      })
+      .mockImplementationOnce(async request => {
+        request.created('thread-2')
+      })
+    const first = f.setup.command(start())
+    await f.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    // Start a replacement setup before the stopped setup's thread creation resolves.
+    await f.setup.command(start({ id: SECOND_ID }))
+    expect(f.setup.state()).toMatchObject({ id: SECOND_ID, phase: 'running', threadId: 'host:local:thread-2' })
+
+    firstSend.resolve()
+    await first
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+    expect(f.setup.state()).toMatchObject({ id: SECOND_ID, phase: 'running', threadId: 'host:local:thread-2' })
+    expect(f.setup.admits('thread-1')).toBe(false)
+    expect(f.setup.admits('thread-2')).toBe(true)
+
+    // Dismissing a stopped setup before start resolves also revokes its tool and interrupts its turn.
+    const g = fixture()
+    const dismissedSend = deferred<void>()
+    g.threads.start.mockImplementationOnce(async request => {
+      await dismissedSend.promise
+      request.created('thread-3')
+    })
+    const dismissed = g.setup.command(start())
+    await g.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    await g.setup.command({ type: 'dismiss-setup', id: SETUP_ID })
+    dismissedSend.resolve()
+    await dismissed
+    expect(g.revoked).toEqual(['thread-3'])
+    expect(g.threads.interrupt).toHaveBeenCalledWith('thread-3')
+    expect(g.setup.state()).toBeUndefined()
+  })
+
+  it('revokes tools if a stopped and dismissed setup thread fails after being created', async () => {
+    const f = fixture()
+    const firstSend = deferred<void>()
+    f.threads.start.mockImplementationOnce(async request => {
+      await firstSend.promise
+      request.created('thread-1')
+      throw new Error('Provider rejected brief.')
+    })
+    const first = f.setup.command(start())
+    await f.setup.command({ type: 'stop-setup', id: SETUP_ID })
+    await f.setup.command({ type: 'dismiss-setup', id: SETUP_ID })
+    firstSend.resolve()
+    await first
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.setup.state()).toBeUndefined()
+  })
+
+  it('stops the setup when its thread is archived while the brief is still being sent', async () => {
+    const f = fixture()
+    const sending = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-1')
+      await sending.wait()
+    })
+    const starting = f.setup.command(start())
+    await sending.entered
+    f.threads.thread.mockReturnValue({ requestIds: [], archived: true })
+    f.threadsChanged()
+    sending.release()
+    await starting
+    expect(f.setup.state()).toMatchObject({ id: SETUP_ID, phase: 'stopped' })
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).toHaveBeenCalledWith('thread-1')
+  })
+
+  it('starts nothing after close, and revokes a thread once without interrupting it whether created before or after close', async () => {
+    const f = fixture()
+    const afterClose = heldOperation()
+    f.threads.start.mockImplementationOnce(async request => {
+      await afterClose.wait()
+      request.created('thread-1')
+    })
+    const startingAfter = f.setup.command(start())
+    await afterClose.entered
+    await f.setup.close()
+    afterClose.release()
+    await startingAfter
+    expect(f.revoked).toEqual(['thread-1'])
+    expect(f.threads.interrupt).not.toHaveBeenCalled()
+
+    await f.setup.command(start({ id: '99999999-9999-4999-8999-999999999999' }))
+    expect(f.threads.start).toHaveBeenCalledTimes(1)
+
+    // Thread created before close(), then start resolves after close(): still revoked once and not interrupted.
+    const g = fixture()
+    const beforeClose = heldOperation()
+    g.threads.start.mockImplementationOnce(async request => {
+      request.created('thread-2')
+      await beforeClose.wait()
+    })
+    const startingBefore = g.setup.command(start())
+    await beforeClose.entered
+    await g.setup.close()
+    beforeClose.release()
+    await startingBefore
+    expect(g.revoked).toEqual(['thread-2'])
+    expect(g.threads.interrupt).not.toHaveBeenCalled()
   })
 })
 
