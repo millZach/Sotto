@@ -38,6 +38,34 @@ export type SecretCheck = { readonly ok: true; readonly signedInAs: string | nul
 /** What a Proton Mail account is checked with: Bridge's ports, and the certificate kept, or `learn`. */
 export interface BridgeCheck { readonly ports: BridgePorts; readonly certificate: string | 'learn' }
 
+/** How a key-checking endpoint is reached: a narrow GET-only `fetch` with no redirect followed. */
+export type PluginKeyFetch = (url: string, init: { readonly method: 'GET'; readonly headers: Readonly<Record<string, string>>; readonly redirect: 'manual'; readonly signal: AbortSignal }) => Promise<Response>
+export interface PluginKeyCheckOptions { readonly base?: string; readonly signal?: AbortSignal }
+export interface PluginKeyTarget { readonly base: string; readonly path: string; readonly authHeader: (key: string) => Readonly<Record<string, string>>; readonly refusedStatuses: readonly number[] }
+
+const KEY_CHECK_TIMEOUT_MS = 15_000
+/** A key is one line of printable ASCII a header can carry; anything else is refused before touching the network. */
+const HEADER_SAFE_KEY = /^[\x21-\x7e]{1,500}$/u
+
+/** Checks a plugin account's API key against one free GET endpoint before keeping it, following no redirects and discarding the body. */
+export async function checkPluginKey(fetcher: PluginKeyFetch, key: string, target: PluginKeyTarget, options: PluginKeyCheckOptions = {}): Promise<SecretCheck> {
+  if (!HEADER_SAFE_KEY.test(key)) return { ok: false, problem: 'refused' }
+  let address: string
+  try { address = new URL(target.path, options.base ?? target.base).toString() } catch { return { ok: false, problem: 'unreachable' } }
+  const timeout = AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS)
+  try {
+    const response = await fetcher(address, {
+      method: 'GET', headers: { ...target.authHeader(key), Accept: 'application/json' }, redirect: 'manual',
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    })
+    await response.body?.cancel().catch(() => undefined)
+    if (target.refusedStatuses.includes(response.status)) return { ok: false, problem: 'refused' }
+    if (response.status === 429) return { ok: false, problem: 'busy' }
+    if (response.status !== 200) return { ok: false, problem: 'unreachable' }
+    return { ok: true, signedInAs: null }
+  } catch { return { ok: false, problem: 'unreachable' } }
+}
+
 /** The credential store could not hand over a secret it holds: it is locked, or cannot be read right now. */
 export class PluginSecretLocked extends Error {}
 /** The record of accounts could not be read. Nothing is changed while that is so, so no account is written over. */

@@ -1,5 +1,4 @@
-import type { SecretCheck } from '../accounts'
-import type { VercelFetch } from '../vercel/read'
+import { checkPluginKey, type PluginKeyCheckOptions, type PluginKeyFetch, type SecretCheck } from '../accounts'
 
 /**
  * ElevenLabs' API (ADR-0205; the plugins plan's slice 12): every call goes to `api.elevenlabs.io` with the account's
@@ -7,30 +6,11 @@ import type { VercelFetch } from '../vercel/read'
  * `GET /v1/user/subscription`, which makes nothing and so spends nothing, before it is kept.
  */
 export const ELEVENLABS_API = 'https://api.elevenlabs.io'
-const SUBSCRIPTION_PATH = '/v1/user/subscription'
-const TIMEOUT_MS = 15_000
+/** How ElevenLabs is reached: a narrow GET-only `fetch` with no redirect followed. */
+export type ElevenLabsFetch = PluginKeyFetch
+const ELEVENLABS_CHECK = { base: ELEVENLABS_API, path: '/v1/user/subscription', authHeader: (key: string) => ({ 'xi-api-key': key }), refusedStatuses: [401, 403] } as const
 
-/** How ElevenLabs is reached: the same narrow `fetch` the other plugins use, with no redirect followed. */
-export type ElevenLabsFetch = VercelFetch
-
-/**
- * Whether ElevenLabs takes a key. A key it does not know, or one kept from reading the account (401 or 403), is
- * refused. A key turned away for now (429) is busy. Anything else, including no answer, is unreachable, and nothing
- * is kept. Nothing of the answer is kept either: what the account has spent is Sotto's own count.
- */
-export async function checkElevenLabsKey(fetcher: ElevenLabsFetch, key: string, options: { readonly base?: string; readonly signal?: AbortSignal } = {}): Promise<SecretCheck> {
-  // A key is one line of letters a header can carry: anything else is not one ElevenLabs issued.
-  if (!/^[\x21-\x7e]{1,500}$/u.test(key)) return { ok: false, problem: 'refused' }
-  let address: string
-  try { address = new URL(SUBSCRIPTION_PATH, options.base ?? ELEVENLABS_API).toString() } catch { return { ok: false, problem: 'unreachable' } }
-  const timeout = AbortSignal.timeout(TIMEOUT_MS)
-  try {
-    const response = await fetcher(address, { method: 'GET', headers: { 'xi-api-key': key, Accept: 'application/json' }, redirect: 'manual',
-      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout })
-    await response.body?.cancel().catch(() => undefined)
-    if (response.status === 401 || response.status === 403) return { ok: false, problem: 'refused' }
-    if (response.status === 429) return { ok: false, problem: 'busy' }
-    if (response.status !== 200) return { ok: false, problem: 'unreachable' }
-    return { ok: true, signedInAs: null }
-  } catch { return { ok: false, problem: 'unreachable' } }
+/** Refuses unknown or restricted keys (401/403), marks 429 busy, and keeps nothing of the answer (spending is Sotto's own count). */
+export function checkElevenLabsKey(fetcher: ElevenLabsFetch, key: string, options: PluginKeyCheckOptions = {}): Promise<SecretCheck> {
+  return checkPluginKey(fetcher, key, ELEVENLABS_CHECK, options)
 }
