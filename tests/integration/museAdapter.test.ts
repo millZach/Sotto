@@ -566,6 +566,14 @@ it('checks both Muse permission modes together even when the first check gets no
   } finally { probe.mockRestore(); await f.cleanup() }
 })
 
+it('offers only the permission mode the Muse probe actually selected when the client reports a different one', async () => {
+  const f = await museFixture()
+  try {
+    await f.script({ approvalMode: { mode: 'onRequest' } })
+    expect((await f.host.connect()).models[0]?.runtimeModes).toEqual(['approval-required', 'auto'])
+  } finally { await f.cleanup() }
+})
+
 it('offers the permission modes the client let a probe select, and only those (ADR-0079)', async () => {
   const openF = await museFixture()
   try {

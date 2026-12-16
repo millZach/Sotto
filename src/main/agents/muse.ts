@@ -533,7 +533,6 @@ export class MuseMspHost extends ProviderHostBase {
   private clientRevision = 0
   /** The sandbox posture captured at the last connect; every host this connection spawns keeps it, so a changed setting applies on reconnect. */
   private serveSandboxDisabled = false
-  /** The permission modes this machine's client let a probe select, which is all its threads may be offered. */
   private writing = Promise.resolve()
   private readonly observed = new Set<string>()
   private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
@@ -738,9 +737,13 @@ export class MuseMspHost extends ProviderHostBase {
     const candidates = ['auto', 'full-access'] as const
     const results = await Promise.allSettled(candidates.map(async mode => {
       const params = { commandId: museCommandId(), workspaceRoot: this.userDataDirectory, approvalMode: MSP_MODE[mode] }
-      sessionStartSchema.parse(await rpc.request('session/start', params))
+      const { session } = sessionStartSchema.parse(await rpc.request('session/start', params))
+      return session.approvalMode === undefined || session.approvalMode.mode === params.approvalMode
     }))
-    return ['approval-required', ...candidates.filter((_, index) => results[index]?.status === 'fulfilled')]
+    return ['approval-required', ...candidates.filter((_, index) => {
+      const result = results[index]
+      return result?.status === 'fulfilled' && result.value
+    })]
   }
   private async threadProcess(id: string): Promise<ThreadProcess> {
     const generation = this.generation
