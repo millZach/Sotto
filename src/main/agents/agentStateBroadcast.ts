@@ -130,19 +130,26 @@ export function withKeptParts(whole: { readonly host: object }, parts: KeptParts
   const top: Record<string, unknown> = {}
   const host: Record<string, unknown> = {}
   const kept: KeptPart[] = [], hostKept: KeptHostPart[] = []
-  for (const [key, value] of Object.entries(whole)) {
-    if (key === 'host') continue
+  const wholeRecord = whole as Readonly<Record<string, unknown>>
+  for (const key in wholeRecord) {
+    if (key === 'host' || !Object.hasOwn(wholeRecord, key)) continue
+    const value = wholeRecord[key]
     // A part that is undefined is never named: a push read off the wire never carried it, so a client holds nothing to put back.
     if (value !== undefined && Object.hasOwn(parts.top, key) && samePlainData(parts.top[key], value)) kept.push(key as KeptPart)
     else top[key] = value
   }
-  for (const [key, value] of Object.entries(whole.host)) {
+  const hostRecord = whole.host as Readonly<Record<string, unknown>>
+  for (const key in hostRecord) {
+    if (!Object.hasOwn(hostRecord, key)) continue
+    const value = hostRecord[key]
     if (value !== undefined && !hostSent.has(key) && Object.hasOwn(parts.host, key) && samePlainData(parts.host[key], value)) hostKept.push(key as KeptHostPart)
     else host[key] = value
   }
   if (hostKept.length) host.kept = hostKept
+  if (kept.length) top.kept = kept
+  top.host = host
   // The parts left out are absent: the page puts them back from the broadcast it holds before anything reads the state.
-  return { ...top, ...kept.length ? { kept } : {}, host }
+  return top
 }
 
 function sameMessageExceptText(before: WatcherConversationMessage, after: WatcherConversationMessage): boolean {
@@ -183,8 +190,8 @@ function diffWatcherConversation(
     earlierAvailable: next.earlierAvailable, revision: next.revision }
 }
 
-function receiptGroupKey(group: WatcherReceiptGroupLike): string {
-  return `${group.requestId}\0${group.replyMessageId ?? ''}`
+function sameReceiptGroupKey(a: WatcherReceiptGroupLike, b: WatcherReceiptGroupLike): boolean {
+  return a === b || (a.requestId === b.requestId && (a.replyMessageId ?? '') === (b.replyMessageId ?? ''))
 }
 
 function diffWatcherReceiptGroups<Group extends WatcherReceiptGroupLike>(
@@ -192,27 +199,37 @@ function diffWatcherReceiptGroups<Group extends WatcherReceiptGroupLike>(
   next: readonly Group[],
 ): WatcherReceiptGroupsDelta<Group> | undefined {
   if (!prev.length || !next.length) return undefined
-  const firstKey = receiptGroupKey(next[0]!)
-  const dropHead = receiptGroupKey(prev[0]!) === firstKey
-    ? 0
-    : prev.findIndex(group => receiptGroupKey(group) === firstKey)
+  const first = next[0]!
+  let dropHead = -1
+  if (sameReceiptGroupKey(prev[0]!, first)) dropHead = 0
+  else {
+    for (let i = 1; i < prev.length; i++) {
+      if (sameReceiptGroupKey(prev[i]!, first)) { dropHead = i; break }
+    }
+  }
   if (dropHead < 0) return undefined
   let keep = 0
-  const replaced: { readonly index: number; readonly group: Group }[] = []
-  while (dropHead + keep < prev.length && keep < next.length && receiptGroupKey(prev[dropHead + keep]!) === receiptGroupKey(next[keep]!)) {
-    if (!samePlainData(prev[dropHead + keep], next[keep])) {
-      replaced.push({ index: keep, group: next[keep]! })
+  let replaced: { readonly index: number; readonly group: Group }[] | undefined
+  while (dropHead + keep < prev.length && keep < next.length) {
+    const prevGroup = prev[dropHead + keep]!
+    const nextGroup = next[keep]!
+    if (prevGroup !== nextGroup) {
+      if (!sameReceiptGroupKey(prevGroup, nextGroup)) break
+      if (!samePlainData(prevGroup, nextGroup)) {
+        replaced ??= []
+        replaced.push({ index: keep, group: nextGroup })
+      }
     }
     keep++
   }
   if (keep === 0) return undefined
   const tail = next.slice(keep)
   // Fall back to whole `receiptGroups` when the delta carries as many groups as the full array.
-  if (replaced.length + tail.length >= next.length) return undefined
+  if ((replaced?.length ?? 0) + tail.length >= next.length) return undefined
   return {
     dropHead,
     keep,
-    ...(replaced.length > 0 ? { replaced } : {}),
+    ...(replaced !== undefined ? { replaced } : {}),
     tail,
   }
 }
@@ -229,12 +246,13 @@ export function withWatcherPhoneParts<
   },
 >(next: Page, prev: Page, options?: { readonly receiptDeltas?: boolean }): WatcherPhoneWireParts<Page> {
   const prevRecord = prev as unknown as Readonly<Record<string, unknown>>
+  const nextRecord = next as unknown as Readonly<Record<string, unknown>>
   const out: Record<string, unknown> = {}
   const kept: string[] = []
   const useReceiptDeltas = options?.receiptDeltas === true
-  for (const [key, value] of Object.entries(next as unknown as Readonly<Record<string, unknown>>)) {
-    if (key === 'conversation') continue
-    if (useReceiptDeltas && key === 'receiptGroups') continue
+  for (const key in nextRecord) {
+    if (!Object.hasOwn(nextRecord, key) || key === 'conversation' || (useReceiptDeltas && key === 'receiptGroups')) continue
+    const value = nextRecord[key]
     if (value !== undefined && Object.hasOwn(prevRecord, key) && samePlainData(prevRecord[key], value)) kept.push(key)
     else out[key] = value
   }
@@ -406,8 +424,20 @@ export class ThreadRecordsBroadcast {
  */
 function changedAt(threads: readonly AgentThread[], base: ThreadBase, replaced: ReadonlySet<number>): AgentThread[] | undefined {
   if (threads.length !== base.order.length) return undefined
+  if (replaced.size === 0) return []
+  if (replaced.size === 1) {
+    const position = replaced.values().next().value!
+    if (!(position >= 0 && position < threads.length)) return undefined
+    const thread = threads[position]!
+    if (thread.id !== base.order[position]) return undefined
+    const sent = sentRecord(base, thread.id)
+    return sent === undefined || !samePlainData(sent, thread) ? [thread] : []
+  }
+  const positions = Array.from(replaced)
+  positions.sort((left, right) => left - right)
   const changed: AgentThread[] = []
-  for (const position of [...replaced].sort((left, right) => left - right)) {
+  for (let i = 0; i < positions.length; i++) {
+    const position = positions[i]!
     if (!(position >= 0 && position < threads.length)) return undefined
     const thread = threads[position]!
     if (thread.id !== base.order[position]) return undefined
@@ -418,22 +448,45 @@ function changedAt(threads: readonly AgentThread[], base: ThreadBase, replaced: 
 }
 
 /** One walk of every thread, against `base` when there is one: the payload, and the records and order it leaves as a base. */
-function walk(threads: readonly AgentThread[], revision: number, base: ThreadBase | null): { payload: AgentThreadsBroadcast; records: Map<string, AgentThread>; order: string[]; unique: boolean } {
+function walk(threads: readonly AgentThread[], revision: number, base: ThreadBase | null): { payload: AgentThreadsBroadcast; records: Map<string, AgentThread>; order: readonly string[]; unique: boolean } {
   // One walk of the threads builds the records, the order and what changed.
+  const len = threads.length
   const records = new Map<string, AgentThread>()
-  const order: string[] = []
   const changed: AgentThread[] = []
-  for (const thread of threads) {
-    records.set(thread.id, thread)
-    order.push(thread.id)
-    const sent = base ? sentRecord(base, thread.id) : undefined
-    if (sent === undefined || !samePlainData(sent, thread)) changed.push(thread)
+  const baseOrder = base?.order
+  let moved = baseOrder !== undefined && len !== baseOrder.length
+  let order: string[] | undefined = baseOrder === undefined || moved ? [] : undefined
+  for (let i = 0; i < len; i++) {
+    const thread = threads[i]!
+    const id = thread.id
+    records.set(id, thread)
+    if (order !== undefined) {
+      order.push(id)
+    } else if (baseOrder![i] !== id) {
+      moved = true
+      order = baseOrder!.slice(0, i)
+      order.push(id)
+    }
+    if (base !== null) {
+      const sent = sentRecord(base, id)
+      if (sent === undefined || !samePlainData(sent, thread)) changed.push(thread)
+    }
   }
-  const unique = records.size === threads.length
-  if (base === null || !unique) return { payload: { revision, base: null, changed: [...threads] }, records, order, unique }
-  const removed = base.order.filter(id => !records.has(id))
-  const moved = order.length !== base.order.length || order.some((id, index) => base.order[index] !== id)
-  return { payload: { revision, base: base.revision, changed, ...(removed.length ? { removed } : {}), ...(moved ? { order } : {}) }, records, order, unique }
+  const unique = records.size === len
+  const nextOrder = order ?? baseOrder!
+  if (base === null || !unique) return { payload: { revision, base: null, changed: [...threads] }, records, order: nextOrder, unique }
+  // When every thread stayed at the same index and the list is unique, no base thread can be missing.
+  let removed: string[] | undefined
+  if (moved) {
+    for (let i = 0; i < base.order.length; i++) {
+      const id = base.order[i]!
+      if (!records.has(id)) {
+        removed ??= []
+        removed.push(id)
+      }
+    }
+  }
+  return { payload: { revision, base: base.revision, changed, ...(removed !== undefined ? { removed } : {}), ...(moved ? { order: nextOrder as string[] } : {}) }, records, order: nextOrder, unique }
 }
 
 /**
@@ -486,10 +539,11 @@ export class AgentStateBroadcaster {
    * catalog in full again next time rather than being assumed caught up, and its threads are measured again
    * from the last broadcast it was sent. */
   send(state: AgentState, deliver: (payload: AgentStateBroadcast) => boolean): boolean {
-    const confirmed: Array<[string, number]> = []
+    let confirmed: Array<[string, number]> | undefined
     const encoded = this.encode(state, (key, models): AgentModelCatalogBroadcast => {
       const revision = this.revisionFor(key, models)
       if (this.sent.get(key) === revision) return { revision, omitted: true }
+      confirmed ??= []
       confirmed.push([key, revision])
       return { revision, models: models as AgentModel[] }
     })
@@ -502,7 +556,12 @@ export class AgentStateBroadcaster {
     const delivered = deliver(payload)
     if (delivered) {
       if (threads.payload.revision > this.newest) this.newest = threads.payload.revision
-      for (const [key, revision] of confirmed) this.sent.set(key, revision)
+      if (confirmed !== undefined) {
+        for (let i = 0; i < confirmed.length; i++) {
+          const [key, revision] = confirmed[i]!
+          this.sent.set(key, revision)
+        }
+      }
       threads.commit()
       // A complete list delivered has marked what it repeats from the read; every broadcast after is measured from it.
       if (listed.base === null) this.read = null
@@ -542,12 +601,17 @@ export class AgentStateBroadcaster {
   private withRepeats(threads: AgentThreadsBroadcast): AgentThreadsBroadcast {
     const read = this.read
     if (read === null || threads.base !== null) return threads
-    const positions: number[] = []
-    threads.changed.forEach((thread, position) => {
+    let positions: number[] | undefined
+    const changed = threads.changed
+    for (let position = 0; position < changed.length; position++) {
+      const thread = changed[position]!
       const sent = read.records.get(thread.id)
-      if (sent !== undefined && samePlainData(sent, thread)) positions.push(position)
-    })
-    return positions.length ? { ...threads, repeats: { read: read.revision, positions } } : threads
+      if (sent !== undefined && samePlainData(sent, thread)) {
+        positions ??= []
+        positions.push(position)
+      }
+    }
+    return positions !== undefined ? { ...threads, repeats: { read: read.revision, positions } } : threads
   }
 
   /**
@@ -601,14 +665,22 @@ export class AgentStateBroadcaster {
 
   /** `state` with `host.models` and every `host.clientHosts[].models` replaced by what `catalog` makes of it. */
   private encode<Catalog>(state: AgentState, catalog: (key: string, models: readonly AgentModel[]) => Catalog): EncodedState<Catalog> {
-    const encodeClientHost = (client: AgentClientHost): EncodedClientHost<Catalog> => ({ ...client, models: catalog(clientCatalogKey(client.hostId), client.models) })
     const { clientHosts, ...hostRest } = state.host
+    const models = catalog(hostCatalogKey(state.host.hostId), state.host.models)
+    let encodedClients: EncodedClientHost<Catalog>[] | undefined
+    if (clientHosts) {
+      encodedClients = new Array<EncodedClientHost<Catalog>>(clientHosts.length)
+      for (let i = 0; i < clientHosts.length; i++) {
+        const client = clientHosts[i]!
+        encodedClients[i] = { ...client, models: catalog(clientCatalogKey(client.hostId), client.models) }
+      }
+    }
     return {
       ...state,
       host: {
         ...hostRest,
-        models: catalog(hostCatalogKey(state.host.hostId), state.host.models),
-        ...(clientHosts ? { clientHosts: clientHosts.map(encodeClientHost) } : {}),
+        models,
+        ...(encodedClients !== undefined ? { clientHosts: encodedClients } : {}),
       },
     }
   }
