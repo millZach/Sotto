@@ -101,6 +101,26 @@ private enum FixtureResetChannel {
         try? await Task.sleep(for: .milliseconds(50))
     }
 }
+
+/// Tiny all-but-invisible accessibility marker drawn in the Debug fixture overlay for XCUITest verification.
+private struct FixtureMarker: View {
+    let id: String
+    var body: some View {
+        Text(verbatim: id).font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
+            .accessibilityIdentifier(id)
+    }
+}
+
+/// Exposes SwiftUI's `@Environment(\.accessibilityReduceMotion)` inside the Debug fixture overlay so
+/// `FocusJourneyTests` can prove Sotto itself sees Reduce Motion enabled on the large simulator.
+private struct ReduceMotionProbe: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        if reduceMotion {
+            FixtureMarker(id: "ui-reduce-motion-on")
+        }
+    }
+}
 #endif
 
 @main struct SottoApp: App {
@@ -229,15 +249,17 @@ private enum FixtureResetChannel {
                 sceneContent
                     .id(fixtureEpoch)
                     .overlay(alignment: .topLeading) {
-                        if fixtureEpoch > 0 {
-                            // Drawn all but invisibly so XCUITest sees the new epoch once SwiftUI renders the reset tree.
-                            let epoch = fixtureEpoch
-                            Text(verbatim: "ui-fixture-epoch-\(epoch)").font(.system(size: 2)).opacity(0.02).allowsHitTesting(false)
-                                .accessibilityIdentifier("ui-fixture-epoch-\(epoch)")
-                                .id(epoch)
-                                .onAppear {
-                                    FixtureResetChannel.acknowledgeReset(epoch: epoch, resetPath: Self.fixtureResetPath)
-                                }
+                        ZStack(alignment: .topLeading) {
+                            if fixtureEpoch > 0 {
+                                // Drawn all but invisibly so XCUITest sees the new epoch once SwiftUI renders the reset tree.
+                                let epoch = fixtureEpoch
+                                FixtureMarker(id: "ui-fixture-epoch-\(epoch)")
+                                    .id(epoch)
+                                    .onAppear {
+                                        FixtureResetChannel.acknowledgeReset(epoch: epoch, resetPath: Self.fixtureResetPath)
+                                    }
+                            }
+                            ReduceMotionProbe()
                         }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: FixtureResetChannel.localNotification)) { _ in
