@@ -15,7 +15,7 @@ import type { AgentFileReference } from '../../shared/agentFiles'
 import { AGENT_VIDEO_PART_BYTES, type AgentActivity, type AgentActivityMedia, type AgentVideoMimeType } from '../../shared/agentActivity'
 import { readVideo } from './shownMedia'
 import { immutableUpdates, isImmutableModels, isImmutableRecord, subscribeActivitySnapshots } from './activitySnapshots'
-import { FollowupStore, followupDigest, isWaitingWakeUp, UNKNOWN_TURN, WATCHER_STOP_PAUSE, type MovedPrompt, type QueuedFollowup } from './followups'
+import { FollowupStore, followupDigest, isWaitingWakeUp, restartOnly, restartSend, UNKNOWN_TURN, WATCHER_STOP_PAUSE, type MovedPrompt, type QueuedFollowup } from './followups'
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { isAbsolute, join, resolve } from 'node:path'
@@ -110,8 +110,7 @@ import { quietLongerThan, THREAD_CLEAR_MAX, threadClearKeptWords, threadQuietSin
 import { watcherRecordSchema, type WatcherRecord, type WatcherRequest, type WatcherThreadTarget } from '../../shared/watcher'
 import { answerImageCarrier, isImageAttachment, parsePublicProviderEntityId, SCREENSHOT_WRONG_TYPE, threadProviderOf } from '../../shared/agents'
 import { attachedFileRelativePath, attachedFilesNote, saveAttachedFiles } from './attachedFiles'
-import { isResumeNoteText } from '../../shared/restartResume'
-import { isLimitRestartNoteText, type ScheduledRestart } from '../../shared/limitRestart'
+import type { ScheduledRestart } from '../../shared/limitRestart'
 import { failedTurnReason } from '../../shared/threadFailures'
 import type { LimitRestart } from './limitRestart'
 import { migrateWatcherRecord, WatcherRecords } from './watcherRecords'
@@ -4166,6 +4165,16 @@ export class AgentControl {
       const echoed = items.find(item => item.threadId === threadId && item.messageId && thread?.messages.some(message => message.role === 'user' && message.id === item.messageId))
       const head = echoed ?? items.find(item => item.threadId === threadId && !held(item))
       if (!head) continue
+      // No provider echo. Release just this restart, without claiming it arrived or sending it again (ADR-0076).
+      if (!echoed && head.status === 'uncertain' && restartOnly(head)) {
+        this.runFollowup(threadId, async () => {
+          await this.limitRestart?.setAside(head)
+          this.outbox = this.outbox.filter(o => !restartSend(head, o))
+          await this.persist()
+          await this.followupStore.setAsideRestart(head.id)
+        }, { failure: 'Could not save the follow-up queue.' })
+        continue
+      }
       // Native idle status can precede turn/completed. A still-running outcome is
       // neither permission to dispatch nor a terminal failure requiring review. A compaction that failed is one, though the
       // thread still rests on the completed turn before it (ADR-0127).
@@ -4247,7 +4256,7 @@ export class AgentControl {
           { failure: 'Could not save the follow-up queue. The wake-up was not sent.' })
         continue
       }
-      let requeued = false
+      let recheck = false
       this.runFollowup(threadId, async () => {
         if (confirmed) { await this.followupStore.settle(first.id, 'accepted'); return }
         let claimed = false, sent = false, sentCommandId: string | undefined
@@ -4342,7 +4351,7 @@ export class AgentControl {
             const outcome = error instanceof WakeUpNoLongerDue ? 'withdrawn' : sent || item?.messageId && this.thread(threadId).messages.some(m => m.role === 'user' && m.id === item.messageId) ? 'told'
               : this.outbox.some(o => o.id === item?.commandId) ? undefined : 'failed'
             await (outcome ? this.settleWatcherWakeUp(first, outcome) : this.followupStore.settle(first.id, 'uncertain', failure))
-          } else if (claimed && error instanceof WakeUpNoLongerDue) { await this.pruneWakeUps([first.id]); requeued = true }
+          } else if (claimed && error instanceof WakeUpNoLongerDue) { await this.pruneWakeUps([first.id]); recheck = true }
           else if (claimed && isAutoNewsOnly(first)) {
             // Hidden news leaves once its send is known to have gone. One that surely did not go waits again, a little
             // later, so a send the provider keeps refusing is not tried again at once; one that may have gone waits for
@@ -4358,12 +4367,8 @@ export class AgentControl {
             const accepted = item?.messageId && this.thread(threadId).messages.some(m => m.role === 'user' && m.id === item.messageId)
             const outcome = accepted ? 'accepted' : this.outbox.some(o => o.id === item?.commandId) ? 'uncertain' : 'failed'
             const offered = sentCommandId !== undefined && this.wakeUpsOffered.has(sentCommandId)
-            // A resume note its provider refused leaves the queue, so the thread's own messages never wait behind it (#1187).
-            // One that failed before it was offered, as when the thread could not be read, waits for Resume queue as before.
-            if (outcome === 'failed' && offered && (first.news?.some(isRestartNews) && isResumeNoteText(first.text)
-              || first.news?.some(isLimitRestartNews) && isLimitRestartNoteText(first.text))) {
-              await this.followupStore.dropFailedResume(first.id, kept => queuedWakeUpText(kept, { tool: this.wakeUpGuard?.tool(threadId) ?? false }), failure)
-            } else await this.followupStore.settle(first.id, outcome, failure)
+            recheck = await this.followupStore.settleDelivery(first, outcome, offered,
+              kept => queuedWakeUpText(kept, { tool: this.wakeUpGuard?.tool(threadId) ?? false }), failure) === 'recheck'
             // A Watcher send's outcome is read from its queue item, and a takeover's queue cancel removes a failed item.
             // The native input that refused this send also takes the thread over, so Watcher records the outcome now,
             // before that cancel can run; read later, the operation would stay dispatching with nothing left to settle it.
@@ -4375,7 +4380,7 @@ export class AgentControl {
           await this.finishTurn(turn, failure)
         }
       }, { failure: 'Could not save follow-up delivery state. Refresh before making changes.',
-        repump: () => requeued || this.followupStore.peek().items.find(i => i.threadId === threadId && !held(i))?.id !== first.id })
+        repump: () => recheck || this.followupStore.peek().items.find(i => i.threadId === threadId && !held(i))?.id !== first.id })
     }
   }
   private async interruptThread(command: Extract<AgentCommand, { type: 'interrupt' }>): Promise<AgentState> {

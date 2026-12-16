@@ -106,6 +106,13 @@ note the provider was offered goes this way: one that failed before that, as whe
 left "Not sent" for Resume queue, as above. A note that may have gone stays unconfirmed, as before, and a note an
 earlier build left "Not sent" still waits for Resume queue.
 
+December 16, 2026 amendment to decision 7. If the provider never confirms a standalone automatic restart note,
+Sotto sets it aside so the user can send a message. This includes a note interrupted by Sotto closing and the
+restart notes for a limit or work left (ADR-0144). Sotto checks for a matching message first. If it finds none,
+it saves the outbox without that note's send before taking the note out of the queue. It can complete that step
+after another restart. It never repeats the note or records it as delivered. A user's prompt and a wake-up that
+also carries other news still wait for confirmation.
+
 ## Consequences
 
 - A resumed thread has one more user-role message than the user wrote, marked as Sotto's.

@@ -146,6 +146,28 @@ describe('resuming threads after a restart', () => {
     expect(f.control.get().followups ?? []).toEqual([])
   })
 
+  it('sets an unconfirmed automatic restart aside without repeating it and accepts a new message', async () => {
+    class LostAck extends Host {
+      override async execute(c: AgentHostCommand): Promise<AgentHostResult> {
+        if (c.type === 'send' && c.wakeUp) { this.attempts.push(c); return { accepted: false, uncertain: true } }
+        return super.execute(c)
+      }
+    }
+    const host = new LostAck()
+    await host.connect()
+    host.update('workshop', { status: 'idle', lastTurn: { id: 't1', status: 'interrupted' } })
+    const f = await fixture({ saved: [stopped()], host })
+    await expect.poll(() => sends(host).length).toBe(1)
+    await f.control.followupsSettled()
+    expect(f.control.get().followups ?? []).toEqual([])
+    expect(JSON.parse(await readFile(join(f.root, 'agents.json'), 'utf8')).outbox).toEqual([])
+    await expect.poll(() => saved(f.root)).toEqual([])
+    await f.control.command({ type: 'disconnect' })
+    await f.control.command({ type: 'connect' })
+    await f.control.command({ type: 'manual-send', threadId: 'workshop', draftId: randomUUID(), text: 'Continue here.' })
+    expect(sends(host).map(c => c.text)).toEqual([RESUME_NOTE, 'Continue here.'])
+  })
+
   it('leaves a note that failed before its provider was handed it, as when its save failed, for Resume queue (#1187)', async () => {
     const host = new Host()
     await host.connect()
@@ -229,6 +251,33 @@ async function startWithFailed(host: Host, seed: (store: FollowupStore) => Promi
 }
 
 describe('a thread whose history is read only after Sotto restarts', () => {
+  it.each(['restart', 'paired', 'user', 'mixed'] as const)('recovers only a standalone interrupted restart on disk (%s)', async kind => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-restart-resume-')); roots.push(root)
+    const store = new FollowupStore(root); await store.load()
+    if (kind === 'user') await store.enqueue({ threadId: 'workshop', draftId: randomUUID(), text: RESUME_NOTE, attachments: [] })
+    else {
+      if (kind === 'mixed') await store.queueWakeUp('workshop', babysitNews, items => queuedWakeUpText(items, { tool: false }), 'unknown')
+      await queueRestartNote(store)
+    }
+    await store.claim(store.peek().items[0]!.id)
+    const unrelated = { id: randomUUID(), type: 'send', provider: 'codex', threadId: 'docs', messageId: randomUUID(), draftId: randomUUID() }
+    const path = join(root, 'agents.json')
+    if (kind === 'paired') {
+      const item = store.peek().items[0]!
+      await writeFile(path, JSON.stringify({ configuration: { provider: 'codex' }, activeThreadId: null, activeProjectId: null, draft: '', draftThreadId: null,
+        composing: false, outbox: [unrelated, { id: item.commandId, messageId: item.messageId, threadId: item.threadId, type: 'send', wakeUp: true }] }))
+    }
+    const host = new Host()
+    const credentials = await testCredentials(root, { mode: 'unavailable' })
+    const control = createAgentControl({ schedule: immediatePublishScheduler, directory: root, host, credentials, reasoner: e2eAgentReasoner })
+    controls.push(control)
+    control.useRestartResume({ due: () => true, sending: () => undefined, unsent: () => undefined })
+    await control.start(); await control.command({ type: 'connect' }); await control.followupsSettled()
+    expect(control.get().followups?.map(i => i.status) ?? []).toEqual(kind === 'user' || kind === 'mixed' ? ['uncertain'] : [])
+    if (kind === 'paired') expect(JSON.parse(await readFile(path, 'utf8')).outbox).toEqual([unrelated])
+    expect(sends(host)).toHaveLength(0)
+  })
+
   it('sends the resume note when the first read finds the turn the restart cut off, unopened', async () => {
     const host = new UnreadHost({ id: 't1', status: 'interrupted' })
     const f = await fixture({ saved: [stopped()], host })

@@ -7,6 +7,8 @@ import {
 } from '../../shared/limitRestart'
 import { isThreadClosed, isThreadTurnRunning } from '../../shared/threadActivity'
 import { AtomicJsonStore } from '../storage/atomicJsonStore'
+import { UNKNOWN_TURN, type QueuedFollowup } from './followups'
+import { isLimitRestartNews } from './wakeUp'
 import { watcherBackgroundWorkCount } from './watcherWakeUp'
 
 const RECORDS_MAX = 500
@@ -196,6 +198,21 @@ export class LimitRestart {
   /** The restart that stands for a thread, as clients read it. */
   scheduled(threadId: string): ScheduledRestart | undefined { return this.shown.get(threadId) }
 
+  /** Remember which failed turn an unconfirmed note covered before its queue entry goes. Watcher can see
+   * that same turn again on its next reset or after Sotto restarts. A later failure is a new decision. */
+  async setAside(item: Readonly<QueuedFollowup>): Promise<void> {
+    const news = item.news?.find(isLimitRestartNews)
+    const { threadId, resumeAfterTurnId: turnId } = item
+    if (!news || !turnId || turnId === UNKNOWN_TURN) return
+    const record = this.records.get(threadId)
+    if (record && (record.stoppedAt !== news.since || record.provider !== news.provider)) return
+    this.set({ threadId, turnId, provider: news.provider, stoppedAt: news.since, restarts: news.restarts, sent: true,
+      ...news.cause ? { cause: news.cause } : {} })
+    // A failed save must leave this note in the queue. A later pass can finish setting it aside.
+    this.saved = ''
+    await this.store.writeLatest(() => ({ version: 1, threads: this.savedRecords() }))
+  }
+
   /** Settles until the restart under way, if any, has handed over its notes; for tests and for closing. */
   async settled(): Promise<void> { await this.firing }
 
@@ -329,7 +346,7 @@ export class LimitRestart {
     const record = this.records.get(thread.id)
     // Already scheduled, or its note is on its way; one sent counts toward three in a row.
     if (record && !record.sent || this.delivering.has(thread.id)) return false
-    if (record?.sent && record.restarts >= LIMIT_RESTARTS_IN_A_ROW_MAX) return false
+    if (record?.sent && (record.turnId === turn.id || record.restarts >= LIMIT_RESTARTS_IN_A_ROW_MAX)) return false
     return isThreadProviderConnected(this.options.control.host(), thread)
   }
 

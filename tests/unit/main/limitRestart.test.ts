@@ -1,11 +1,12 @@
 // @vitest-environment node
+import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LIMIT_RESTART_CHECK_MS, LIMIT_RESTART_REPORT_MS, LIMIT_RESTART_RETRY_MS, LimitRestart, type LimitRestartControl } from '../../../src/main/agents/limitRestart'
 import { EMPTY_AGENT_HOST, type AgentHostSnapshot, type AgentThread } from '../../../src/shared/agents'
-import { LIMIT_RESTART_GRACE_MS, LIMIT_RESTART_HORIZON_MS, LIMIT_RESTARTS_IN_A_ROW_MAX, limitRestartNote, type LimitRestartNews } from '../../../src/shared/limitRestart'
+import { LIMIT_RESTART_GRACE_MS, LIMIT_RESTART_HORIZON_MS, LIMIT_RESTARTS_IN_A_ROW_MAX, WORK_LEFT_RESTART_NOTE, limitRestartNote, type LimitRestartNews } from '../../../src/shared/limitRestart'
 import type { AgentControl } from '../../../src/main/agents/control'
 import type { AgentHost, AgentHostCommand, AgentHostResult } from '../../../src/main/agents/host'
 import { E2EAgentHost, e2eAgentReasoner } from '../../../src/main/e2e/agentEffects'
@@ -396,6 +397,49 @@ const controls: AgentControl[] = []
 afterEach(async () => { for (const c of controls.splice(0)) { c.dispose(); await c.privacyChanged() } })
 
 describe('the coordinator restarting a thread a usage limit stopped', () => {
+  it('sets aside an unconfirmed work-left note once across an idle gap, restart and reconnect', async () => {
+    class LostAck extends Host {
+      override async execute(c: AgentHostCommand): Promise<AgentHostResult> {
+        if (c.type === 'send' && c.wakeUp) { this.attempts.push(c); return { accepted: false, uncertain: true } }
+        return super.execute(c)
+      }
+    }
+    const root = await mkdtemp(join(tmpdir(), 'sotto-limit-restart-')); roots.push(root)
+    const host = new LostAck()
+    await host.connect()
+    host.update('workshop', { status: 'error', lastTurn: { id: 'failed-1', status: 'failed' } })
+    let now = START
+    const open = async () => {
+      const credentials = await testCredentials(root, { mode: 'unavailable' })
+      const control = createAgentControl({ schedule: immediatePublishScheduler, directory: root, host, credentials, reasoner: e2eAgentReasoner, restartStoppedThreads: true })
+      controls.push(control)
+      const timers = new Set<() => void>()
+      const restart = new LimitRestart({ directory: root, enabled: () => true, now: () => now, watched: () => ['workshop'],
+        control: { host: () => control.watcherSnapshot(), thread: id => control.liveThread(id), deliverWakeUp: (id, news, options) => control.deliverWakeUp(id, news, options) },
+        schedule: callback => { timers.add(callback); return () => { timers.delete(callback) } } })
+      restarts.push(restart)
+      control.useLimitRestart(restart)
+      await restart.start(); await control.start(); await control.command({ type: 'connect' })
+      for (const callback of [...timers]) callback()
+      await restart.settled(); await control.followupsSettled()
+      return { control, restart }
+    }
+    const first = await open()
+    const sends = () => host.attempts.filter(c => c.type === 'send').map(c => c.text)
+    expect(sends()).toEqual([WORK_LEFT_RESTART_NOTE])
+    expect(first.control.get().followups ?? []).toEqual([])
+    await first.restart.close(); first.control.dispose()
+    now += 60 * 60_000
+    const next = await open()
+    await next.control.command({ type: 'disconnect' }); await next.control.command({ type: 'connect' })
+    await next.control.command({ type: 'manual-send', threadId: 'workshop', draftId: randomUUID(), text: 'Continue here.' })
+    expect(sends()).toEqual([WORK_LEFT_RESTART_NOTE, 'Continue here.'])
+    await next.restart.close(); next.control.dispose()
+    host.update('workshop', { status: 'error', lastTurn: { id: 'failed-2', status: 'failed' } })
+    await open()
+    expect(sends()).toEqual([WORK_LEFT_RESTART_NOTE, 'Continue here.', WORK_LEFT_RESTART_NOTE])
+  })
+
   it('publishes the scheduled restart, takes it back on Don’t restart, and sends the note as Sotto’s wake-up at the reset', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sotto-limit-restart-')); roots.push(root)
     const host = new Host()
