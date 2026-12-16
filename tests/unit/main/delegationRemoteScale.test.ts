@@ -40,7 +40,13 @@ async function updateWith(history: number) {
   const before = await stat(settledPath).then(file => file.size, () => 0)
   push!('parent-new', { source: 'delegation', items: [{ delegationId: THERE, threadId: 'child-new', outcome: 'background' }] }, [])
   await expect.poll(() => told.length).toBe(1)
-  const live = (await readFile(join(root, 'delegation-remote.json'), 'utf8')).length
+  // tell() persists `told: 'background'` after delivery returns, so wait for that write before measuring the live file (#1898).
+  let live = 0
+  await expect.poll(async () => {
+    const raw = await readFile(join(root, 'delegation-remote.json'), 'utf8')
+    live = raw.length
+    return (JSON.parse(raw) as { delegations?: { delegation?: string; told?: string }[] }).delegations?.find(item => item.delegation === THERE)?.told
+  }).toBe('background')
   const appended = await stat(settledPath).then(file => file.size, () => 0) - before
   // The history is still there to read.
   expect(remote.list('parent-old')).toHaveLength(20)
