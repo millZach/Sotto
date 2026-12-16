@@ -107,13 +107,6 @@ export function providerKey(provider: string): ProviderKey {
   return providerIdOfLabel(provider) ?? OTHER_NAMES[provider.trim().toLocaleLowerCase()] ?? 'other'
 }
 
-/** Sotto's badge glyph for an agent provider; an unknown provider gets its initial. */
-export function providerGlyph(provider: string): string {
-  const glyphs: Readonly<Record<ProviderKey, string>> = { claude: 'C', codex: '›_', grok: 'X', devin: 'D', muse: 'M', opencode: 'O', cursor: 'Cu', deepseek: 'DS', hermes: 'H', pi: 'π', antigravity: 'AG', other: provider.trim().charAt(0).toLocaleUpperCase() }
-  const glyph = glyphs[providerKey(provider)]
-  return glyph === '' ? '?' : glyph
-}
-
 const clockTime = localeFormatter({ hour: 'numeric', minute: '2-digit' })
 /** "2:02 pm" in the window's own locale; empty when the moment cannot be read. One formatter serves every call (#1328). */
 export function clockLabel(at: number): string {

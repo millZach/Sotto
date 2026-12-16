@@ -51,7 +51,6 @@ export function pageSlotState(slot: symbol): PageSlotState {
   if (idleCards.includes(slot)) return 'running'
   return liveInView().indexOf(slot) < room() ? 'running' : 'crowded'
 }
-export const mayRunPage = (slot: symbol): boolean => pageSlotState(slot) === 'running'
 
 /** Runs a crowded page now, stopping the running page that came into view first. */
 function runCrowded(slot: symbol): void {
