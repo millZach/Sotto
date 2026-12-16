@@ -16,6 +16,7 @@ import { ProviderMark } from '../agents/ProviderMark'
 import { useOptionalAgents } from '../agents/AgentContext'
 import { savedMachines, type SavedMachine } from '../state/hostsState'
 import { useOwlFeature } from '../state/owlFeature'
+import { SharedBridgeStore, useSharedBridgeValue } from './sharedBridgeStore'
 import { useWatcherRoom } from './watcherRoom'
 
 /**
@@ -39,44 +40,12 @@ export function useThreadMovesBridge(bridge: ThreadMovesBridge | undefined = sta
  * The machines this computer is paired with and whether each is connected now, shared by every surface that offers a move
  * so the hosts bridge is read once however many panes are open. Kept current by main's pushes; forgotten once unused.
  */
-class MachinesConnected {
-  private state: HostsState | null = null
-  private readonly listeners = new Set<() => void>()
-  private bridge: HostsBridge | null = null
-  private users = 0
-  private stop: (() => void) | null = null
-  readonly subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  readonly get = (): HostsState | null => this.state
-  use(bridge: HostsBridge): () => void {
-    if (this.bridge !== bridge) { this.stop?.(); this.stop = null; this.users = 0; this.bridge = bridge; this.set(null) }
-    if (this.users++ === 0) {
-      let pushed = false
-      this.stop = bridge.onChanged(state => { pushed = true; this.set(state) })
-      void bridge.get().then(state => { if (!pushed && this.bridge === bridge && this.users > 0) this.set(state) }, () => undefined)
-    }
-    let stopped = false
-    return () => {
-      if (stopped || this.bridge !== bridge) return
-      stopped = true
-      if (--this.users === 0) { this.stop?.(); this.stop = null; this.set(null) }
-    }
-  }
-  private set(state: HostsState | null): void {
-    if (this.state === state) return
-    this.state = state
-    for (const listener of [...this.listeners]) listener()
-  }
-  /** For tests: forget everything. */
-  clear(): void { this.stop?.(); this.stop = null; this.users = 0; this.bridge = null; this.state = null }
-}
-export const machinesConnected = new MachinesConnected()
+export const machinesConnected = new SharedBridgeStore<HostsBridge, HostsState>(bridge => bridge.get())
 
 /** The paired machines a move could go to, connected or not; empty while moving is not offered. */
 export function useMoveMachines(offered: boolean, bridge: HostsBridge | undefined = standIn?.hosts ?? window.sotto?.hosts): readonly SavedMachine[] {
-  const active = offered ? bridge : undefined
-  useEffect(() => active ? machinesConnected.use(active) : undefined, [active])
-  const state = useSyncExternalStore(machinesConnected.subscribe, machinesConnected.get)
-  return useMemo(() => active ? savedMachines(state) ?? [] : [], [active, state])
+  const state = useSharedBridgeValue(machinesConnected, offered ? bridge : undefined)
+  return useMemo(() => savedMachines(state) ?? [], [state])
 }
 
 /**
@@ -366,54 +335,19 @@ function MoveThreadsSheet({ request, bridge }: { readonly request: MoveSheetRequ
  * Every move's card as main last sent them, shared by Watcher's conversation: read once when it appears, then kept current
  * by main's pushes, which come only when a card changes. Nothing reads on a timer.
  */
-class MoveCardsStore {
-  private view: ThreadMovesView | null = null
-  private readonly listeners = new Set<() => void>()
-  private bridge: ThreadMovesBridge | null = null
-  private users = 0
-  private stop: (() => void) | null = null
-  readonly subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener) } }
-  readonly get = (): ThreadMovesView | null => this.view
-  use(bridge: ThreadMovesBridge): () => void {
-    if (this.bridge !== bridge) { this.stop?.(); this.stop = null; this.users = 0; this.bridge = bridge; this.set(null) }
-    if (this.users++ === 0) {
-      // A push that answers before the first read is newer than it, so that read is dropped.
-      let pushed = false
-      this.stop = bridge.onChanged(view => { pushed = true; this.set(view) })
-      void bridge.read().then(view => { if (!pushed && this.bridge === bridge && this.users > 0) this.set(view) }, () => undefined)
-    }
-    let stopped = false
-    return () => {
-      if (stopped || this.bridge !== bridge) return
-      stopped = true
-      if (--this.users === 0) { this.stop?.(); this.stop = null; this.set(null) }
-    }
-  }
-  private set(view: ThreadMovesView | null): void {
-    if (this.view === view) return
-    this.view = view
-    for (const listener of [...this.listeners]) listener()
-  }
-  /** For tests: forget everything. */
-  clear(): void { this.stop?.(); this.stop = null; this.users = 0; this.bridge = null; this.view = null }
-}
-export const moveCardsStore = new MoveCardsStore()
+export const moveCardsStore = new SharedBridgeStore<ThreadMovesBridge, ThreadMovesView>(bridge => bridge.read())
+const useMoveView = (bridge?: ThreadMovesBridge): ThreadMovesView | null =>
+  useSharedBridgeValue(moveCardsStore, useThreadMovesBridge(bridge))
 const NO_CARDS: readonly ThreadMoveCard[] = []
 
 /** Every move's card, or none where moving is not offered and until the first read answers. */
 export function useMoveCards(bridge?: ThreadMovesBridge): readonly ThreadMoveCard[] {
-  const active = useThreadMovesBridge(bridge)
-  useEffect(() => active ? moveCardsStore.use(active) : undefined, [active])
-  const view = useSyncExternalStore(moveCardsStore.subscribe, moveCardsStore.get)
-  return active ? view?.cards ?? NO_CARDS : NO_CARDS
+  return useMoveView(bridge)?.cards ?? NO_CARDS
 }
 const NO_PROPOSALS: readonly ThreadMoveProposal[] = []
 /** Watcher's proposals from the user's words, as main last sent them, or none where moving is not offered. */
 export function useMoveProposals(bridge?: ThreadMovesBridge): readonly ThreadMoveProposal[] {
-  const active = useThreadMovesBridge(bridge)
-  useEffect(() => active ? moveCardsStore.use(active) : undefined, [active])
-  const view = useSyncExternalStore(moveCardsStore.subscribe, moveCardsStore.get)
-  return active ? view?.proposals ?? NO_PROPOSALS : NO_PROPOSALS
+  return useMoveView(bridge)?.proposals ?? NO_PROPOSALS
 }
 
 /** A thread as a move's card names it, and what a press on its name does: what Watcher's conversation provides. */
