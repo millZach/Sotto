@@ -66,7 +66,7 @@ export async function opencodeFixture(root?: string, requestTimeoutMs = 3000, se
     // A settings change comes back with the snapshot the adapter itself confirmed (#318), and its answer can be lost.
     // A new client on disk: every process started from now on reports the new version, as `opencode --version` would.
     clientUpdate: { provider: 'opencode' as const, install: async () => { await script({ version: '2.0.40' }); return '2.0.40' } },
-    settings: { snapshot: true, loseConfirmation: () => script({ delay: { 'session.update': requestTimeoutMs + 1000, 'session.switchModel': requestTimeoutMs + 1000 } }) },
+    settings: { snapshot: true, loseConfirmation: () => script({ loseAnswer: { 'session.update': true, 'session.switchModel': true } }) },
     protocol: { promptMethod: 'session.prompt', resumeMethod: 'session.messages', permissionDecision: (record: RecordedRpc): boolean | undefined =>
       record.method === 'session.permission.reply' ? record.params?.decision === 'once' ? true : record.params?.decision === 'reject' ? false : undefined : undefined },
     sessions: {
@@ -78,7 +78,8 @@ export async function opencodeFixture(root?: string, requestTimeoutMs = 3000, se
       end: (id: string) => actionAndWait(id, { type: 'background-end' }) },
       typeInProvider: (id: string, text: string) => action(id, { type: 'takeover', text }), completeTurn: (id: string, text: string) => action(id, { type: 'complete', text }),
       raiseQuestion: (id: string, text: string) => action(id, { type: 'question', text }), raisePermission: (id: string, text: string) => action(id, { type: 'permission', text }),
-      delayNextAck: async (method: string) => script({ delay: { [method]: requestTimeoutMs + 1000 } }), requests,
+      // Scripts a lost acknowledgement by cutting the response connection instead of waiting out the request deadline.
+      delayNextAck: async (method: string) => script({ loseAnswer: { [method]: true } }), requests,
       restart: async () => { adapter.disconnect(); await adapter.closed(); return opencodeFixture(root, requestTimeoutMs, session, options) } },
     cleanup: async () => {
       adapter.disconnect(); await adapter.closed()
