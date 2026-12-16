@@ -11,6 +11,7 @@ import { followupStoreOf } from '../fixtures/followupQueue'
 import { lendSendStages, SendStageClock } from '../../src/main/agents/sendStages'
 import { STEER_NOT_TAKEN } from '../../src/shared/agents'
 import { REQUEUE_NOT_SAVED } from '../../src/main/agents/control'
+import { MuseRpc } from '../../src/main/agents/museRpc'
 
 describeAdapterContract('Muse MSP', session => museFixture(undefined, undefined, session), museFixtureSkips)
 
@@ -539,6 +540,30 @@ it('fails a prompt whose host ends after the turn acknowledgement and before mes
     await f.driver.completeTurn(id, 'Recovered after process loss')
     await expect.poll(async () => (await thread(f, id)).status).toBe('idle')
   } finally { await f.cleanup() }
+})
+
+it('checks both Muse permission modes together even when the first check gets no answer', async () => {
+  const f = await museFixture()
+  const request = MuseRpc.prototype.request
+  const modes: string[] = []
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const probe = vi.spyOn(MuseRpc.prototype, 'request').mockImplementation(async function (this: MuseRpc, method, params, timeout) {
+    if (method === 'session/start') {
+      const mode = (params as { approvalMode: string }).approvalMode
+      modes.push(mode)
+      if (mode === 'onRequest') { await held; throw new Error('No acknowledgement') }
+    }
+    return request.call(this, method, params, timeout)
+  })
+  try {
+    const connecting = f.host.connect()
+    try {
+      await expect.poll(() => modes.length).toBeGreaterThan(0)
+      expect([...modes]).toEqual(['onRequest', 'allowAll'])
+    } finally { release(); await connecting }
+    expect((await f.host.snapshot()).models[0]?.runtimeModes).toEqual(['approval-required', 'full-access'])
+  } finally { probe.mockRestore(); await f.cleanup() }
 })
 
 it('offers the permission modes the client let a probe select, and only those (ADR-0079)', async () => {
