@@ -37,6 +37,8 @@ interface Job {
   error?: string
   /** A check is running; the tool runs one at a time. */
   checking: boolean
+  /** Set once the job thread's tool has been revoked, so repeated teardown calls revoke it once. */
+  revoked: boolean
 }
 const running = (job: Job | undefined): job is Job => job !== undefined && (job.phase === 'starting' || job.phase === 'running')
 /**
@@ -64,6 +66,7 @@ const workingOn = (job: Job, next: 'tile' | 'first'): string => {
  */
 export class HostProviderJobs implements HostProviderJobSource {
   private current: Job | undefined
+  private closed = false
   private readonly listeners = new Set<() => void>()
   private revokeTool: ((threadId: string) => void) | undefined
   private readonly unsubscribe: (() => void)[]
@@ -103,8 +106,9 @@ export class HostProviderJobs implements HostProviderJobSource {
     if (job.checking) return { isError: true, result: { message: 'A check is already running for this provider. Wait for it, then read provider_status.' } }
     return this.check(job)
   }
-  /** Quitting ends the job the way Stop does, without waiting on the thread. */
+  /** Quitting ends the job the way Stop does, without waiting on the thread. Later start commands return without starting anything. */
   close(): void {
+    this.closed = true
     for (const off of this.unsubscribe) off()
     const job = this.current
     if (!running(job)) return
@@ -113,6 +117,7 @@ export class HostProviderJobs implements HostProviderJobSource {
   }
 
   private async start(command: Extract<HostsCommand, { type: 'start-provider-job' }>): Promise<void> {
+    if (this.closed) return
     const name = PROVIDER_LABELS[command.provider]
     if (running(this.current)) throw new Error(workingOn(this.current, 'first'))
     const busy = this.options.busy?.()
@@ -127,48 +132,60 @@ export class HostProviderJobs implements HostProviderJobSource {
     const jobCase = hostProviderJobCase(status)
     if (!jobCase) throw new Error(t`${{ host: host.name }}'s host can already use ${name}, so there is nothing for an agent to install, update or fix. Nothing was started.`)
     const job: Job = { id: command.id, hostId: command.hostId, host: host.name, provider: command.provider, case: jobCase, modelName: model.name,
-      threadTitle: hostProviderJobTitle(jobCase, command.provider, host.name), phase: 'starting', checking: false }
+      threadTitle: hostProviderJobTitle(jobCase, command.provider, host.name), phase: 'starting', checking: false, revoked: false }
     this.current = job
     this.emit()
     const brief = hostProviderBrief({ host: host.name, target: host.target, sshPort: host.sshPort, provider: command.provider, case: jobCase,
       version: status?.version || undefined, requiredVersion: status?.requiredVersion, message: status?.error })
     try {
-      await this.options.threads.start({ title: job.threadTitle, modelId: model.id, brief, created: threadId => { job.threadId = threadId; this.emit() } })
+      await this.options.threads.start({
+        title: job.threadTitle, modelId: model.id, brief,
+        created: threadId => {
+          job.threadId = threadId
+          if (this.startupEnded(job)) this.end(job)
+          if (this.current === job && !this.closed) this.emit()
+        },
+      })
     } catch (error) {
-      if (this.current !== job || job.phase !== 'starting') return
-      const message = error instanceof Error ? error.message : t`The thread could not start.`
       this.end(job)
+      if (this.startupEnded(job)) return
+      const message = error instanceof Error ? error.message : t`The thread could not start.`
       // No thread: nothing was started, and the tile says why. A thread that did not take its brief stays to look at.
       if (!job.threadId) { this.current = undefined; this.emit(); throw new Error(t`${message} Nothing was started.`, { cause: error }) }
       job.phase = 'failed'; job.error = t`The thread ${{ title: job.threadTitle }} did not start working. ${message} Nothing was changed on ${{ host: job.host }}.`
       this.emit()
       return
     }
-    if (this.current !== job) return
-    // Stopped while the thread was being made: the brief went after the stop could interrupt anything, so interrupt now.
-    if (job.phase === 'stopped') { await this.interruptStopped(job); return }
-    if (job.phase !== 'starting') return
+    // Found during startup (a provider_check finished before threads.start settled): leave the thread to tell the user.
+    if (job.phase === 'found') return
+    // Stopped, replaced or closed while the thread was being made: the brief went after the stop could interrupt anything,
+    // so revoke the tool and interrupt the turn it began unless Sotto is closing.
+    if (this.startupEnded(job)) {
+      this.end(job)
+      if (!this.closed && job.threadId) await this.interrupt(job.threadId)
+      return
+    }
     job.phase = 'running'
     this.emit()
-    // Found meanwhile, by a check the user or the host ran: the job is already over.
-    this.hostsChanged()
+    const archived = this.threadsChanged()
+    if (archived) { await archived; return }
+    // Forgotten or found meanwhile, by a check the user or the host ran: the job is already over.
+    const hostChanged = this.hostsChanged()
+    if (hostChanged) await hostChanged
   }
+  /** Whether a starting job has already stopped, ended, been replaced or been closed. */
+  private startupEnded(job: Job): boolean { return this.closed || this.current !== job || job.phase !== 'starting' }
+  private interrupt(threadId: string): Promise<void> { return this.options.threads.interrupt(threadId).catch(() => undefined) }
   private async stop(id: string): Promise<void> {
     const job = this.current
     if (job?.id !== id || !running(job)) return
     job.phase = 'stopped'
     this.end(job)
     this.emit()
-    if (job.threadId) await this.options.threads.interrupt(job.threadId).catch(() => undefined)
-  }
-  /** A job stopped before its thread took the brief: the tool goes and the turn the brief began is interrupted. */
-  private async interruptStopped(job: Job): Promise<void> {
-    if (!job.threadId) return
-    this.end(job)
-    await this.options.threads.interrupt(job.threadId).catch(() => undefined)
+    if (job.threadId) await this.interrupt(job.threadId)
   }
   /** The job is over: its thread's tool goes. */
-  private end(job: Job): void { if (job.threadId) this.revokeTool?.(job.threadId) }
+  private end(job: Job): void { if (job.threadId && !job.revoked) { job.revoked = true; this.revokeTool?.(job.threadId) } }
   /** The host found the provider and can start it: the job ends there, and the tile offers Sign in. */
   private found(job: Job): void {
     if (!running(job)) return
@@ -209,17 +226,19 @@ export class HostProviderJobs implements HostProviderJobSource {
       whereTheHostLooks: providerLookupOrder(job.provider), officialInstall: PROVIDER_INSTALL_METHODS[job.provider] }
   }
   /** A host's providers changed: a job whose provider the host now finds is over, whoever made the host look again. */
-  private hostsChanged(): void {
+  private hostsChanged(): Promise<void> | undefined {
     const job = this.current
-    if (!running(job) || job.phase !== 'running') return
+    if (!running(job) || job.phase !== 'running') return undefined
     // A host forgotten meanwhile has no tile to follow the job and nothing its tool may reach: the job stops.
-    if (!this.options.hosts.host(job.hostId)) { void this.stop(job.id); return }
+    if (!this.options.hosts.host(job.hostId)) return this.stop(job.id)
     if (hostProviderFound(this.options.hosts.provider(job.hostId, job.provider))) this.found(job)
+    return undefined
   }
   /** The threads changed: archiving the job's thread stops the job, as archiving a host setup thread stops its setup. */
-  private threadsChanged(): void {
+  private threadsChanged(): Promise<void> | undefined {
     const job = this.current
-    if (running(job) && job.phase === 'running' && job.threadId && this.options.threads.thread(job.threadId)?.archived) void this.stop(job.id)
+    if (running(job) && job.phase === 'running' && job.threadId && this.options.threads.thread(job.threadId)?.archived) return this.stop(job.id)
+    return undefined
   }
   private emit(): void { for (const listener of this.listeners) listener() }
 }
