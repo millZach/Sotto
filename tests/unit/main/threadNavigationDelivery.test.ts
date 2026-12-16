@@ -124,6 +124,50 @@ describe('navigation independent of action latency', () => {
   })
 
 
+  it('observes idle watched Claude threads without launching a client for each, keeping live work and sends', async () => {
+    const f = await fixture()
+    const snapshot = await f.host.snapshot()
+    const docs = snapshot.threads.find(thread => thread.id === 'docs')!
+    Object.assign(docs, { providerId: 'claude', status: 'idle', requests: [] })
+    snapshot.threads.find(thread => thread.id === 'workshop')!.providerId = 'codex'
+    snapshot.threads.push({ ...docs, id: 'watcher' })
+    const target = { hostId: snapshot.hostId ?? randomUUID(), threadId: 'watcher' }
+    vi.spyOn(f.host, 'snapshot').mockResolvedValue(snapshot)
+    const watch = () => {
+      f.control.watcherRecords.mutate(record => {
+        record.current = { target, provider: 'claude', projectId: 'project', creationOperationId: randomUUID(), createdAt: new Date().toISOString() }
+      })
+      f.control.useWatcher({ userCommand: () => undefined, beforeDispatch: command => command, observe: () => undefined,
+        guardOperation: () => undefined, preserveUserQueue: () => false, observedThreadIds: () => ['watcher', 'docs', 'workshop'] })
+      f.control.refreshWatcherObservation()
+    }
+    await f.control.command({ type: 'refresh' })
+    watch()
+    expect(f.host.observeThreads).toHaveBeenLastCalledWith(expect.arrayContaining(['docs', 'workshop']))
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['watcher', 'workshop'])
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60_000)
+    await f.control.command({ type: 'disconnect' })
+    f.host.keepSessionsLive.mockClear()
+    await f.control.command({ type: 'connect' })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['watcher', 'workshop'])
+    await f.restart()
+    watch()
+    await f.control.command({ type: 'connect' })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['watcher', 'workshop'])
+    docs.providerSessionOpen = true
+    await f.control.command({ type: 'refresh' })
+    await f.control.command({ type: 'observe-threads', threadIds: ['docs'] })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['watcher', 'docs', 'workshop'])
+    delete docs.providerSessionOpen
+    await f.control.command({ type: 'refresh' })
+    await f.control.command({ type: 'observe-threads', threadIds: ['workshop'] })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['watcher', 'workshop'])
+    f.host.keepSessionsLive.mockClear()
+    await f.control.commandFromWatcher({ type: 'manual-send', threadId: 'docs', text: 'Continue', draftId: randomUUID() }, { guard: () => undefined })
+    expect(f.host.keepSessionsLive).toHaveBeenCalledWith(expect.arrayContaining(['docs']))
+    expect(f.host.attempts).toContainEqual(expect.objectContaining({ type: 'send', threadId: 'docs' }))
+  })
+
   it('keeps both open panes observed through refresh without moving focus or granting authority', async () => {
     const f = await fixture()
     await f.control.command({ type: 'select-thread', threadId: 'docs' })

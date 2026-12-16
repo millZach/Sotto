@@ -85,3 +85,22 @@ app-server still reading the rollout while every other thread's had answered.
 Now any open that fails while connecting makes that thread an error, as a refused start already did. Codex stays
 connected, its other threads open as usual, and the failed thread's next action opens it again. Only a connection ended
 or replaced while the thread opened still fails the connect. Devin made the same change in ADR-0017.
+
+## Amendment on December 16, 2026 · Observing an idle thread at startup
+
+This amends ADR-0016's November 1 rule and ADR-0081's November 3 recovery check. Opening the desktop on Windows
+started enough provider clients and their tools together to exhaust the computer's available virtual memory.
+The window stayed open after its engine died. Restarting repeated the same work.
+
+- A watch alone can follow an idle Claude Code thread through its log. Watcher itself keeps its session.
+  An existing session, a running turn, a question, monitoring or background work also keeps it live.
+  Queued user work, outbox entries, a send and delegation still ask for their own sessions.
+- A delegation whose outcome is unknown after a restart still gets its exact turn checked on connect.
+  When both threads are settled or archived and quiet, Sotto checks the snapshot without opening a provider
+  client for that check alone. Reading the delegation can still recover its outcome. On the next connection,
+  a restored thread gets the usual history check. No brief is sent again. A working subagent or an open
+  session still needs a client. Historical subagents whose endings are unknown do not start one on their
+  own. They still count in the outcome and in the news that work has settled.
+- Antigravity already launches the local servers in its own profile. Handing the same named entry to that
+  session again starts a second process. Sotto leaves out only an identical local entry when forwarding the
+  user's configuration. A different command, argument or environment still goes to the session.

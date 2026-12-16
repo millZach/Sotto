@@ -1,11 +1,20 @@
 import type { WatcherPhoneOrigin } from '../../shared/watcherPhone'
-import type { AgentCommand, AgentHostSnapshot, AgentSpeed } from '../../shared/agents'
+import type { AgentCommand, AgentHostSnapshot, AgentSpeed, AgentThread } from '../../shared/agents'
+import { threadNeedsAttention } from './watcherWakeUp'
 import type { WatcherNextTurnOptions } from '../../shared/watcherRoom'
 import type { AgentHostCommand } from './host'
 import type { WatcherEvent } from '../../shared/watcherNews'
 import type { CheckpointObservation, PullRequestObservation } from './watcherEvidence'
 import type { HiddenWakeUpOutcome } from './hiddenWakeUp'
 import type { HostThreadsChange } from './control'
+
+/**
+ * Claude can follow a watched thread's log without launching a CLI and its tools. Keep Watcher itself, live sessions
+ * and unfinished work. A send or queue can still start a session independently of the watch (ADR-0038).
+ */
+export function watchNeedsSession(thread: AgentThread | undefined, watcherId: string | undefined): boolean {
+  return thread?.providerId !== 'claude' || thread.id === watcherId || threadNeedsAttention(thread)
+}
 
 /** Main-owned capability. This object never crosses IPC or a socket. */
 export interface WatcherCommandOrigin {
@@ -52,8 +61,8 @@ export interface WatcherControlHooks {
   /** The turn Watcher's own stop interrupted in this thread on this computer, while it may still be ending. */
   stoppedTurn?(threadId: string): string | undefined
   watchedThreadIds?(): string[]
-  /** The watched threads and Watcher's own thread on this computer: Sotto sends to them unasked, so their sessions are live. */
-  liveThreadIds?(): string[]
+  /** Watcher and its watched threads here. The coordinator keeps observing each, even when Claude can follow its log alone. */
+  observedThreadIds?(): string[]
   /** Whether Watcher started this thread. */
   startedByWatcher?(hostId: string, threadId: string): boolean
   /** Whether each queued event may still go, answered in one pass that reads the snapshot and the record once. */

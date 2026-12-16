@@ -101,7 +101,7 @@ import { PrototypeReady } from './prototypeReady'
 import { PrototypeQuestions, startTimer, type PrototypeSendBack } from './prototypeQuestions'
 import { withoutLegacyManagement, type HostAnswerTarget, type HostAttachmentFile, type HostAttachmentFileRequest } from '../../shared/hostProtocol'
 import { agentCommandSchema } from '../../shared/agents'
-import type { WatcherCommand, WatcherCommandOrigin, WatcherControlHooks } from './watcherCommands'
+import { watchNeedsSession, type WatcherCommand, type WatcherCommandOrigin, type WatcherControlHooks } from './watcherCommands'
 import type { DelegationCommand, DelegationControlHooks } from './delegation'
 import type { CouncilControlHooks, CouncilCoordinatorCommand } from '../council/councilService'
 import type { AutomationControlHooks, AutomationCommand } from '../automation/taskRuns'
@@ -2750,13 +2750,14 @@ export class AgentControl {
    */
   private observe(...threadIds: string[]): void {
     const host = this.dependencies.host
-    const live = this.liveSessionIds(threadIds)
+    const watched = this.watcherHooks?.observedThreadIds?.() ?? []
+    const live = this.liveSessionIds(threadIds, watched)
     this.liveSessionsSent = live.join('\n')
     host.keepSessionsLive?.(live)
     host.observeThreads?.([...new Set([
       ...(this.dependencies.observeActiveThread !== false && this.state.activeThreadId ? [this.state.activeThreadId] : []),
       ...(this.state.draftThreadId && this.hasDraft() ? [this.state.draftThreadId] : []),
-      ...this.viewedThreadIds.filter(id => this.threadById(id) !== undefined), ...live])].filter(id => this.threadAvailable(id)))
+      ...this.viewedThreadIds.filter(id => this.threadById(id) !== undefined), ...watched, ...live])].filter(id => this.threadAvailable(id)))
   }
   /**
    * The live-session set: the threads Sotto sends to unasked or waits on, and `extra` (a send's own thread). A thread
@@ -2764,8 +2765,9 @@ export class AgentControl {
    * its messages are held only while it is observed, and the send is confirmed by its echo among them. Without it, a send
    * waiting on its lane to a thread the user moved away from read as unconfirmed although the provider took it.
    */
-  private liveSessionIds(extra: readonly string[] = []): string[] {
-    return [...new Set([...this.watcherHooks?.liveThreadIds?.() ?? [], ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
+  private liveSessionIds(extra: readonly string[] = [], watched = this.watcherHooks?.observedThreadIds?.() ?? []): string[] {
+    const live = watched.filter(id => watchNeedsSession(this.threadById(id), this.watcher.current?.target.threadId))
+    return [...new Set([...live, ...this.delegationHooks?.observedThreadIds() ?? [], ...this.coordinationHooks?.observedThreadIds() ?? [], ...this.councilHooks?.observedThreadIds() ?? [], ...this.automationHooks?.observedThreadIds() ?? [], ...this.queuedThreadIds(),
       ...this.outboxEntries.flatMap(item => item.threadId ? [item.threadId] : []), ...this.threadPrompts.keys(), ...this.draftSends.keys(), ...extra])].filter(id => this.threadAvailable(id))
   }
   /**
@@ -2873,7 +2875,7 @@ export class AgentControl {
   private watcherObservedIds = ''
   refreshWatcherObservation(): void {
     if (this.dependencies.watcherEnabled !== true) return
-    const ids = JSON.stringify(this.watcherHooks?.liveThreadIds?.() ?? [])
+    const ids = JSON.stringify(this.watcherHooks?.observedThreadIds?.() ?? [])
     if (this.watcherObservedIds === ids) return
     this.watcherObservedIds = ids; this.observe()
   }

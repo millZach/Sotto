@@ -377,7 +377,8 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
    * file under `--gemini-dir`, and those of the user's it is handed here.
    */
   private async toolServers(id: string, connection: Connection): Promise<AntigravitySessionServer[]> {
-    const started = await readAntigravityOwnServers(antigravityOwnMcpConfig(this.folders.gemini))
+    const own = await readAntigravityOwnServers(antigravityOwnMcpConfig(this.folders.gemini))
+    const started = own.servers
     if (connection.watcher) {
       connection.stdioMcpServers = started
       const profile = await this.launchProfile(id)
@@ -401,7 +402,9 @@ export class AntigravityAcpHost extends WatcherAcpSessionHost<Alias, ThreadIndex
     if (!this.options.userMcpConfig) { connection.stdioMcpServers = started; return servers }
     // Sotto's own keep their names: a server of the user's with one of them is left out.
     const taken = new Set(servers.map(server => server.name))
-    for (const server of await readAntigravityUserServers(this.options.userMcpConfig, this.httpToolServers)) if (!taken.has(server.name)) servers.push(server)
+    for (const server of await readAntigravityUserServers(this.options.userMcpConfig, this.httpToolServers, own)) {
+      if (!taken.has(server.name)) servers.push(server)
+    }
     connection.stdioMcpServers = [...started, ...servers.filter((server): server is AntigravityStdioServer => 'command' in server)]
     return servers
   }
