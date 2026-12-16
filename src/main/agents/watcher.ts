@@ -1529,7 +1529,7 @@ export class WatcherService implements WatcherControlHooks {
     for (const listener of this.listeners) listener()
   }
   /**
-   * The threads whose sessions stay live for Watcher: those it watches on this computer, and its own thread there, which
+   * The threads Watcher follows here, including idle Claude threads it can follow by log, and its own thread, which
    * Sotto sends wake-ups unasked. Reaped after an idle half hour, an Antigravity Watcher was started again by the next
    * send, and its provider stopped every background task Watcher had running (December 5, 2026).
    */

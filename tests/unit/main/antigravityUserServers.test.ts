@@ -15,6 +15,17 @@ describe('the user’s own agy MCP servers', () => {
     expect(antigravityUserMcpConfig(join('home', 'someone'))).toBe(join('home', 'someone', '.gemini', 'config', 'mcp_config.json'))
   })
 
+  it('does not start an identical local server twice, but keeps a different user configuration', async () => {
+    const own = join(folder, 'own.json')
+    const local = { command: 'local-tools', args: ['--stdio'], env: { MODE: 'first' } }
+    await writeFile(own, JSON.stringify({ mcpServers: { same: local, different: local, disabled: { ...local, disabled: true } } }))
+    await writeFile(config, JSON.stringify({ mcpServers: {
+      same: { env: local.env, command: local.command, args: local.args },
+      different: { ...local, env: { MODE: 'second' } }, disabled: local, another: local,
+    } }))
+    expect((await readAntigravityUserServers(config, true, own)).map(server => server.name)).toEqual(['different', 'disabled', 'another'])
+  })
+
   it('is none when the file is missing, empty, not JSON or not agy’s shape', async () => {
     expect(await readAntigravityUserServers(join(folder, 'missing.json'), true)).toEqual([])
     expect(await read('')).toEqual([])

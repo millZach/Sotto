@@ -124,6 +124,40 @@ describe('navigation independent of action latency', () => {
   })
 
 
+  it('observes idle watched Claude threads without launching a client for each, keeping live work and sends', async () => {
+    const f = await fixture()
+    const snapshot = await f.host.snapshot()
+    const docs = snapshot.threads.find(thread => thread.id === 'docs')!
+    Object.assign(docs, { providerId: 'claude', status: 'idle', requests: [] })
+    snapshot.threads.find(thread => thread.id === 'workshop')!.providerId = 'codex'
+    vi.spyOn(f.host, 'snapshot').mockResolvedValue(snapshot)
+    const watch = () => {
+      f.control.useWatcher({ userCommand: () => undefined, beforeDispatch: command => command, observe: () => undefined,
+        guardOperation: () => undefined, preserveUserQueue: () => false, liveThreadIds: () => ['docs', 'workshop'] })
+      f.control.refreshWatcherObservation()
+    }
+    await f.control.command({ type: 'refresh' })
+    watch()
+    expect(f.host.observeThreads).toHaveBeenLastCalledWith(expect.arrayContaining(['docs', 'workshop']))
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['workshop'])
+    await f.restart()
+    await f.control.command({ type: 'connect' })
+    watch()
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['workshop'])
+    docs.providerSessionOpen = true
+    await f.control.command({ type: 'refresh' })
+    await f.control.command({ type: 'observe-threads', threadIds: ['docs'] })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['docs', 'workshop'])
+    delete docs.providerSessionOpen
+    await f.control.command({ type: 'refresh' })
+    await f.control.command({ type: 'observe-threads', threadIds: ['workshop'] })
+    expect(f.host.keepSessionsLive).toHaveBeenLastCalledWith(['workshop'])
+    f.host.keepSessionsLive.mockClear()
+    await f.control.commandFromWatcher({ type: 'manual-send', threadId: 'docs', text: 'Continue', draftId: randomUUID() }, { guard: () => undefined })
+    expect(f.host.keepSessionsLive).toHaveBeenCalledWith(expect.arrayContaining(['docs']))
+    expect(f.host.attempts).toContainEqual(expect.objectContaining({ type: 'send', threadId: 'docs' }))
+  })
+
   it('keeps both open panes observed through refresh without moving focus or granting authority', async () => {
     const f = await fixture()
     await f.control.command({ type: 'select-thread', threadId: 'docs' })

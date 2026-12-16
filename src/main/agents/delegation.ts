@@ -13,7 +13,7 @@ import { allowedProviders, DYNAMIC_WHY_MAX, isDynamicThread, providerAbilities, 
 import { providerProfile } from '../../shared/providerProfile'
 import { effortLevel, effortRank } from '../../shared/reasoningEfforts'
 import { reportsUsageLimits, type UsageQuotaRead } from '../../shared/usageDashboard'
-import { isThreadClosed, isThreadTurnRunning } from '../../shared/threadActivity'
+import { isThreadClosed, isThreadTurnRunning, isWorkspaceThreadSettled } from '../../shared/threadActivity'
 import { countWorkingThreads, machineWorkingThreadsWarning, workingThreadsWarning, THIS_COMPUTER } from '../../shared/workingThreads'
 import { workerMachineHostId, type WorkerMachineSetting, type WorkerPlacementReceipt } from '../../shared/workerMachine'
 import type { WatcherRefusal } from '../../shared/watcher'
@@ -559,7 +559,7 @@ export class DelegationService {
   /** Threads whose user's own turn pauses delegated sends until it ends (decision 6). */
   private readonly paused = new Set<string>()
   /** Restart proof is checked once connected, then only on a provider reconnect or an explicit read. */
-  private readonly restartPending = new Set<string>()
+  private readonly restartPending = new Map<string, 'snapshot' | 'session'>()
   private restartConnections: string | undefined
   /** Delegations a `delegate` call is still answering: their news goes in the call's result, not a wake-up. */
   private readonly calling = new Set<string>()
@@ -715,7 +715,7 @@ export class DelegationService {
       ? this.options.relayedCallers.tell(callerId, news, replies)
       : this.options.control.deliverWakeUp(callerId, news, { tool: this.options.tool?.(callerId) ?? false }))
     // Register the startup candidates before the coordinator asks which histories to load.
-    for (const record of this.records) if (this.restarted(record)) this.restartPending.add(record.id)
+    this.prepareRestartChecks(threads)
     this.unhook = this.options.control.useDelegation({
       userCommand: (command, threadId, answersQuestion) => this.userCommand(command, threadId, answersQuestion),
       observe: (snapshot, threads) => this.observe(snapshot, threads),
@@ -3001,8 +3001,22 @@ export class DelegationService {
     return (record.deliveryState === 'dispatching' || record.deliveryState === 'uncertain') && !this.sending.has(record.delegatedThreadId)
       && !isThreadTurnRunning(thread) && !this.options.control.hasPendingThreadWork(thread.id)
   }
+  /**
+   * An old unknown survives every restart. Observing its thread starts a provider process and its tools, even before
+   * the provider connects. When both threads are settled and quiet, check the turn already in the snapshot without
+   * starting a session for it. An explicit read can still recover the outcome, and a restore counts at the next connect.
+   */
+  private prepareRestartChecks(threads: Pick<ReadonlyMap<string, AgentThread>, 'get'>): void {
+    this.restartPending.clear()
+    const settled = (thread: AgentThread | undefined): boolean => !!thread && (isThreadClosed(thread) || isWorkspaceThreadSettled(thread))
+      && !isThreadTurnRunning(thread) && !thread.requests.length && !thread.backgroundWork && !thread.monitoring?.length
+    for (const record of this.records) if (this.restarted(record)) {
+      const quiet = settled(threads.get(record.delegatedThreadId)) && settled(threads.get(record.delegatingThreadId))
+      this.restartPending.set(record.id, quiet ? 'snapshot' : 'session')
+    }
+  }
   private observedThreadIds(): string[] {
-    return [...new Set([...this.records.filter(record => this.open(record) || this.restarted(record) && this.restartPending.has(record.id)).map(record => record.delegatedThreadId), ...this.paused,
+    return [...new Set([...this.records.filter(record => this.open(record) || this.restarted(record) && this.restartPending.get(record.id) === 'session').map(record => record.delegatedThreadId), ...this.paused,
       ...[...this.activeSwarms.values()].flatMap(swarm => swarm.leadThreadId ? [swarm.leadThreadId] : [])])]
   }
   /**
@@ -3014,18 +3028,20 @@ export class DelegationService {
    */
   private observe(snapshot: AgentHostSnapshot, view?: HostThreadsView): void {
     if (this.closed) return
+    let listed: Map<string, AgentThread> | undefined
+    const threads: Pick<ReadonlyMap<string, AgentThread>, 'get'> = view
+      ? { get: id => view.thread(id) }
+      : { get: id => (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(id) }
     const connections = JSON.stringify([snapshot.connected, snapshot.providers?.map(provider => [provider.id, provider.connection])])
     let observationChanged = connections !== this.restartConnections
     if (observationChanged) {
       this.restartConnections = connections
-      this.restartPending.clear()
-      for (const record of this.records) if (this.restarted(record)) this.restartPending.add(record.id)
+      this.prepareRestartChecks(threads)
     }
     this.options.swarms?.admission.refresh(THIS_COMPUTER)
     if (this.options.swarms && this.activeSwarms.size) {
-      let listedLeads: Map<string, AgentThread> | undefined
       for (const swarm of this.activeSwarms.values()) {
-        const lead = swarm.leadThreadId ? view?.thread(swarm.leadThreadId) ?? (listedLeads ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(swarm.leadThreadId) : undefined
+        const lead = swarm.leadThreadId ? threads.get(swarm.leadThreadId) : undefined
         if (!lead) {
           if (snapshot.connected && swarm.leadThreadId && (!swarm.leadDelegationId || !this.creating.has(swarm.leadDelegationId))) {
             this.releaseMissingLeadSwarm(swarm)
@@ -3060,10 +3076,6 @@ export class DelegationService {
       if (observationChanged) this.options.control.refreshDelegationObservation()
       return
     }
-    let listed: Map<string, AgentThread> | undefined
-    const threads: Pick<ReadonlyMap<string, AgentThread>, 'get'> = view
-      ? { get: id => view.thread(id) }
-      : { get: id => (listed ??= new Map(snapshot.threads.map(thread => [thread.id, thread]))).get(id) }
     let briefIds: Set<string> | undefined
     const briefs = { has: (messageId: string) => (briefIds ??= new Set(this.records.map(record => record.messageId))).has(messageId) }
     let changed = false

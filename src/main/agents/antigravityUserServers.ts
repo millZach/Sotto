@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import type { ThreadMcpServer } from './threadToolServer'
 
@@ -45,13 +46,17 @@ const pairs = (record: Record<string, string> | undefined) => Object.entries(rec
  * cannot carry, such as `disabledTools`) is left out alone. `httpServers` is false when this `agy` refuses HTTP
  * servers, so only local ones go.
  */
-export async function readAntigravityUserServers(path: string, httpServers: boolean): Promise<AntigravitySessionServer[]> {
+export async function readAntigravityUserServers(path: string, httpServers: boolean, ownConfig?: string): Promise<AntigravitySessionServer[]> {
   const servers: AntigravitySessionServer[] = []
+  // agy already starts its own local servers. Compare the whole entry so a different command, argument or environment
+  // under the same name still reaches the user's session. Never hand the contents of agy's file to the session.
+  const started = new Map(ownConfig ? await readEntries(ownConfig) : [])
   for (const [name, value] of await readEntries(path)) {
     const parsed = entrySchema.safeParse(value)
     if (!parsed.success) continue
     const entry = parsed.data
     if (entry.disabled || needsMoreThanAcp(entry)) continue
+    if (entry.command && isDeepStrictEqual(started.get(name), value)) continue
     const url = entry.url ?? entry.serverUrl
     if (entry.command) servers.push({ name, command: entry.command, args: entry.args ?? [], env: pairs(entry.env) })
     else if (url && httpServers && /^https?:\/\/./i.test(url)) servers.push({ name, type: 'http', url, headers: pairs(entry.headers) })

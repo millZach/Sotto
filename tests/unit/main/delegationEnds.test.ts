@@ -38,12 +38,13 @@ async function service(delegations: Record<string, unknown>[], threads: AgentThr
   await writeFile(join(root, 'delegations.json'), JSON.stringify({ version: 1, delegations: saved ? delegations : [], links, roots: [] }))
   const snapshot: AgentHostSnapshot = { ...EMPTY_AGENT_HOST, connected: true, threads }
   let hooks: DelegationControlHooks | undefined
+  let atRegistration: readonly string[] = []
   const told: DelegationNews[] = []
   const state = { pendingWork: false }
   const command = vi.fn(async () => ({ host: snapshot }) as never)
   const control: DelegationCoordinator = {
     hostId: () => 'host', watcherSnapshot: () => snapshot, configuration: () => ({}),
-    useDelegation: given => { hooks = given; return () => { hooks = undefined } },
+    useDelegation: given => { hooks = given; atRegistration = given.observedThreadIds(); return () => { hooks = undefined } },
     commandFromDelegation: command,
     hasPendingThreadWork: () => state.pendingWork, hasUserDraft: () => false, refreshDelegationObservation: () => undefined,
     deliverWakeUp: async (_threadId, news) => { told.push(news); await delivery?.() },
@@ -54,7 +55,7 @@ async function service(delegations: Record<string, unknown>[], threads: AgentThr
   await delegation.recover()
   if (!saved) (delegation as unknown as { records: unknown[] }).records = structuredClone(delegations)
   const internals = delegation as unknown as { queuedBriefs: Map<string, string> }
-  return { delegation, hooks: hooks!, snapshot, told, state, internals, command }
+  return { delegation, hooks: hooks!, snapshot, told, state, internals, command, atRegistration }
 }
 
 it('ends a brief whose delivery was never confirmed as unknown once nothing can prove it and tells the delegating thread', async () => {
@@ -170,6 +171,33 @@ it.each(['absent', 'brief-only', 'unrelated'] as const)('keeps restart uncertain
   expect(f.hooks.observedThreadIds()).toEqual([])
   expect(f.command).not.toHaveBeenCalled()
   f.delegation.close()
+})
+
+it('checks settled delegations without starting their provider sessions on startup or reconnect', async () => {
+  const parent = thread('parent', { workspaceSettledAt: at })
+  const lost = Array.from({ length: 30 }, (_, index) => brief({ delegatedThreadId: `child-${index}`,
+    outcome: 'unknown', unknownBecause: 'restarted', told: 'unknown' }))
+  const children = lost.map((record, index) => thread(`child-${index}`, { workspaceSettledAt: at, clientConnected: false,
+    messages: [{ id: record.messageId, role: 'user', text: 'Synthetic brief', createdAt: at }] }))
+  const f = await service(lost, [parent, ...children], true)
+  expect(f.atRegistration).toEqual([])
+  expect(f.hooks.observedThreadIds()).toEqual([])
+  f.snapshot.connected = false; f.hooks.observe(f.snapshot)
+  expect(f.hooks.observedThreadIds()).toEqual([])
+  // An exact turn already available on reconnect still counts. The others stay unknown.
+  children[0]!.lastTurn = { id: lost[0]!.messageId, status: 'completed' }
+  for (const child of children) child.clientConnected = true
+  f.snapshot.connected = true; f.hooks.observe(f.snapshot)
+  expect(f.delegation.views('parent').made.filter(item => item.outcome === 'answered')).toHaveLength(1)
+  expect(f.hooks.observedThreadIds()).toEqual([])
+  // Restoring the parent makes the unresolved work relevant again on the next connection.
+  parent.workspaceSettledAt = null
+  for (const child of children) child.clientConnected = false
+  f.snapshot.connected = false; f.hooks.observe(f.snapshot)
+  expect(f.hooks.observedThreadIds()).toHaveLength(29)
+  expect(f.command).not.toHaveBeenCalled()
+  f.delegation.close()
+  await f.delegation.drained()
 })
 
 it('waits for history, then retries restart proof on reconnect after an attempt found none', async () => {
