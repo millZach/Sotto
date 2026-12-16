@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { i18n } from '@lingui/core'
 import { compileMessage } from '@lingui/message-utils/compileMessage'
-import { afterEach, vi } from 'vitest'
+import { afterAll, afterEach, vi } from 'vitest'
 import { installGitGuard, scrubRedirectingGitVariables } from './fixtures/gitGuard'
 
 // Tests read English whatever this computer's language is (ADR-0123): nothing here asks the system, and every
@@ -66,6 +66,11 @@ if (typeof document !== 'undefined') {
   // The turns whose steps the user opened or folded are kept for the window's life, so each test starts with none.
   const { stepsChoices } = await import('../src/renderer/src/agents/stepsOpen')
   afterEach(() => stepsChoices.clear())
+  // TipTap (`@tiptap/react`, 1 ms) and `paneEditor.ts` (0 ms) destroy unmounted editors on a Node timer.
+  // Vitest runs `afterAll` in reverse registration order (`sequence.hooks: 'stack'`), so registering
+  // here runs last — after every file's own hooks — and drains them before jsdom removes `document` (#1565).
+  const { flushJsdomTeardown } = await import('./fixtures/jsdomCleanup')
+  afterAll(flushJsdomTeardown)
 }
 
 // ProseMirror measures selections to scroll the caret; jsdom has no layout or hit testing.
