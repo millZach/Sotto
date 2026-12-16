@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, type ReactNode } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Check, MoreHorizontal } from 'lucide-react'
 import { useLingui } from '@lingui/react/macro'
 
@@ -32,8 +32,8 @@ const ITEM = ':is([role="menuitem"], [role="menuitemradio"], [role="menuitemchec
 const role = (item: PaneMenuItem): string => item.shown !== undefined ? 'menuitemcheckbox' : item.checked !== undefined ? 'menuitemradio' : 'menuitem'
 
 /**
- * A menu's keys, shared by the pane's ··· menu and a sidebar row's menu: Up and Down move round its rows, Home and End go
- * to its ends, and Escape or Tab closes it and hands focus back to what opened it. Enter and Space press the row.
+ * A menu's keys, shared by Sotto's menus: Up and Down move round its rows, Home and End go to its ends,
+ * and Escape or Tab closes it and hands focus back to what opened it. Enter and Space press the row.
  */
 export function menuKeyDown(list: HTMLElement | null, event: React.KeyboardEvent, close: (restore: boolean) => void): void {
   if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); event.stopPropagation(); close(true); return }
@@ -49,6 +49,28 @@ export function menuKeyDown(list: HTMLElement | null, event: React.KeyboardEvent
 
 /** A menu's first row that takes a press, which opening the menu focuses. */
 export const firstMenuItem = (list: HTMLElement | null): HTMLElement | null => list?.querySelector<HTMLElement>(ITEM) ?? null
+
+/**
+ * Manages an open menu's initial focus and outside dismissal: focuses the first enabled item (or `focusFirst`)
+ * when opened, and calls `onDismiss` on a pointer press outside `list` and `button` or when the window loses focus.
+ */
+export function useMenuDismiss(open: boolean, list: RefObject<HTMLElement | null>, button: RefObject<HTMLElement | null>, onDismiss: () => void, focusFirst?: () => void): void {
+  const latest = useRef({ onDismiss, focusFirst })
+  useLayoutEffect(() => { latest.current = { onDismiss, focusFirst } })
+  useEffect(() => {
+    if (!open) return
+    if (latest.current.focusFirst) latest.current.focusFirst()
+    else firstMenuItem(list.current)?.focus()
+    const dismiss = (event: PointerEvent): void => {
+      const target = event.target as Node
+      if (!list.current?.contains(target) && !button.current?.contains(target)) latest.current.onDismiss()
+    }
+    const away = (): void => latest.current.onDismiss()
+    document.addEventListener('pointerdown', dismiss, true)
+    window.addEventListener('blur', away)
+    return () => { document.removeEventListener('pointerdown', dismiss, true); window.removeEventListener('blur', away) }
+  }, [open, list, button])
+}
 
 /** The rows of a menu in their groups, a hairline between groups, each with its keys at its end. */
 export function PaneMenuRows({ groups, onChoose }: { readonly groups: readonly (readonly PaneMenuItem[])[]; readonly onChoose: (item: PaneMenuItem) => void }): ReactNode {
@@ -94,18 +116,7 @@ export function PaneMenu({ groups, label: givenLabel, icon, text, className, but
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    if (!open) return
-    firstMenuItem(list.current)?.focus()
-    const dismiss = (event: PointerEvent): void => {
-      const target = event.target as Node
-      if (!list.current?.contains(target) && !button.current?.contains(target)) setOpen(false)
-    }
-    const away = (): void => setOpen(false)
-    document.addEventListener('pointerdown', dismiss, true)
-    window.addEventListener('blur', away)
-    return () => { document.removeEventListener('pointerdown', dismiss, true); window.removeEventListener('blur', away) }
-  }, [open])
+  useMenuDismiss(open, list, button, () => setOpen(false))
   const shown = groups.filter(group => group.length > 0)
   const empty = shown.length === 0
   // Whether focus is on the button or a row. The menu going takes them with it, and no blur says so.
