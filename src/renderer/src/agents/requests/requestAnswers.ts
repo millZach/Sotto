@@ -158,11 +158,6 @@ export function permissionAnswer(choice: PermissionChoice): RequestAnswer {
   return { answer: choice.label, approved: choice.kind.startsWith('allow-'), permissionChoice: choice.id }
 }
 
-/** Absent choices are a legacy Allow/Deny request; an explicit empty list means none of the native choices can be sent. */
-export function hasNoSendableChoice(request: AgentRequest): boolean {
-  return request.kind === 'permission' && request.permissionChoices !== undefined && request.permissionChoices.length === 0
-}
-
 export function legacyPermissionAnswer(approved: boolean): RequestAnswer {
   return { answer: approved ? 'Approved' : 'Denied', approved }
 }

@@ -1,8 +1,5 @@
-import { PROVIDER_LABELS, ACTIVE_PROVIDERS, type AgentProject, type AgentProviderStatus, type AgentState, type ProviderId } from '../../../shared/agents'
+import type { AgentProject, AgentProviderStatus, AgentState } from '../../../shared/agents'
 import { projectOnHost } from './projectFolders'
-
-/** The providers in the order setup lists them. */
-export const SETUP_PROVIDERS: readonly ProviderId[] = ACTIVE_PROVIDERS
 
 /** Main's state as it is now; a cached shell from the last run says nothing about this one. */
 export function liveAgentState(state: AgentState | null | undefined): AgentState | null {
@@ -25,17 +22,4 @@ export function localProviders(state: AgentState): readonly AgentProviderStatus[
 export function localProjects(state: AgentState): readonly AgentProject[] {
   const local = localHostId(state)
   return local === undefined ? state.host.projects : state.host.projects.filter(project => projectOnHost(project, local))
-}
-
-/**
- * What this computer's last Connect providers found installed, and the clients the user turned off here. Both are the
- * selected host's, so they say nothing until this computer is the host selected for new work.
- */
-export function localProviderChoices(state: AgentState): { readonly installed: readonly ProviderId[] | undefined; readonly off: readonly ProviderId[] } | null {
-  if (state.connections?.length && state.hostId !== localHostId(state)) return null
-  return { installed: state.installedProviders, off: state.configuration.disconnectedProviders ?? [] }
-}
-
-export function providerLabel(provider: ProviderId): string {
-  return PROVIDER_LABELS[provider]
 }
