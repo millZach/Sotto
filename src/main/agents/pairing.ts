@@ -56,8 +56,6 @@ const pairedClientsFileSchema = z.object({
   clients: z.array(pairedClientSchema).max(1_000),
 }).strict()
 type PairedClientsFile = z.infer<typeof pairedClientsFileSchema>
-/** Reads `paired-clients.json`. */
-export const parsePairedClientsFile = (input: unknown): PairedClientsFile => pairedClientsFileSchema.parse(input)
 
 export interface PairingCode {
   readonly code: string

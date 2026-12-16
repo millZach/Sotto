@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { MODEL_3D_FAILURES, MODEL_3D_STAGES, MODEL_3D_STATES } from '../../../shared/models3d'
-import { ASSET_RECORDS_KEPT, AssetRecords, parseAssetRecordsFile, type AssetRecordsConfig } from '../assetRecords'
+import { ASSET_RECORDS_KEPT, AssetRecords, type AssetRecordsConfig } from '../assetRecords'
 import { MESHY_CREDITS, MESHY_FORMATS, MESHY_TASK_ID, MESHY_TRIANGLES_MAX, MESHY_TRIANGLES_MIN, MESHY_WORDS_MAX } from './api'
 
 /**
@@ -69,11 +69,6 @@ type Spent = z.infer<typeof spentSchema>
 
 /** A 3D model's record as this folder keeps it, with Meshy's task IDs. */
 export type ModelRecord = z.infer<typeof recordSchema>
-/** Reads `3d-models.json`: every record and forgotten cost this version can read, and a file it cannot read throws. */
-export const parseModelRecords = (value: unknown): { models: ModelRecord[]; spent: Spent[] } => {
-  const { records, spent } = parseAssetRecordsFile(value, 'models', recordSchema, spentSchema)
-  return { models: records, spent }
-}
 export type MeshyJob = ModelRecord['job']
 /** A 3D model as the rest of Sotto sees it: the record without Meshy's task IDs. */
 export type ThreeDModel = Omit<ModelRecord, 'job'>

@@ -366,8 +366,6 @@ const workspaceSchema = z.object({
   }).strict()).max(10_000).optional(),
 })
 type Workspace = z.infer<typeof workspaceSchema>
-/** Reads `workspace.json`. */
-export const parseWorkspaceFile = workspaceSchema.parse
 
 /** Construction policies, read once; omitted choices keep the existing workspace defaults. */
 export interface WorkspaceOptions {

@@ -231,8 +231,6 @@ const savedSchema = z.object({
   })),
 })
 type Saved = z.infer<typeof savedSchema>
-/** Reads `agents.json`. */
-export const parseSavedAgents = (input: unknown): Saved => savedSchema.parse(withoutLegacyManagement(input))
 /** What `agents.json` holds: the saved state but Watcher's record, which has a file of its own (`WATCHER_RECORD_FILE`). */
 type SavedRest = Omit<Saved, 'watcher'>
 /** Watcher's own file, `{ "watcher": record }`, its record checked once by `migrateWatcherRecord`. */
