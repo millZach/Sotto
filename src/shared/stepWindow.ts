@@ -29,9 +29,40 @@ export interface StepWindowCut {
   readonly newest: number
 }
 
-/** The steps of a detail, oldest first by sequence, the order the iPhone's timeline reads them in. Turn records are not steps. */
-function stepsOf(detail: AgentThreadDetail): AgentActivity[] {
-  return (detail.activities ?? []).filter(record => record.kind !== 'turn').sort((a, b) => a.sequence - b.sequence)
+const EMPTY_STEPS: readonly AgentActivity[] = []
+
+/**
+ * The steps of a detail, oldest first by sequence, the order the iPhone's timeline reads them in. Turn records are not
+ * steps. Skips sorting when non-turn records are already in sequence order, and returns `null` without sorting when
+ * `skipIfAtMost` is given and no more than that many steps exist.
+ */
+function stepsOf(activities: readonly AgentActivity[] | undefined, skipIfAtMost?: number): readonly AgentActivity[] | null {
+  if (activities === undefined || activities.length === 0) return skipIfAtMost !== undefined && 0 <= skipIfAtMost ? null : EMPTY_STEPS
+  let steps: AgentActivity[] | undefined
+  let ordered = true
+  let last = Number.NEGATIVE_INFINITY
+  for (let i = 0; i < activities.length; i++) {
+    const record = activities[i]!
+    if (record.kind === 'turn') {
+      if (steps === undefined) steps = activities.slice(0, i)
+      continue
+    }
+    if (steps !== undefined) steps.push(record)
+    const seq = record.sequence
+    if (Number.isNaN(seq) || seq < last) ordered = false
+    else last = seq
+  }
+  const result = steps ?? activities
+  if (skipIfAtMost !== undefined && result.length <= skipIfAtMost) return null
+  if (ordered) return result
+  const sortable = steps ?? activities.slice()
+  return sortable.sort((a, b) => a.sequence - b.sequence)
+}
+
+function parseTime(stamp: string | undefined): number | undefined {
+  if (stamp === undefined) return undefined
+  const parsed = Date.parse(stamp)
+  return Number.isNaN(parsed) ? undefined : parsed
 }
 
 /**
@@ -41,58 +72,102 @@ function stepsOf(detail: AgentThreadDetail): AgentActivity[] {
  * before it, or of the first timed step; with no times to compare, after the last message from the user. A step placed by
  * time never goes above the step before it. A step the iPhone leaves out of a window it hasn't loaded keeps the slot of
  * the step before it, so the count stays the detail's.
+ *
+ * Timestamps (`Date.parse`) and the message-ID map are computed lazily so anchored threads pay zero `Date.parse` calls.
  */
-function slotsOf(messages: AgentThreadDetail['messages'], steps: readonly AgentActivity[], earlierAvailable: boolean): number[] {
-  const time = (stamp: string | undefined): number | undefined => {
-    const parsed = stamp === undefined ? Number.NaN : Date.parse(stamp)
-    return Number.isNaN(parsed) ? undefined : parsed
-  }
-  const positions = new Map<string, number>()
-  messages.forEach((message, index) => { if (!positions.has(message.id)) positions.set(message.id, index) })
-  const messageTimes: (number | undefined)[] = []
-  let latest: number | undefined
-  for (const message of messages) {
-    const own = time(message.createdAt)
-    if (own !== undefined) latest = latest === undefined ? own : Math.max(latest, own)
-    messageTimes.push(latest)
-  }
-  const firstMessageTime = messageTimes.find(value => value !== undefined)
-  const stepTimes: (number | undefined)[] = []
-  let carried: number | undefined
-  for (const step of steps) {
-    const own = time(step.startedAt)
-    if (own !== undefined) carried = carried === undefined ? own : Math.max(carried, own)
-    stepTimes.push(carried)
-  }
-  const firstStepTime = stepTimes.find(value => value !== undefined)
-  let lastUser = -1
-  messages.forEach((message, index) => { if (message.role === 'user') lastUser = index })
-  const afterLastUser = lastUser >= 0 ? lastUser + 1 : messages.length
-  const slots: number[] = []
-  let previous = 0, cursor = 0
-  steps.forEach((step, index) => {
-    const after = step.afterMessageId === undefined ? undefined : positions.get(step.afterMessageId)
-    const at = stepTimes[index] ?? firstStepTime
+function slotsOf(
+  messages: AgentThreadDetail['messages'],
+  steps: readonly AgentActivity[],
+  earlierAvailable: boolean,
+): { readonly slots: number[]; readonly monotonic: boolean } {
+  const msgLen = messages.length
+  const stepLen = steps.length
+  const slots = new Array<number>(stepLen)
+  let positions: Map<string, number> | undefined
+  let timesReady = false
+  let messageTimes: (number | undefined)[] | undefined
+  let firstMessageTime: number | undefined
+  let stepTimes: (number | undefined)[] | undefined
+  let firstStepTime: number | undefined
+  let afterLastUser = 0
+
+  let previous = 0
+  let cursor = 0
+  let monotonic = true
+  for (let index = 0; index < stepLen; index++) {
+    const step = steps[index]!
+    const afterId = step.afterMessageId
+    let after: number | undefined
+    if (afterId !== undefined && msgLen > 0) {
+      if (positions === undefined) {
+        positions = new Map<string, number>()
+        for (let i = 0; i < msgLen; i++) {
+          const id = messages[i]!.id
+          if (!positions.has(id)) positions.set(id, i)
+        }
+      }
+      after = positions.get(afterId)
+    }
     let slot: number
     // A step's own message wins over its sequence: a thread at the step cap can give old steps sequences past newer ones (#2330).
-    if (after !== undefined) slot = after + 1
-    else if (step.afterMessageId !== undefined && earlierAvailable) slot = previous
-    else if (firstMessageTime !== undefined && at !== undefined) {
-      if (earlierAvailable && at < firstMessageTime) slot = previous
-      else {
-        while (cursor < messages.length && (messageTimes[cursor] === undefined || messageTimes[cursor]! <= at)) cursor++
-        slot = Math.max(cursor, previous)
+    if (after !== undefined) {
+      slot = after + 1
+    } else if (afterId !== undefined && earlierAvailable) {
+      slot = previous
+    } else {
+      if (!timesReady) {
+        timesReady = true
+        messageTimes = new Array<number | undefined>(msgLen)
+        let latest: number | undefined
+        let lastUser = -1
+        for (let i = 0; i < msgLen; i++) {
+          const message = messages[i]!
+          if (message.role === 'user') lastUser = i
+          const own = parseTime(message.createdAt)
+          if (own !== undefined) {
+            latest = latest === undefined ? own : Math.max(latest, own)
+            if (firstMessageTime === undefined) firstMessageTime = latest
+          }
+          messageTimes[i] = latest
+        }
+        afterLastUser = lastUser >= 0 ? lastUser + 1 : msgLen
+        if (firstMessageTime !== undefined) {
+          stepTimes = new Array<number | undefined>(stepLen)
+          let carried: number | undefined
+          for (let i = 0; i < stepLen; i++) {
+            const own = parseTime(steps[i]!.startedAt)
+            if (own !== undefined) {
+              carried = carried === undefined ? own : Math.max(carried, own)
+              if (firstStepTime === undefined) firstStepTime = carried
+            }
+            stepTimes[i] = carried
+          }
+        }
       }
-    } else slot = Math.max(afterLastUser, previous)
+      const at = stepTimes !== undefined ? (stepTimes[index] ?? firstStepTime) : undefined
+      if (firstMessageTime !== undefined && at !== undefined) {
+        if (earlierAvailable && at < firstMessageTime) {
+          slot = previous
+        } else {
+          while (cursor < msgLen && (messageTimes![cursor] === undefined || messageTimes![cursor]! <= at)) cursor++
+          slot = cursor > previous ? cursor : previous
+        }
+      } else {
+        slot = afterLastUser > previous ? afterLastUser : previous
+      }
+    }
+    if (index > 0 && slot < previous) monotonic = false
     previous = slot
-    slots.push(slot)
-  })
-  return slots
+    slots[index] = slot
+  }
+  return { slots, monotonic }
 }
 
 /** The steps' indexes in the order the iPhone shows them: by slot, and by sequence within one. */
 function shownOrder(slots: readonly number[]): number[] {
-  return slots.map((_, index) => index).sort((a, b) => slots[a]! - slots[b]! || a - b)
+  const order = new Array<number>(slots.length)
+  for (let i = 0; i < slots.length; i++) order[i] = i
+  return order.sort((a, b) => slots[a]! - slots[b]! || a - b)
 }
 
 /** Whether a step is inside a window that starts after the message at `startSlot - 1`, from `minSequence` in that slot. */
@@ -107,10 +182,13 @@ function insideWindow(slot: number, sequence: number, startSlot: number, minSequ
  * of them comes before every message.
  */
 export function stepWindowStart(detail: AgentThreadDetail, count: number): StepWindowStart | null {
-  const steps = stepsOf(detail)
-  if (steps.length <= count) return null
-  const slots = slotsOf(detail.messages, steps, detail.earlierAvailable === true)
-  const oldest = shownOrder(slots)[steps.length - count]!
+  const activities = detail.activities
+  if ((activities?.length ?? 0) <= count) return null
+  const steps = stepsOf(activities, count)
+  if (steps === null || steps.length <= count) return null
+  const { slots, monotonic } = slotsOf(detail.messages, steps, detail.earlierAvailable === true)
+  const target = steps.length - count
+  const oldest = monotonic ? target : shownOrder(slots)[target]!
   const slot = slots[oldest]!
   return slot > 0 ? { from: detail.messages[slot - 1]!.id, minSequence: steps[oldest]!.sequence } : null
 }
@@ -121,19 +199,73 @@ export function stepWindowStart(detail: AgentThreadDetail, count: number): StepW
  * start whose message the detail no longer holds gives the whole detail.
  */
 export function detailInStepWindow(detail: AgentThreadDetail, start: StepWindowStart | null): { detail: AgentThreadDetail; cut: StepWindowCut } {
-  const index = start === null ? -1 : detail.messages.findIndex(message => message.id === start.from)
-  const steps = stepsOf(detail)
-  const newest = steps.at(-1)?.sequence ?? Number.NEGATIVE_INFINITY
-  if (start === null || index < 0) return { detail, cut: { start: null, above: new Set(), outside: new Set(), steps: steps.length, newest } }
-  const slots = slotsOf(detail.messages, steps, detail.earlierAvailable === true)
+  let index = -1
+  if (start !== null) {
+    const messages = detail.messages
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i]!.id === start.from) { index = i; break }
+    }
+  }
+  if (start === null || index < 0) {
+    const activities = detail.activities
+    let stepCount = 0
+    let newest = Number.NEGATIVE_INFINITY
+    let hasNaN = false
+    if (activities !== undefined) {
+      for (let i = 0; i < activities.length; i++) {
+        const record = activities[i]!
+        if (record.kind === 'turn') continue
+        stepCount++
+        const seq = record.sequence
+        if (Number.isNaN(seq)) { hasNaN = true; break }
+        if (seq > newest) newest = seq
+      }
+    }
+    if (hasNaN) {
+      const steps = stepsOf(activities)!
+      return { detail, cut: { start: null, above: new Set(), outside: new Set(), steps: steps.length, newest: steps.length > 0 ? steps[steps.length - 1]!.sequence : Number.NEGATIVE_INFINITY } }
+    }
+    return { detail, cut: { start: null, above: new Set(), outside: new Set(), steps: stepCount, newest } }
+  }
+  const steps = stepsOf(detail.activities)!
+  const newest = steps.length > 0 ? steps[steps.length - 1]!.sequence : Number.NEGATIVE_INFINITY
+  const { slots } = slotsOf(detail.messages, steps, detail.earlierAvailable === true)
   const outside = new Set<string>()
-  steps.forEach((step, position) => { if (!insideWindow(slots[position]!, step.sequence, index + 1, start.minSequence)) outside.add(step.id) })
+  const startSlot = index + 1
+  const minSequence = start.minSequence
+  for (let position = 0; position < steps.length; position++) {
+    const step = steps[position]!
+    if (!insideWindow(slots[position]!, step.sequence, startSlot, minSequence)) outside.add(step.id)
+  }
   const kept = steps.length - outside.size
-  const activities = detail.activities?.filter(record => record.kind === 'turn' || !outside.has(record.id))
+  let activities: AgentActivity[] | undefined
+  if (detail.activities !== undefined) {
+    if (outside.size === 0) {
+      activities = detail.activities.slice()
+    } else {
+      activities = []
+      for (let i = 0; i < detail.activities.length; i++) {
+        const record = detail.activities[i]!
+        if (record.kind === 'turn' || !outside.has(record.id)) activities.push(record)
+      }
+    }
+  }
+  const above = new Set<string>()
+  for (let i = 0; i < index; i++) above.add(detail.messages[i]!.id)
   return {
     detail: { ...detail, messages: detail.messages.slice(index), ...(activities ? { activities } : {}), earlierAvailable: true, earlierSteps: steps.length - kept },
-    cut: { start, above: new Set(detail.messages.slice(0, index).map(message => message.id)), outside, steps: kept, newest },
+    cut: { start, above, outside, steps: kept, newest },
   }
+}
+
+function isAboveRecord(item: AgentThreadDetailDelta['activityDeltas'][number], cut: StepWindowCut): boolean {
+  if (!('record' in item) || item.record.kind === 'turn') return false
+  const named = item.record.afterMessageId
+  return cut.outside.has(item.record.id) || (named !== undefined && cut.above.has(named))
+}
+
+function isAboveMessage(item: AgentMessageDelta, cut: StepWindowCut): boolean {
+  return cut.above.has('message' in item ? item.message.id : item.id)
 }
 
 /**
@@ -143,16 +275,39 @@ export function detailInStepWindow(detail: AgentThreadDetail, start: StepWindowS
  * delta when nothing is left out.
  */
 export function deltaInStepWindow(delta: AgentThreadDetailDelta, cut: StepWindowCut): AgentThreadDetailDelta {
-  const start = cut.start
-  if (start === null) return delta
-  const aboveRecord = (item: AgentThreadDetailDelta['activityDeltas'][number]): boolean => {
-    if (!('record' in item) || item.record.kind === 'turn') return false
-    const named = item.record.afterMessageId
-    return cut.outside.has(item.record.id) || named !== undefined && cut.above.has(named)
+  if (cut.start === null) return delta
+  const activityDeltas = delta.activityDeltas
+  const messageDeltas = delta.messageDeltas
+  let firstAboveActivity = -1
+  for (let i = 0; i < activityDeltas.length; i++) {
+    if (isAboveRecord(activityDeltas[i]!, cut)) { firstAboveActivity = i; break }
   }
-  const aboveMessage = (item: AgentMessageDelta): boolean => cut.above.has('message' in item ? item.message.id : item.id)
-  if (!delta.activityDeltas.some(aboveRecord) && !delta.messageDeltas.some(aboveMessage)) return delta
-  return { ...delta, messageDeltas: delta.messageDeltas.filter(item => !aboveMessage(item)), activityDeltas: delta.activityDeltas.filter(item => !aboveRecord(item)) }
+  let firstAboveMessage = -1
+  for (let i = 0; i < messageDeltas.length; i++) {
+    if (isAboveMessage(messageDeltas[i]!, cut)) { firstAboveMessage = i; break }
+  }
+  if (firstAboveActivity < 0 && firstAboveMessage < 0) return delta
+  let nextMessages: AgentMessageDelta[]
+  if (firstAboveMessage < 0) {
+    nextMessages = messageDeltas.slice()
+  } else {
+    nextMessages = messageDeltas.slice(0, firstAboveMessage)
+    for (let i = firstAboveMessage + 1; i < messageDeltas.length; i++) {
+      const item = messageDeltas[i]!
+      if (!isAboveMessage(item, cut)) nextMessages.push(item)
+    }
+  }
+  let nextActivities: AgentThreadDetailDelta['activityDeltas']
+  if (firstAboveActivity < 0) {
+    nextActivities = activityDeltas.slice()
+  } else {
+    nextActivities = activityDeltas.slice(0, firstAboveActivity)
+    for (let i = firstAboveActivity + 1; i < activityDeltas.length; i++) {
+      const item = activityDeltas[i]!
+      if (!isAboveRecord(item, cut)) nextActivities.push(item)
+    }
+  }
+  return { ...delta, messageDeltas: nextMessages, activityDeltas: nextActivities }
 }
 
 /**
@@ -161,7 +316,9 @@ export function deltaInStepWindow(delta: AgentThreadDetailDelta, cut: StepWindow
  */
 export function stepWindowAfterDelta(cut: StepWindowCut, delta: AgentThreadDetailDelta): StepWindowCut {
   let steps = cut.steps, newest = cut.newest
-  for (const item of delta.activityDeltas) {
+  const activityDeltas = delta.activityDeltas
+  for (let i = 0; i < activityDeltas.length; i++) {
+    const item = activityDeltas[i]!
     if (!('record' in item) || item.record.kind === 'turn' || item.record.sequence <= cut.newest) continue
     steps++
     newest = Math.max(newest, item.record.sequence)
