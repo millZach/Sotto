@@ -704,8 +704,9 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     const generation = this.generation
     await this.removeLeftoverConfigs()
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
-    await this.usage.load()
-    const [account, executable, aliases, projects] = await Promise.all([this.client.status(), this.client.findExecutable(), this.readAliases(), this.projectStore.read()])
+    const [account, executable, aliases, projects] = await this.usage.loadWith(Promise.all([
+      this.client.status(), this.client.findExecutable(), this.readAliases(), this.projectStore.read(),
+    ]))
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     this.state.error = undefined; this.turnFailures.clear(); this.assistantErrors.clear(); this.state.models = claudeCatalog(account)
     delete this.state.problem; delete this.state.account
@@ -731,21 +732,31 @@ export class ClaudeStreamJsonHost extends ProviderHostBase {
     }]))
     this.messageLog.forgetAll()
     this.threads.clear(); this.threadChanges.markAll(); this.activityHistoryPending.clear(); this.logs.clear(); this.activity.clear(); this.subagentModels.clear(); this.logOrigins.clear(); this.lastLogDigest.clear(); this.replays.clear(); this.readsBeforeSend.clear(); this.nativeTakeovers.clear(); this.completedOrigins.clear(); this.steers.clear(); this.foldedSteers.clear(); this.toolsRunning.clear(); this.selfTurns.clear(); this.queries.clear(); this.interrupting.clear(); this.assistantBlocks.clear()
+    // Keep each transcript in order and only a few files open, even with hundreds of saved threads.
+    const pending: string[] = []
+    const readBatch = async (): Promise<void> => {
+      const results = await Promise.allSettled(pending.map(id => this.readLog(id)))
+      pending.length = 0
+      if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
+      for (const result of results) if (result.status === 'rejected') throw result.reason
+    }
     for (const [id, stored] of Object.entries(aliases)) {
       if (stored.kind === 'personal') continue
       let alias = stored
       if (alias.rollbackPending?.targetSessionId) {
+        if (pending.length) await readBatch()
         try { alias = await this.finishRollback(id, alias) }
         catch { this.state.error = 'Claude rollback could not be reconciled. Review its native sessions; it will not be replayed.' }
+        if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
       }
       this.ensureThread(id, alias)
       this.seedHistory(id, alias, held.get(id) ?? this.restoredHistory.get(id))
       // Handed back for this connect only; a later one is seeded again or reads from the first byte.
       this.restoredHistory.delete(id)
-      await this.readLog(id)
-      // A connect that another one replaced stops here, before it seeds or reads anything the new one owns.
-      if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
+      pending.push(id)
+      if (pending.length === 4) await readBatch()
     }
+    if (pending.length) await readBatch()
     if (generation !== this.generation) throw new Error('Claude connection was cancelled.')
     this.state.connected = true
     this.reaper.start()
