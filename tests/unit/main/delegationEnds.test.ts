@@ -50,7 +50,7 @@ async function service(delegations: Record<string, unknown>[], threads: AgentThr
     hasPendingThreadWork: () => state.pendingWork, hasUserDraft: () => false, refreshDelegationObservation: () => undefined,
     deliverWakeUp: async (_threadId, news) => { told.push(news); await delivery?.() },
   }
-  const history = vi.fn((_id: string): AgentThread['messages'] => [])
+  const history = vi.fn<(id: string) => AgentThread['messages']>(() => [])
   const delegation = new DelegationService({ directory: root, control, host: { setDelegatedBy: async () => undefined, threadMessages: history,
     threadMessage: (id, messageId) => snapshot.threads.find(item => item.id === id)?.messages.find(message => message.id === messageId)
       ?? history(id).find(message => message.id === messageId) },
