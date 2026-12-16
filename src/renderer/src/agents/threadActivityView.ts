@@ -1122,12 +1122,15 @@ export type ActivityLeadKind = ChangeVerb | 'changed'
  */
 export function activityLeadKind(record: AgentActivity, open = false): ActivityLeadKind | null {
   if (record.kind !== 'file-change') return null
-  const changes = record.changes ?? []
-  if (!changes.length) return null
+  const changes = record.changes
+  if (!changes || changes.length === 0) return null
   if (open && changes.length > 1) return 'changed'
-  const verbs = new Set(changes.map(change => changeVerbOf(change.kind) ?? change.kind))
-  const only = verbs.size === 1 ? [...verbs][0]! : ''
-  return only === 'created' || only === 'deleted' || only === 'wrote' || only === 'moved' ? only : 'edited'
+  const first = changeVerbOf(changes[0]!.kind) ?? changes[0]!.kind
+  for (let i = 1; i < changes.length; i++) {
+    const verb = changeVerbOf(changes[i]!.kind) ?? changes[i]!.kind
+    if (verb !== first) return 'edited'
+  }
+  return first === 'created' || first === 'deleted' || first === 'wrote' || first === 'moved' ? first : 'edited'
 }
 
 /** A row's verb and subject as one sentence to read aloud, such as "Edited src/app.ts". */
@@ -1151,20 +1154,47 @@ export const changeVerb = (kind: string): string => {
 
 const BEFORE = '--- before\n'
 const AFTER = '\n+++ after\n'
-const prefixed = (text: string, sign: '-' | '+'): string[] => text === '' ? [] : text.replace(/\n$/u, '').split('\n').map(line => `${sign}${line}`)
+const EMPTY_BEFORE_PREFIX = `${BEFORE}${AFTER.slice(1)}`
+
+function beforeAfterRanges(diff: string): { readonly beforeStart: number; readonly beforeEnd: number; readonly afterStart: number; readonly afterEnd: number } | null {
+  if (!diff.startsWith(BEFORE)) return null
+  // An empty before text puts the after marker straight after the before marker.
+  const split = diff.startsWith(EMPTY_BEFORE_PREFIX) ? BEFORE.length - 1 : diff.indexOf(AFTER, BEFORE.length)
+  if (split < 0) return null
+  return {
+    beforeStart: BEFORE.length,
+    beforeEnd: Math.max(BEFORE.length, split),
+    afterStart: split + AFTER.length,
+    afterEnd: diff.length,
+  }
+}
+
+function appendPrefixed(text: string, start: number, end: number, sign: '-' | '+', out: string[]): void {
+  if (end <= start) return
+  const trimmedEnd = text.charCodeAt(end - 1) === 10 ? end - 1 : end
+  let pos = start
+  while (true) {
+    const nl = text.indexOf('\n', pos)
+    if (nl === -1 || nl >= trimmedEnd) {
+      out.push(`${sign}${text.slice(pos, trimmedEnd)}`)
+      return
+    }
+    out.push(`${sign}${text.slice(pos, nl)}`)
+    pos = nl + 1
+  }
+}
 
 /**
  * A readable diff for a reported change. Unified diffs pass through. Claude and Grok report an edit as its
  * whole before and after text, which reads as removed then added lines: what was replaced, not a line-matched diff.
  */
 export function displayDiff(diff: string): string {
-  if (!diff.startsWith(BEFORE)) return diff
-  // An empty before text puts the after marker straight after the before marker.
-  const split = diff.startsWith(`${BEFORE}${AFTER.slice(1)}`) ? BEFORE.length - 1 : diff.indexOf(AFTER, BEFORE.length)
-  if (split < 0) return diff
-  const before = diff.slice(BEFORE.length, Math.max(BEFORE.length, split))
-  const after = diff.slice(split + AFTER.length)
-  return [...prefixed(before, '-'), ...prefixed(after, '+')].join('\n')
+  const ranges = beforeAfterRanges(diff)
+  if (ranges === null) return diff
+  const out: string[] = []
+  appendPrefixed(diff, ranges.beforeStart, ranges.beforeEnd, '-', out)
+  appendPrefixed(diff, ranges.afterStart, ranges.afterEnd, '+', out)
+  return out.join('\n')
 }
 
 export type ActivityChange = NonNullable<AgentActivity['changes']>[number]
@@ -1175,18 +1205,35 @@ const editPair = (edit: unknown): { old: string; next: string } | null => {
   return typeof old === 'string' && typeof next === 'string' ? { old, next } : null
 }
 
+const resolvedChanges = new WeakMap<AgentActivity, { readonly changes: AgentActivity['changes']; readonly change: ActivityChange; readonly text: string | undefined; readonly value: readonly ActivityChange[] }>()
+
 /** Reported changes, with the content Claude's Write and MultiEdit carried in their input when no diff came with them. */
 export function activityChanges(record: AgentActivity): readonly ActivityChange[] {
   const changes = record.changes ?? []
   if (record.kind !== 'file-change' || changes.length !== 1 || changes[0]!.diff) return changes
-  const input = activityInput(record)
   const change = changes[0]!
-  if (typeof input?.content === 'string') return [{ ...change, diff: prefixed(input.content, '+').join('\n') }]
-  if (Array.isArray(input?.edits)) {
-    const hunks = input.edits.map(editPair).flatMap(pair => pair ? [[...prefixed(pair.old, '-'), ...prefixed(pair.next, '+')].join('\n')] : [])
-    if (hunks.length) return [{ ...change, diff: hunks.join('\n@@\n') }]
+  const cached = resolvedChanges.get(record)
+  if (cached !== undefined && cached.changes === record.changes && cached.change === change && cached.text === record.text) return cached.value
+  const input = activityInput(record)
+  let value: readonly ActivityChange[] = changes
+  if (typeof input?.content === 'string') {
+    const out: string[] = []
+    appendPrefixed(input.content, 0, input.content.length, '+', out)
+    value = [{ ...change, diff: out.join('\n') }]
+  } else if (Array.isArray(input?.edits)) {
+    const hunks: string[] = []
+    for (let i = 0; i < input.edits.length; i++) {
+      const pair = editPair(input.edits[i])
+      if (!pair) continue
+      const out: string[] = []
+      appendPrefixed(pair.old, 0, pair.old.length, '-', out)
+      appendPrefixed(pair.next, 0, pair.next.length, '+', out)
+      hunks.push(out.join('\n'))
+    }
+    if (hunks.length) value = [{ ...change, diff: hunks.join('\n@@\n') }]
   }
-  return changes
+  resolvedChanges.set(record, { changes: record.changes, change, text: record.text, value })
+  return value
 }
 
 /** What a tool was given, when it says more than the command or diff the row already shows. */
@@ -1259,30 +1306,54 @@ export interface ActivityNode {
   readonly children: readonly ActivityNode[]
 }
 
+const EMPTY_NODES: readonly ActivityNode[] = Object.freeze([])
+
 /**
  * Work a subagent or tool did on behalf of another record sits under that record. A child whose parent is not in
  * the same list (another anchor, or trimmed) stays where it is, so nothing reported is hidden; so do records in a
  * parent cycle.
  */
 export function nestActivities(records: readonly AgentActivity[]): readonly ActivityNode[] {
+  const len = records.length
+  if (len === 0) return EMPTY_NODES
+  let anyParent = false
+  for (let i = 0; i < len; i++) {
+    if (records[i]!.parentId !== undefined) { anyParent = true; break }
+  }
+  if (!anyParent) {
+    const roots = new Array<ActivityNode>(len)
+    for (let i = 0; i < len; i++) roots[i] = { record: records[i]!, children: EMPTY_NODES }
+    return roots
+  }
   const ids = new Set<string>()
-  for (const record of records) ids.add(record.id)
+  for (let i = 0; i < len; i++) ids.add(records[i]!.id)
   const hasParent = (record: AgentActivity): boolean => record.parentId !== undefined && record.parentId !== record.id && ids.has(record.parentId)
   const children = new Map<string, AgentActivity[]>()
-  for (const record of records) if (hasParent(record)) appendToMapList(children, record.parentId!, record)
+  for (let i = 0; i < len; i++) {
+    const record = records[i]!
+    if (hasParent(record)) appendToMapList(children, record.parentId!, record)
+  }
   const placed = new Set<string>()
   const build = (record: AgentActivity): ActivityNode => {
     placed.add(record.id)
     const nested = children.get(record.id)
+    if (nested === undefined) return { record, children: EMPTY_NODES }
     const childNodes: ActivityNode[] = []
-    if (nested !== undefined) {
-      for (const child of nested) if (!placed.has(child.id)) childNodes.push(build(child))
+    for (let i = 0; i < nested.length; i++) {
+      const child = nested[i]!
+      if (!placed.has(child.id)) childNodes.push(build(child))
     }
-    return { record, children: childNodes }
+    return { record, children: childNodes.length > 0 ? childNodes : EMPTY_NODES }
   }
   const roots: ActivityNode[] = []
-  for (const record of records) if (!hasParent(record)) roots.push(build(record))
-  for (const record of records) if (!placed.has(record.id)) roots.push(build(record))
+  for (let i = 0; i < len; i++) {
+    const record = records[i]!
+    if (!hasParent(record)) roots.push(build(record))
+  }
+  for (let i = 0; i < len; i++) {
+    const record = records[i]!
+    if (!placed.has(record.id)) roots.push(build(record))
+  }
   return roots
 }
 
@@ -1369,18 +1440,68 @@ export interface LineCounts { readonly added: number; readonly removed: number }
 
 const addCounts = (a: LineCounts, b: LineCounts): LineCounts => ({ added: a.added + b.added, removed: a.removed + b.removed })
 
+function countLinesInRange(text: string, start: number, end: number): { readonly count: number; readonly trimmedEnd: number } {
+  if (end <= start) return { count: 0, trimmedEnd: start }
+  const trimmedEnd = text.charCodeAt(end - 1) === 10 ? end - 1 : end
+  let count = 1
+  let at = text.indexOf('\n', start)
+  while (at !== -1 && at < trimmedEnd) {
+    count++
+    at = text.indexOf('\n', at + 1)
+  }
+  return { count, trimmedEnd }
+}
+
 /**
  * The added and removed lines of a reported diff, counted as `displayDiff` draws them, so the count and the diff a press opens
  * agree. A unified diff's own file header is not a line of the file.
  */
 export function diffLineCounts(diff: string): LineCounts {
-  const lines = displayDiff(diff).split('\n')
+  const ranges = beforeAfterRanges(diff)
+  if (ranges !== null) {
+    const before = countLinesInRange(diff, ranges.beforeStart, ranges.beforeEnd)
+    const after = countLinesInRange(diff, ranges.afterStart, ranges.afterEnd)
+    let removed = before.count
+    let added = after.count
+    // If the last prefixed before-line starts with `--- ` and the first prefixed after-line starts with `+++ `,
+    // `displayDiff` places them adjacent and the header-skip rule omits both.
+    if (removed > 0 && added > 0 && before.trimmedEnd > ranges.beforeStart) {
+      const prevNl = diff.lastIndexOf('\n', before.trimmedEnd - 1)
+      const lastBeforeStart = prevNl < ranges.beforeStart ? ranges.beforeStart : prevNl + 1
+      if (lastBeforeStart + 3 <= before.trimmedEnd && diff.startsWith('-- ', lastBeforeStart)
+        && ranges.afterStart + 3 <= after.trimmedEnd && diff.startsWith('++ ', ranges.afterStart)) {
+        removed--
+        added--
+      }
+    }
+    return { added, removed }
+  }
   let added = 0, removed = 0
-  for (let at = 0; at < lines.length; at++) {
-    const line = lines[at]!
-    if (line.startsWith('--- ') && lines[at + 1]?.startsWith('+++ ')) { at++; continue }
-    if (line.startsWith('+')) added++
-    else if (line.startsWith('-')) removed++
+  const len = diff.length
+  let pos = 0
+  while (pos <= len) {
+    const nl = diff.indexOf('\n', pos)
+    const end = nl === -1 ? len : nl
+    const lineLen = end - pos
+    if (lineLen >= 4
+      && diff.charCodeAt(pos) === 45
+      && diff.charCodeAt(pos + 1) === 45
+      && diff.charCodeAt(pos + 2) === 45
+      && diff.charCodeAt(pos + 3) === 32
+      && nl !== -1
+      && diff.startsWith('+++ ', nl + 1)) {
+      const nextNl = diff.indexOf('\n', nl + 1)
+      if (nextNl === -1) break
+      pos = nextNl + 1
+      continue
+    }
+    if (lineLen > 0) {
+      const first = diff.charCodeAt(pos)
+      if (first === 43 /* '+' */) added++
+      else if (first === 45 /* '-' */) removed++
+    }
+    if (nl === -1) break
+    pos = nl + 1
   }
   return { added, removed }
 }
@@ -1495,34 +1616,55 @@ export function changeDiffIsCut(record: AgentActivity, index: number): boolean {
   return record.cut.text !== undefined && record.changes?.[index]?.diff === undefined
 }
 
+const EMPTY_TURN_CHANGES: readonly TurnChange[] = Object.freeze([])
+
 /**
  * Every file a turn changed, first touched first, so a finished turn can say what it left behind. A change the user
  * denied or that failed stays among the turn's steps and is not one of them (#2159).
  */
 export function turnChanges(groups: readonly ActivityGroup[]): readonly TurnChange[] {
+  const records: AgentActivity[] = []
+  for (let g = 0; g < groups.length; g++) {
+    const groupRecords = groups[g]!.records
+    for (let r = 0; r < groupRecords.length; r++) {
+      const record = groupRecords[r]!
+      if (record.kind === 'file-change' && !changeFailed(record)) records.push(record)
+    }
+  }
+  if (records.length === 0) return EMPTY_TURN_CHANGES
+  if (records.length > 1 && !isSortedBySequence(records)) records.sort(bySequence)
   const files = new Map<string, { path: string; verb: string; kind: string; diffs: string[]; lines?: LineCounts; sources?: (TurnDiffSource | undefined)[] }>()
   const unsure = new Set<string>()
   const seenByPath = new Map<string, Set<string>>()
-  const records = groups.flatMap(group => [...group.records]).sort(bySequence)
-  for (const record of records) {
-    if (record.kind !== 'file-change' || changeFailed(record)) continue
-    for (const [index, change] of activityChanges(record).entries()) {
-      const file = files.get(change.path) ?? { path: change.path, verb: changeVerb(change.kind), kind: change.kind, diffs: [] }
-      if (!change.diff || changeDiffIsCut(record, index)) unsure.add(change.path)
-      const seenDiffs = seenByPath.get(change.path) ?? new Set<string>()
-      seenByPath.set(change.path, seenDiffs)
+  for (let r = 0; r < records.length; r++) {
+    const record = records[r]!
+    const changes = activityChanges(record)
+    for (let index = 0; index < changes.length; index++) {
+      const change = changes[index]!
+      let file = files.get(change.path)
+      if (file === undefined) {
+        file = { path: change.path, verb: changeVerb(change.kind), kind: change.kind, diffs: [] }
+        files.set(change.path, file)
+      }
+      const isCut = changeDiffIsCut(record, index)
+      if (!change.diff || isCut) unsure.add(change.path)
+      let seenDiffs = seenByPath.get(change.path)
+      if (seenDiffs === undefined) {
+        seenDiffs = new Set<string>()
+        seenByPath.set(change.path, seenDiffs)
+      }
       // A cut diff is only its start, so two edits that open alike are told apart by how long each was whole.
-      const seen = change.diff && changeDiffIsCut(record, index) ? `${change.diff}\u0000${cutDiffBytes(record, index)}` : change.diff
+      const seen = change.diff && isCut ? `${change.diff}\u0000${cutDiffBytes(record, index)}` : change.diff
       if (change.diff && seen && !seenDiffs.has(seen)) {
         seenDiffs.add(seen)
         file.diffs.push(change.diff)
-        file.lines = addCounts(file.lines ?? { added: 0, removed: 0 }, diffLineCounts(change.diff))
-        if (changeDiffIsCut(record, index)) {
+        const counts = diffLineCounts(change.diff)
+        file.lines = file.lines === undefined ? counts : addCounts(file.lines, counts)
+        if (isCut) {
           file.sources ??= file.diffs.slice(0, -1).map(() => undefined)
           file.sources.push({ record, index })
         } else file.sources?.push(undefined)
       }
-      files.set(change.path, file)
     }
   }
   for (const path of unsure) delete files.get(path)?.lines
