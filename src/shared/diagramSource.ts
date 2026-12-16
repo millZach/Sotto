@@ -101,17 +101,96 @@ export function inspectDiagramSource(source: string): DiagramSourceInspection {
   return { kind: match.kind, label: match.label, code, title, problem: null, exceeds: null }
 }
 
-const CLOSING_FENCE = /^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})[ \t]*$/u
-const OPENING_FENCE = /^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})/u
+function isJsWhitespaceCode(code: number): boolean {
+  if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0b || code === 0x0c) return true
+  if (code < 0x80) return false
+  return code === 0xa0
+    || code === 0xfeff
+    || code === 0x1680
+    || (code >= 0x2000 && code <= 0x200a)
+    || code === 0x2028
+    || code === 0x2029
+    || code === 0x202f
+    || code === 0x205f
+    || code === 0x3000
+}
+
+/** Skips `(?:[ \t]*>)*[ \t]*` from `start` within `[start, end)`. */
+function skipQuotePrefix(text: string, start: number, end: number): number {
+  let p = start
+  while (p < end) {
+    let q = p
+    while (q < end && (text.charCodeAt(q) === 0x20 || text.charCodeAt(q) === 0x09)) q++
+    if (q < end && text.charCodeAt(q) === 0x3e) {
+      p = q + 1
+      continue
+    }
+    return q
+  }
+  return p
+}
+
+/** Matches `^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})` on `[start, end)`. */
+function parseOpeningFence(text: string, start: number, end: number): { char: number; length: number } | null {
+  let p = skipQuotePrefix(text, start, end)
+  if (p >= end) return null
+  const c = text.charCodeAt(p)
+  if (c === 0x2d || c === 0x2a || c === 0x2b) {
+    let q = p + 1
+    while (q < end && (text.charCodeAt(q) === 0x20 || text.charCodeAt(q) === 0x09)) q++
+    if (q > p + 1) p = q
+  } else if (c >= 0x30 && c <= 0x39) {
+    let q = p + 1
+    const maxDigits = p + 9 < end ? p + 9 : end
+    while (q < maxDigits) {
+      const d = text.charCodeAt(q)
+      if (d < 0x30 || d > 0x39) break
+      q++
+    }
+    if (q < end) {
+      const delim = text.charCodeAt(q)
+      if (delim === 0x2e || delim === 0x29) {
+        let r = q + 1
+        while (r < end && (text.charCodeAt(r) === 0x20 || text.charCodeAt(r) === 0x09)) r++
+        if (r > q + 1) p = r
+      }
+    }
+  }
+  if (p >= end) return null
+  const fenceChar = text.charCodeAt(p)
+  if (fenceChar !== 0x60 && fenceChar !== 0x7e) return null
+  let q = p + 1
+  while (q < end && text.charCodeAt(q) === fenceChar) q++
+  return q - p >= 3 ? { char: fenceChar, length: q - p } : null
+}
+
+/** Matches `^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})[ \t]*$` on `[start, end)` against the opening fence. */
+function isMatchingClosingFence(text: string, start: number, end: number, fenceChar: number, minLength: number): boolean {
+  const p = skipQuotePrefix(text, start, end)
+  if (p >= end || text.charCodeAt(p) !== fenceChar) return false
+  let q = p + 1
+  while (q < end && text.charCodeAt(q) === fenceChar) q++
+  if (q - p < minLength) return false
+  while (q < end) {
+    const c = text.charCodeAt(q)
+    if (c !== 0x20 && c !== 0x09) return false
+    q++
+  }
+  return true
+}
 
 /**
  * True when the Markdown that produced a fenced block ends with its closing fence. While a provider
  * streams, the block before the fence arrives is incomplete and is not handed to the renderer.
  */
 export function isFenceClosed(markdown: string): boolean {
-  const lines = markdown.replace(/\s+$/u, '').split(/\r?\n/u)
-  if (lines.length < 2) return false
-  const open = OPENING_FENCE.exec(lines[0]!)?.[1]
-  const close = CLOSING_FENCE.exec(lines.at(-1)!)?.[1]
-  return !!open && !!close && close[0] === open[0] && close.length >= open.length
+  let end = markdown.length
+  while (end > 0 && isJsWhitespaceCode(markdown.charCodeAt(end - 1))) end--
+  const firstNl = markdown.indexOf('\n')
+  if (firstNl < 0 || firstNl >= end) return false
+  const firstEnd = firstNl > 0 && markdown.charCodeAt(firstNl - 1) === 0x0d ? firstNl - 1 : firstNl
+  const open = parseOpeningFence(markdown, 0, firstEnd)
+  if (open === null) return false
+  const lastNl = markdown.lastIndexOf('\n', end - 1)
+  return isMatchingClosingFence(markdown, lastNl + 1, end, open.char, open.length)
 }
