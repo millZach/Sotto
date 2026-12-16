@@ -4,7 +4,7 @@ import type { AgentActivity } from '../../../src/shared/agentActivity'
 import type { AgentMessage, AgentThread } from '../../../src/shared/agents'
 import { share } from '../../../src/renderer/src/agents/stateSharing'
 import {
-  activityLabel, activityLineCounts, changesLineCounts, commandCut, diffLineCounts, heldAction, currentAction, fenced, groupSummary, heldLongEnough, liveTurnId, newsWorkLabel, onlyAMoment, openActivityLabel, placeActivities, quietTurn, recordsLineCounts, splitTurns, statusText, timingNote, turnChanges, turnHeadline, HELD_AFTER_MS, workSummary,
+  activityChanges, activityLabel, activityLeadKind, activityLineCounts, changesLineCounts, commandCut, diffLineCounts, displayDiff, heldAction, currentAction, fenced, groupSummary, heldLongEnough, liveTurnId, nestActivities, newsWorkLabel, onlyAMoment, openActivityLabel, placeActivities, quietTurn, recordsLineCounts, splitTurns, statusText, timingNote, turnChanges, turnHeadline, HELD_AFTER_MS, workSummary,
 } from '../../../src/renderer/src/agents/threadActivityView'
 
 const at = '2026-09-12T10:00:00.000Z'
@@ -703,5 +703,105 @@ describe('where a folded row’s command gives way', () => {
 
   it('leaves a command that names no file in a folder to be cut at its end', () => {
     for (const command of ['npm test', 'rg -n policy src', 'rg -l x src/main src/host', 'cat README.md', 'ls 2>/dev/null', 'node --import=./a/b.mjs run']) expect(commandCut(command), command).toBeNull()
+  })
+})
+
+describe('diffLineCounts, displayDiff, activityChanges, nestActivities, and activityLeadKind edge cases', () => {
+  it('matches displayDiff header-skipping at the before/after boundary and on unified diffs', () => {
+    const cases = [
+      // `-- foo` prefixed with `-` becomes `--- foo` right above `+++ bar`, so both are skipped just as in displayDiff.
+      ['--- before\n-- foo\n+++ after\n++ bar', { added: 0, removed: 0 }],
+      ['--- before\na\n-- foo\n+++ after\n++ bar\nb\n', { added: 1, removed: 1 }],
+      // Single trailing newline in `before` is stripped (same boundary skip); a second blank line separates them.
+      ['--- before\n-- foo\n\n+++ after\n++ bar', { added: 0, removed: 0 }],
+      ['--- before\n-- foo\n\n\n+++ after\n++ bar', { added: 1, removed: 2 }],
+      // Empty before or empty after.
+      ['--- before\n+++ after\none\ntwo\n', { added: 2, removed: 0 }],
+      ['--- before\none\n+++ after\n', { added: 0, removed: 1 }],
+      // Unified diff headers and non-header `--- ` lines.
+      ['--- a/x\n+++ b/x\n--- not a header\n+kept\n--- \n+++ ', { added: 1, removed: 1 }],
+    ] as const
+    const countFromDisplay = (diff: string) => {
+      const lines = displayDiff(diff).split('\n')
+      let added = 0, removed = 0
+      for (let at = 0; at < lines.length; at++) {
+        const line = lines[at]!
+        if (line.startsWith('--- ') && lines[at + 1]?.startsWith('+++ ')) { at++; continue }
+        if (line.startsWith('+')) added++
+        else if (line.startsWith('-')) removed++
+      }
+      return { added, removed }
+    }
+    for (const [diff, expected] of cases) {
+      expect(diffLineCounts(diff)).toEqual(expected)
+      expect(diffLineCounts(diff)).toEqual(countFromDisplay(diff))
+    }
+    expect(displayDiff('--- before\n+++ after\none\ntwo\n')).toBe('+one\n+two')
+    expect(displayDiff('--- before\none\n+++ after\n')).toBe('-one')
+  })
+
+  it('caches resolved Write/MultiEdit diffs by record identity and recomputes when input changes', () => {
+    const write = record({
+      id: 'write-1',
+      kind: 'file-change',
+      title: 'Write',
+      changes: [{ path: 'a.ts', kind: 'Write' }],
+      text: JSON.stringify({ file_path: 'a.ts', content: 'one\ntwo\n' }),
+    }) as { -readonly [K in keyof AgentActivity]: AgentActivity[K] }
+    const first = activityChanges(write)
+    expect(first[0]?.diff).toBe('+one\n+two')
+    expect(activityChanges(write)).toBe(first)
+    // Mutating `text` or replacing `changes` invalidates the WeakMap entry and recomputes.
+    write.text = JSON.stringify({ file_path: 'a.ts', content: 'three\n' })
+    const afterText = activityChanges(write)
+    expect(afterText).not.toBe(first)
+    expect(afterText[0]?.diff).toBe('+three')
+    write.changes = [{ path: 'renamed.ts', kind: 'Write' }]
+    const afterChanges = activityChanges(write)
+    expect(afterChanges).not.toBe(afterText)
+    expect(afterChanges[0]?.path).toBe('renamed.ts')
+    expect(afterChanges[0]?.diff).toBe('+three')
+
+    const multi = record({
+      id: 'multi-1',
+      kind: 'file-change',
+      title: 'MultiEdit',
+      changes: [{ path: 'b.ts', kind: 'MultiEdit' }],
+      text: JSON.stringify({ file_path: 'b.ts', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c\n', new_string: '' }] }),
+    })
+    expect(activityChanges(multi)[0]?.diff).toBe('-a\n+b\n@@\n-c')
+  })
+
+  it('fast-paths flat activity lists and still nests children, orphans, and cycles accurately', () => {
+    expect(nestActivities([])).toEqual([])
+    const flat = [record({ id: 'a' }), record({ id: 'b' })]
+    expect(nestActivities(flat).map(n => [n.record.id, n.children.length])).toEqual([['a', 0], ['b', 0]])
+    const nested = [
+      record({ id: 'p1' }),
+      record({ id: 'c1', parentId: 'p1' }),
+      record({ id: 'orphan', parentId: 'missing' }),
+      record({ id: 'cyc1', parentId: 'cyc2' }),
+      record({ id: 'cyc2', parentId: 'cyc1' }),
+    ]
+    const tree = nestActivities(nested)
+    expect(tree.map(n => [n.record.id, n.children.map(c => c.record.id)])).toEqual([
+      ['p1', ['c1']],
+      ['orphan', []],
+      ['cyc1', ['cyc2']],
+    ])
+  })
+
+  it('computes activityLeadKind without Set allocations across single, uniform, mixed, and open file changes', () => {
+    const mk = (kinds: string[]) => record({
+      id: `lead-${kinds.join('-')}`,
+      kind: 'file-change',
+      title: 'Edit',
+      changes: kinds.map((kind, i) => ({ path: `f${i}.ts`, kind })),
+    })
+    expect(activityLeadKind(mk(['create']))).toBe('created')
+    expect(activityLeadKind(mk(['add', 'create']))).toBe('created')
+    expect(activityLeadKind(mk(['create', 'delete']))).toBe('edited')
+    expect(activityLeadKind(mk(['create', 'create']), true)).toBe('changed')
+    expect(activityLeadKind(mk(['custom']))).toBe('edited')
   })
 })
