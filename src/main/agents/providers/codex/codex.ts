@@ -984,8 +984,9 @@ export class CodexAppServerHost extends ProviderHostBase {
     if (this.usageEnabled) { this.quota = undefined; this.usageTurnStarts.clear() }
     this.shutdown(false); await this.closed()
     const generation = this.generation
-    await this.usage.load()
-    const [aliases, projects, executable] = await Promise.all([this.aliasStore.read(), this.projectStore.read(), this.options.executable ?? findExecutable()])
+    const [aliases, projects, executable] = await this.usage.loadWith(Promise.all([
+      this.aliasStore.read(), this.projectStore.read(), this.options.executable ?? findExecutable(),
+    ]))
     if (generation !== this.generation) throw new Error('Codex connection was cancelled.')
     if (!executable) throw new ProviderUnavailable('not-installed', 'Install Codex and sign in before connecting this provider.')
     for (const id of this.forgottenAliasIds) delete aliases[id]

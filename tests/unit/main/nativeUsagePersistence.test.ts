@@ -42,6 +42,45 @@ function frame(index: number, output = 100) {
   } }
 }
 
+it('overlaps a bounded number of usage files at startup and restores every total exactly once', async () => {
+  const { root, usage } = await fixture()
+  for (let i = 0; i < 21; i++) usage.claude(`thread-${i}`, frame(i, 100 + i))
+  await usage.flushed()
+  const read = AtomicJsonStore.prototype.read
+  let active = 0, peak = 0
+  vi.spyOn(AtomicJsonStore.prototype, 'read').mockImplementation(async function (this: AtomicJsonStore<unknown>) {
+    peak = Math.max(peak, ++active)
+    try { return await read.call(this) } finally { active-- }
+  })
+  const reopened = new NativeUsage(root, 'claude')
+  await reopened.load()
+  expect(peak).toBeGreaterThan(1)
+  expect(peak).toBeLessThanOrEqual(8)
+  for (let i = 0; i < 21; i++) {
+    expect(reopened.get(`thread-${i}`)?.total?.output).toBe(100 + i)
+    reopened.claude(`thread-${i}`, frame(i, 100 + i))
+    expect(reopened.get(`thread-${i}`)?.total?.output).toBe(100 + i)
+  }
+  await reopened.flushed()
+})
+
+it('finishes a pending usage load before returning a failed provider check to the next connect', async () => {
+  const { usage } = await fixture('codex')
+  const pending = deferred()
+  const load = vi.spyOn(usage, 'load').mockReturnValueOnce(pending.promise)
+  const failed = new Error('Provider unavailable')
+  const check = Promise.reject(failed)
+  const result = usage.loadWith(check).catch((error: unknown) => error)
+  expect(load).toHaveBeenCalledOnce()
+  const settled = vi.fn()
+  void result.then(settled)
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    expect(settled).not.toHaveBeenCalled()
+  } finally { pending.resolve() }
+  expect(await result).toBe(failed)
+})
+
 it('does no archive writes or total recomputation for 100 identical historical frames among 100 entries', async () => {
   const { usage } = await fixture()
   const write = vi.spyOn(AtomicJsonStore.prototype, 'writeSerialized').mockResolvedValue(undefined)

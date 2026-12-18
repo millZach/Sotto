@@ -438,6 +438,27 @@ describe('Claude transcript poll', () => {
   let f: Awaited<ReturnType<typeof claudeFixture>> | undefined
   afterEach(async () => { await f?.cleanup(); f = undefined })
 
+  it('opens a few independent transcripts together at startup and keeps each reply in its own thread', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sotto-claude-poll-'))
+    const { sessions } = await savedClaudeThreads(root, 11, (sessionId, i) => JSON.stringify({
+      type: 'user', uuid: randomUUID(), sessionId, timestamp: new Date().toISOString(), message: { role: 'user', content: `Saved ${i}` },
+    }) + '\n')
+    f = await claudeFixture(root, 2000, undefined, { pollIntervalMs: 3_600_000 })
+    const poll = ClaudeSessionLog.prototype.poll
+    let active = 0, peak = 0
+    const reads = vi.spyOn(ClaudeSessionLog.prototype, 'poll').mockImplementation(async function (this: ClaudeSessionLog) {
+      peak = Math.max(peak, ++active)
+      try { await poll.call(this) } finally { active-- }
+    })
+    try {
+      const { threads } = await f.host.connect()
+      expect(peak).toBeGreaterThan(1)
+      expect(peak).toBeLessThanOrEqual(4)
+      expect(reads).toHaveBeenCalledTimes(sessions.size)
+      for (const [i, id] of [...sessions.keys()].entries()) expect(threads.find(t => t.id === id)?.messages[0]?.text).toBe(`Saved ${i}`)
+    } finally { reads.mockRestore() }
+  })
+
   it('reads each tick only the threads looked at or working, once more after, and the rest when opened from their cursor', async () => {
     const root = await mkdtemp(join(tmpdir(), 'sotto-claude-poll-'))
     const entry = (session: string, text: string): string => JSON.stringify({ type: 'user', uuid: randomUUID(), sessionId: session, timestamp: new Date().toISOString(), message: { role: 'user', content: text } })

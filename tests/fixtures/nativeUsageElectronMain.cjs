@@ -37,6 +37,11 @@ if (dashboard) {
 }
 os.homedir = () => home
 app.setPath('userData', profile)
+// The scripted spawn below lives only in this process. Keep the launcher on its in-process path
+// so the worker cannot try to execute the placeholder or bypass the fixture's launch refusals.
+const launcherWorker = resolve(__dirname, '../../out/main/gitLauncherWorker.js')
+const existsSync = fs.existsSync
+fs.existsSync = path => path !== launcherWorker && existsSync(path)
 // A missing fake must fail closed: this placeholder is never executed as a real native client.
 const spawn = childProcess.spawn
 childProcess.spawn = function (command, args, options) {

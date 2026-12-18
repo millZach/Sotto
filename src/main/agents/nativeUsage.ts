@@ -127,19 +127,19 @@ export function codexEntryKey(turnId: unknown, total: UsageTokens): string {
 /** A thread's ledger file's name: its ID hashed, so any ID makes a name every file system takes. */
 const ledgerFileName = (id: string): string => `${createHash('sha256').update(id).digest('hex').slice(0, 40)}.json`
 /**
- * The most threads' ledger files written at once. Moving an earlier build's one file across writes every thread's, and
+ * The most threads' ledger files read or written at once. Moving an earlier build's one file across writes every thread's, and
  * opening hundreds of files together can run out of file handles, which would fail the very writes quitting waits for.
  */
-const LEDGER_WRITES_AT_ONCE = 8
+const LEDGER_FILES_AT_ONCE = 8
 
 /** `work` for each of `items`, at most `limit` at once, each outcome in its item's place. */
-async function settledInTurn<Item>(items: readonly Item[], limit: number, work: (item: Item) => Promise<void>): Promise<PromiseSettledResult<void>[]> {
-  const outcomes: PromiseSettledResult<void>[] = new Array<PromiseSettledResult<void>>(items.length)
+async function settledInTurn<Item, Result>(items: readonly Item[], limit: number, work: (item: Item) => Promise<Result>): Promise<PromiseSettledResult<Result>[]> {
+  const outcomes = new Array<PromiseSettledResult<Result>>(items.length)
   let next = 0
   const lane = async (): Promise<void> => {
     while (next < items.length) {
       const index = next++
-      try { await work(items[index]!); outcomes[index] = { status: 'fulfilled', value: undefined } }
+      try { outcomes[index] = { status: 'fulfilled', value: await work(items[index]!) } }
       catch (reason) { outcomes[index] = { status: 'rejected', reason } }
     }
   }
@@ -239,14 +239,28 @@ export class NativeUsage {
       for (const [id, ledger] of Object.entries(await this.legacyStore.read())) { data[id] = ledger; this.unmoved.add(id) }
     }
     const names = await readdir(this.ledgerDirectory).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return []; throw error })
-    for (const name of names.filter(name => /^[0-9a-f]{40}\.json$/u.test(name))) {
+    const files = names.filter(name => /^[0-9a-f]{40}\.json$/u.test(name))
+    const reads = await settledInTurn(files, LEDGER_FILES_AT_ONCE, async name => {
       const read = await AtomicJsonStore.compact(join(this.ledgerDirectory, name), foundLedgerSchema.parse, () => null).read()
       // A file unreadable as a ledger has been set aside as the store sets any aside; its thread starts afresh.
-      if (!read || ledgerFileName(read.id) !== name) continue
+      return read && ledgerFileName(read.id) === name ? read : undefined
+    })
+    // Apply in directory order, regardless of which file came back first.
+    for (const result of reads) {
+      if (result.status === 'rejected') throw result.reason
+      const read = result.value
+      if (!read) continue
       data[read.id] = read.ledger
       this.unmoved.delete(read.id)
     }
     return data
+  }
+  /** Start independent provider checks alongside usage. Even on failure, finish both before a reconnect can replace them. */
+  async loadWith<T>(checks: Promise<T>): Promise<T> {
+    const [usage, provider] = await Promise.allSettled([this.load(), checks])
+    if (usage.status === 'rejected') throw usage.reason
+    if (provider.status === 'rejected') throw provider.reason
+    return provider.value
   }
   async load(): Promise<void> {
     await this.flushed()
@@ -484,7 +498,7 @@ export class NativeUsage {
           this.lastWriteAt = performance.now()
           // Each changed thread's ledger to its file, a few at a time; a failure is that thread's alone.
           const written = [...ids]
-          const results = await settledInTurn(written, LEDGER_WRITES_AT_ONCE, id => this.store(id).writeSerialized([this.serialized(id)]))
+          const results = await settledInTurn(written, LEDGER_FILES_AT_ONCE, id => this.store(id).writeSerialized([this.serialized(id)]))
           for (const [index, id] of written.entries()) {
             if (results[index]!.status === 'fulfilled') {
               this.unmoved.delete(id)
