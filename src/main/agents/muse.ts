@@ -533,8 +533,6 @@ export class MuseMspHost extends ProviderHostBase {
   private clientRevision = 0
   /** The sandbox posture captured at the last connect; every host this connection spawns keeps it, so a changed setting applies on reconnect. */
   private serveSandboxDisabled = false
-  /** The permission modes this machine's client let a probe select, which is all its threads may be offered. */
-  private offeredModes: readonly MuseRuntimeMode[] = ['approval-required']
   private writing = Promise.resolve()
   private readonly observed = new Set<string>()
   private readonly loaded = new OpenSessions(id => this.threads.get(id), id => this.threadChanges.mark(id))
@@ -716,7 +714,7 @@ export class MuseMspHost extends ProviderHostBase {
     rpc.notify('initialized')
     return client
   }
-  private applyClient(client: MuseClient, models: z.infer<typeof modelListSchema>['models'], nativeVersion?: string): void {
+  private applyClient(client: MuseClient, models: z.infer<typeof modelListSchema>['models'], modes: readonly MuseRuntimeMode[], nativeVersion?: string): void {
     this.state.version = `${nativeVersion ?? client.serverInfo.version} / MSP ${MUSE_MSP_VERSION}`
     if (compareClientVersions(client.serverInfo.version, MUSE_CLI_VERSION) > 0) this.state.verifiedVersion = MUSE_CLI_VERSION
     else delete this.state.verifiedVersion
@@ -724,7 +722,7 @@ export class MuseMspHost extends ProviderHostBase {
     this.state.sandboxDisabled = this.serveSandboxDisabled
     this.state.models = models.map(model => ({
       id: model.modelId, name: model.displayLabel, provider: 'Muse', ready: true,
-      runtimeModes: [...this.offeredModes], supportsImages: true,
+      runtimeModes: [...modes], supportsImages: true,
       reasoningEfforts: [...MUSE_EFFORTS], defaultReasoningEffort: MUSE_DEFAULT_EFFORT,
       ...(model.isDefault ? { recommended: true } : {}),
     }))
@@ -734,15 +732,18 @@ export class MuseMspHost extends ProviderHostBase {
    * beside it is refused, so the only honest catalog is a probe: one throwaway session per candidate, on a
    * memory-only host, where nothing is kept. The asking mode needs no probe; it is what a session starts on.
    */
-  private async probeModes(rpc: MuseRpc): Promise<void> {
-    const offered: MuseRuntimeMode[] = ['approval-required']
-    for (const mode of ['auto', 'full-access'] as const) {
-      try {
-        sessionStartSchema.parse(await rpc.request('session/start', { commandId: museCommandId(), workspaceRoot: this.userDataDirectory, approvalMode: MSP_MODE[mode] }))
-        offered.push(mode)
-      } catch { /* A refusal of any kind leaves the mode unoffered rather than promised. */ }
-    }
-    this.offeredModes = offered
+  private async probeModes(rpc: MuseRpc): Promise<MuseRuntimeMode[]> {
+    // Independent session IDs on one memory-only host. A slow answer must not delay the other check's start.
+    const candidates = ['auto', 'full-access'] as const
+    const results = await Promise.allSettled(candidates.map(async mode => {
+      const params = { commandId: museCommandId(), workspaceRoot: this.userDataDirectory, approvalMode: MSP_MODE[mode] }
+      const { session } = sessionStartSchema.parse(await rpc.request('session/start', params))
+      return session.approvalMode === undefined || session.approvalMode.mode === params.approvalMode
+    }))
+    return ['approval-required', ...candidates.filter((_, index) => {
+      const result = results[index]
+      return result?.status === 'fulfilled' && result.value
+    })]
   }
   private async threadProcess(id: string): Promise<ThreadProcess> {
     const generation = this.generation
@@ -874,10 +875,9 @@ export class MuseMspHost extends ProviderHostBase {
       // A client with no sign-in resolves no catalog: that is the refusal a host's tile offers the sign-in command for.
       if (signedOutCatalog(catalog)) throw new ProviderUnavailable('signed-out', 'Sign in to Muse on this machine with muse login, then connect it again.', client.serverInfo.version)
       if (!catalog.models.length) throw new ProviderUnavailable('cannot-start', 'Muse is set up but listed no models, so there is nothing to start a thread with. Your threads and drafts are kept. Run muse in a terminal on this machine to see why, then connect it again.', client.serverInfo.version)
-      await this.probeModes(probe)
-      const nativeVersion = await museVersionForExecutable(executable, client.serverInfo.version)
+      const [modes, nativeVersion] = await Promise.all([this.probeModes(probe), museVersionForExecutable(executable, client.serverInfo.version)])
       if (generation !== this.generation) throw new Error('Muse connection was cancelled.')
-      this.applyClient(client, catalog.models, nativeVersion)
+      this.applyClient(client, catalog.models, modes, nativeVersion)
       this.log.forgetAll()
       for (const id of Object.keys(this.aliases)) { this.thread(id); this.log.seed(id, this.history?.messageIdentities(id) ?? []) }
       this.state.connected = true; delete this.state.error
@@ -906,7 +906,7 @@ export class MuseMspHost extends ProviderHostBase {
       this.userDataDirectory, museEnvironment(this.options.environment), this.options.requestTimeoutMs ?? 15_000,
       frame => this.unsupported(probe, frame), () => undefined)
     const probeExit = probe.closed.finally(() => { this.exits.delete(probeExit) }); this.exits.add(probeExit)
-    let client: MuseClient, catalog: z.infer<typeof modelListSchema>
+    let client: MuseClient, catalog: z.infer<typeof modelListSchema>, modes: MuseRuntimeMode[]
     try {
       client = await this.identify(probe)
       const refusal = clientRefusal(client)
@@ -914,7 +914,7 @@ export class MuseMspHost extends ProviderHostBase {
       catalog = modelListSchema.parse(await probe.request('model/list', {}))
       if (signedOutCatalog(catalog)) throw new Error('Muse was updated, but its new client is not signed in. Working threads carry on and nothing was lost. Run muse login, then connect Muse again.')
       if (!catalog.models.length) throw new Error('Muse was updated, but its new client listed no models. Working threads carry on and nothing was lost. Run muse in a terminal to see why, then connect Muse again.')
-      await this.probeModes(probe)
+      modes = await this.probeModes(probe)
     } catch (error) {
       if (generation !== this.generation || !this.state.connected) return
       throw error instanceof Error && error.message.startsWith('Muse was updated') ? error
@@ -924,7 +924,7 @@ export class MuseMspHost extends ProviderHostBase {
     const nativeVersion = await museVersionForExecutable(executable, client.serverInfo.version)
     if (generation !== this.generation || !this.state.connected) return
     this.executable = executable; this.clientRevision++
-    this.applyClient(client, catalog.models, nativeVersion)
+    this.applyClient(client, catalog.models, modes, nativeVersion)
     for (const [id, entry] of this.processes) if (entry.clientRevision < this.clientRevision) this.outdated.add(id)
     this.emit()
   }
